@@ -1,17 +1,102 @@
-name: QFCore Lab CI
+# QFCore GitHub Actions CI — QFCORE-ADR-003-A06 §三 / A07
+#
+# 与本地质量门 scripts/local-quality-gate.sh 对齐的六项检查：
+#   [1] verify_layout            [2] cargo fmt --check
+#   [3] cargo clippy -D warnings [4] cargo test --workspace
+#   [5] qfcore-sim               [6] gitleaks git 全历史扫描
+# 工具链：Rust 1.100.0（与本地已核实版本一致）；Gitleaks v8.30.1（与本地一致）。
+#
+# 替换说明：本文件取代 QFCore Lab Foundation ZIP 自带的旧版 ci.yml（单 job、
+# actions/checkout@v4、dtolnay/rust-toolchain@stable 未锁版本、无 Gitleaks）。
+# 旧版两个问题：① checkout@v4 是 Node 20 动作，GitHub 已于 2026-09-16 起移除
+# Node 20 运行器，旧版已跑不起来；② 无 Gitleaks，与本地质量门六项不对齐。
+#
+# 选型说明（均经 2026-11-21 实查）：
+# - actions/checkout@v6：Node 24 动作，当前可用（tag 已核实存在）。
+# - dtolnay/rust-toolchain@1.100.0：composite 动作，不依赖 Node 运行器；
+#   ref 1.100.0 是该仓库的版本分支（已核实存在），toolchain 输入锁 1.100.0。
+# - Gitleaks 不用官方 gitleaks-action@v3：其源码（src/gitleaks.js）显示默认跑
+#   `gitleaks detect` 且只扫推送区间，不扫全历史；且会上传 SARIF 制品、写 PR
+#   评论。本文件改用官方镜像 zricethezav/gitleaks:v8.30.1 直接跑
+#   `gitleaks git --redact --verbose --exit-code 1 .`，与本地质量门一字不差，
+#   须配合 checkout fetch-depth: 0（完整历史克隆）。
+#
+# 费用控制：每 job timeout-minutes 15 分钟；concurrency 取消同分支旧运行；
+# 仓库零外部依赖（Cargo.lock 仅含两个本地包），单次运行约数分钟 Linux 分钟。
+# GitHub Free 私有库每月含 $12 计量额度（约 2,000 Linux 分钟）＋ 500 MB 制品
+# 存储；无有效付款方式时超额自动停跑、不产生费用（见 a06-actions-setup 报告）。
+#
+# 门禁口径（A06 §五 / A07）：Actions 全绿只是研发期实际检查，不是正式集成
+# 门禁；GitHub Free 私有库无服务器端强制分支保护，QFC-BRANCH-001 仍在；
+# main 继续操作性冻结，不得直接推送、不得自动合并。
+name: QFCore CI
+
 on:
   push:
+    branches: [feat/s01-foundation]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  foundation:
+  verify-layout:
+    name: "[1/6] Layout"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - name: Layout check
+        run: python3 scripts/verify_layout.py
+
+  rust-checks:
+    name: "[2-4/6] Rust fmt + clippy + test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
-      - run: python3 scripts/verify_layout.py
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo run -p qfcore-sim
+      - name: Toolchain versions
+        run: rustc --version && cargo --version
+      - name: Rust fmt
+        run: cargo fmt --all -- --check
+      - name: Rust clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace --locked
+
+  qfcore-sim:
+    name: "[5/6] QFCore simulator"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          toolchain: 1.100.0
+      - name: Run simulator
+        run: cargo run --locked -p qfcore-sim
+
+  gitleaks:
+    name: "[6/6] Gitleaks (full history)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Gitleaks full-history scan
+        uses: docker://zricethezav/gitleaks:v8.30.1
+        with:
+          args: git --redact --verbose --exit-code 1 .
