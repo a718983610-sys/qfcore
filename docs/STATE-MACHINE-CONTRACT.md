@@ -1,7 +1,7 @@
 # QFCore 会话状态机契约：超时、重放、连接终止与异常恢复
 
 - 依据：GPT 裁决 QFCORE-ADR-002 之裁决 3（2026-11-20）。
-- **QFCORE-ADR-009 修订（2026-11-21）**：本文件按 ADR-009 §二 F-01～F-06 与 §三、§八 U-14 完整版修订：恢复落点固定、失败终态分类、3 次重试与 1s/2s/4s 退避、六计时器统一定义、`frame_seq`／`input_seq` 拆分、nonce 300 秒精确边界、Closed 下 `SESSION_EXPIRED` 映射（含 `accept_input()` 检查顺序与 `apply()` 入口）。审查状态继续为 **OPEN**，未改 verdict；模型实现与测试证据待第二阶段提交。
+- **QFCORE-ADR-009 修订（2026-11-21）**：本文件按 ADR-009 §二 F-01～F-06 与 §三、§八 U-14 完整版修订：恢复落点固定、失败终态分类、3 次重试与 1s/2s/4s 退避、六计时器统一定义、`frame_seq`／`input_seq` 拆分、nonce 300 秒精确边界、Closed 下 `SESSION_EXPIRED` 映射（含 `accept_input()` 检查顺序与 `apply()` 入口）。审查状态继续为 **OPEN**，未改 verdict；模型实现与测试证据由第二阶段提交（`e769bd0` 截止，见阶段二报告）。
 - 范围：Sprint 01 —— **设计契约＋内存态模型测试**。Sprint 02 才做真实网络实现
   （真实定时器、验签、持久去重、断网/重连/进程重启测试）。
 - 明确声明：**这是内存态模型测试，不是真实网络实现。模拟器测试通过不能证明
@@ -181,8 +181,8 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
   的条目（即**至少保留 300 秒；恰好 300 秒时仍不得复用，只有年龄 > 300 秒才可清理**）。剪枝后 nonce 不再可查时，序号检查是第二道防线：
   旧重放的 `input_seq` 必然 `<= last_input_seq`，仍被拒绝。
 - `NonceReplayDetected` / `SequenceViolation` 事件是检测记录接口（供外部检测器
-  或测试调用），与 `accept_input` 内部的计数是同一计数器；**同一会话内累计 3 次重复 nonce 或累计 3 次序号违规，关闭会话**（PROTOCOL-v1 §9 要求）。**实现状态说明**：当前 Rust 模型只计数、不关闭（U-06），关闭逻辑待第二阶段模型线实现（G-01～G-08 依赖顺序内）；本文档写的是契约要求，不得把“只计数”读成契约本身。
-- 能力校验：`accept_input` 与文件／剪贴板操作必须实际调用统一 `authorize_action` 校验（PROTOCOL-v1 §5.2）；缺少能力或凭据错误携带 `automation.execute`（v1 禁止）时返回 `PolicyDenied`。该校验在当前模型中尚未实现（M-04/G-01），待第二阶段补测。
+  或测试调用），与 `accept_input` 内部的计数是同一计数器；**同一会话内累计 3 次重复 nonce 或累计 3 次序号违规，关闭会话**（PROTOCOL-v1 §9 要求）。**实现状态（2026-11-21 第二阶段模型线已落地）**：Rust 模型已实现关闭逻辑（`note_replay`／`note_sequence_violation`，累计 3 次即进 `Closed`），见 `lib.rs` 测试 `three_nonce_replays_close_session`、`three_sequence_violations_close_session`、`three_replay_detection_events_close_session`、`three_sequence_violation_events_close_session`；长度不符／畸形帧按 PROTOCOL-v1 §2.2 立即关闭会话（比累计 3 次更严格），见 `frame_too_large_closes_session`、`malformed_frame_closes_session`。本文档写的是契约要求，模型实现已对齐；审查 verdict 仍为 OPEN，待 11 月 24 日正式复核。
+- 能力校验：`accept_input` 与文件／剪贴板操作必须实际调用统一 `authorize_action` 校验（PROTOCOL-v1 §5.2）；缺少能力或凭据错误携带 `automation.execute`（v1 禁止）时返回 `PolicyDenied`。该校验已由第二阶段模型线实现（M-04/G-01，`lib.rs` 测试 `missing_capability_is_policy_denied`、`forbidden_automation_execute_is_policy_denied` 等）。
 
 ## 7. 连接终止语义
 
@@ -222,12 +222,12 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 | 9 | 断开释放与不重放（支撑） | `transport_loss_releases_logical_keys_and_drops_unconfirmed` | 断开时逻辑按键释放、未确认输入丢弃且恢复后仍为 0 |
 | 10 | 恢复成功路径（支撑） | `successful_recovery_uses_new_generation_and_reconnects` | 完整恢复链回到 `InputReady`，代次 +1，新租约签发 |
 | 11 | 续期（支撑） | `renewal_extends_lease` | 活跃态续期延长租约；`TransportLost` 下续期拒绝 |
-| 12 | 恢复次数与退避（F-04，第二阶段补测） | `recovery_three_attempts_then_closed`（待补） | 每次传输中断最多 3 次恢复尝试，延迟 1s/2s/4s；第三次失败立即 `RecoveryAborted → Closed`；同一故障不重开三次计数 |
-| 13 | 恢复失败分类（F-03，第二阶段补测） | `recovery_failure_destinations`（待补） | 暂时网络失败回 `TransportLost`（耗一次）；撤权／解绑／伪造／过期／取消／恢复中租约到期一律进 `Closed` |
-| 14 | Closed 错误码（U-14，第二阶段补测） | `closed_input_returns_session_expired`（待补） | Closed 下 `accept_input` 返回 `SessionExpired`（先判 Closed）；`apply()` 事件入口错误可明确映射为 `SESSION_EXPIRED`；租约到期瞬间 `LeaseExpired`、之后 `SESSION_EXPIRED` |
-| 15 | 序号严格连续（U-13，第二阶段补测） | `input_sequence_gap_is_rejected`（待补） | `input_seq == last_input_seq + 1`：1 → 5、2 → 2、2 → 1 均拒绝；新代次从 1 重开；`frame_seq` 首帧 0、之后严格连续 |
-| 16 | 计时器边界（F-06，第二阶段补测） | `timer_boundaries`（待补） | 截止判断“当前时间 >= 截止时间”：连接 30s、首帧 15s、空闲 120s、凭据 120s、挑战 60s、nonce 保留恰好 300s 仍不得复用 |
-| 17 | 断线期间撤权组合（G-07，第二阶段补测） | `revocation_during_transport_lost_blocks_recovery`（待补） | InputReady → 断线 → 断线期间撤权 → 恢复续期／重建均拒绝；剩余租约 30 秒内自动停止 |
+| 12 | 恢复次数与退避（F-04，第二阶段已实现） | `recovery_three_attempts_then_closed` | 每次传输中断最多 3 次恢复尝试，延迟 1s/2s/4s；第三次失败立即 `RecoveryAborted → Closed`；同一故障不重开三次计数 |
+| 13 | 恢复失败分类（F-03，第二阶段已实现） | `recovery_failure_destinations` | 暂时网络失败回 `TransportLost`（耗一次）；撤权／解绑／伪造／过期／取消／恢复中租约到期一律进 `Closed` |
+| 14 | Closed 错误码（U-14，第二阶段已实现） | `closed_input_returns_session_expired` | Closed 下 `accept_input` 返回 `SessionExpired`（先判 Closed）；`apply()` 事件入口错误可明确映射为 `SESSION_EXPIRED`；租约到期瞬间 `LeaseExpired`、之后 `SESSION_EXPIRED` |
+| 15 | 序号严格连续（U-13，第二阶段已实现） | `input_sequence_gap_is_rejected` | `input_seq == last_input_seq + 1`：1 → 5、2 → 2、2 → 1 均拒绝；新代次从 1 重开；`frame_seq` 首帧 0、之后严格连续 |
+| 16 | 计时器边界（F-06，第二阶段已实现） | `timer_boundaries` | 截止判断“当前时间 >= 截止时间”：连接 30s、首帧 15s、空闲 120s、凭据 120s、挑战 60s、nonce 保留恰好 300s 仍不得复用 |
+| 17 | 断线期间撤权组合（G-07，第二阶段已实现） | `revocation_during_transport_lost_blocks_recovery` | InputReady → 断线 → 断线期间撤权 → 恢复续期／重建均拒绝；剩余租约 30 秒内自动停止 |
 
 原有 5 个单测（`expected_sequence_reaches_input_ready`、
 `cannot_skip_authorization`、`cannot_enable_input_before_first_frame`、

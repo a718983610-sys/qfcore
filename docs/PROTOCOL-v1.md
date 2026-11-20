@@ -212,7 +212,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 
 错误码使用规则：错误帧本身必须携带 `trace_id` 与 `session_id`（若有）；错误不得泄露密钥、凭据明文与内部实现细节；客户端收到不可重试错误后不得静默循环重试。
 
-**模型错误映射（QFCORE-ADR-009 §八 U-14 完整版，文档侧冻结、模型修复由第二阶段执行）**：`InputRejection` 枚举完整七项为 `SessionExpired`、`NotInputReady`、`LeaseExpired`、`GenerationMismatch`、`NonceReplay`、`SequenceViolation`、`PolicyDenied`。`accept_input()` 前置检查顺序固定为：**先判 Closed → `SessionExpired`；再判租约过期 → 进入 Closed → `LeaseExpired`；再判非 `InputReady` → `NotInputReady`**。`apply()` 事件入口也要有可明确映射为 `SESSION_EXPIRED` 的错误结果，不能只修 `accept_input()` 而留下另一条通道语义不一致。
+**模型错误映射（QFCORE-ADR-009 §八 U-14 完整版，文档侧冻结、模型实现由第二阶段完成，`e769bd0` 截止）**：`InputRejection` 枚举完整七项为 `SessionExpired`、`NotInputReady`、`LeaseExpired`、`GenerationMismatch`、`NonceReplay`、`SequenceViolation`、`PolicyDenied`。`accept_input()` 前置检查顺序固定为：**先判 Closed → `SessionExpired`；再判租约过期 → 进入 Closed → `LeaseExpired`；再判非 `InputReady` → `NotInputReady`**。`apply()` 事件入口也要有可明确映射为 `SESSION_EXPIRED` 的错误结果，不能只修 `accept_input()` 而留下另一条通道语义不一致。
 
 ## 9. 重放防护
 
