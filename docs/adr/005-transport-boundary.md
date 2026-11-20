@@ -39,7 +39,7 @@ Sprint 01 不实现真实网络传输（真实 QUIC/WebRTC 实现在 Sprint 02�
 以下四项在两种传输上**完全相同**，用同一份规范、同一套测试向量：
 
 1. **会话 ID**：同一会话在两种传输上使用同一格式、同一生成与校验规则的会话 ID；会话 ID 与设备 ID、账号主体严格区分（见 PROTOCOL-v1 §4 身份域）。
-2. **权限**：能力范围（`view.desktop`、`input.keyboard`、`input.pointer`、`clipboard.read/write`、`file.read/write`、`automation.execute` 等）只由 Control Plane 授予、由设备端校验；传输类型不改变权限，WebRTC 通道不因“是浏览器”而多得或少得任何权限。
+2. **权限**：能力范围（`view.desktop`、`input.keyboard`、`input.pointer`、`clipboard.read/write`、`file.read/write` 等）只由 Control Plane 授予、由设备端校验；传输类型不改变权限，WebRTC 通道不因“是浏览器”而多得或少得任何权限。**`automation.execute` 在 QFCore v1 中一律禁止，不属于可授予能力**（QFCORE-ADR-009 §二 F-05）。
 3. **操作事件**：输入事件（按键、点击、位移）、剪贴板、文件操作的语义、顺序规则、幂等规则在两种传输上一致；鼠标位移可舍弃过期帧、危险操作不可自动重放等规则（PROTOCOL-v1 §9、§11）与传输无关。
 4. **文件语义**：文件传输的分片、完整性校验、断点恢复、取消语义在两种传输上一致；分片大小、重传策略可因传输特性而异，但对业务层呈现的语义必须相同。
 
