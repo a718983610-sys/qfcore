@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/qfcore-protocol", "apps/qfcore-sim"]
+
+[workspace.package]
+version = "0.1.0-alpha"
+edition = "2021"
+publish = false

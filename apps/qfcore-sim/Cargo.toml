@@ -1,0 +1,8 @@
+[package]
+name = "qfcore-sim"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+qfcore-protocol = { path = "../../crates/qfcore-protocol" }
