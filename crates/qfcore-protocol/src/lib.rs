@@ -75,9 +75,11 @@
 //!   nonce retention at least 5 minutes (`NONCE_RETENTION_MS`).
 
 pub mod authorization;
+pub mod credential;
 pub mod frame;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
+pub use credential::{CredentialError, SingleUseCredential};
 pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
