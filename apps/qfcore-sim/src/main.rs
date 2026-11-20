@@ -14,10 +14,12 @@ fn apply(session: &mut Session, event: SessionEvent) {
 /// represents an already-verified credential for the demo. It performs no
 /// cryptographic verification.
 fn attach_full_authorization(session: &mut Session) {
+    // The snapshot must be bound to THIS session's id; a snapshot for a
+    // different (e.g. zero) id is rejected by authorize_action (G-08).
     let auth = AuthorizationSnapshot::synthetic(
         "acct-1",
         "dev-1",
-        [0u8; 16],
+        session.session_id(),
         session.generation(),
         &[
             Capability::ViewDesktop,
