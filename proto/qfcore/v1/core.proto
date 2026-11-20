@@ -1,0 +1,159 @@
+// QFCore v1 最小控制信令模式初稿（QFCORE-ADR-009 §五第一阶段批准先行）
+//
+// - 本文件是唯一的协议模式正本（single source of truth），各语言代码由
+//   protoc 及官方/成熟插件生成，禁止手写编解码与手写字段编号。
+// - 状态：初稿（DRAFT / OPEN）。只实现 Rust 编解码，不得宣称 Windows、
+//   Flutter 和 Web 已经兼容；跨语言验证另列未完成。
+// - 字段编号唯一、稳定、永不复用；变更字段语义保留旧编号（reserved）。
+// - 承载授权、签名验证或权限决策的消息出现任何未知字段即拒绝整条消息
+//  （错误码 POLICY_DENIED），不得静默忽略（ADR-003 §2.2）。
+// - 禁止直接对 Protobuf 原始线缆字节签名；签名规范化输入见
+//   docs/adr/003-serialization.md §2.8–§2.9 与 docs/PROTOCOL-v1.md §13。
+// - 能力名称只来自 Capability 枚举；automation.execute 不属于 v1 有效
+//   能力，编号 8 预留给未来独立自动化授权域（ADR-009 F-05）。
+syntax = "proto3";
+
+package qfcore.v1;
+
+// ---------------------------------------------------------------------------
+// 枚举
+// ---------------------------------------------------------------------------
+
+// 信封消息类型。
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_HANDSHAKE = 1;
+  MESSAGE_TYPE_AUTHORIZATION = 2;
+  MESSAGE_TYPE_CONTROL = 3;
+  MESSAGE_TYPE_ERROR = 4;
+}
+
+// v1 可签发能力（逐项单独授权）。编号 8 预留给未来独立自动化授权域，
+// 在 v1 中出现即拒绝（未知安全能力），不得解释为已授权。
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_VIEW_DESKTOP = 1;
+  CAPABILITY_INPUT_KEYBOARD = 2;
+  CAPABILITY_INPUT_POINTER = 3;
+  CAPABILITY_CLIPBOARD_READ = 4;
+  CAPABILITY_CLIPBOARD_WRITE = 5;
+  CAPABILITY_FILE_READ = 6;
+  CAPABILITY_FILE_WRITE = 7;
+  reserved 8; // AUTOMATION_EXECUTE：未来独立自动化授权域保留，v1 禁止
+}
+
+// 输入事件类型。
+enum InputType {
+  INPUT_TYPE_UNSPECIFIED = 0;
+  INPUT_TYPE_POINTER_MOVE = 1;
+  INPUT_TYPE_POINTER_CLICK = 2;
+  INPUT_TYPE_KEY = 3;
+  INPUT_TYPE_TEXT = 4;
+  INPUT_TYPE_CLIPBOARD = 5;
+  INPUT_TYPE_FILE_OPERATION = 6;
+}
+
+// 错误码（与 docs/PROTOCOL-v1.md §8 同名同义）。
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_AUTH_REQUIRED = 1;
+  ERROR_CODE_DEVICE_REVOKED = 2;
+  ERROR_CODE_SESSION_EXPIRED = 3;
+  ERROR_CODE_INPUT_NOT_READY = 4;
+  ERROR_CODE_TRANSPORT_LOST = 5;
+  ERROR_CODE_FRAME_TIMEOUT = 6;
+  ERROR_CODE_POLICY_DENIED = 7;
+  ERROR_CODE_INCOMPATIBLE_VERSION = 8;
+  ERROR_CODE_NONCE_REPLAY = 9;
+  ERROR_CODE_SEQUENCE_VIOLATION = 10;
+  ERROR_CODE_LEASE_EXPIRED = 11;
+  ERROR_CODE_RECOVERY_DENIED = 12;
+  ERROR_CODE_FRAME_TOO_LARGE = 13;
+  ERROR_CODE_MALFORMED_FRAME = 14;
+}
+
+// ---------------------------------------------------------------------------
+// Envelope：每条信令的外层信封
+// ---------------------------------------------------------------------------
+// - frame_seq 与 input_seq 是两个独立命名空间（ADR-009 §三）：
+//   frame_seq 首帧为 0（握手/帧级序号）；input_seq 首条输入为 1（输入事件
+//   序号）。非输入类消息的 input_seq 必须为 0（未指定），不得用输入序号
+//   解释握手帧序号；反之亦然。
+// - request_id / session_id 为 128-bit 原始字节（16 字节）；generation
+//   初始为 1（ADR-009 F-02）。
+message Envelope {
+  uint32 protocol_major = 1; // 线缆协议主版本（当前实验值 0）
+  uint32 protocol_minor = 2; // 线缆协议次版本（当前实验值 1）
+  MessageType message_type = 3;
+  bytes request_id = 4; // 128-bit 请求 ID；请求/响应类消息同时充当幂等 nonce
+  bytes session_id = 5; // 128-bit 会话标识；代次变更时不变、generation 递增
+  uint64 generation = 6; // 会话代次，初始 1，每次重建 +1
+  uint64 frame_seq = 7; // 帧序号：本方向、本代次严格连续，首帧 0
+  uint64 input_seq = 8; // 输入序号：本方向、本代次严格连续，首条 1；非输入消息为 0
+  bytes payload = 9; // 业务载荷（Handshake / Authorization / Control / Error 之一）
+}
+
+// ---------------------------------------------------------------------------
+// Handshake：双向身份认证与协议协商
+// ---------------------------------------------------------------------------
+message Handshake {
+  bytes device_id = 1; // 被控设备标识（字符串 UTF-8 字节）
+  bytes account_id = 2; // 账号主体标识（字符串 UTF-8 字节）
+  bytes challenge = 3; // 本次握手挑战（服务端签发的一次性 nonce）
+  bytes challenge_response = 4; // 挑战应答签名（设备私钥签名结果）
+  uint32 protocol_major = 5; // 本端声明的线缆主版本
+  uint32 protocol_minor = 6; // 本端声明的线缆次版本
+  repeated Capability requested_capabilities = 7; // 请求的能力（只来自 Capability 枚举）
+  uint64 generation = 8; // 本次握手所属会话代次
+  bool accepted = 9; // 响应侧：握手是否接受
+  ErrorCode error_code = 10; // 响应侧：拒绝时的错误码（接受时为 UNSPECIFIED）
+  string error_detail = 11; // 响应侧：拒绝原因（不得含密钥、凭据明文）
+}
+
+// ---------------------------------------------------------------------------
+// Authorization：短期授权凭据（签发主体、能力范围、有效期、签名封装）
+// ---------------------------------------------------------------------------
+// - 签名封装为 COSE_Sign1（RFC 9052），Ed25519 alg = -19（ADR-009 §五）。
+// - signature 字段装载完整 COSE_Sign1 结构字节；其 detached payload 为
+//   按 §2.9 规范化规则生成的 AuthorizationPayloadV1 字节，禁止直接对
+//   本消息的 Protobuf 序列化结果签名。
+// - 出现未知字段即拒绝整条消息（POLICY_DENIED），不得静默忽略。
+message Authorization {
+  bytes issuer = 1; // 签发主体（协调服务标识，字符串 UTF-8 字节）
+  bytes key_id = 2; // 签发密钥标识（kid）
+  bytes account_id = 3; // 授权账号
+  bytes device_id = 4; // 目标设备
+  bytes session_id = 5; // 128-bit 会话标识
+  uint64 generation = 6; // 会话代次
+  repeated Capability capabilities = 7; // 能力范围（编码前按固定顺序排列，见 §2.9）
+  int64 issued_at_unix_ms = 8; // 签发时间（Unix 毫秒）
+  int64 not_before_unix_ms = 9; // 生效时间（Unix 毫秒）
+  int64 expires_at_unix_ms = 10; // 过期时间（Unix 毫秒）
+  bytes credential_id = 11; // 一次性凭据 ID（单次使用标识，128-bit 原始字节）
+  bytes signature = 12; // COSE_Sign1 结构字节（detached payload = 规范化签名输入）
+}
+
+// ---------------------------------------------------------------------------
+// Control：控制输入事件
+// ---------------------------------------------------------------------------
+// - input_seq 校验规则：incoming_input_seq == last_input_seq + 1，首条 1；
+//   跳号/重复/倒退一律拒绝（SEQUENCE_VIOLATION），不得执行、不得缓存。
+// - 出现未知字段即拒绝整条消息（POLICY_DENIED）。
+message Control {
+  InputType input_type = 1;
+  uint64 input_seq = 2; // 输入事件序号：本方向、本代次严格连续，首条 1
+  bytes parameters = 3; // 输入参数（类型相关编码，长度受 64 KiB 控制帧上限约束）
+  bytes authorization_context_ref = 4; // 授权上下文引用（凭据 ID / 会话代次）
+  uint64 generation = 5; // 所属会话代次
+}
+
+// ---------------------------------------------------------------------------
+// Error：错误通知
+// ---------------------------------------------------------------------------
+message Error {
+  ErrorCode error_code = 1;
+  bytes trace_id = 2; // 128-bit 全链路追踪 ID
+  bytes session_id = 3; // 128-bit 会话标识（若有；无会话时为空）
+  bool retryable = 4; // 是否可重试（与 PROTOCOL-v1 §8 可重试列一致）
+  string detail = 5; // 错误说明（不得含密钥、凭据明文与内部实现细节）
+}
