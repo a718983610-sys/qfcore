@@ -62,8 +62,10 @@
 //!   nonce retention at least 5 minutes (`NONCE_RETENTION_MS`).
 
 pub mod authorization;
+pub mod frame;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
+pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;
@@ -76,6 +78,9 @@ pub const LEASE_RENEW_INTERVAL_MS: u64 = 10_000;
 pub const REVOCATION_P99_MS: u64 = 10_000;
 /// Minimum nonce-window retention (ms): a nonce is kept for at least 5 min.
 pub const NONCE_RETENTION_MS: u64 = 300_000;
+/// Cumulative anomaly threshold (PROTOCOL-v1 §9, U-06): 3 repeated nonces
+/// or 3 sequence violations in one session close the session.
+pub const ANOMALY_CLOSE_THRESHOLD: u64 = 3;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum SessionState {
@@ -216,6 +221,10 @@ pub struct Session {
     dropped_unconfirmed_total: u64,
     replay_detections: u64,
     sequence_violations: u64,
+    /// Rejected frames (too large / malformed). Audit counter; such a
+    /// frame closes the session immediately, so this only ever grows
+    /// while the session is already closing/closed.
+    frame_rejections: u64,
     /// Accepted `file.write` model operations (audit counter only; the
     /// model performs no real file I/O).
     file_writes_accepted: u64,
@@ -243,6 +252,7 @@ impl Session {
             dropped_unconfirmed_total: 0,
             replay_detections: 0,
             sequence_violations: 0,
+            frame_rejections: 0,
             file_writes_accepted: 0,
         }
     }
@@ -314,6 +324,11 @@ impl Session {
         self.sequence_violations
     }
 
+    /// Rejected frames (too large / malformed). Audit counter.
+    pub const fn frame_rejections(&self) -> u64 {
+        self.frame_rejections
+    }
+
     pub fn seen_nonce_count(&self) -> usize {
         self.seen_nonces.len()
     }
@@ -330,6 +345,14 @@ impl Session {
     #[cfg(test)]
     fn set_last_input_seq_for_test(&mut self, seq: u64) {
         self.last_input_seq = seq;
+    }
+
+    /// TEST-ONLY seam: set the last accepted frame sequence number.
+    /// Same purpose as `set_last_input_seq_for_test`, for the frame
+    /// namespace. Not compiled into non-test builds.
+    #[cfg(test)]
+    fn set_last_frame_seq_for_test(&mut self, seq: Option<u64>) {
+        self.last_frame_seq = seq;
     }
 
     /// Fail-closed lease check. If a lease exists and has expired, force the
@@ -360,6 +383,25 @@ impl Session {
     fn enter_closed(&mut self) {
         self.state = SessionState::Closed;
         self.logical_keys_held = false;
+    }
+
+    /// Record one nonce replay. At the cumulative threshold (U-06) the
+    /// session closes: repeated replays are treated as a suspected
+    /// replay attack, fail-closed.
+    fn note_replay(&mut self) {
+        self.replay_detections += 1;
+        if self.replay_detections >= ANOMALY_CLOSE_THRESHOLD {
+            self.enter_closed();
+        }
+    }
+
+    /// Record one sequence violation. At the cumulative threshold (U-06)
+    /// the session closes.
+    fn note_sequence_violation(&mut self) {
+        self.sequence_violations += 1;
+        if self.sequence_violations >= ANOMALY_CLOSE_THRESHOLD {
+            self.enter_closed();
+        }
     }
 
     fn enter_transport_lost(&mut self) {
@@ -415,12 +457,13 @@ impl Session {
             | (TransportLost, LeaseExpired)
             | (Recovering, LeaseExpired) => Closed,
             // Detection records: state unchanged, counters increment.
+            // At the cumulative threshold the session closes (U-06).
             (_, NonceReplayDetected) if self.state != Closed => {
-                self.replay_detections += 1;
+                self.note_replay();
                 self.state
             }
             (_, SequenceViolation) if self.state != Closed => {
-                self.sequence_violations += 1;
+                self.note_sequence_violation();
                 self.state
             }
             (Closed, ClosedByUser) | (Closed, AuthorizationRevoked) => Closed,
@@ -565,6 +608,77 @@ impl Session {
         Ok(())
     }
 
+    /// Accept one frame (G-05, PROTOCOL-v1 §2.2).
+    ///
+    /// Checks, in order: session not `Closed`; lease not expired;
+    /// optional capability authorization (`required`); length prefix
+    /// *before* any payload allocation (`FRAME_TOO_LARGE` /
+    /// `MALFORMED_FRAME` — both reject and close the session at once);
+    /// control-payload limit for control frames; then `frame_seq`
+    /// strict continuity (first frame of a generation is 0, then exactly
+    /// `last_frame_seq + 1`; a violation counts toward the cumulative
+    /// U-06 close threshold).
+    ///
+    /// `control_payload_len` is `Some` for control / handshake /
+    /// authorization frames and `None` for other frame kinds. A policy
+    /// denial (`POLICY_DENIED`) does NOT close the session.
+    pub fn accept_frame(
+        &mut self,
+        required: Option<Action>,
+        frame_seq: u64,
+        declared_len: usize,
+        actual_len: usize,
+        control_payload_len: Option<usize>,
+    ) -> Result<(), FrameError> {
+        if self.state == SessionState::Closed {
+            return Err(FrameError::SessionExpired);
+        }
+        if let Some(deadline) = self.lease_deadline {
+            if self.now_ms >= deadline {
+                self.enter_closed();
+                return Err(FrameError::LeaseExpired);
+            }
+        }
+        if let Some(action) = required {
+            match self.authorize_action(action) {
+                Ok(()) => {}
+                Err(InputRejection::PolicyDenied) => {
+                    return Err(FrameError::PolicyDenied);
+                }
+                Err(InputRejection::SessionExpired) => {
+                    return Err(FrameError::SessionExpired);
+                }
+                Err(_) => return Err(FrameError::PolicyDenied),
+            }
+        }
+        if let Err(err) = crate::frame::check_frame_length(declared_len, actual_len) {
+            self.frame_rejections += 1;
+            self.enter_closed();
+            return Err(err);
+        }
+        if let Some(payload_len) = control_payload_len {
+            if let Err(err) = crate::frame::check_control_payload_len(payload_len) {
+                self.frame_rejections += 1;
+                self.enter_closed();
+                return Err(err);
+            }
+        }
+        let expected = match self.last_frame_seq {
+            None => Some(0),
+            Some(last) => last.checked_add(1),
+        };
+        match expected {
+            Some(expected) if frame_seq == expected => {
+                self.last_frame_seq = Some(frame_seq);
+                Ok(())
+            }
+            _ => {
+                self.note_sequence_violation();
+                Err(FrameError::SequenceViolation)
+            }
+        }
+    }
+
     /// Submit one control input, guarded by state, lease, capability,
     /// generation, nonce and sequence — in that order. See the contract §6.
     ///
@@ -584,7 +698,7 @@ impl Session {
         }
         self.prune_nonces();
         if self.seen_nonces.iter().any(|&(n, _)| n == nonce) {
-            self.replay_detections += 1;
+            self.note_replay();
             return Err(InputRejection::NonceReplay);
         }
         // Strict continuity (ADR-009 §三, U-13): only exactly
@@ -596,12 +710,12 @@ impl Session {
         let expected = match self.last_input_seq.checked_add(1) {
             Some(expected) => expected,
             None => {
-                self.sequence_violations += 1;
+                self.note_sequence_violation();
                 return Err(InputRejection::SequenceViolation);
             }
         };
         if input_seq != expected {
-            self.sequence_violations += 1;
+            self.note_sequence_violation();
             return Err(InputRejection::SequenceViolation);
         }
         self.seen_nonces.push((nonce, self.now_ms));
@@ -1173,12 +1287,10 @@ mod tests {
             Err(InputRejection::SequenceViolation)
         );
         assert_eq!(session.last_input_seq(), 2);
-        assert_eq!(
-            session.accept_input(Action::InputPointer, generation, 14, 1),
-            Err(InputRejection::SequenceViolation)
-        );
-        assert_eq!(session.last_input_seq(), 2);
-        assert_eq!(session.sequence_violations(), 3);
+        // Only two violations so far: the session must still be open (the
+        // third violation closes it — see U-06 test below).
+        assert_eq!(session.sequence_violations(), 2);
+        assert_eq!(session.state(), SessionState::InputReady);
         // The nonce of a rejected input was NOT recorded as a successful
         // input: reusing nonce 11 (the gap attempt) with the correct next
         // seq (3) succeeds.
@@ -1281,5 +1393,225 @@ mod tests {
             .expect_err("Created must reject ConnectRequested");
         assert_eq!(err.error_code(), "INVALID_TRANSITION");
         assert!(!err.is_session_expired());
+    }
+
+    // --- G-05 (ADR-009 §三): frame length error codes, session-level ---
+
+    #[test]
+    fn frame_too_large_closes_session() {
+        // Single frame > 1 MiB.
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, MAX_MESSAGE_BYTES + 1, MAX_MESSAGE_BYTES + 1, None),
+            Err(FrameError::FrameTooLarge)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+        assert_eq!(session.frame_rejections(), 1);
+
+        // Control frame payload > 64 KiB (total length itself is legal).
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, 1_000, 1_000, Some(CONTROL_PAYLOAD_MAX_BYTES + 1)),
+            Err(FrameError::FrameTooLarge)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn frame_length_boundaries_are_accepted() {
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, MAX_MESSAGE_BYTES, MAX_MESSAGE_BYTES, None),
+            Ok(())
+        );
+        assert_eq!(
+            session.accept_frame(None, 1, 1_000, 1_000, Some(CONTROL_PAYLOAD_MAX_BYTES)),
+            Ok(())
+        );
+        assert_eq!(session.last_frame_seq(), Some(1));
+    }
+
+    #[test]
+    fn malformed_frame_closes_session() {
+        // Zero length.
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, 0, 0, None),
+            Err(FrameError::MalformedFrame)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+
+        // Declared != actual (truncated).
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, 100, 50, None),
+            Err(FrameError::MalformedFrame)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+
+        // Declared != actual (trailing garbage).
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, 100, 120, None),
+            Err(FrameError::MalformedFrame)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn frame_policy_denied_does_not_close_session() {
+        // A structurally valid frame the session is not authorized for:
+        // POLICY_DENIED, session stays open, frame seq not advanced.
+        let mut session = Session::new();
+        session.attach_authorization(view_only_authorization(1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(
+            session.accept_frame(Some(Action::FileWrite), 0, 100, 100, None),
+            Err(FrameError::PolicyDenied)
+        );
+        assert_eq!(session.state(), SessionState::InputReady);
+        assert_eq!(session.last_frame_seq(), None);
+        // The same frame without a capability requirement is accepted.
+        assert_eq!(session.accept_frame(None, 0, 100, 100, None), Ok(()));
+        assert_eq!(session.last_frame_seq(), Some(0));
+    }
+
+    #[test]
+    fn frame_sequence_is_strictly_continuous_per_generation() {
+        let mut session = reach_input_ready();
+        assert_eq!(session.accept_frame(None, 0, 10, 10, None), Ok(()));
+        // Gap: frame 2 while 1 is expected.
+        assert_eq!(
+            session.accept_frame(None, 2, 10, 10, None),
+            Err(FrameError::SequenceViolation)
+        );
+        assert_eq!(session.last_frame_seq(), Some(0));
+        assert_eq!(session.accept_frame(None, 1, 10, 10, None), Ok(()));
+        assert_eq!(session.last_frame_seq(), Some(1));
+        // New generation restarts frame_seq at 0.
+        let mut session = reach_transport_lost();
+        recover_to_input_ready(&mut session);
+        assert_eq!(session.last_frame_seq(), None);
+        assert_eq!(
+            session.accept_frame(None, 1, 10, 10, None),
+            Err(FrameError::SequenceViolation)
+        );
+        assert_eq!(session.accept_frame(None, 0, 10, 10, None), Ok(()));
+    }
+
+    #[test]
+    fn frame_sequence_overflow_does_not_wrap() {
+        let mut session = reach_input_ready();
+        session.set_last_frame_seq_for_test(Some(u64::MAX));
+        assert_eq!(
+            session.accept_frame(None, 0, 10, 10, None),
+            Err(FrameError::SequenceViolation)
+        );
+        assert_eq!(session.last_frame_seq(), Some(u64::MAX));
+    }
+
+    // --- U-06: cumulative anomalies close the session (not just count) ---
+
+    #[test]
+    fn three_nonce_replays_close_session() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 100, 1)
+            .is_ok());
+        for seq in 2..=3 {
+            assert_eq!(
+                session.accept_input(Action::InputPointer, generation, 100, seq),
+                Err(InputRejection::NonceReplay)
+            );
+            assert_eq!(session.state(), SessionState::InputReady);
+        }
+        assert_eq!(session.replay_detections(), 2);
+        // Third replay: rejection stands, and the session closes.
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 100, 4),
+            Err(InputRejection::NonceReplay)
+        );
+        assert_eq!(session.replay_detections(), 3);
+        assert_eq!(session.state(), SessionState::Closed);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 101, 5),
+            Err(InputRejection::SessionExpired)
+        );
+    }
+
+    #[test]
+    fn three_sequence_violations_close_session() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 10, 1)
+            .is_ok());
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 11, 5),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 12, 2)
+            .is_ok());
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 13, 2),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(session.state(), SessionState::InputReady);
+        assert_eq!(session.sequence_violations(), 2);
+        // Third violation: rejection stands, and the session closes.
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 14, 1),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(session.sequence_violations(), 3);
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn three_replay_detection_events_close_session() {
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.apply(SessionEvent::NonceReplayDetected),
+            Ok(SessionState::InputReady)
+        );
+        assert_eq!(
+            session.apply(SessionEvent::NonceReplayDetected),
+            Ok(SessionState::InputReady)
+        );
+        assert_eq!(session.replay_detections(), 2);
+        assert_eq!(
+            session.apply(SessionEvent::NonceReplayDetected),
+            Ok(SessionState::Closed)
+        );
+        assert_eq!(session.replay_detections(), 3);
+    }
+
+    #[test]
+    fn three_sequence_violation_events_close_session() {
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.apply(SessionEvent::SequenceViolation),
+            Ok(SessionState::InputReady)
+        );
+        assert_eq!(
+            session.apply(SessionEvent::SequenceViolation),
+            Ok(SessionState::InputReady)
+        );
+        assert_eq!(session.sequence_violations(), 2);
+        assert_eq!(
+            session.apply(SessionEvent::SequenceViolation),
+            Ok(SessionState::Closed)
+        );
+        assert_eq!(session.sequence_violations(), 3);
     }
 }
