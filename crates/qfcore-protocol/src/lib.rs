@@ -127,6 +127,27 @@ pub struct InvalidTransition {
     pub event: SessionEvent,
 }
 
+impl InvalidTransition {
+    /// Wire error code (PROTOCOL-v1 §8) this rejection maps to.
+    ///
+    /// A rejection issued while (or after forcing) `Closed` maps to
+    /// `SESSION_EXPIRED` (ADR-009 §八 U-14: the `apply()` event entry
+    /// must also have a result clearly mappable to `SESSION_EXPIRED`).
+    /// Any other invalid transition maps to `INVALID_TRANSITION`.
+    pub const fn error_code(self) -> &'static str {
+        if matches!(self.state, SessionState::Closed) {
+            "SESSION_EXPIRED"
+        } else {
+            "INVALID_TRANSITION"
+        }
+    }
+
+    /// Whether this rejection means "the session is already closed".
+    pub const fn is_session_expired(self) -> bool {
+        matches!(self.state, SessionState::Closed)
+    }
+}
+
 /// Why an input submission was rejected. A rejected input has no side
 /// effects: it does not update `last_input_seq`, record a nonce, or queue
 /// input.
@@ -301,6 +322,14 @@ impl Session {
     /// pause this clock; real-clock wiring is Sprint 02 work.
     pub fn advance_clock(&mut self, ms: u64) {
         self.now_ms = self.now_ms.saturating_add(ms);
+    }
+
+    /// TEST-ONLY seam: set the last accepted input sequence number.
+    /// Exists so the `u64::MAX` overflow boundary can be exercised without
+    /// submitting 2^64 inputs. Not compiled into non-test builds.
+    #[cfg(test)]
+    fn set_last_input_seq_for_test(&mut self, seq: u64) {
+        self.last_input_seq = seq;
     }
 
     /// Fail-closed lease check. If a lease exists and has expired, force the
@@ -503,13 +532,12 @@ impl Session {
     }
 
     /// Shared guard for guarded operations: state, lease, then capability.
-    /// A rejected operation has no side effects.
+    /// Check order is frozen (ADR-009 §八 U-14 取回补正完整版): Closed
+    /// first, then lease expiry, then non-`InputReady`. A rejected
+    /// operation has no side effects.
     fn guard_operation(&mut self, action: Action) -> Result<(), InputRejection> {
         if self.state == SessionState::Closed {
-            // NOTE (G-03, next commit): Closed must return SessionExpired,
-            // not NotInputReady. Kept as NotInputReady here only until the
-            // U-14 fix lands in the immediately following commit.
-            return Err(InputRejection::NotInputReady);
+            return Err(InputRejection::SessionExpired);
         }
         if let Some(deadline) = self.lease_deadline {
             if self.now_ms >= deadline {
@@ -559,7 +587,20 @@ impl Session {
             self.replay_detections += 1;
             return Err(InputRejection::NonceReplay);
         }
-        if input_seq <= self.last_input_seq {
+        // Strict continuity (ADR-009 §三, U-13): only exactly
+        // `last_input_seq + 1` is accepted. Gaps, repeats and regressions
+        // are all rejected; a violation executes nothing, updates no
+        // accepted sequence, and does NOT record the nonce as a successful
+        // input. Overflow must never wrap: `checked_add` failing is a
+        // violation that terminates the channel (caller must rebuild).
+        let expected = match self.last_input_seq.checked_add(1) {
+            Some(expected) => expected,
+            None => {
+                self.sequence_violations += 1;
+                return Err(InputRejection::SequenceViolation);
+            }
+        };
+        if input_seq != expected {
             self.sequence_violations += 1;
             return Err(InputRejection::SequenceViolation);
         }
@@ -822,7 +863,7 @@ mod tests {
         }
         assert_eq!(
             session.accept_input(Action::InputPointer, session.generation(), 1, 1),
-            Err(InputRejection::NotInputReady)
+            Err(InputRejection::SessionExpired)
         );
         assert_eq!(session.state(), SessionState::Closed);
     }
@@ -1104,5 +1145,141 @@ mod tests {
         assert!(session
             .accept_input(Action::InputPointer, session.generation(), 1, 1)
             .is_ok());
+    }
+
+    // --- G-02 (ADR-009 §三/§八 U-13): strict input sequence ---
+
+    #[test]
+    fn input_sequence_gap_is_rejected() {
+        // Contract §8 row 15. 1 -> 2 ok; 1 -> 5 (gap), 2 -> 2 (repeat),
+        // 2 -> 1 (regression) all rejected — the U-13 bug was that 1 -> 5
+        // was accepted by the old `seq <= last_seq` check.
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 10, 1)
+            .is_ok());
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 11, 5),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(session.last_input_seq(), 1);
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 12, 2)
+            .is_ok());
+        assert_eq!(session.last_input_seq(), 2);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 13, 2),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(session.last_input_seq(), 2);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 14, 1),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(session.last_input_seq(), 2);
+        assert_eq!(session.sequence_violations(), 3);
+        // The nonce of a rejected input was NOT recorded as a successful
+        // input: reusing nonce 11 (the gap attempt) with the correct next
+        // seq (3) succeeds.
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 11, 3)
+            .is_ok());
+        assert_eq!(session.last_input_seq(), 3);
+    }
+
+    #[test]
+    fn input_sequence_overflow_does_not_wrap() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        session.set_last_input_seq_for_test(u64::MAX);
+        // No successor exists for u64::MAX; it must not wrap to 0.
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 1, 0),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 2, u64::MAX),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert_eq!(session.last_input_seq(), u64::MAX);
+        assert_eq!(session.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn input_sequence_restarts_at_one_in_new_generation() {
+        let mut session = reach_transport_lost();
+        recover_to_input_ready(&mut session);
+        let generation = session.generation();
+        assert_eq!(session.last_input_seq(), 0);
+        // New generation: seq 2 as the first input is a gap, not a start.
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 1, 2),
+            Err(InputRejection::SequenceViolation)
+        );
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 1, 1)
+            .is_ok());
+    }
+
+    // --- G-03 (ADR-009 §八 U-14): Closed returns SessionExpired ---
+
+    #[test]
+    fn closed_input_returns_session_expired() {
+        // Contract §8 row 14. Three ways to reach Closed; afterwards
+        // accept_input must return SessionExpired (never NotInputReady),
+        // and apply() errors must map to SESSION_EXPIRED.
+        for close in [
+            SessionEvent::ClosedByUser,
+            SessionEvent::AuthorizationRevoked,
+            SessionEvent::LeaseExpired,
+        ] {
+            let mut session = reach_input_ready();
+            session.apply(close).unwrap();
+            assert_eq!(session.state(), SessionState::Closed);
+            assert_eq!(
+                session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+                Err(InputRejection::SessionExpired)
+            );
+            let err = session
+                .apply(SessionEvent::ConnectRequested)
+                .expect_err("Closed must reject ConnectRequested");
+            assert_eq!(err.error_code(), "SESSION_EXPIRED");
+            assert!(err.is_session_expired());
+            // file.write on a Closed session is SessionExpired too.
+            assert_eq!(session.file_write(), Err(InputRejection::SessionExpired));
+        }
+    }
+
+    #[test]
+    fn lease_expiry_moment_vs_after() {
+        // At the exact expiry moment the input gets LeaseExpired and the
+        // session closes; every later operation gets SessionExpired.
+        let mut session = reach_input_ready();
+        session.advance_clock(30_000);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::LeaseExpired)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 2, 2),
+            Err(InputRejection::SessionExpired)
+        );
+        let err = session
+            .apply(SessionEvent::ConnectRequested)
+            .expect_err("Closed must reject ConnectRequested");
+        assert_eq!(err.error_code(), "SESSION_EXPIRED");
+    }
+
+    #[test]
+    fn invalid_transition_error_code_only_session_expired_when_closed() {
+        // A non-Closed invalid transition must NOT claim SESSION_EXPIRED.
+        let mut session = Session::new();
+        let err = session
+            .apply(SessionEvent::ConnectRequested)
+            .expect_err("Created must reject ConnectRequested");
+        assert_eq!(err.error_code(), "INVALID_TRANSITION");
+        assert!(!err.is_session_expired());
     }
 }
