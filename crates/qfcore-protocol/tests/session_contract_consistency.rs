@@ -1,0 +1,257 @@
+//! Consistency tests: contract vs. real `Session` (ADR-009 §六, U-15).
+//!
+//! The same input is run through the contract's pure functions
+//! (`qfcore_protocol::contract`) and through the real `Session`
+//! implementation, and the verdicts must agree. The contract vectors in
+//! `tests/protocol_v1_contract.rs` are kept, but they no longer stand in
+//! for implementation coverage: a rule only counts as implemented when
+//! the `Session` gives the same answer.
+//!
+//! All time values are LOCAL MONOTONIC milliseconds for the `Session`
+//! and seconds for the contract helpers; the tests convert explicitly.
+
+use qfcore_protocol::contract::*;
+use qfcore_protocol::{
+    Action, AuthorizationSnapshot, Capability, FrameError, InputRejection, Session, SessionEvent,
+    SessionState,
+};
+
+fn full_authorization(session_id: [u8; 16], generation: u64) -> AuthorizationSnapshot {
+    AuthorizationSnapshot::synthetic(
+        "acct-1",
+        "dev-1",
+        session_id,
+        generation,
+        &[
+            Capability::ViewDesktop,
+            Capability::InputKeyboard,
+            Capability::InputPointer,
+            Capability::ClipboardRead,
+            Capability::ClipboardWrite,
+            Capability::FileRead,
+            Capability::FileWrite,
+        ],
+        [1u8; 16],
+        0,
+        120_000,
+    )
+    .unwrap()
+}
+
+fn reach_input_ready() -> Session {
+    let mut session = Session::new();
+    let session_id = session.session_id();
+    session.attach_authorization(full_authorization(session_id, 1));
+    for event in [
+        SessionEvent::AuthorizationApproved,
+        SessionEvent::ConnectRequested,
+        SessionEvent::TransportEstablished,
+        SessionEvent::FrameDecoded,
+        SessionEvent::InputChannelReady,
+    ] {
+        session.apply(event).unwrap();
+    }
+    session
+}
+
+#[test]
+fn input_sequence_contract_and_session_agree() {
+    // Same scripted inputs through check_input_seq and through the real
+    // Session::accept_input (fresh nonce each time, so only the seq rule
+    // is exercised). Verdicts must match step by step.
+    let mut session = reach_input_ready();
+    let generation = session.generation();
+    let mut last: u64 = 0;
+    for (index, incoming) in [1u64, 2, 5, 2, 3, 3, 4].into_iter().enumerate() {
+        let nonce = index as u128 + 1;
+        let contract = check_input_seq(last, incoming);
+        let outcome = session.accept_input(Action::InputPointer, generation, nonce, incoming);
+        match contract {
+            Ok(expected) => {
+                assert!(outcome.is_ok(), "seq {incoming} must be accepted");
+                assert_eq!(expected, incoming);
+                assert_eq!(session.last_input_seq(), incoming);
+                last = expected;
+            }
+            Err(code) => {
+                assert_eq!(code, "SEQUENCE_VIOLATION");
+                assert_eq!(
+                    outcome,
+                    Err(InputRejection::SequenceViolation),
+                    "seq {incoming} after last {last} must be rejected by both"
+                );
+                assert_eq!(session.last_input_seq(), last);
+            }
+        }
+        // Stop before the third violation closes the session (U-06):
+        // the consistency check is about verdicts, not the close rule.
+        if session.sequence_violations() >= 2 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn frame_sequence_contract_and_session_agree() {
+    // check_seq (frame namespace, first 0) vs Session::accept_frame.
+    let mut session = reach_input_ready();
+    let mut last: Option<u64> = None;
+    for incoming in [0u64, 1, 3, 1, 2] {
+        let contract = check_seq(last, incoming);
+        let outcome = session.accept_frame(None, incoming, 10, 10, None);
+        match contract {
+            Ok(expected) => {
+                assert!(outcome.is_ok(), "frame {incoming} must be accepted");
+                assert_eq!(expected, incoming);
+                last = Some(expected);
+            }
+            Err(code) => {
+                assert_eq!(code, "SEQUENCE_VIOLATION");
+                assert_eq!(
+                    outcome,
+                    Err(FrameError::SequenceViolation),
+                    "frame {incoming} after last {last:?} must be rejected by both"
+                );
+                assert_eq!(session.last_frame_seq(), last);
+            }
+        }
+        if session.sequence_violations() >= 2 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn nonce_contract_and_session_agree() {
+    // NonceWindow::observe vs Session duplicate detection, same nonces.
+    let mut window = NonceWindow::new(1);
+    let mut session = reach_input_ready();
+    let generation = session.generation();
+    let mut seq: u64 = 0;
+    for nonce in [0xAAAAu128, 0xBBBB, 0xAAAA, 0xCCCC] {
+        let contract = window.observe(nonce, 0);
+        seq += 1;
+        let outcome = session.accept_input(Action::InputPointer, generation, nonce, seq);
+        match contract {
+            Ok(()) => assert!(outcome.is_ok(), "nonce {nonce:#X} must be accepted by both"),
+            Err(code) => {
+                assert_eq!(code, "NONCE_REPLAY");
+                assert_eq!(
+                    outcome,
+                    Err(InputRejection::NonceReplay),
+                    "nonce {nonce:#X} must be a replay for both"
+                );
+                // A replayed input does not advance the accepted seq, so
+                // the next fresh nonce must reuse the same seq number.
+                seq -= 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn lease_contract_and_session_agree() {
+    // lease_expired() (seconds) vs the Session lease (ms) at the 30 s
+    // boundary: before 30 s the session accepts input; at 30 s it closes.
+    let mut session = reach_input_ready();
+    assert!(!lease_expired(0, 29));
+    session.advance_clock(29_000);
+    assert!(session
+        .accept_input(Action::InputPointer, session.generation(), 1, 1)
+        .is_ok());
+    assert!(lease_expired(0, 30));
+    session.advance_clock(1_000);
+    assert_eq!(
+        session.accept_input(Action::InputPointer, session.generation(), 2, 2),
+        Err(InputRejection::LeaseExpired)
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[test]
+fn frame_length_contract_and_session_agree() {
+    // check_frame_length / check_control_payload_len vs accept_frame:
+    // same verdicts, and the Session additionally closes (frozen §2.2).
+    let mut session = reach_input_ready();
+    assert_eq!(
+        check_frame_length(MAX_MESSAGE_BYTES + 1, MAX_MESSAGE_BYTES + 1),
+        Err("FRAME_TOO_LARGE")
+    );
+    assert_eq!(
+        session.accept_frame(None, 0, MAX_MESSAGE_BYTES + 1, MAX_MESSAGE_BYTES + 1, None),
+        Err(FrameError::FrameTooLarge)
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+
+    let mut session = reach_input_ready();
+    assert_eq!(check_frame_length(0, 0), Err("MALFORMED_FRAME"));
+    assert_eq!(
+        session.accept_frame(None, 0, 0, 0, None),
+        Err(FrameError::MalformedFrame)
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+
+    let mut session = reach_input_ready();
+    assert_eq!(check_frame_length(100, 50), Err("MALFORMED_FRAME"));
+    assert_eq!(
+        session.accept_frame(None, 0, 100, 50, None),
+        Err(FrameError::MalformedFrame)
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+
+    let mut session = reach_input_ready();
+    assert_eq!(
+        check_control_payload_len(CONTROL_PAYLOAD_MAX_BYTES + 1),
+        Err("FRAME_TOO_LARGE")
+    );
+    assert_eq!(
+        session.accept_frame(None, 0, 1_000, 1_000, Some(CONTROL_PAYLOAD_MAX_BYTES + 1)),
+        Err(FrameError::FrameTooLarge)
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[test]
+fn generation_contract_and_session_agree() {
+    // generation_accepted() vs Session GenerationMismatch.
+    let mut session = reach_input_ready();
+    let current = session.generation();
+    assert!(generation_accepted(current, current));
+    assert!(!generation_accepted(current, current + 1));
+    assert_eq!(
+        session.accept_input(Action::InputPointer, current + 1, 1, 1),
+        Err(InputRejection::GenerationMismatch)
+    );
+    assert!(session
+        .accept_input(Action::InputPointer, current, 1, 1)
+        .is_ok());
+}
+
+#[test]
+fn error_code_contract_and_session_agree() {
+    // Every InputRejection error code is a required code in the contract
+    // table, with the retryability the contract declares.
+    for rejection in [
+        InputRejection::SessionExpired,
+        InputRejection::NotInputReady,
+        InputRejection::LeaseExpired,
+        InputRejection::GenerationMismatch,
+        InputRejection::NonceReplay,
+        InputRejection::SequenceViolation,
+        InputRejection::PolicyDenied,
+    ] {
+        let code = rejection.error_code();
+        assert!(
+            REQUIRED_ERROR_CODES.contains(&code),
+            "{code} must be a required error code"
+        );
+        assert!(
+            error_retryable(code).is_some(),
+            "{code} must have a retryability entry"
+        );
+    }
+    assert_eq!(error_retryable("SESSION_EXPIRED"), Some(false));
+    assert_eq!(error_retryable("FRAME_TOO_LARGE"), Some(false));
+    assert_eq!(error_retryable("MALFORMED_FRAME"), Some(false));
+    assert_eq!(error_retryable("INPUT_NOT_READY"), Some(true));
+}
