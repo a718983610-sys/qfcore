@@ -1,0 +1,42 @@
+Diff in /home/hatch/workspace/qfcore/crates/qfcore-protocol/src/lib.rs:47:
+ 
+ impl Session {
+     pub const fn new() -> Self {
+-        Self { state: SessionState::Created }
++        Self {
++            state: SessionState::Created,
++        }
+     }
+ 
+     pub const fn state(&self) -> SessionState {
+Diff in /home/hatch/workspace/qfcore/crates/qfcore-protocol/src/lib.rs:65:
+             (FirstFrame, InputChannelReady) => InputReady,
+             (Closed, ClosedByUser) | (Closed, AuthorizationRevoked) => Closed,
+             (_, ClosedByUser) | (_, AuthorizationRevoked) => Closed,
+-            _ => return Err(InvalidTransition { state: self.state, event }),
++            _ => {
++                return Err(InvalidTransition {
++                    state: self.state,
++                    event,
++                })
++            }
+         };
+         self.state = next;
+         Ok(next)
+Diff in /home/hatch/workspace/qfcore/crates/qfcore-protocol/src/lib.rs:120:
+     #[test]
+     fn closing_twice_is_idempotent() {
+         let mut session = Session::new();
+-        assert_eq!(session.apply(SessionEvent::ClosedByUser), Ok(SessionState::Closed));
+-        assert_eq!(session.apply(SessionEvent::ClosedByUser), Ok(SessionState::Closed));
++        assert_eq!(
++            session.apply(SessionEvent::ClosedByUser),
++            Ok(SessionState::Closed)
++        );
++        assert_eq!(
++            session.apply(SessionEvent::ClosedByUser),
++            Ok(SessionState::Closed)
++        );
+     }
+ }
+ 

@@ -1,0 +1,10 @@
+   Compiling qfcore-sim v0.1.0-alpha (/home/hatch/workspace/qfcore/apps/qfcore-sim)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running `target/debug/qfcore-sim`
+QFCore Lab: session-state simulator (NO network, NO remote control)
+AuthorizationApproved => Authorized
+ConnectRequested => Connecting
+TransportEstablished => TransportReady
+FrameDecoded => FirstFrame
+InputChannelReady => InputReady
+ClosedByUser => Closed

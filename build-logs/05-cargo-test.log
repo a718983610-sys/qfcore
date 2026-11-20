@@ -1,0 +1,26 @@
+   Compiling qfcore-protocol v0.1.0-alpha (/home/hatch/workspace/qfcore/crates/qfcore-protocol)
+   Compiling qfcore-sim v0.1.0-alpha (/home/hatch/workspace/qfcore/apps/qfcore-sim)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.27s
+     Running unittests src/lib.rs (target/debug/build/qfcore-protocol/97722267fd84a4f9/out/qfcore_protocol-97722267fd84a4f9)
+
+running 5 tests
+test tests::cannot_enable_input_before_first_frame ... ok
+test tests::cannot_skip_authorization ... ok
+test tests::closing_twice_is_idempotent ... ok
+test tests::expected_sequence_reaches_input_ready ... ok
+test tests::revoke_is_terminal ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/qfcore-sim/af6432c12efa18c6/out/qfcore_sim-af6432c12efa18c6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
