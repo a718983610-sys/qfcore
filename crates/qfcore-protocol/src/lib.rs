@@ -78,6 +78,7 @@ pub mod authorization;
 pub mod contract;
 pub mod credential;
 pub mod frame;
+pub mod signature;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};

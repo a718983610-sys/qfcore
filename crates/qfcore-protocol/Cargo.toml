@@ -5,3 +5,10 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# COSE_Sign1 structure (RFC 9052). The crate supplies the COSE types and
+# the Sig_structure construction; the Ed25519 primitive comes from
+# ed25519-dalek. coset 0.4.2 verified to support iana::Algorithm::Ed25519
+# (-19, RFC 9864); the old EdDSA (-8) is deprecated there.
+coset = "0.4"
+# Ed25519 signing / verification primitive (mature implementation).
+ed25519-dalek = "2"
