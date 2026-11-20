@@ -1,0 +1,2 @@
+PASS: QFCore Lab file layout and basic source isolation checks
+NOTE: no Rust build or security testing is performed by this Python script

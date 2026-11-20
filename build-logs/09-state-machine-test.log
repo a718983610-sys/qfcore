@@ -1,0 +1,24 @@
+   Compiling qfcore-protocol v0.1.0-alpha (/home/hatch/workspace/qfcore/crates/qfcore-protocol)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.24s
+     Running unittests src/lib.rs (target/debug/build/qfcore-protocol/97722267fd84a4f9/out/qfcore_protocol-97722267fd84a4f9)
+
+running 16 tests
+test tests::cannot_skip_authorization ... ok
+test tests::duplicate_nonce_is_rejected ... ok
+test tests::closing_twice_is_idempotent ... ok
+test tests::cannot_enable_input_before_first_frame ... ok
+test tests::expected_sequence_reaches_input_ready ... ok
+test tests::input_after_transport_lost_is_rejected ... ok
+test tests::lease_expired_transition_is_rejected_and_closes ... ok
+test tests::old_generation_credentials_rejected_after_recovery ... ok
+test tests::old_sequence_is_rejected ... ok
+test tests::recovery_without_reauthentication_is_rejected ... ok
+test tests::renewal_extends_lease ... ok
+test tests::revocation_is_terminal_and_not_recoverable ... ok
+test tests::revoke_is_terminal ... ok
+test tests::successful_recovery_uses_new_generation_and_reconnects ... ok
+test tests::transport_loss_releases_logical_keys_and_drops_unconfirmed ... ok
+test tests::lease_expired_input_is_rejected ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

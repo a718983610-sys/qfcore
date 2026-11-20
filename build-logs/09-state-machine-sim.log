@@ -1,0 +1,31 @@
+   Compiling qfcore-protocol v0.1.0-alpha (/home/hatch/workspace/qfcore/crates/qfcore-protocol)
+   Compiling qfcore-sim v0.1.0-alpha (/home/hatch/workspace/qfcore/apps/qfcore-sim)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.39s
+     Running `target/debug/qfcore-sim`
+QFCore Lab: session-state simulator (NO network, NO remote control)
+--- normal sequence ---
+AuthorizationApproved => Authorized (generation 1)
+ConnectRequested => Connecting (generation 1)
+TransportEstablished => TransportReady (generation 1)
+FrameDecoded => FirstFrame (generation 1)
+InputChannelReady => InputReady (generation 1)
+ClosedByUser => Closed (generation 1)
+--- transport lost -> recovering -> re-auth -> new generation ---
+AuthorizationApproved => Authorized (generation 1)
+ConnectRequested => Connecting (generation 1)
+TransportEstablished => TransportReady (generation 1)
+FrameDecoded => FirstFrame (generation 1)
+InputChannelReady => InputReady (generation 1)
+before loss: keys held = true, pending unconfirmed = 1
+TransportLostDetected => TransportLost (generation 1)
+after loss: keys held = false, pending unconfirmed = 0, dropped total = 1
+ReauthenticationStarted => Recovering (generation 1)
+illegal recovery attempt rejected (still Recovering)
+ReauthenticationSucceeded => Authorized (generation 2)
+ConnectRequested => Connecting (generation 2)
+TransportEstablished => TransportReady (generation 2)
+FrameDecoded => FirstFrame (generation 2)
+InputChannelReady => InputReady (generation 2)
+recovered in generation 2 with a fresh lease (deadline Some(30000) ms)
+ClosedByUser => Closed (generation 2)
+sim done: exit 0

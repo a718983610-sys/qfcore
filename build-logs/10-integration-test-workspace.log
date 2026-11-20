@@ -1,0 +1,73 @@
+   Compiling qfcore-sim v0.1.0-alpha (/home/hatch/workspace/qfcore/apps/qfcore-sim)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.73s
+     Running unittests src/lib.rs (target/debug/build/qfcore-protocol/97722267fd84a4f9/out/qfcore_protocol-97722267fd84a4f9)
+
+running 16 tests
+test tests::cannot_enable_input_before_first_frame ... ok
+test tests::cannot_skip_authorization ... ok
+test tests::duplicate_nonce_is_rejected ... ok
+test tests::closing_twice_is_idempotent ... ok
+test tests::input_after_transport_lost_is_rejected ... ok
+test tests::expected_sequence_reaches_input_ready ... ok
+test tests::lease_expired_transition_is_rejected_and_closes ... ok
+test tests::recovery_without_reauthentication_is_rejected ... ok
+test tests::lease_expired_input_is_rejected ... ok
+test tests::old_generation_credentials_rejected_after_recovery ... ok
+test tests::revoke_is_terminal ... ok
+test tests::revocation_is_terminal_and_not_recoverable ... ok
+test tests::old_sequence_is_rejected ... ok
+test tests::renewal_extends_lease ... ok
+test tests::successful_recovery_uses_new_generation_and_reconnects ... ok
+test tests::transport_loss_releases_logical_keys_and_drops_unconfirmed ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/protocol_v1_contract.rs (target/debug/build/qfcore-protocol/0866c29b6658443b/out/protocol_v1_contract-0866c29b6658443b)
+
+running 31 tests
+test connect_and_registration_constants_match_ruling ... ok
+test control_payload_over_64kib_is_rejected ... ok
+test confirmed_or_benign_operation_replay_rule ... ok
+test dangerous_unconfirmed_operation_must_not_auto_replay ... ok
+test error_code_table_covers_all_twelve_required_codes ... ok
+test connect_credential_expires_after_120_seconds ... ok
+test error_code_retryable_flags_match_spec ... ok
+test frame_length_declared_mismatch_with_actual_is_rejected ... ok
+test frame_length_exactly_one_mib_is_accepted ... ok
+test frame_length_over_one_mib_is_rejected_with_frame_too_large ... ok
+test frame_length_zero_declared_is_rejected ... ok
+test lease_clock_is_monotonic_disconnect_does_not_pause_it ... ok
+test lease_renewal_due_at_10_seconds_not_before ... ok
+test lease_valid_before_30_seconds ... ok
+test lease_expires_at_exactly_30_seconds ... ok
+test nonce_same_value_after_retention_expiry_is_accepted ... ok
+test nonce_duplicate_within_window_is_rejected ... ok
+test nonce_same_value_in_new_generation_is_accepted ... ok
+test nonce_window_prunes_entries_older_than_five_minutes ... ok
+test recovery_new_generation_sequence_restarts_at_zero ... ok
+test registration_challenge_expires_after_60_seconds ... ok
+test recovery_old_generation_credential_is_invalid ... ok
+test recovery_requires_generation_increment_by_one ... ok
+test seq_first_frame_must_be_zero ... ok
+test seq_old_sequence_number_is_rejected ... ok
+test seq_strictly_increasing_frames_are_accepted ... ok
+test version_major_mismatch_is_rejected_with_incompatible_version ... ok
+test version_major_mismatch_rejected_for_any_other_major ... ok
+test version_peer_newer_minor_negotiates_down_to_local_minor ... ok
+test seq_gap_is_rejected ... ok
+test version_same_major_minor_negotiates_to_peer_minor ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/qfcore-sim/af6432c12efa18c6/out/qfcore_sim-af6432c12efa18c6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
