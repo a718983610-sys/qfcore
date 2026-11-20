@@ -40,6 +40,19 @@
 //!   and `now_ms >= lease_deadline`, the session is forced to `Closed`;
 //!   `LeaseExpired` / `ClosedByUser` / `AuthorizationRevoked` still return
 //!   `Ok(Closed)`, every other event returns `Err(InvalidTransition)`.
+//! - Recovery limits (ADR-009 §二 F-03/F-04): each transport interruption
+//!   allows at most 3 recovery attempts, backoff 1 s / 2 s / 4 s
+//!   (`next_recovery_delay_ms`); the third transient failure closes the
+//!   session. Permanent rejections (`ReauthenticationRejected`: revoked,
+//!   unbound, forged, expired, user-cancelled) close it at once. A new
+//!   interruption resets the count; the same fault never restarts it.
+//!   Recovery never replays unconfirmed non-idempotent operations.
+//! - Timers (ADR-009 §二 F-06): connect 30 s, first frame 15 s, idle
+//!   120 s — all "current time >= deadline". `check_timeouts` polls them;
+//!   the idle clock is also enforced fail-closed on guarded operations.
+//!   Only valid user actions (accepted input, accepted `file.write`, or an
+//!   explicit `record_user_action`) refresh the idle clock; renewals,
+//!   heartbeats and video frames do not.
 //! - Capability authorization (ADR-009 §三 M-04, G-01): the `Session`
 //!   stores a read-only [`AuthorizationSnapshot`] from an already-verified
 //!   credential (synthetic in model tests — see `authorization.rs`, never
@@ -81,6 +94,16 @@ pub const NONCE_RETENTION_MS: u64 = 300_000;
 /// Cumulative anomaly threshold (PROTOCOL-v1 §9, U-06): 3 repeated nonces
 /// or 3 sequence violations in one session close the session.
 pub const ANOMALY_CLOSE_THRESHOLD: u64 = 3;
+/// Connect timeout (ms): `ConnectRequested` -> `Connecting` (F-06).
+pub const CONNECT_TIMEOUT_MS: u64 = 30_000;
+/// First-frame timeout (ms): entering `TransportReady` (F-06).
+pub const FIRST_FRAME_TIMEOUT_MS: u64 = 15_000;
+/// Session idle timeout (ms): last valid user action -> `Closed` (F-06).
+pub const IDLE_TIMEOUT_MS: u64 = 120_000;
+/// Maximum recovery attempts per transport interruption (F-04).
+pub const RECOVERY_MAX_ATTEMPTS: u32 = 3;
+/// Recovery backoff delays in ms (F-04): 1 s, 2 s, 4 s for attempts 1-3.
+pub const RECOVERY_BACKOFF_MS: [u64; 3] = [1_000, 2_000, 4_000];
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum SessionState {
@@ -113,7 +136,14 @@ pub enum SessionEvent {
     /// `Authorized` (the connect flow must run again from there).
     ReauthenticationSucceeded,
     /// Re-authentication failed: back to `TransportLost`, may retry.
+    /// Consumes one recovery attempt (F-04); the third consecutive
+    /// failure closes the session instead.
     ReauthenticationFailed,
+    /// Re-authentication permanently rejected: the account authorization
+    /// was revoked, the device was unbound, the identity was forged, a
+    /// credential expired, or the user cancelled recovery (F-03).
+    /// Terminal: `TransportLost` / `Recovering` -> `Closed` at once.
+    ReauthenticationRejected,
     /// Renew the active lease to `now + LEASE_MAX_MS`. State unchanged.
     AuthorizationRenewed,
     /// Lease timer fired (or expiry detected on use): terminal.
@@ -124,6 +154,17 @@ pub enum SessionEvent {
     SequenceViolation,
     /// Give up recovery from `TransportLost` / `Recovering`: terminal.
     RecoveryAborted,
+}
+
+/// Which timeout fired (F-06). Reported by [`Session::check_timeouts`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TimeoutKind {
+    /// Connect timeout (30 s in `Connecting`).
+    Connect,
+    /// First-frame timeout (15 s in `TransportReady`).
+    FirstFrame,
+    /// Idle timeout (120 s since the last valid user action).
+    Idle,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -199,8 +240,37 @@ impl InputRejection {
 pub struct Session {
     state: SessionState,
     generation: u64,
+    /// Model-only session identifier (128-bit).
+    ///
+    /// Uniqueness comes from a process-local counter, NOT from randomness:
+    /// it distinguishes `Session` objects created in this process (e.g. a
+    /// fresh `Session` after a process restart never reuses the previous
+    /// object's id), but it is NOT a security identifier. Production
+    /// session ids must be 128-bit CSPRNG values (Sprint 02).
+    session_id: [u8; 16],
     now_ms: u64,
     lease_deadline: Option<u64>,
+    /// Recovery attempts consumed in the current transport interruption
+    /// (F-04: at most 3, backoff 1 s / 2 s / 4 s). Reset to 0 when a new
+    /// interruption starts (`TransportLostDetected`) or recovery succeeds.
+    /// Never reset by merely re-entering `Recovering`: the same fault
+    /// must not restart the count.
+    recovery_attempts: u32,
+    /// Whether the session is inside a recovery cycle (a re-authentication
+    /// has started since the last `TransportLost`). Connect / first-frame
+    /// timeouts during a cycle are transient recovery failures; outside a
+    /// cycle they close the session (initial connect failure).
+    in_recovery_cycle: bool,
+    /// Monotonic ms when `Connecting` was entered (connect timeout start).
+    connecting_since_ms: Option<u64>,
+    /// Monotonic ms when `TransportReady` was entered (first-frame start).
+    transport_ready_since_ms: Option<u64>,
+    /// Monotonic ms when `InputReady` was first entered.
+    input_ready_since_ms: Option<u64>,
+    /// Monotonic ms of the last valid user action (accepted input, explicit
+    /// keep-alive, or accepted `file.write`). Heartbeats, video frames,
+    /// renewals and polling do NOT refresh it. `None` before `InputReady`.
+    last_valid_user_action_ms: Option<u64>,
     /// Last accepted input sequence number. New / new-generation sessions
     /// start at 0, so the first input of a generation must be `input_seq`
     /// 1 (`input_seq == last_input_seq + 1`).
@@ -238,11 +308,24 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
+        // Model-only unique session id: process-local counter in the first
+        // 8 bytes (big-endian). NOT random; see the `session_id` field doc.
+        static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut session_id = [0u8; 16];
+        session_id[..8].copy_from_slice(&n.to_be_bytes());
         Self {
             state: SessionState::Created,
             generation: 1,
+            session_id,
             now_ms: 0,
             lease_deadline: None,
+            recovery_attempts: 0,
+            in_recovery_cycle: false,
+            connecting_since_ms: None,
+            transport_ready_since_ms: None,
+            input_ready_since_ms: None,
+            last_valid_user_action_ms: None,
             last_input_seq: 0,
             last_frame_seq: None,
             seen_nonces: Vec::new(),
@@ -255,6 +338,11 @@ impl Session {
             frame_rejections: 0,
             file_writes_accepted: 0,
         }
+    }
+
+    /// Model-only session identifier (see the `session_id` field doc).
+    pub const fn session_id(&self) -> [u8; 16] {
+        self.session_id
     }
 
     pub const fn state(&self) -> SessionState {
@@ -299,6 +387,27 @@ impl Session {
         self.authorization.as_ref().map(|auth| auth.generation())
     }
 
+    /// Recovery attempts consumed in the current interruption (F-04).
+    pub const fn recovery_attempts(&self) -> u32 {
+        self.recovery_attempts
+    }
+
+    /// Whether the session is inside a recovery cycle.
+    pub const fn in_recovery_cycle(&self) -> bool {
+        self.in_recovery_cycle
+    }
+
+    /// Delay in ms before the next recovery attempt (F-04: 1 s, 2 s, 4 s
+    /// for attempts 1, 2, 3). `None` once all 3 attempts are consumed.
+    pub const fn next_recovery_delay_ms(&self) -> Option<u64> {
+        match self.recovery_attempts {
+            0 => Some(RECOVERY_BACKOFF_MS[0]),
+            1 => Some(RECOVERY_BACKOFF_MS[1]),
+            2 => Some(RECOVERY_BACKOFF_MS[2]),
+            _ => None,
+        }
+    }
+
     /// Accepted `file.write` model operations (audit counter).
     pub const fn file_writes_accepted(&self) -> u64 {
         self.file_writes_accepted
@@ -337,6 +446,84 @@ impl Session {
     /// pause this clock; real-clock wiring is Sprint 02 work.
     pub fn advance_clock(&mut self, ms: u64) {
         self.now_ms = self.now_ms.saturating_add(ms);
+    }
+
+    /// One connect / first-frame attempt failed by timeout (F-03/F-04).
+    ///
+    /// Outside a recovery cycle an initial connect failure closes the
+    /// session. Inside a recovery cycle it is a transient failure: back
+    /// to `TransportLost`, consuming one recovery attempt; the third such
+    /// failure closes the session.
+    fn fail_connect_attempt(&mut self) {
+        self.connecting_since_ms = None;
+        self.transport_ready_since_ms = None;
+        if self.in_recovery_cycle {
+            self.recovery_attempts += 1;
+            if self.recovery_attempts >= RECOVERY_MAX_ATTEMPTS {
+                self.in_recovery_cycle = false;
+                self.enter_closed();
+            } else {
+                self.state = SessionState::TransportLost;
+                self.logical_keys_held = false;
+                self.dropped_unconfirmed_total += self.pending_unconfirmed as u64;
+                self.pending_unconfirmed = 0;
+            }
+        } else {
+            self.enter_closed();
+        }
+    }
+
+    /// Poll the connect / first-frame / idle timers (F-06).
+    ///
+    /// All cutoffs use "current time >= deadline": reaching the boundary
+    /// fires. Returns the kinds that fired, in check order. The lease is
+    /// not polled here — it is enforced fail-closed on every `apply()` /
+    /// guarded operation instead.
+    pub fn check_timeouts(&mut self) -> Vec<TimeoutKind> {
+        let mut fired = Vec::new();
+        if self.state == SessionState::Connecting {
+            if let Some(since) = self.connecting_since_ms {
+                if self.now_ms >= since.saturating_add(CONNECT_TIMEOUT_MS) {
+                    self.fail_connect_attempt();
+                    fired.push(TimeoutKind::Connect);
+                }
+            }
+        } else if self.state == SessionState::TransportReady {
+            if let Some(since) = self.transport_ready_since_ms {
+                if self.now_ms >= since.saturating_add(FIRST_FRAME_TIMEOUT_MS) {
+                    self.fail_connect_attempt();
+                    fired.push(TimeoutKind::FirstFrame);
+                }
+            }
+        }
+        if self.state == SessionState::InputReady {
+            if let Some(last) = self.last_valid_user_action_ms {
+                if self.now_ms >= last.saturating_add(IDLE_TIMEOUT_MS) {
+                    self.enter_closed();
+                    fired.push(TimeoutKind::Idle);
+                }
+            }
+        }
+        fired
+    }
+
+    /// Record an explicit valid user action ("keep session alive", F-06).
+    ///
+    /// Only works in `InputReady` with a live lease; heartbeats, video
+    /// frames, renewals and polling must NOT call this. Returns whether
+    /// the idle clock was refreshed.
+    pub fn record_user_action(&mut self) -> bool {
+        if self.state != SessionState::InputReady {
+            return false;
+        }
+        if let Some(deadline) = self.lease_deadline {
+            if self.now_ms >= deadline {
+                self.enter_closed();
+                return false;
+            }
+        }
+        self.last_valid_user_action_ms = Some(self.now_ms);
+        true
     }
 
     /// TEST-ONLY seam: set the last accepted input sequence number.
@@ -383,6 +570,11 @@ impl Session {
     fn enter_closed(&mut self) {
         self.state = SessionState::Closed;
         self.logical_keys_held = false;
+        self.in_recovery_cycle = false;
+        self.connecting_since_ms = None;
+        self.transport_ready_since_ms = None;
+        self.input_ready_since_ms = None;
+        self.last_valid_user_action_ms = None;
     }
 
     /// Record one nonce replay. At the cumulative threshold (U-06) the
@@ -409,6 +601,12 @@ impl Session {
         self.logical_keys_held = false;
         self.dropped_unconfirmed_total += self.pending_unconfirmed as u64;
         self.pending_unconfirmed = 0;
+        // A new interruption starts a fresh recovery count (F-04: "each
+        // transport interruption" gets at most 3 attempts).
+        self.recovery_attempts = 0;
+        self.in_recovery_cycle = false;
+        self.connecting_since_ms = None;
+        self.transport_ready_since_ms = None;
     }
 
     fn prune_nonces(&mut self) {
@@ -437,8 +635,21 @@ impl Session {
             // Recovery: re-authenticate, then a NEW generation re-enters the
             // connect flow from Authorized. No shortcut to InputReady.
             (TransportLost, ReauthenticationStarted) => Recovering,
-            (Recovering, ReauthenticationFailed) => TransportLost,
+            (Recovering, ReauthenticationFailed) => {
+                // Transient failure consumes one attempt (F-04); the third
+                // consecutive failure closes the session at once.
+                self.recovery_attempts += 1;
+                if self.recovery_attempts >= RECOVERY_MAX_ATTEMPTS {
+                    self.in_recovery_cycle = false;
+                    Closed
+                } else {
+                    TransportLost
+                }
+            }
             (Recovering, ReauthenticationSucceeded) => Authorized,
+            (TransportLost, ReauthenticationRejected) | (Recovering, ReauthenticationRejected) => {
+                Closed
+            }
             (TransportLost, RecoveryAborted) | (Recovering, RecoveryAborted) => Closed,
             // Renewal keeps the state, extends the lease (expiry already
             // checked above, so an expired session can never be renewed).
@@ -487,6 +698,29 @@ impl Session {
             AuthorizationRenewed => {
                 self.lease_deadline = Some(self.now_ms + LEASE_MAX_MS);
             }
+            ConnectRequested => {
+                // Connect timeout starts here (F-06).
+                self.connecting_since_ms = Some(self.now_ms);
+            }
+            TransportEstablished => {
+                // First-frame timeout starts here (F-06).
+                self.connecting_since_ms = None;
+                self.transport_ready_since_ms = Some(self.now_ms);
+            }
+            FrameDecoded => {
+                self.transport_ready_since_ms = None;
+            }
+            InputChannelReady => {
+                // Idle timeout starts here (F-06). Reaching InputReady
+                // also ends the recovery cycle: later timeouts are initial
+                // failures of a healthy session again.
+                self.input_ready_since_ms = Some(self.now_ms);
+                self.last_valid_user_action_ms = Some(self.now_ms);
+                self.in_recovery_cycle = false;
+            }
+            ReauthenticationStarted => {
+                self.in_recovery_cycle = true;
+            }
             ReauthenticationSucceeded => {
                 self.generation += 1;
                 self.lease_deadline = Some(self.now_ms + LEASE_MAX_MS);
@@ -497,6 +731,10 @@ impl Session {
                 // fresh snapshot (new credential) must be attached before
                 // any further guarded operation can succeed.
                 self.authorization = None;
+                self.recovery_attempts = 0;
+                // NOTE: in_recovery_cycle stays true — the connect flow
+                // after re-authentication is still part of this recovery
+                // cycle. It clears when InputReady is reached, or on close.
             }
             _ => {}
         }
@@ -567,6 +805,9 @@ impl Session {
         if authorization.generation() != self.generation {
             return Err(InputRejection::PolicyDenied);
         }
+        if authorization.session_id() != self.session_id {
+            return Err(InputRejection::PolicyDenied);
+        }
         if authorization.grants(action) {
             Ok(())
         } else {
@@ -574,10 +815,13 @@ impl Session {
         }
     }
 
-    /// Shared guard for guarded operations: state, lease, then capability.
-    /// Check order is frozen (ADR-009 §八 U-14 取回补正完整版): Closed
-    /// first, then lease expiry, then non-`InputReady`. A rejected
-    /// operation has no side effects.
+    /// Shared guard for guarded operations: state, lease, idle, then
+    /// capability. Check order is frozen (ADR-009 §八 U-14 取回补正完整版):
+    /// Closed first, then lease expiry, then non-`InputReady`. An idle
+    /// timeout (120 s without a valid user action) also closes the
+    /// session here, reporting `SessionExpired` (PROTOCOL-v1 §8 lists idle
+    /// timeout under `SESSION_EXPIRED`). A rejected operation has no side
+    /// effects.
     fn guard_operation(&mut self, action: Action) -> Result<(), InputRejection> {
         if self.state == SessionState::Closed {
             return Err(InputRejection::SessionExpired);
@@ -590,6 +834,12 @@ impl Session {
         }
         if self.state != SessionState::InputReady {
             return Err(InputRejection::NotInputReady);
+        }
+        if let Some(last) = self.last_valid_user_action_ms {
+            if self.now_ms >= last.saturating_add(IDLE_TIMEOUT_MS) {
+                self.enter_closed();
+                return Err(InputRejection::SessionExpired);
+            }
         }
         self.authorize_action(action)
     }
@@ -605,6 +855,9 @@ impl Session {
     pub fn file_write(&mut self) -> Result<(), InputRejection> {
         self.guard_operation(Action::FileWrite)?;
         self.file_writes_accepted += 1;
+        // An accepted file.write is a valid user action (F-06): it
+        // refreshes the idle clock. A denied attempt does not.
+        self.last_valid_user_action_ms = Some(self.now_ms);
         Ok(())
     }
 
@@ -720,6 +973,9 @@ impl Session {
         }
         self.seen_nonces.push((nonce, self.now_ms));
         self.last_input_seq = input_seq;
+        // An accepted input is a valid user action (F-06): it refreshes
+        // the idle clock.
+        self.last_valid_user_action_ms = Some(self.now_ms);
         Ok(())
     }
 }
@@ -788,11 +1044,11 @@ mod tests {
     ///
     /// MODEL ONLY: represents an already-verified credential. Building it
     /// performs no cryptographic verification (see `authorization.rs`).
-    fn full_authorization(generation: u64) -> AuthorizationSnapshot {
+    fn full_authorization(session_id: [u8; 16], generation: u64) -> AuthorizationSnapshot {
         AuthorizationSnapshot::synthetic(
             "acct-1",
             "dev-1",
-            [0u8; 16],
+            session_id,
             generation,
             &[
                 Capability::ViewDesktop,
@@ -811,11 +1067,11 @@ mod tests {
     }
 
     /// View-only synthetic authorization for `generation`.
-    fn view_only_authorization(generation: u64) -> AuthorizationSnapshot {
+    fn view_only_authorization(session_id: [u8; 16], generation: u64) -> AuthorizationSnapshot {
         AuthorizationSnapshot::synthetic(
             "acct-1",
             "dev-1",
-            [0u8; 16],
+            session_id,
             generation,
             &[Capability::ViewDesktop],
             [1u8; 16],
@@ -827,7 +1083,8 @@ mod tests {
 
     fn reach_input_ready() -> Session {
         let mut session = Session::new();
-        session.attach_authorization(full_authorization(1));
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, 1));
         for event in [
             SessionEvent::AuthorizationApproved,
             SessionEvent::ConnectRequested,
@@ -858,7 +1115,8 @@ mod tests {
         // the new generation must be attached before input works again.
         let generation = session.generation();
         assert!(!session.has_authorization());
-        session.attach_authorization(full_authorization(generation));
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, generation));
         for event in [
             SessionEvent::ConnectRequested,
             SessionEvent::TransportEstablished,
@@ -1077,7 +1335,8 @@ mod tests {
         // for the new generation before input can work again.
         assert!(!session.has_authorization());
         let generation = session.generation();
-        session.attach_authorization(full_authorization(generation));
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, generation));
         for event in [
             SessionEvent::ConnectRequested,
             SessionEvent::TransportEstablished,
@@ -1147,7 +1406,8 @@ mod tests {
     fn view_only_authorization_denies_input_and_file_write() {
         // T-03: credential grants view.desktop only.
         let mut session = Session::new();
-        session.attach_authorization(view_only_authorization(1));
+        let session_id = session.session_id();
+        session.attach_authorization(view_only_authorization(session_id, 1));
         for event in [
             SessionEvent::AuthorizationApproved,
             SessionEvent::ConnectRequested,
@@ -1175,10 +1435,11 @@ mod tests {
     fn file_write_requires_file_write_capability() {
         // T-04 (file part): full input capabilities but no file.write.
         let mut session = Session::new();
+        let session_id = session.session_id();
         let auth = AuthorizationSnapshot::synthetic(
             "acct-1",
             "dev-1",
-            [0u8; 16],
+            session_id,
             1,
             &[
                 Capability::ViewDesktop,
@@ -1247,7 +1508,8 @@ mod tests {
         let mut session = reach_transport_lost();
         recover_to_input_ready(&mut session);
         assert_eq!(session.generation(), 2);
-        let old_auth = full_authorization(1);
+        let session_id = session.session_id();
+        let old_auth = full_authorization(session_id, 1);
         session.attach_authorization(old_auth);
         assert_eq!(session.authorization_generation(), Some(1));
         assert_eq!(
@@ -1255,7 +1517,7 @@ mod tests {
             Err(InputRejection::PolicyDenied)
         );
         // Attaching the current-generation snapshot restores access.
-        session.attach_authorization(full_authorization(2));
+        session.attach_authorization(full_authorization(session_id, 2));
         assert!(session
             .accept_input(Action::InputPointer, session.generation(), 1, 1)
             .is_ok());
@@ -1463,7 +1725,8 @@ mod tests {
         // A structurally valid frame the session is not authorized for:
         // POLICY_DENIED, session stays open, frame seq not advanced.
         let mut session = Session::new();
-        session.attach_authorization(view_only_authorization(1));
+        let session_id = session.session_id();
+        session.attach_authorization(view_only_authorization(session_id, 1));
         for event in [
             SessionEvent::AuthorizationApproved,
             SessionEvent::ConnectRequested,
@@ -1613,5 +1876,328 @@ mod tests {
             Ok(SessionState::Closed)
         );
         assert_eq!(session.sequence_violations(), 3);
+    }
+
+    // --- G-04 (ADR-009 §六): input rejected before InputReady ---
+
+    #[test]
+    fn input_in_transport_ready_and_first_frame_is_rejected() {
+        // T-15: direct accept_input calls in TransportReady / FirstFrame.
+        let mut session = Session::new();
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, 1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(session.state(), SessionState::TransportReady);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::NotInputReady)
+        );
+        session.apply(SessionEvent::FrameDecoded).unwrap();
+        assert_eq!(session.state(), SessionState::FirstFrame);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::NotInputReady)
+        );
+        assert_eq!(session.last_input_seq(), 0);
+    }
+
+    // --- F-04 (ADR-009 §二): recovery attempts and backoff ---
+
+    #[test]
+    fn recovery_three_attempts_then_closed() {
+        // Contract §8 row 12. Delays: 1 s, 2 s, 4 s; the third failure
+        // closes the session immediately (RecoveryAborted -> Closed).
+        let mut session = reach_transport_lost();
+        assert_eq!(session.next_recovery_delay_ms(), Some(1_000));
+        for attempt in 1..=3u32 {
+            session
+                .apply(SessionEvent::ReauthenticationStarted)
+                .unwrap();
+            assert!(session.in_recovery_cycle());
+            let state = session.apply(SessionEvent::ReauthenticationFailed).unwrap();
+            if attempt < 3 {
+                assert_eq!(state, SessionState::TransportLost);
+                assert_eq!(session.recovery_attempts(), attempt);
+                assert_eq!(
+                    session.next_recovery_delay_ms(),
+                    Some(RECOVERY_BACKOFF_MS[attempt as usize])
+                );
+            } else {
+                assert_eq!(state, SessionState::Closed);
+                assert_eq!(session.recovery_attempts(), 3);
+                assert_eq!(session.next_recovery_delay_ms(), None);
+            }
+        }
+        assert!(session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .is_err());
+    }
+
+    #[test]
+    fn new_interruption_resets_recovery_count() {
+        let mut session = reach_transport_lost();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        session.apply(SessionEvent::ReauthenticationFailed).unwrap();
+        assert_eq!(session.recovery_attempts(), 1);
+        // Recover fully, then lose the transport again: a new interruption
+        // gets a fresh count of 3 — but the same fault never restarts it.
+        recover_to_input_ready(&mut session);
+        assert_eq!(session.recovery_attempts(), 0);
+        session.apply(SessionEvent::TransportLostDetected).unwrap();
+        assert_eq!(session.recovery_attempts(), 0);
+        assert_eq!(session.next_recovery_delay_ms(), Some(1_000));
+    }
+
+    // --- F-03 (ADR-009 §二): recovery failure destinations ---
+
+    #[test]
+    fn recovery_failure_destinations() {
+        // Contract §8 row 13. Transient failure -> TransportLost.
+        let mut session = reach_transport_lost();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationFailed),
+            Ok(SessionState::TransportLost)
+        );
+        assert_eq!(session.recovery_attempts(), 1);
+        // Permanent rejection -> Closed at once (covers revocation,
+        // unbinding, forgery, expiry, and user-cancelled recovery).
+        let mut session = reach_transport_lost();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        // A permanent rejection can also arrive before re-auth starts.
+        let mut session = reach_transport_lost();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        // Lease expiry during recovery -> Closed.
+        let mut session = reach_transport_lost();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        session.advance_clock(31_000);
+        assert!(session
+            .apply(SessionEvent::ReauthenticationSucceeded)
+            .is_err());
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    // --- G-07 (ADR-009 §六): revocation during transport loss ---
+
+    #[test]
+    fn revocation_during_transport_lost_blocks_recovery() {
+        // Contract §8 row 17 / T-11 combination.
+        let mut session = reach_input_ready();
+        session.apply(SessionEvent::TransportLostDetected).unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::AuthorizationRevoked),
+            Ok(SessionState::Closed)
+        );
+        for event in [
+            SessionEvent::ReauthenticationStarted,
+            SessionEvent::ReauthenticationSucceeded,
+            SessionEvent::ReauthenticationRejected,
+            SessionEvent::AuthorizationRenewed,
+            SessionEvent::ConnectRequested,
+        ] {
+            assert!(
+                session.apply(event).is_err(),
+                "{event:?} must be rejected after revocation during loss"
+            );
+        }
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::SessionExpired)
+        );
+        // A session whose lease runs out while lost also closes on its own.
+        let mut session = reach_transport_lost();
+        session.advance_clock(31_000);
+        assert!(session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .is_err());
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    // --- G-08 (ADR-009 §六): process restart starts a fresh Session ---
+
+    #[test]
+    fn process_restart_new_session_inherits_nothing() {
+        // T-14 combination: restart == brand-new Session object.
+        let old = reach_input_ready();
+        let old_id = old.session_id();
+        let old_auth = full_authorization(old_id, 1);
+        assert!(old.has_authorization());
+        assert!(old.lease_deadline().is_some());
+
+        let mut fresh = Session::new();
+        assert_ne!(fresh.session_id(), old_id);
+        assert_eq!(fresh.generation(), 1);
+        assert_eq!(fresh.lease_deadline(), None);
+        assert!(!fresh.has_authorization());
+        // The old lease cannot be renewed on the new object...
+        assert!(fresh.apply(SessionEvent::AuthorizationRenewed).is_err());
+        // ...and the old authorization snapshot (bound to the old session
+        // id) does not authorize the new session even at the same
+        // generation number.
+        fresh.attach_authorization(old_auth);
+        assert!(fresh.has_authorization());
+        assert_eq!(
+            fresh.authorize_action(Action::InputPointer),
+            Err(InputRejection::PolicyDenied)
+        );
+        // Only a fresh snapshot for the new session id works.
+        let fresh_id = fresh.session_id();
+        fresh.attach_authorization(full_authorization(fresh_id, 1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            fresh.apply(event).unwrap();
+        }
+        assert!(fresh
+            .accept_input(Action::InputPointer, fresh.generation(), 1, 1)
+            .is_ok());
+    }
+
+    // --- F-06 (ADR-009 §二): timer boundaries ---
+
+    #[test]
+    fn timer_boundaries() {
+        // Contract §8 row 16. Cutoffs use "now >= deadline".
+        // Connect timeout: exactly 30 s in Connecting closes the session.
+        let mut session = Session::new();
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, 1));
+        session.apply(SessionEvent::AuthorizationApproved).unwrap();
+        session.apply(SessionEvent::ConnectRequested).unwrap();
+        session.advance_clock(29_000);
+        assert_eq!(session.check_timeouts(), Vec::<TimeoutKind>::new());
+        // Renew so the 30 s lease does not expire at the same moment.
+        session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+        session.advance_clock(1_000);
+        assert_eq!(session.check_timeouts(), vec![TimeoutKind::Connect]);
+        assert_eq!(session.state(), SessionState::Closed);
+
+        // First-frame timeout: exactly 15 s in TransportReady.
+        let mut session = Session::new();
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, 1));
+        session.apply(SessionEvent::AuthorizationApproved).unwrap();
+        session.apply(SessionEvent::ConnectRequested).unwrap();
+        session.apply(SessionEvent::TransportEstablished).unwrap();
+        session.advance_clock(14_000);
+        assert_eq!(session.check_timeouts(), Vec::<TimeoutKind>::new());
+        session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+        session.advance_clock(1_000);
+        assert_eq!(session.check_timeouts(), vec![TimeoutKind::FirstFrame]);
+        assert_eq!(session.state(), SessionState::Closed);
+
+        // Idle timeout: exactly 120 s without a valid user action.
+        // Renewals keep the lease alive but must NOT refresh the idle
+        // clock.
+        let mut session = reach_input_ready();
+        for _ in 0..11 {
+            session.advance_clock(10_000);
+            session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+        }
+        session.advance_clock(10_000);
+        assert_eq!(session.check_timeouts(), vec![TimeoutKind::Idle]);
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn idle_clock_refreshes_only_on_valid_user_action() {
+        let mut session = reach_input_ready();
+        for _ in 0..10 {
+            session.advance_clock(10_000);
+            session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+        }
+        // t = 100_000, idle deadline 120_000: nothing fires.
+        assert_eq!(session.check_timeouts(), Vec::<TimeoutKind>::new());
+        // An explicit valid user action at t = 100_000 moves the idle
+        // deadline to 220_000.
+        assert!(session.record_user_action());
+        for _ in 0..10 {
+            session.advance_clock(10_000);
+            session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+        }
+        // t = 200_000: still inside the refreshed idle window.
+        assert_eq!(session.check_timeouts(), Vec::<TimeoutKind>::new());
+        session.advance_clock(20_000);
+        assert_eq!(session.check_timeouts(), vec![TimeoutKind::Idle]);
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn connect_timeout_during_recovery_is_a_transient_failure() {
+        let mut session = reach_transport_lost();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        session
+            .apply(SessionEvent::ReauthenticationSucceeded)
+            .unwrap();
+        let session_id = session.session_id();
+        session.attach_authorization(full_authorization(session_id, 2));
+        session.apply(SessionEvent::ConnectRequested).unwrap();
+        assert!(session.in_recovery_cycle());
+        session.advance_clock(29_000);
+        session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+        session.advance_clock(1_000);
+        assert_eq!(session.check_timeouts(), vec![TimeoutKind::Connect]);
+        assert_eq!(session.state(), SessionState::TransportLost);
+        assert_eq!(session.recovery_attempts(), 1);
+        assert_eq!(session.next_recovery_delay_ms(), Some(2_000));
+    }
+
+    // --- Nonce retention: exact 300 s boundary (F-06) ---
+
+    #[test]
+    fn nonce_retention_exact_300_second_boundary() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 0xAAAA, 1)
+            .is_ok());
+        // Keep the lease alive and the idle clock refreshed while the
+        // clock runs to exactly 300 s (renewals alone do not refresh idle,
+        // so an explicit user action is recorded each step).
+        for _ in 0..30 {
+            session.advance_clock(10_000);
+            session.apply(SessionEvent::AuthorizationRenewed).unwrap();
+            assert!(session.record_user_action());
+        }
+        assert_eq!(session.now_ms(), 300_000);
+        // Exactly 300 s: the record is still retained — reuse is a replay.
+        assert_eq!(
+            session.accept_input(Action::InputPointer, generation, 0xAAAA, 2),
+            Err(InputRejection::NonceReplay)
+        );
+        assert_eq!(session.last_input_seq(), 1);
+        // 1 ms past the window the record may be pruned; reuse is accepted.
+        session.advance_clock(1);
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 0xAAAA, 2)
+            .is_ok());
+        assert_eq!(session.last_input_seq(), 2);
     }
 }
