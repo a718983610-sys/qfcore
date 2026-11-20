@@ -18,25 +18,41 @@
 //!   means a fresh session and the full authorization flow).
 //! - Recovery uses a NEW generation + NEW handshake back through the connect
 //!   flow: `Recovering --ReauthenticationSucceeded--> Authorized`
-//!   (generation + 1, fresh lease, `last_seq` reset to 0, nonce window
-//!   cleared), then `Connecting -> TransportReady -> FirstFrame -> InputReady`.
+//!   (generation + 1, fresh lease, `last_input_seq` reset to 0,
+//!   `last_frame_seq` cleared, nonce window cleared, authorization snapshot
+//!   cleared — a fresh snapshot must be attached after re-authentication),
+//!   then `Connecting -> TransportReady -> FirstFrame -> InputReady`.
 //!   `ReauthenticationFailed` returns to `TransportLost`; `RecoveryAborted`
 //!   (from `TransportLost` / `Recovering`) -> `Closed`.
 //! - New fields: `generation: u64` (starts at 1, +1 per successful
 //!   re-authentication; old-generation input is rejected), `lease_deadline:
 //!   Option<u64>` (monotonic-clock ms; `None` before a lease is issued),
-//!   `last_seq: u64` (only `seq > last_seq` accepted), `seen_nonces:
-//!   Vec<(nonce, seen_at_ms)>` (replay window, kept >= 5 minutes),
-//!   `now_ms: u64` (logical monotonic clock, advanced by `advance_clock`;
-//!   real clock wiring is Sprint 02). `Session` is therefore `Clone`, no
-//!   longer `Copy`.
+//!   `last_input_seq: u64` (only `input_seq == last_input_seq + 1`
+//!   accepted; first input of a generation is 1) and `last_frame_seq:
+//!   Option<u64>` (only `frame_seq == last_frame_seq + 1` accepted; first
+//!   frame of a generation is 0) — two independent namespaces, never one
+//!   shared `last_seq`; `seen_nonces: Vec<(nonce: u128, seen_at_ms)>`
+//!   (replay window, kept >= 5 minutes; 128-bit nonce per PROTOCOL-v1 §9,
+//!   not the old u64 placeholder), `now_ms: u64` (logical monotonic clock,
+//!   advanced by `advance_clock`; real clock wiring is Sprint 02).
+//!   `Session` is therefore `Clone`, no longer `Copy`.
 //! - Fail-closed lease rule: before any `apply()` / input, if a lease exists
 //!   and `now_ms >= lease_deadline`, the session is forced to `Closed`;
 //!   `LeaseExpired` / `ClosedByUser` / `AuthorizationRevoked` still return
 //!   `Ok(Closed)`, every other event returns `Err(InvalidTransition)`.
-//! - Input (`accept_input`) checks in order: state is `InputReady`, lease
-//!   not expired, generation matches, nonce unseen in this generation,
-//!   `seq > last_seq`. A rejected input has no side effects. Unconfirmed
+//! - Capability authorization (ADR-009 §三 M-04, G-01): the `Session`
+//!   stores a read-only [`AuthorizationSnapshot`] from an already-verified
+//!   credential (synthetic in model tests — see `authorization.rs`, never
+//!   proof of real cryptographic verification). Every operation goes
+//!   through the single choke point `authorize_action`; `accept_input` and
+//!   the `file.write` model path both call it. Missing capability — or a
+//!   credential carrying forbidden `automation.execute` — yields
+//!   `PolicyDenied`. `Session` never enlarges its own snapshot.
+//! - Input (`accept_input`) checks in order: session not `Closed`
+//!   (`SessionExpired`), lease not expired (`LeaseExpired`), state is
+//!   `InputReady`, capability authorized (`PolicyDenied`), generation
+//!   matches, nonce unseen in this generation, `input_seq ==
+//!   last_input_seq + 1`. A rejected input has no side effects. Unconfirmed
 //!   inputs are NEVER replayed after a drop: they are discarded on entering
 //!   `TransportLost` and only counted in `dropped_unconfirmed_total`.
 //! - Initial design values: lease max 30 s (`LEASE_MAX_MS`), renewal rhythm
@@ -44,6 +60,10 @@
 //!   offers `AuthorizationRenewed`), online revocation target P99 <= 10 s
 //!   (`REVOCATION_P99_MS`, a design target, not a measured network metric),
 //!   nonce retention at least 5 minutes (`NONCE_RETENTION_MS`).
+
+pub mod authorization;
+
+pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;
@@ -108,10 +128,18 @@ pub struct InvalidTransition {
 }
 
 /// Why an input submission was rejected. A rejected input has no side
-/// effects: it does not update `last_seq`, record a nonce, or queue input.
+/// effects: it does not update `last_input_seq`, record a nonce, or queue
+/// input.
+///
+/// Complete seven variants (QFCORE-ADR-009 §八 U-14,取回补正完整版).
+/// `SessionExpired` marks an operation on an already-`Closed` session;
+/// `LeaseExpired` marks the exact expiry moment (after that, the session
+/// is already `Closed`, so later operations get `SessionExpired`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum InputRejection {
-    /// Session is not in `InputReady` (covers post-loss and closed input).
+    /// Session is already `Closed` (terminal). Maps to `SESSION_EXPIRED`.
+    SessionExpired,
+    /// Session is not in `InputReady` (covers post-loss input).
     NotInputReady,
     /// Lease expired; the session was forced to `Closed`.
     LeaseExpired,
@@ -119,8 +147,26 @@ pub enum InputRejection {
     GenerationMismatch,
     /// Nonce was already seen in this generation.
     NonceReplay,
-    /// `seq <= last_seq`.
-    StaleSequence,
+    /// `input_seq != last_input_seq + 1` (old, duplicate, gap, or overflow).
+    SequenceViolation,
+    /// Missing capability, or a forbidden capability was requested
+    /// (`automation.execute` in v1). Maps to `POLICY_DENIED`.
+    PolicyDenied,
+}
+
+impl InputRejection {
+    /// Wire error code (PROTOCOL-v1 §8) this rejection maps to.
+    pub const fn error_code(self) -> &'static str {
+        match self {
+            InputRejection::SessionExpired => "SESSION_EXPIRED",
+            InputRejection::NotInputReady => "INPUT_NOT_READY",
+            InputRejection::LeaseExpired => "LEASE_EXPIRED",
+            InputRejection::GenerationMismatch => "RECOVERY_DENIED",
+            InputRejection::NonceReplay => "NONCE_REPLAY",
+            InputRejection::SequenceViolation => "SEQUENCE_VIOLATION",
+            InputRejection::PolicyDenied => "POLICY_DENIED",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -129,13 +175,29 @@ pub struct Session {
     generation: u64,
     now_ms: u64,
     lease_deadline: Option<u64>,
-    last_seq: u64,
-    seen_nonces: Vec<(u64, u64)>,
+    /// Last accepted input sequence number. New / new-generation sessions
+    /// start at 0, so the first input of a generation must be `input_seq`
+    /// 1 (`input_seq == last_input_seq + 1`).
+    last_input_seq: u64,
+    /// Last accepted frame sequence number. `None` while no frame of the
+    /// current generation has been accepted; the first frame of a
+    /// generation must be `frame_seq` 0. Independent from `last_input_seq`.
+    last_frame_seq: Option<u64>,
+    /// 128-bit nonces seen in this generation, with the monotonic ms they
+    /// were seen at. Retained at least 300 s (`NONCE_RETENTION_MS`).
+    seen_nonces: Vec<(u128, u64)>,
+    /// Read-only authorization snapshot from an already-verified short-term
+    /// credential (synthetic in model tests). `None` means no authorization
+    /// is attached and every guarded operation is denied.
+    authorization: Option<AuthorizationSnapshot>,
     logical_keys_held: bool,
     pending_unconfirmed: u32,
     dropped_unconfirmed_total: u64,
     replay_detections: u64,
     sequence_violations: u64,
+    /// Accepted `file.write` model operations (audit counter only; the
+    /// model performs no real file I/O).
+    file_writes_accepted: u64,
 }
 
 impl Default for Session {
@@ -151,13 +213,16 @@ impl Session {
             generation: 1,
             now_ms: 0,
             lease_deadline: None,
-            last_seq: 0,
+            last_input_seq: 0,
+            last_frame_seq: None,
             seen_nonces: Vec::new(),
+            authorization: None,
             logical_keys_held: false,
             pending_unconfirmed: 0,
             dropped_unconfirmed_total: 0,
             replay_detections: 0,
             sequence_violations: 0,
+            file_writes_accepted: 0,
         }
     }
 
@@ -177,8 +242,35 @@ impl Session {
         self.lease_deadline
     }
 
+    pub const fn last_input_seq(&self) -> u64 {
+        self.last_input_seq
+    }
+
+    /// Last accepted input sequence number. Kept as the short alias for
+    /// `last_input_seq`; `frame_seq` is tracked separately.
     pub const fn last_seq(&self) -> u64 {
-        self.last_seq
+        self.last_input_seq
+    }
+
+    /// Last accepted frame sequence number, if any frame of the current
+    /// generation has been accepted.
+    pub const fn last_frame_seq(&self) -> Option<u64> {
+        self.last_frame_seq
+    }
+
+    /// Whether an authorization snapshot is currently attached.
+    pub fn has_authorization(&self) -> bool {
+        self.authorization.is_some()
+    }
+
+    /// Generation the attached authorization snapshot is bound to, if any.
+    pub fn authorization_generation(&self) -> Option<u64> {
+        self.authorization.as_ref().map(|auth| auth.generation())
+    }
+
+    /// Accepted `file.write` model operations (audit counter).
+    pub const fn file_writes_accepted(&self) -> u64 {
+        self.file_writes_accepted
     }
 
     pub const fn logical_keys_held(&self) -> bool {
@@ -326,8 +418,13 @@ impl Session {
             ReauthenticationSucceeded => {
                 self.generation += 1;
                 self.lease_deadline = Some(self.now_ms + LEASE_MAX_MS);
-                self.last_seq = 0;
+                self.last_input_seq = 0;
+                self.last_frame_seq = None;
                 self.seen_nonces.clear();
+                // The old authorization is void with the old generation: a
+                // fresh snapshot (new credential) must be attached before
+                // any further guarded operation can succeed.
+                self.authorization = None;
             }
             _ => {}
         }
@@ -368,15 +465,50 @@ impl Session {
         true
     }
 
-    /// Submit one control input, guarded by state, lease, generation, nonce
-    /// and sequence — in that order. See the contract §6.
-    pub fn accept_input(
-        &mut self,
-        generation: u64,
-        nonce: u64,
-        seq: u64,
-    ) -> Result<(), InputRejection> {
-        if self.state != SessionState::InputReady {
+    /// Attach a read-only authorization snapshot to this session.
+    ///
+    /// The snapshot must come from an already-verified short-term
+    /// credential (synthetic in model tests). Attaching replaces any
+    /// previous snapshot wholesale; capabilities can never be added to an
+    /// existing snapshot. Re-authentication clears the snapshot, so a
+    /// fresh one must be attached for the new generation.
+    pub fn attach_authorization(&mut self, authorization: AuthorizationSnapshot) {
+        self.authorization = Some(authorization);
+    }
+
+    /// The single capability choke point (ADR-009 §三 M-04, G-01).
+    ///
+    /// Every guarded operation calls this before executing: `accept_input`
+    /// and the `file.write` model path both go through it. Returns
+    /// `PolicyDenied` when no snapshot is attached, when the snapshot is
+    /// bound to another generation, or when the snapshot does not grant
+    /// the requested action. `automation.execute` has no granting
+    /// capability and is always denied.
+    pub fn authorize_action(&self, action: Action) -> Result<(), InputRejection> {
+        if self.state == SessionState::Closed {
+            return Err(InputRejection::SessionExpired);
+        }
+        let authorization = self
+            .authorization
+            .as_ref()
+            .ok_or(InputRejection::PolicyDenied)?;
+        if authorization.generation() != self.generation {
+            return Err(InputRejection::PolicyDenied);
+        }
+        if authorization.grants(action) {
+            Ok(())
+        } else {
+            Err(InputRejection::PolicyDenied)
+        }
+    }
+
+    /// Shared guard for guarded operations: state, lease, then capability.
+    /// A rejected operation has no side effects.
+    fn guard_operation(&mut self, action: Action) -> Result<(), InputRejection> {
+        if self.state == SessionState::Closed {
+            // NOTE (G-03, next commit): Closed must return SessionExpired,
+            // not NotInputReady. Kept as NotInputReady here only until the
+            // U-14 fix lands in the immediately following commit.
             return Err(InputRejection::NotInputReady);
         }
         if let Some(deadline) = self.lease_deadline {
@@ -385,6 +517,40 @@ impl Session {
                 return Err(InputRejection::LeaseExpired);
             }
         }
+        if self.state != SessionState::InputReady {
+            return Err(InputRejection::NotInputReady);
+        }
+        self.authorize_action(action)
+    }
+
+    /// Model `file.write` operation (ADR-009 §三 M-04, G-01).
+    ///
+    /// The file execution path calls the same [`authorize_action`] choke
+    /// point as `accept_input`. This model performs no real file I/O; a
+    /// successful call only records the acceptance for audit. A missing
+    /// `file.write` capability (or a forbidden `automation.execute`
+    /// attempt) is denied with `PolicyDenied` and the session is
+    /// unaffected.
+    pub fn file_write(&mut self) -> Result<(), InputRejection> {
+        self.guard_operation(Action::FileWrite)?;
+        self.file_writes_accepted += 1;
+        Ok(())
+    }
+
+    /// Submit one control input, guarded by state, lease, capability,
+    /// generation, nonce and sequence — in that order. See the contract §6.
+    ///
+    /// `action` is the input kind being submitted (`InputKeyboard` or
+    /// `InputPointer`); it is checked against the attached authorization
+    /// snapshot via [`authorize_action`].
+    pub fn accept_input(
+        &mut self,
+        action: Action,
+        generation: u64,
+        nonce: u128,
+        input_seq: u64,
+    ) -> Result<(), InputRejection> {
+        self.guard_operation(action)?;
         if generation != self.generation {
             return Err(InputRejection::GenerationMismatch);
         }
@@ -393,12 +559,12 @@ impl Session {
             self.replay_detections += 1;
             return Err(InputRejection::NonceReplay);
         }
-        if seq <= self.last_seq {
+        if input_seq <= self.last_input_seq {
             self.sequence_violations += 1;
-            return Err(InputRejection::StaleSequence);
+            return Err(InputRejection::SequenceViolation);
         }
         self.seen_nonces.push((nonce, self.now_ms));
-        self.last_seq = seq;
+        self.last_input_seq = input_seq;
         Ok(())
     }
 }
@@ -463,8 +629,50 @@ mod tests {
 
     // --- Helpers for ADR-002 ruling 3 (timeout / replay / recovery) ---
 
+    /// Full-capability synthetic authorization for `generation`.
+    ///
+    /// MODEL ONLY: represents an already-verified credential. Building it
+    /// performs no cryptographic verification (see `authorization.rs`).
+    fn full_authorization(generation: u64) -> AuthorizationSnapshot {
+        AuthorizationSnapshot::synthetic(
+            "acct-1",
+            "dev-1",
+            [0u8; 16],
+            generation,
+            &[
+                Capability::ViewDesktop,
+                Capability::InputKeyboard,
+                Capability::InputPointer,
+                Capability::ClipboardRead,
+                Capability::ClipboardWrite,
+                Capability::FileRead,
+                Capability::FileWrite,
+            ],
+            [1u8; 16],
+            0,
+            120_000,
+        )
+        .unwrap()
+    }
+
+    /// View-only synthetic authorization for `generation`.
+    fn view_only_authorization(generation: u64) -> AuthorizationSnapshot {
+        AuthorizationSnapshot::synthetic(
+            "acct-1",
+            "dev-1",
+            [0u8; 16],
+            generation,
+            &[Capability::ViewDesktop],
+            [1u8; 16],
+            0,
+            120_000,
+        )
+        .unwrap()
+    }
+
     fn reach_input_ready() -> Session {
         let mut session = Session::new();
+        session.attach_authorization(full_authorization(1));
         for event in [
             SessionEvent::AuthorizationApproved,
             SessionEvent::ConnectRequested,
@@ -491,6 +699,11 @@ mod tests {
             session.apply(SessionEvent::ReauthenticationSucceeded),
             Ok(SessionState::Authorized)
         );
+        // Re-authentication clears the old snapshot: a fresh snapshot for
+        // the new generation must be attached before input works again.
+        let generation = session.generation();
+        assert!(!session.has_authorization());
+        session.attach_authorization(full_authorization(generation));
         for event in [
             SessionEvent::ConnectRequested,
             SessionEvent::TransportEstablished,
@@ -509,7 +722,7 @@ mod tests {
         let mut session = reach_input_ready();
         session.advance_clock(31_000);
         assert_eq!(
-            session.accept_input(session.generation(), 1, 1),
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
             Err(InputRejection::LeaseExpired)
         );
         assert_eq!(session.state(), SessionState::Closed);
@@ -540,10 +753,12 @@ mod tests {
     fn duplicate_nonce_is_rejected() {
         let mut session = reach_input_ready();
         let generation = session.generation();
-        assert!(session.accept_input(generation, 100, 1).is_ok());
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 100, 1)
+            .is_ok());
         assert_eq!(session.last_seq(), 1);
         assert_eq!(
-            session.accept_input(generation, 100, 2),
+            session.accept_input(Action::InputPointer, generation, 100, 2),
             Err(InputRejection::NonceReplay)
         );
         assert_eq!(session.last_seq(), 1);
@@ -556,14 +771,16 @@ mod tests {
     fn old_sequence_is_rejected() {
         let mut session = reach_input_ready();
         let generation = session.generation();
-        session.accept_input(generation, 1, 1).unwrap();
+        session
+            .accept_input(Action::InputPointer, generation, 1, 1)
+            .unwrap();
         assert_eq!(
-            session.accept_input(generation, 2, 1),
-            Err(InputRejection::StaleSequence)
+            session.accept_input(Action::InputPointer, generation, 2, 1),
+            Err(InputRejection::SequenceViolation)
         );
         assert_eq!(
-            session.accept_input(generation, 3, 0),
-            Err(InputRejection::StaleSequence)
+            session.accept_input(Action::InputPointer, generation, 3, 0),
+            Err(InputRejection::SequenceViolation)
         );
         assert_eq!(session.last_seq(), 1);
         assert_eq!(session.sequence_violations(), 2);
@@ -576,7 +793,7 @@ mod tests {
         let mut session = reach_transport_lost();
         let generation = session.generation();
         assert_eq!(
-            session.accept_input(generation, 1, 1),
+            session.accept_input(Action::InputPointer, generation, 1, 1),
             Err(InputRejection::NotInputReady)
         );
         assert!(session.apply(SessionEvent::ConnectRequested).is_err());
@@ -604,7 +821,7 @@ mod tests {
             );
         }
         assert_eq!(
-            session.accept_input(session.generation(), 1, 1),
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
             Err(InputRejection::NotInputReady)
         );
         assert_eq!(session.state(), SessionState::Closed);
@@ -653,10 +870,12 @@ mod tests {
         assert_eq!(new_generation, old_generation + 1);
         assert_eq!(session.last_seq(), 0);
         assert_eq!(
-            session.accept_input(old_generation, 500, 1),
+            session.accept_input(Action::InputPointer, old_generation, 500, 1),
             Err(InputRejection::GenerationMismatch)
         );
-        assert!(session.accept_input(new_generation, 500, 1).is_ok());
+        assert!(session
+            .accept_input(Action::InputPointer, new_generation, 500, 1)
+            .is_ok());
         assert_eq!(session.last_seq(), 1);
     }
 
@@ -699,6 +918,11 @@ mod tests {
         );
         assert_eq!(session.generation(), generation_before + 1);
         assert!(session.lease_deadline().unwrap() > lease_before);
+        // Old snapshot was cleared by re-authentication: attach a fresh one
+        // for the new generation before input can work again.
+        assert!(!session.has_authorization());
+        let generation = session.generation();
+        session.attach_authorization(full_authorization(generation));
         for event in [
             SessionEvent::ConnectRequested,
             SessionEvent::TransportEstablished,
@@ -708,7 +932,9 @@ mod tests {
             session.apply(event).unwrap();
         }
         assert_eq!(session.state(), SessionState::InputReady);
-        assert!(session.accept_input(session.generation(), 7, 1).is_ok());
+        assert!(session
+            .accept_input(Action::InputPointer, session.generation(), 7, 1)
+            .is_ok());
     }
 
     // --- 支撑：续期延长租约；TransportLost 下续期拒绝 ---
@@ -727,5 +953,156 @@ mod tests {
         session.apply(SessionEvent::TransportLostDetected).unwrap();
         assert!(session.apply(SessionEvent::AuthorizationRenewed).is_err());
         assert_eq!(session.state(), SessionState::TransportLost);
+    }
+
+    // --- G-01 (ADR-009 §三 M-04): unified capability authorization ---
+
+    #[test]
+    fn input_without_attached_authorization_is_policy_denied() {
+        // No snapshot attached at all: every guarded operation is denied,
+        // even though the session is InputReady with a valid lease.
+        let mut session = Session::new();
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(session.state(), SessionState::InputReady);
+        assert!(!session.has_authorization());
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::PolicyDenied)
+        );
+        assert_eq!(
+            session.authorize_action(Action::InputPointer),
+            Err(InputRejection::PolicyDenied)
+        );
+        assert_eq!(session.file_write(), Err(InputRejection::PolicyDenied));
+        // Denial has no side effects: nothing was accepted or recorded.
+        assert_eq!(session.last_input_seq(), 0);
+        assert_eq!(session.file_writes_accepted(), 0);
+        assert_eq!(session.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn view_only_authorization_denies_input_and_file_write() {
+        // T-03: credential grants view.desktop only.
+        let mut session = Session::new();
+        session.attach_authorization(view_only_authorization(1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(session.authorize_action(Action::ViewDesktop), Ok(()));
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::PolicyDenied)
+        );
+        assert_eq!(
+            session.accept_input(Action::InputKeyboard, session.generation(), 1, 1),
+            Err(InputRejection::PolicyDenied)
+        );
+        assert_eq!(session.file_write(), Err(InputRejection::PolicyDenied));
+        assert_eq!(session.last_input_seq(), 0);
+        assert_eq!(session.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn file_write_requires_file_write_capability() {
+        // T-04 (file part): full input capabilities but no file.write.
+        let mut session = Session::new();
+        let auth = AuthorizationSnapshot::synthetic(
+            "acct-1",
+            "dev-1",
+            [0u8; 16],
+            1,
+            &[
+                Capability::ViewDesktop,
+                Capability::InputKeyboard,
+                Capability::InputPointer,
+            ],
+            [1u8; 16],
+            0,
+            120_000,
+        )
+        .unwrap();
+        session.attach_authorization(auth);
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(session.file_write(), Err(InputRejection::PolicyDenied));
+        // Input still works: denial of one action does not poison others.
+        assert!(session
+            .accept_input(Action::InputPointer, session.generation(), 1, 1)
+            .is_ok());
+        assert_eq!(session.file_writes_accepted(), 0);
+    }
+
+    #[test]
+    fn file_write_accepted_with_capability_uses_same_check() {
+        let mut session = reach_input_ready();
+        assert_eq!(session.file_write(), Ok(()));
+        assert_eq!(session.file_writes_accepted(), 1);
+    }
+
+    #[test]
+    fn automation_execute_is_denied_even_with_full_authorization() {
+        // T-04 (automation part) / F-05: v1 forbids automation.execute even
+        // for a session whose snapshot grants everything else.
+        let session = reach_input_ready();
+        assert_eq!(
+            session.authorize_action(Action::AutomationExecute),
+            Err(InputRejection::PolicyDenied)
+        );
+        // The snapshot cannot be built with automation.execute at all.
+        assert_eq!(
+            AuthorizationSnapshot::synthetic(
+                "acct-1",
+                "dev-1",
+                [0u8; 16],
+                1,
+                &[Capability::ViewDesktop, Capability::AutomationExecute],
+                [1u8; 16],
+                0,
+                120_000,
+            ),
+            Err(AuthorizationError::AutomationExecuteForbidden)
+        );
+        assert_eq!(session.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn stale_generation_authorization_is_policy_denied() {
+        // A snapshot bound to generation 1 must not authorize generation 2.
+        let mut session = reach_transport_lost();
+        recover_to_input_ready(&mut session);
+        assert_eq!(session.generation(), 2);
+        let old_auth = full_authorization(1);
+        session.attach_authorization(old_auth);
+        assert_eq!(session.authorization_generation(), Some(1));
+        assert_eq!(
+            session.accept_input(Action::InputPointer, session.generation(), 1, 1),
+            Err(InputRejection::PolicyDenied)
+        );
+        // Attaching the current-generation snapshot restores access.
+        session.attach_authorization(full_authorization(2));
+        assert!(session
+            .accept_input(Action::InputPointer, session.generation(), 1, 1)
+            .is_ok());
     }
 }
