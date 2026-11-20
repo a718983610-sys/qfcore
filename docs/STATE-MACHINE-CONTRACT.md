@@ -1,6 +1,7 @@
 # QFCore 会话状态机契约：超时、重放、连接终止与异常恢复
 
 - 依据：GPT 裁决 QFCORE-ADR-002 之裁决 3（2026-11-20）。
+- **QFCORE-ADR-009 修订（2026-11-21）**：本文件按 ADR-009 §二 F-01～F-06 与 §三、§八 U-14 完整版修订：恢复落点固定、失败终态分类、3 次重试与 1s/2s/4s 退避、六计时器统一定义、`frame_seq`／`input_seq` 拆分、nonce 300 秒精确边界、Closed 下 `SESSION_EXPIRED` 映射（含 `accept_input()` 检查顺序与 `apply()` 入口）。审查状态继续为 **OPEN**，未改 verdict；模型实现与测试证据待第二阶段提交。
 - 范围：Sprint 01 —— **设计契约＋内存态模型测试**。Sprint 02 才做真实网络实现
   （真实定时器、验签、持久去重、断网/重连/进程重启测试）。
 - 明确声明：**这是内存态模型测试，不是真实网络实现。模拟器测试通过不能证明
@@ -40,13 +41,13 @@
 |---|---|---|
 | `TransportLostDetected` | `Connecting` / `TransportReady` / `FirstFrame` / `InputReady` → `TransportLost` | 传输丢失信号。进入时释放逻辑按键、丢弃未确认输入 |
 | `ReauthenticationStarted` | `TransportLost` → `Recovering` | 开始重新鉴别 |
-| `ReauthenticationSucceeded` | `Recovering` → `Authorized` | 重新鉴别成功：**代次 +1**，签发新租约，清空 nonce 窗口与序号基线，回到连接流程 |
-| `ReauthenticationFailed` | `Recovering` → `TransportLost` | 本次鉴别失败，可重试；不直接回 `InputReady` |
-| `AuthorizationRenewed` | `Authorized` / `Connecting` / `TransportReady` / `FirstFrame` / `InputReady` → 状态不变 | 续期：租约到期点延至 `now + 30 秒`。`Created` / `TransportLost` / `Recovering` / `Closed` 下拒绝 |
-| `LeaseExpired` | 任意非 `Closed` 状态 → `Closed` | 租约定时器到期 |
-| `NonceReplayDetected` | 任意非 `Closed` 状态 → 状态不变 | 检测到重放：只记录（计数 +1），不改变状态；`Closed` 下拒绝 |
-| `SequenceViolation` | 任意非 `Closed` 状态 → 状态不变 | 检测到序号违规：只记录（计数 +1），不改变状态；`Closed` 下拒绝 |
-| `RecoveryAborted` | `TransportLost` / `Recovering` → `Closed` | 放弃恢复，进入终态 |
+| `ReauthenticationSucceeded` | `Recovering` → `Authorized` | 重新鉴别成功：**代次 +1**（初始代次为 1），签发新租约，清空 nonce 窗口与序号基线，回到连接流程。**须先重新验证设备身份、账号授权与新短期凭据**，三者全部通过后才进 `Authorized`；`Authorized` 不许直接输入，须重做 `ConnectRequested` 与新握手（F-02） |
+| `ReauthenticationFailed` | `Recovering` → `TransportLost`（仅暂时失败）或 → `Closed`（永久拒绝，见 §4） | 本次鉴别失败：暂时网络不可用／瞬时握手传输失败回 `TransportLost`，消耗一次恢复次数；账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户主动取消／三次尝试均失败／恢复中租约到期，一律进 `Closed`（F-03） |
+| `AuthorizationRenewed` | `Authorized` / `Connecting` / `TransportReady` / `FirstFrame` / `InputReady` → 状态不变 | 续期：租约到期点延至 `now + 30 秒`。`Created` / `TransportLost` / `Recovering` / `Closed` 下拒绝。**续期由被控端 Agent 每 10 秒向协调服务申请**；新租约只有验签通过后才生效 |
+| `LeaseExpired` | 任意非 `Closed` 状态 → `Closed` | 租约定时器到期（`now >= lease_deadline` 即过期）；**无论联网与否一律进 `Closed`**（F-01） |
+| `NonceReplayDetected` | 任意非 `Closed` 状态 → 状态不变（累计 3 次关闭会话，见 §6） | 检测到重放：计数 +1；`Closed` 下拒绝 |
+| `SequenceViolation` | 任意非 `Closed` 状态 → 状态不变（累计 3 次关闭会话，见 §6） | 检测到序号违规：计数 +1；`Closed` 下拒绝 |
+| `RecoveryAborted` | `TransportLost` / `Recovering` → `Closed` | 放弃恢复，进入终态；第三次恢复尝试失败时立即触发（F-04） |
 
 原有迁移规则不变（`Created → Authorized → Connecting → TransportReady →
 FirstFrame → InputReady`；`ClosedByUser` / `AuthorizationRevoked` 从任意状态
@@ -67,7 +68,9 @@ FirstFrame → InputReady`；`ClosedByUser` / `AuthorizationRevoked` 从任意�
 |---|---|---|
 | `generation` | `u64` | 会话代次。新建会话为 1；每次 `ReauthenticationSucceeded` +1。旧代次的凭据/输入一律拒绝 |
 | `lease_deadline` | `Option<u64>` | 租约到期点，**单调时钟毫秒值**（自会话创建起计，见 §5）。`None` 表示尚未签发租约（`Created` / `Closed`） |
-| `last_seq` | `u64` | 最后接受的输入序号。新建/新代次为 0；只接受 `seq > last_seq` 的输入 |
+| `last_frame_seq` | `u64` | 最后接受的帧序号。新建/新代次时无已接受帧：新代次首帧须为 frame_seq=0，之后只接受 `frame_seq == last_frame_seq + 1` 的帧 |
+| `last_input_seq` | `u64` | 最后接受的输入序号。新建/新代次为 0；只接受 `input_seq == last_input_seq + 1` 的输入（首条 1 允许）。**与 `last_frame_seq` 是两个独立变量，不得共用一个 `last_seq`**（ADR-009 §三；此前共用 `last_seq` 的写法已废止） |
+| `recovery_attempts` | `u32` | 本次传输中断已消耗的恢复尝试次数（F-04：最多 3 次，延迟 1s/2s/4s；第三次失败立即 `RecoveryAborted → Closed`；不许同一故障反复重开三次计数） |
 | `seen_nonces` | `Vec<(nonce: u64, seen_at_ms: u64)>` | 最近 nonce 窗口。同一代次内同一 nonce 只接受一次 |
 | `now_ms` | `u64` | 内存态单调时钟（毫秒）。测试与模拟器用 `advance_clock(ms)` 推进；真实时钟由 Sprint 02 接入 |
 | `logical_keys_held` | `bool` | 逻辑按键是否处于按下状态。进入 `TransportLost` 或 `Closed` 时强制释放 |
@@ -97,9 +100,13 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 
 - 重新建连**用新会话代次、新握手回到连接流程**：`ReauthenticationSucceeded`
   之后必须重新走 `Authorized → Connecting → TransportReady → FirstFrame →
-  InputReady`，不允许从 `Recovering` 直跳 `InputReady`。
-- 新代次建立后：`last_seq` 重置为 0，nonce 窗口清空，`lease_deadline` 重新签发
-  （`now + 30 秒`），逻辑按键保持释放、未确认输入保持丢弃。
+  InputReady`，不允许从 `Recovering` 直跳 `InputReady`，也不允许从 `Recovering`
+  直跳 `Connecting`（固定落点 `TransportLost → Recovering → Authorized →
+  Connecting → TransportReady → FirstFrame → InputReady`，F-02）。
+- 新代次建立后：`last_frame_seq` 清空（新代次首帧须为 frame_seq=0，之后严格连续）、`last_input_seq` 重置为 0（新代次首条输入 input_seq=1），nonce 窗口清空，`lease_deadline` 重新签发
+  （`now + 30 秒`，新租约须设备端接受有效租约后才生效），逻辑按键保持释放、未确认输入保持丢弃。
+- 恢复次数与退避（F-04）：每次传输中断最多 3 次恢复尝试，延迟分别为 1 秒、2 秒、4 秒；第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝，直接停止重试；不自动重放旧鼠标点击、键盘输入或其他非幂等操作。
+- 恢复失败终态（F-03）：暂时网络不可用／瞬时握手传输失败 → 回 `TransportLost`（消耗一次恢复次数）；账号授权已撤销／设备已解绑／身份伪造／有效期过期 → `Closed` 立即终止；用户主动取消恢复 → `Closed`；三次恢复尝试均失败 → `Closed`；恢复过程中租约到期 → `Closed`。
 - 恢复后旧会话凭据失效：任何携带旧 `generation` 的输入提交一律拒绝
   （`InputRejection::GenerationMismatch`），与 nonce/序号是否新鲜无关。
 - 断线恢复**不得自动重放**未经确认的鼠标点击、文本提交或危险操作：
@@ -108,15 +115,29 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
   （新 nonce、新序号、重新确认）。
 - 放弃恢复（`RecoveryAborted`）→ `Closed`，终态。
 
-## 5. 超时语义（初始设计取值）
+## 5. 超时语义（QFCORE-ADR-009 §二 F-06 冻结值）
+
+六个计时器统一定义（均以**本地单调时钟**执行，不得使用墙钟；**截止判断一律“当前时间 >= 截止时间”，达到边界即过期**）：
+
+| 计时器 | 取值 | 开始计时 | 到期行为 |
+|---|---|---|---|
+| 设备注册挑战 | 60 秒 | 协调服务签发挑战时 | 拒绝挑战应答，须重新申请；已使用挑战不得复用 |
+| 建连授权凭据 | 120 秒 | 协调服务签发凭据时 | 凭据失效，拒绝新握手；不得用过期凭据建立或恢复会话 |
+| 建立连接 | 30 秒 | `ConnectRequested` 进入 `Connecting` 时 | 本次连接失败；初次连接终止当前会话，恢复阶段按 F-03/F-04 处理 |
+| 首帧等待 | 15 秒 | 完成握手、进入 `TransportReady` 时 | 首帧未成功解码则建连失败；初次连接关闭，恢复阶段按重试规则处理 |
+| 活跃会话租约 | 最长 30 秒 | 三方身份及业务握手完成、设备端验证并接受有效租约时 | 立即停止控制并进入 `Closed`；网络中断不得延长 |
+| 会话空闲 | 120 秒 | 首次进入 `InputReady` 时，之后从最后一次有效用户操作重新计时 | 到期进入 `Closed`，释放控制资源；不得自动恢复旧会话 |
 
 | 项目 | 取值 | 说明 |
 |---|---|---|
-| 活跃会话授权租约最长 | 30 秒 | `LEASE_MAX_MS = 30_000`；签发与续期均按 `now + 30 秒` 计算 |
-| 租约续期节奏 | 每 10 秒尝试续期 | `LEASE_RENEW_INTERVAL_MS = 10_000`；这是调用方节律，模型本身不设定时器，只提供 `AuthorizationRenewed` 事件 |
+| 租约续期节奏 | 每 10 秒尝试续期 | `LEASE_RENEW_INTERVAL_MS = 10_000`；**续期由被控端 Agent 向协调服务申请**，服务端重查设备身份、授权与撤销状态；控制端不能自行签发或延长；新租约只有验签通过后才生效 |
 | 在线撤权传播 | 正常网络下 P99 ≤ 10 秒 | `REVOCATION_P99_MS = 10_000`；设计目标，真实网络指标由 Sprint 02 实测 |
 | 撤权通知丢失时的最迟停止 | 剩余租约 30 秒内自动停止 | 靠本地单调时钟的租约到期强制执行；网络断开**不能暂停计时** |
-| nonce 保留 | 至少 5 分钟 | `NONCE_RETENTION_MS = 300_000`；窗口内重复 nonce 拒绝；超期条目可剪枝 |
+| nonce 保留 | 至少 300 秒 | `NONCE_RETENTION_MS = 300_000`；**恰好 300 秒时仍不得复用，只有年龄 > 300 秒才可清理**；旧代次消息无论 nonce 是否已清理都必须拒绝 |
+
+计时器相互关系：各计时器独立运行，连接超时与首帧超时不可互相重置；租约一旦生效，其本地单调时钟不会因为断网、重试或画面暂停而停止；多个截止条件同时成立时，优先执行撤销、租约到期和显式终止等安全关闭条件；续签（每 10 秒）不延长 120 秒空闲期限；120 秒空闲限制只属于 QFCore v1 会话。
+
+**“有效用户操作”定义**：必须是经过认证授权、实际接受的人工交互或明确授权的业务操作。心跳、视频帧、自动续签、后台轮询、任务状态查询都不刷新空闲计时。只看屏幕的用户可通过明确的“保持会话”交互续活，但自动播放画面不能无限续活。
 
 执行规则（fail-closed）：
 
@@ -131,28 +152,37 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 
 ## 6. 重放防护语义
 
-输入提交接口：`accept_input(generation, nonce, seq) -> Result<(), InputRejection>`。
-按以下顺序检查，任一步失败即拒绝，且**失败的输入不产生任何副作用**
-（不更新 `last_seq`、不记录 nonce、不进入待确认队列）：
+输入提交接口：`accept_input(generation, nonce, input_seq) -> Result<(), InputRejection>`。
 
-1. 状态必须是 `InputReady`，否则 `NotInputReady`——覆盖“断线后旧事件拒绝”
-   （`TransportLost` / `Recovering` / `Closed` 等状态下的提交一律拒绝）。
-2. 租约未过期，否则强制 `Closed` 并返回 `LeaseExpired`。
-3. `generation` 必须等于当前代次，否则 `GenerationMismatch`（旧代次凭据失效）。
-4. `nonce` 不在当前代次的窗口内，否则计数 +1 并返回 `NonceReplay`。
-5. `seq > last_seq`，否则计数 +1 并返回 `StaleSequence`。
+**`InputRejection` 枚举完整七项**（QFCORE-ADR-009 §八 U-14 完整版，见取回补正；此前契约未列出完整枚举）：`SessionExpired`、`NotInputReady`、`LeaseExpired`、`GenerationMismatch`、`NonceReplay`、`SequenceViolation`、`PolicyDenied`。
 
-成功时：记录 `(nonce, now_ms)`、更新 `last_seq = seq`。
+**前置检查顺序固定**（ADR-009 取回补正完整版）：
+
+1. 先判 Closed → `SessionExpired`（会话已终结，任何操作一律此码；不得伪装成“暂时还不能输入”）。
+2. 再判租约过期 → 进入 Closed → `LeaseExpired`（到期瞬间的错误码；到期之后的操作改用 `SessionExpired`）。
+3. 再判非 `InputReady` → `NotInputReady`（覆盖“断线后旧事件拒绝”：`TransportLost` / `Recovering` / `Closed` 等状态下的提交一律拒绝；但 Closed 已在第 1 步拦截，不会落到此处）。
+
+随后按以下顺序检查，任一步失败即拒绝，且**失败的输入不产生任何副作用**
+（不更新已接受序号、不记录 nonce、不进入待确认队列）：
+
+4. `generation` 必须等于当前代次，否则 `GenerationMismatch`（旧代次凭据失效）。
+5. `nonce` 不在当前代次的窗口内，否则计数 +1 并返回 `NonceReplay`。
+6. `input_seq == last_input_seq + 1`，否则计数 +1 并返回 `SequenceViolation`（严格连续：首条 1 允许；1 → 2 允许；1 → 5、2 → 2、2 → 1 均拒绝；新代次从 1 重开；溢出不得回绕，须终止相关通道重建连）。序号违规时不得执行输入，不得更新已接受序号，也不得将非法 nonce 当作成功输入的记录；真正的网络实现必须终止违规控制通道，禁止静默跳过缺失事件继续执行。
+
+帧级序号另行校验：`frame_seq` 新代次首帧须为 0，之后 `incoming_frame_seq == last_frame_seq + 1`；跳号／旧序号拒绝 `SEQUENCE_VIOLATION`。
+
+成功时：记录 `(nonce, now_ms)`、更新 `last_input_seq = input_seq`。
+
+**`apply()` 事件入口**：也要有可明确映射为 `SESSION_EXPIRED` 的错误结果，不能只修 `accept_input()` 而留下另一条通道语义不一致（ADR-009 §八 U-14）。`Closed` 下 `apply()` 返回的错误须能明确映射为 `SESSION_EXPIRED`，不得只返回无错误码的 `InvalidTransition`。
 
 补充规则：
 
 - nonce 窗口在 `accept_input` 时惰性剪枝：保留 `now_ms - seen_at_ms <= 300_000`
-  的条目（即**至少保留 5 分钟**）。剪枝后 nonce 不再可查时，序号检查是第二道防线：
-  旧重放的 `seq` 必然 `<= last_seq`，仍被拒绝。
+  的条目（即**至少保留 300 秒；恰好 300 秒时仍不得复用，只有年龄 > 300 秒才可清理**）。剪枝后 nonce 不再可查时，序号检查是第二道防线：
+  旧重放的 `input_seq` 必然 `<= last_input_seq`，仍被拒绝。
 - `NonceReplayDetected` / `SequenceViolation` 事件是检测记录接口（供外部检测器
-  或测试调用），与 `accept_input` 内部的计数是同一计数器；两者都不改变状态。
-- 序号从 1 开始递增（`last_seq` 初始为 0，首条合法输入 `seq = 1`）；
-  `seq = 0` 恒为旧序号，拒绝。
+  或测试调用），与 `accept_input` 内部的计数是同一计数器；**同一会话内累计 3 次重复 nonce 或累计 3 次序号违规，关闭会话**（PROTOCOL-v1 §9 要求）。**实现状态说明**：当前 Rust 模型只计数、不关闭（U-06），关闭逻辑待第二阶段模型线实现（G-01～G-08 依赖顺序内）；本文档写的是契约要求，不得把“只计数”读成契约本身。
+- 能力校验：`accept_input` 与文件／剪贴板操作必须实际调用统一 `authorize_action` 校验（PROTOCOL-v1 §5.2）；缺少能力或凭据错误携带 `automation.execute`（v1 禁止）时返回 `PolicyDenied`。该校验在当前模型中尚未实现（M-04/G-01），待第二阶段补测。
 
 ## 7. 连接终止语义
 
@@ -166,7 +196,7 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 
 - `Closed` 拒绝继续操作：除 `ClosedByUser` / `AuthorizationRevoked` 的幂等
   关闭外，所有事件（含 9 个新事件、`AuthorizationApproved`、`ConnectRequested`
-  等）一律 `Err`。要求重新授权＝新建会话、重新走完整授权流程。
+  等）一律 `Err`。要求重新授权＝新建会话、重新走完整授权流程。**`Closed` 下的任何操作（`accept_input()` 与 `apply()` 事件入口）一律返回可明确映射为 `SESSION_EXPIRED` 的错误**（U-14 完整版：`accept_input()` 先判 Closed → `SessionExpired`；`apply()` 也要有可明确映射为 `SESSION_EXPIRED` 的错误结果；到期瞬间用 `LeaseExpired`，到期之后用 `SESSION_EXPIRED`）。
 - 撤权终止后不可恢复：从 `Closed` 发 `ReauthenticationStarted` /
   `TransportLostDetected` / `AuthorizationRenewed` 等一律拒绝；不存在
   “撤权后恢复旧会话”的路径。
@@ -192,6 +222,12 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 | 9 | 断开释放与不重放（支撑） | `transport_loss_releases_logical_keys_and_drops_unconfirmed` | 断开时逻辑按键释放、未确认输入丢弃且恢复后仍为 0 |
 | 10 | 恢复成功路径（支撑） | `successful_recovery_uses_new_generation_and_reconnects` | 完整恢复链回到 `InputReady`，代次 +1，新租约签发 |
 | 11 | 续期（支撑） | `renewal_extends_lease` | 活跃态续期延长租约；`TransportLost` 下续期拒绝 |
+| 12 | 恢复次数与退避（F-04，第二阶段补测） | `recovery_three_attempts_then_closed`（待补） | 每次传输中断最多 3 次恢复尝试，延迟 1s/2s/4s；第三次失败立即 `RecoveryAborted → Closed`；同一故障不重开三次计数 |
+| 13 | 恢复失败分类（F-03，第二阶段补测） | `recovery_failure_destinations`（待补） | 暂时网络失败回 `TransportLost`（耗一次）；撤权／解绑／伪造／过期／取消／恢复中租约到期一律进 `Closed` |
+| 14 | Closed 错误码（U-14，第二阶段补测） | `closed_input_returns_session_expired`（待补） | Closed 下 `accept_input` 返回 `SessionExpired`（先判 Closed）；`apply()` 事件入口错误可明确映射为 `SESSION_EXPIRED`；租约到期瞬间 `LeaseExpired`、之后 `SESSION_EXPIRED` |
+| 15 | 序号严格连续（U-13，第二阶段补测） | `input_sequence_gap_is_rejected`（待补） | `input_seq == last_input_seq + 1`：1 → 5、2 → 2、2 → 1 均拒绝；新代次从 1 重开；`frame_seq` 首帧 0、之后严格连续 |
+| 16 | 计时器边界（F-06，第二阶段补测） | `timer_boundaries`（待补） | 截止判断“当前时间 >= 截止时间”：连接 30s、首帧 15s、空闲 120s、凭据 120s、挑战 60s、nonce 保留恰好 300s 仍不得复用 |
+| 17 | 断线期间撤权组合（G-07，第二阶段补测） | `revocation_during_transport_lost_blocks_recovery`（待补） | InputReady → 断线 → 断线期间撤权 → 恢复续期／重建均拒绝；剩余租约 30 秒内自动停止 |
 
 原有 5 个单测（`expected_sequence_reaches_input_ready`、
 `cannot_skip_authorization`、`cannot_enable_input_before_first_frame`、
