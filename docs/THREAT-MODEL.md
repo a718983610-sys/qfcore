@@ -1,4 +1,9 @@
-# 初始威胁模型 | 仅为草案
+# 威胁模型（可审计威胁登记）
+
+- **状态：DRAFT**（待 11 月 24 日设计审查；未通过审查前不得作为实现依据）
+- **QFCORE-ADR-009 修订（2026-11-21）**：本文件按 ADR-009 §一（对象 12）与 §七批准纳入 TH-01～TH-18。登记内容已逐条对照 `review-test-matrix-20261121.md` 附录原始全文核对：编号、攻击路径、测试关系无遗漏（核对结果见本文件末尾“核对记录”）。**批准的是纳入登记的动作和结构要求，不是逐字核准 18 条具体内容**——ADR-009 明确指出，三份附件未包含 TH-01～TH-18 各条登记的原始全文，原稿位于所引用的附录；本次写入以该附录为准。
+- 每项包含 ID／威胁／资产／信任边界／控制措施／测试编号／实现状态／残余风险／Owner／关闭证据 10 个字段。**状态统一从 DRAFT / NOT_VERIFIED 起步；未实现的防护统一写 NOT_IMPLEMENTED，不得填 PASS。**
+- 审查状态继续为 **OPEN**（QFCORE-ADR-009：12 项全部 OPEN，0 项 APPROVED），未改 verdict。
 
 ## 资产
 
@@ -8,21 +13,56 @@
 
 控制端 ↔ 控制平面；控制平面 ↔ 测试 Agent；Agent ↔ OS 会话；设备 ↔ 中继；业务账户 ↔ 设备授权。均属于独立的认证/授权边界。
 
-## 主要威胁与要求
-
-| 威胁 | 最低要求 |
-|---|---|
-| 中间人/假中继 | 端点身份认证、成熟传输加密、密钥协商；不能仅依赖 TLS 网站身份 |
-| 重放/过期控制 | 短期授权、会话绑定、序号与拒绝重复执行策略 |
-| 越权操作 | 每个能力单独授权、服务端与设备端双重策略校验 |
-| 高权限本地代理 | LEA/USH 最小权限及严格本地 IPC 校验，不允许任意调用 |
-| 丢失设备或撤销共享 | 有界撤销传播、离线状态下的保守拒绝策略 |
-| 恶意插件/自动化 | 默认无权限，显式授予、可停止、审计、敏感动作确认 |
-| 数据泄露 | 日志与遥测脱敏；不收集屏幕内容、按键文本、文件内容 |
-| 供应链 | 依赖清单、签名、机密扫描、构建产物可核对 |
-
 ## 严格边界
 
 未完成可验证的设备身份校验和最小权限审批之前，不允许实现真正远程控制入口。任何 mock 的 `AuthorizationApproved` 事件仅供内存状态机测试，不是验证通过的授权凭证。
 
 上线前至少参照 OWASP ASVS 的身份/会话/访问控制要求，实施独立威胁建模与渗透测试。禁止以文档检查代替真正测试。
+
+## 威胁登记 TH-01～TH-18
+
+残余风险评级：高＝无控制或控制未验证且影响大；中＝模型层有控制、真实层未验证；低＝模型层已测且无已知差异。“关闭证据”栏为“无”时，该项不得视为已关闭。
+
+| ID | 威胁（攻击路径） | 资产 | 信任边界 | 控制措施 | 测试编号 | 实现状态 | 残余风险 | Owner | 关闭证据 |
+|---|---|---|---|---|---|---|---|---|---|
+| TH-01 | 中间人／假中继：攻击者搭建假协调服务或假中继，窃听／篡改／伪造会话 | 会话授权、屏幕画面、输入事件、设备身份 | 控制端 ↔ 控制平面；设备 ↔ 中继 | 端点身份认证＋成熟传输加密＋密钥协商；不只依赖 TLS 网站身份；QUIC 为第一传输实现 | NOT_IMPLEMENTED（真实网络；Sprint 02／03） | NOT_IMPLEMENTED | 高 | GPT（裁定传输与认证方案）、Muse（实现）、站长（最终批准） | 无 |
+| TH-02 | 控制输入重放：攻击者截获合法输入帧，同一代次内原样重发 | 输入事件（鼠标点击、文本提交等非幂等操作） | 控制通道（控制端 ↔ Agent） | nonce 唯一＋代次内保留 ≥300 秒（恰好 300 秒仍不得复用，超过窗口才可清理）；重复 nonce 拒绝并计数；累计 3 次关闭会话 | `duplicate_nonce_is_rejected`（lib）、`nonce_duplicate_within_window_is_rejected` 等 5 项契约测试 | MODEL-COVERED（模型层）；持久去重 NOT_IMPLEMENTED | 中（模型低；无持久去重、无签名） | Muse（模型＋Sprint 02 持久化） | 无（模型测试通过，真实持久去重未实现） |
+| TH-03 | 序号操纵：重发旧序号帧，或跳号注入伪造帧，扰乱控制通道顺序 | 输入事件、会话一致性 | 控制通道 | 控制通道 `frame_seq`／`input_seq` 各自严格连续（frame_seq 首帧 0，input_seq 首条 1，`incoming == last + 1`）；旧序号与跳号均拒绝 `SEQUENCE_VIOLATION` | 契约层：`seq_old_sequence_number_is_rejected`、`seq_gap_is_rejected`；Session 层：`old_sequence_is_rejected`（仅旧序号）；**跳号在 Session 层 NOT_IMPLEMENTED（U-13，G-02 待修）** | PARTIAL | 中（契约层低；Session 层高，待 G-02 对齐） | Muse（修模型）、GPT（裁定 seq 起点与严格连续语义） | 无（U-13 未修） |
+| TH-04 | 旧代次重放：断线恢复后，用旧代次的凭据／nonce／序号重发输入 | 输入事件、会话授权 | 会话代次边界（旧代次 ↔ 新代次） | 代次递增（+1，初始 1）；旧代次凭据／nonce／未确认输入全部失效；新代次 `frame_seq` 从 0、`input_seq` 从 1 重计 | `old_generation_credentials_rejected_after_recovery`、`recovery_old_generation_credential_is_invalid`、`recovery_new_generation_sequence_restarts_at_zero` | MODEL-COVERED（模型层）；真实重新鉴别 NOT_IMPLEMENTED | 中（模型低；真实重新鉴别未实现） | Muse | 无（真实重新鉴别未实现） |
+| TH-05 | 过期／复用凭据：持已过期 120 秒建连凭据或 60 秒注册挑战建连；复用单次凭据 | 会话授权、设备注册／绑定 | 控制平面 ↔ Agent；业务账号 ↔ 设备授权 | 凭据最长 120／60 秒、单次使用；过期或复用拒绝；须重新三方验证；截止判断“当前时间 >= 截止时间” | 时间规则：`connect_credential_expires_after_120_seconds`、`registration_challenge_expires_after_60_seconds`；**单次使用标记与验签 NOT_IMPLEMENTED** | PARTIAL | 中 | Muse（模型单次使用测试 G-06）、GPT（签名方案裁定） | 无（单次使用标记与验签未实现） |
+| TH-06 | 越权操作：凭据无 `file.write`／`automation.execute` 却发起该操作；被共享人越权解绑／轮换密钥 | 文件、自动化执行能力、设备所有权 | 控制平面 ↔ Agent（服务端与设备端双重校验）；业务账号 ↔ 设备授权 | 能力逐项单独授权；每次操作前统一 `authorize_action` 校验（状态＋能力＋租约＋帧有效性）；服务端与设备端双重校验；`automation.execute` 在 v1 中一律禁止 | NOT_IMPLEMENTED（全仓库无能力校验代码，见 M-04） | NOT_IMPLEMENTED | 高 | GPT（裁定能力校验设计）、Muse（实现＋测试）、站长（权限矩阵最终批准） | 无 |
+| TH-07 | 未就绪输入：非 InputReady 状态下注入输入帧，利用状态机混乱提前执行输入 | 输入事件、会话状态机完整性 | Agent 内部状态边界 | 只有 InputReady 可执行输入；其余状态返回 `INPUT_NOT_READY`，不缓存、不代执行 | `input_after_transport_lost_is_rejected`（TransportLost）、`revocation_is_terminal_and_not_recoverable`（Closed 内含）；**TransportReady／FirstFrame 下 accept_input NOT_IMPLEMENTED（G-04）** | PARTIAL | 低～中 | Muse | 无（G-04 未补） |
+| TH-08 | 租约绕过：租约到期后继续控制；或断网期间“离线延长”租约 | 会话授权、输入事件 | 会话授权边界（本地单调时钟） | 租约最长 30 秒、10 秒续签（被控端 Agent 发起）；到期强制停止并进 Closed（无论联网与否）；断网不停表；续期失败不降级为无租约控制 | `lease_expired_input_is_rejected`、`lease_expired_transition_is_rejected_and_closes`、`lease_expires_at_exactly_30_seconds`、`lease_clock_is_monotonic_disconnect_does_not_pause_it` | MODEL-COVERED（模型层）；真实定时器 NOT_IMPLEMENTED | 中（模型低；真实定时器未实现；“不能离线延长”无正向攻击测试） | Muse | 无（真实定时器未实现） |
+| TH-09 | 撤销绕过：撤权后继续续期／新建／操作；或利用撤权通知丢失继续控制 | 会话授权、设备控制权 | 控制平面 ↔ Agent | 撤权即禁续期与新签发；已建会话进 Closed；在线撤权 P99 ≤10 秒；通知丢失时剩余租约 30 秒内自动停止 | `revocation_is_terminal_and_not_recoverable`、`revoke_is_terminal`；**真实传播 P99、服务端拒签 NOT_IMPLEMENTED（Sprint 02）**；断线期间撤权组合场景 NOT_IMPLEMENTED（G-07） | PARTIAL | 中 | Muse、GPT（P99 指标与阈值裁定） | 无（真实传播未实现） |
+| TH-10 | 断线旧输入复活：传输中断后旧通道输入继续执行；未确认危险操作断线后自动重放；按键卡住 | 输入事件、逻辑按键状态、文件操作 | 传输域 ↔ 会话域 | 进入 TransportLost 立即停输入、释放逻辑按键、丢弃未确认输入（只计数）；恢复须新握手＋新代次＋重新鉴别；危险操作不自动重放 | `input_after_transport_lost_is_rejected`、`transport_loss_releases_logical_keys_and_drops_unconfirmed`、`dangerous_unconfirmed_operation_must_not_auto_replay` | MODEL-COVERED（模型层）；真实断线检测 NOT_IMPLEMENTED | 低（模型）；中（真实断线检测未实现） | Muse | 无（真实断线检测未实现） |
+| TH-11 | 已终结会话复活：Closed 会话重发控制帧，或以“重连旧会话”名义复活 | 会话授权、输入事件 | 会话终态边界 | Closed 为终态；任何帧一律拒绝 `SESSION_EXPIRED`；须重新授权、从 Created 新建会话 | 拒绝本身：`revocation_is_terminal_and_not_recoverable`、`closing_twice_is_idempotent`；**错误码映射 NOT_IMPLEMENTED——模型返回 NotInputReady 而非 SESSION_EXPIRED（U-14，G-03 待修；完整七项枚举与检查顺序见 PROTOCOL-v1 §8）** | PARTIAL | 中 | Muse（修映射）、GPT（裁定错误码映射表） | 无（U-14 未修） |
+| TH-12 | 超大帧内存耗尽：发送声明长度 >1 MiB 的控制帧，诱使接收方先分配超大内存 | 被控端可用性（内存／DoS） | 传输域 ↔ 解析器 | 先读长度前缀、校验长度、再分配载荷缓冲；非法长度拒绝；控制帧载荷另有 64 KiB 子上限；超长 `FRAME_TOO_LARGE` 立即拒绝并关闭会话；非法结构 `MALFORMED_FRAME` 拒绝并关闭会话 | 契约纯函数：`frame_length_over_one_mib_is_rejected_with_frame_too_large`、`frame_length_zero_declared_is_rejected`、`control_payload_over_64kib_is_rejected`；**真实解析器 NOT_IMPLEMENTED（Sprint 02／03）** | PARTIAL | 中 | Muse、GPT（裁定错误码口径——已按 ADR-009 §三冻结） | 无（真实解析器未实现） |
+| TH-13 | 版本降级／不兼容对端：高版本／低版本对端诱使协商到不安全版本，或缺失版本字段蒙混过关 | 协议完整性、会话安全 | 握手版本协商边界 | 主版本不一致直接拒绝 `INCOMPATIBLE_VERSION`，不降级；次版本向下协商并明示；版本字段缺失／非法拒绝 | `version_major_mismatch_is_rejected_with_incompatible_version`、`version_major_mismatch_rejected_for_any_other_major`、`version_peer_newer_minor_negotiates_down_to_local_minor` | MODEL-COVERED（模型层）；真实握手 NOT_IMPLEMENTED | 中（模型低；真实握手未实现） | Muse | 无（真实握手未实现） |
+| TH-14 | 高权限本地代理滥用：普通远控权限映射到 SYSTEM 脚本执行（LEA／USH） | 操作系统域、整机控制权 | Agent ↔ OS 会话（远控域与高权限域分域） | 远控与 SYSTEM 自动化永久分域；第一版远控不继承 LEA 高权限；`automation.execute` 在 v1 中一律禁止；USH 能力逐项审查后复用 | NOT_IMPLEMENTED（ADR-006 未过审查；Sprint 06） | NOT_IMPLEMENTED | 高 | GPT（ADR-006 裁定）、站长（最终批准）、安全负责人（独立审查） | 无 |
+| TH-15 | 失窃设备／密钥导出：拿到已注册设备，导出私钥冒充设备身份 | 设备私钥、设备身份 | 设备域 ↔ 受保护存储 | 私钥存受保护存储且不可导出（CNG/TPM 优先，L1/L2 分级；DPAPI 加密文件不等于硬件不可导出）；丢失即可服务端撤销；本地策略拒绝优先 | NOT_IMPLEMENTED（CNG／TPM 策略与无 TPM 降级已按 ADR-009 纸面冻结，见 ADR-004；真机证明待 Sprint 02） | NOT_IMPLEMENTED | 高 | GPT（裁决密钥保护策略）、站长（批准）、安全负责人 | 无（真机证明未做） |
+| TH-16 | 恶意插件／自动化与 AI 操作越权：插件或 AI 会话超范围操作、敏感动作无人确认 | 屏幕、文件、自动化执行、用户隐私 | AI／插件 ↔ QFCore 底座 | 默认无权限，显式授予、可停止、可审计、敏感动作确认；AI 操作绑定真实设备／账号／会话与独立能力范围；高风险操作须确认 | NOT_IMPLEMENTED（QFCORE-AI-001 只在 Sprint 02 出接口兼容性草案；运行时入口不开发；Sprint 09+ 才建 AI Bridge／Operator） | NOT_IMPLEMENTED | 高（但在 Sprint 01 范围外，属已知延期项） | GPT（AI 阶段裁决）、站长 | 无 |
+| TH-17 | 服务端数据泄露冒用：拿到协调服务数据库快照，冒用设备身份 | 设备身份、会话授权 | 协调服务域 | 服务端只存设备公钥与指纹，不存设备私钥；签发密钥与设备密钥分离存储；泄露后可单点撤销 | NOT_IMPLEMENTED（无服务端实现；Sprint 02） | NOT_IMPLEMENTED | 中 | Muse（Sprint 02 实现）、安全负责人 | 无 |
+| TH-18 | 供应链／依赖投毒：恶意依赖或泄露的机密进入构建产物 | 构建产物、发布完整性 | 构建／发布边界 | 依赖清单、签名、机密扫描（CI Gitleaks）、构建产物可核对；CI 固定 Runner 与 Rust 1.100.0 基线 | CI 侧（非本线实测范围）：`.github/workflows/ci.yml` 含 Gitleaks；本次只读审查未执行 CI，本线不作结论 | NOT_VERIFIED | 中（待 CI 实际验收，ADR-008 §四） | Muse（CI 落实）、站长 | 无（CI 未实际验收） |
+
+## 待决问题（ADR-009 §七：各定责任人与后续截止点）
+
+以下三项在批准前不得默认开放对应高风险能力：
+
+| # | 待决问题 | 责任人 | 后续截止点 |
+|---|---|---|---|
+| Q-1 | 注册与登录失败限流阈值（连续失败多少次后临时限流、限流时长、误伤恢复路径） | Muse／身份安全负责人 | 2026-11-24 设计审查裁定；裁定前不得以“阈值待定”为由放行无限重试 |
+| Q-2 | 共享用户的细粒度授权例外（被共享人是否可获得剪贴板写、文件写等能力的例外情形） | Muse／安全架构负责人 | 2026-11-24 设计审查裁定；裁定前被共享人默认仅按 TRUST-MODEL 矩阵的拒绝列执行，不得默认开放例外 |
+| Q-3 | 管理员紧急撤销是否必须双人复核（紧急撤销的操作流程与复核要求） | 站长＋安全负责人 | 2026-11-24 设计审查裁定；裁定前不得默认单人可执行高风险紧急撤销，紧急撤销须留审计 |
+
+## 核对记录（本次写入前对照附录逐条核对）
+
+- 核对来源：`~/workspace/goals/qfremote-meshcentral/hidden_files/review-test-matrix-20261121.md` 附录“威胁登记扩展草案（TH-01～TH-18）”。
+- 核对结果：**18 项全部找到，无遗漏、无重号、无编号错位**。TH-01～TH-18 的编号、攻击路径、影响资产、信任边界、控制措施、测试编号、残余风险、责任人均与附录一致；以下为按 ADR-009 冻结值做的必要更新（不属遗漏）：
+  - TH-02：nonce 保留补“恰好 300 秒仍不得复用，超过窗口才可清理”（ADR-009 F-06）。
+  - TH-03：序号规则改为 `frame_seq` 首帧 0／`input_seq` 首条 1 各自严格连续（ADR-009 §三）。
+  - TH-06：控制措施补统一 `authorize_action` 校验与 F-05 禁止 `automation.execute`。
+  - TH-08：续签发起方明确为被控端 Agent 每 10 秒；租约到期一律 Closed（F-01）。
+  - TH-11：错误码映射补完整七项枚举与检查顺序的指向（PROTOCOL-v1 §8，ADR-009 取回补正完整版）。
+  - TH-12：错误码分工按 ADR-009 §三冻结（`FRAME_TOO_LARGE`／`MALFORMED_FRAME` 立即关闭会话，`POLICY_DENIED` 不再作通用帧解析错误码）。
+  - TH-15：密钥保护策略按 ADR-004 重写后的 CNG/TPM 首选＋L1/L2/L3 分级表述，DPAPI 不等于硬件不可导出。
+- 本登记中“默认拒绝”“使用 TLS”“禁止越权”均有可验证的落点或明确标为 NOT_IMPLEMENTED；无法验证的项没有写成已缓解。
