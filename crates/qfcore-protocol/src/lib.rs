@@ -728,4 +728,10 @@ mod tests {
         assert!(session.apply(SessionEvent::AuthorizationRenewed).is_err());
         assert_eq!(session.state(), SessionState::TransportLost);
     }
+
+    // --- B4 负向探针（QFCORE-ADR-008 §五）：故意失败，验证 GitHub Actions 能发现测试失败；只改测试，不改业务实现 ---
+    #[test]
+    fn b4_ci_negative_probe_github() {
+        assert_eq!(1, 2, "CI negative probe");
+    }
 }
