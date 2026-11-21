@@ -3,7 +3,8 @@
 - 状态：设计规范草案（Design Specification Draft），待 2026-11-24 设计审查、2026-11-26 G1 门禁复核。
 - **QFCORE-ADR-009 修订（2026-11-21）**：本文件按 GPT 正式裁决 QFCORE-ADR-009 §二、§三、§五修订，冻结 F-01～F-06 及序号／错误码／能力校验补充冻结值。本文件审查状态继续为 **OPEN**（ADR-009：12 项全部 OPEN，0 项 APPROVED），未改 verdict；凡与 ADR-009 不一致的旧文均以 ADR-009 为准。
 - **QFCORE-ADR-010 修订（2026-11-21）**：本文件按 GPT 正式裁决 QFCORE-ADR-010 §二 A、§二 C、§二 D、§四 Q3（U-12）修订：实验主版本 0 合法、缺失版本字段非法（§0、§2.1、§3）；恢复失败转移表按事件拆分（§6.2、§11）；全部鼠标／键盘输入走可靠有序控制通道（§2.3、§9）；会话终止改用 U-12 表述（§10）。12 项 verdict 不由本文档改判，11 月 24 日复核时逐项更新。
-- **QFCORE-ADR-011 修订（2026-11-21）**：本文件按 GPT 正式裁决 QFCORE-ADR-011（四次 Windows Server 2022 软件 KSP 实测）修订：Windows 设备长期身份算法定为 ECDSA P-256 + SHA-256（§4）；新增 §13.4 设备身份签名契约（COSE_Sign1 + ES256，alg=-7，v1 设计决定，待 11/24 确认）；§12 增加设备签名差异行；§14 补设备身份真实签名未实现声明。本文件审查状态继续为 **OPEN**，未改 verdict；标“待 11/24 确认”的项须经 2026-11-24 设计审查确认后才生效。
+- **QFCORE-ADR-011 修订（2026-11-21）**：本文件按 GPT 正式裁决 QFCORE-ADR-011（四次 Windows Server 2022 软件 KSP 实测）修订：Windows 设备长期身份算法定为 ECDSA P-256 + SHA-256（§4）；新增 §13.4 设备身份签名契约（COSE_Sign1 + ES256，alg=-7，当时为 v1 设计决定、待确认）；§12 增加设备签名差异行；§14 补设备身份真实签名未实现声明。本文件审查状态继续为 **OPEN**，未改 verdict；其中当时待确认的项已由 QFCORE-ADR-012（2026-11-22）确认冻结，见 ADR-012 修订行。
+- **QFCORE-ADR-012 修订（2026-11-22）**：本文件按 GPT 正式裁决 QFCORE-ADR-012（审查基线 c284719）Q-11-1～Q-11-9 修订：设备签名封装冻结为 COSE_Sign1 + ES256（§13.1、§13.4）；规范化签名输入 DeviceProofPayloadV1 与 COSE Sig_structure 字节级冻结（§13.4）；kid 定义冻结（§13.4）；字段 12 缺失语义冻结（§13.4）；§12 设备签名行同步更新。本文件审查状态继续为 **OPEN**，未改 verdict；真实签名与跨平台验证未实现，仍由 Sprint 02 G2 把关。
 - 依据：GPT 裁决 QFCORE-ADR-002（2026-11-20 21:27），`PROTOCOL-v0.md` 为历史草案，本文档为其继任者。
 - 范围：本规范只定义协议语义与契约，不包含任何真实网络实现、密码学实现与传输代码。
 
@@ -305,7 +306,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 | 重放 | “危险操作不可自动重放”（一句话） | nonce＋seq＋代次三重判断、nonce 保留 ≥5 分钟、旧序号拒绝、累计 3 次关闭会话 |
 | 终止/恢复 | “禁止静默恢复” | 三种终止事件、恢复四步流程、恢复禁令、旧逻辑按键释放、新代次新握手；恢复固定落点 `Recovering → Authorized → Connecting`，最多 3 次、退避 1s/2s/4s（F-02～F-04） |
 | 签名 | 无签名章节（§2.1 委托无下文） | 新增 §13 签名章节：字段表＋编码规则＋Rust 端正反向量方向；COSE_Sign1 封装，Ed25519 alg=-19 |
-| 设备签名 | v1 前无设备签名章节 | v1 新增 §13.4 设备身份签名契约：COSE_Sign1 + ES256（alg=-7，待 11/24 确认）、65 字节未压缩点公钥、kid = SHA-256（未压缩点）摘要（待 11/24 确认）、挑战上下文隔离、与 §13.1 服务端 Ed25519（alg=-19）用途隔离；对应 proto `Handshake` 字段 12/13 |
+| 设备签名 | v1 前无设备签名章节 | v1 新增 §13.4 设备身份签名契约：COSE_Sign1 + ES256（alg=-7，已冻结，Q-11-1）、65 字节未压缩点公钥（0x04‖X‖Y）、kid = SHA-256（65 字节未压缩点）的 32 字节原始摘要（已冻结，Q-11-3）、DeviceProofPayloadV1 与 COSE Sig_structure 字节布局已冻结（Q-11-9）、挑战上下文隔离、与 §13.1 服务端 Ed25519（alg=-19）用途隔离；对应 proto `Handshake` 字段 12/13 |
 
 ## 13. 签名章节（QFCORE-ADR-009 §五批准方向；ADR-003 §2.6 的落点）
 
@@ -317,6 +318,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 - 算法标识采用 RFC 9864 完全指定的 **Ed25519 标识 -19**；旧的多态 EdDSA 标识 **-8 已 Deprecated，不作新协议默认值**。
 - **实现前须核验所选 COSE 库实际支持该标识；不支持时保持签名实现 OPEN，不得静默替换为其他算法。**
 - 封装须固定：protected header、`kid`、detached payload 的处理、`external_aad`、RFC 9052 `Sig_structure` 的构造规则，确保签名方与验证方得到完全相同的字节。使用成熟密码库完成签名和验证，不自行拼装密码算法。
+- **设备身份签名封装冻结（QFCORE-ADR-012，Q-11-1，2026-11-22）**：设备注册与建连挑战应答同样强制使用 **COSE_Sign1 + ES256（alg=-7）**，与 §13.4 的设备侧冻结保持一致。COSE_Sign1 + ES256 对设备身份同样强制：裸 r‖s 只是签名算法输出，不可直接作线缆挑战应答；非法封装拒绝，不回退为裸签名；其他签名算法 v1 拒绝，不自动协商或降级。冻结细节：protected header 采用 deterministic CBOR 编码，重复 header label 一律拒绝；`Sig_structure` 使用收到的原始 protected-header 字节构造，不得随意重新序列化 protected header 后再签名／验签；`external_aad = h''`（本次新增的协议决定，不是声称现有代码已实现）；unprotected header 为空，不接受安全关键字段覆盖。服务端 Ed25519（alg=-19）与设备 ES256（alg=-7）用途隔离不变（见 §13.4）。
 
 ### 13.2 规范化签名输入（禁止直接签 Protobuf 字节）
 
@@ -338,28 +340,24 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 
 向量随 `.proto` 变更同步更新；跨语言验证（Windows / Flutter / Web）另列未完成，不得以 Rust 端通过冒充四端通过。ADR-003 继续 OPEN，直到规范化编码、实现测试以及后续跨语言互通门禁分别取得实际证据。
 
-### 13.4 设备身份签名契约（QFCORE-ADR-011，2026-11-21）
+### 13.4 设备身份签名契约（QFCORE-ADR-011，2026-11-21；QFCORE-ADR-012，2026-11-22）
 
-本节规定 Windows 设备长期身份的挑战签名。适用范围：设备注册挑战应答与建连挑战应答（见 `DEVICE-REGISTRATION-AUTH-v1.md`“注册流程”“建连挑战”“挑战上下文隔离”三节）；**真实设备签名、私钥保护与跨平台验证未实现，由 Sprint 02 G2 把关**（见 §14）。
+本节规定 Windows 设备长期身份的挑战签名。适用范围：设备注册挑战应答与建连挑战应答（见 `DEVICE-REGISTRATION-AUTH-v1.md`“注册流程”“建连挑战”“挑战上下文隔离”三节）。本节为已冻结的字节级契约（QFCORE-ADR-012 Q-11-1／Q-11-2／Q-11-3／Q-11-4／Q-11-8／Q-11-9，2026-11-22，审查基线 c284719）；已决项上的待确认标记已全部删除。**真实设备签名、私钥保护与跨平台验证未实现，由 Sprint 02 G2 把关**（见 §14）。
 
-- **封装与算法**：设备签名 v1 采用 **COSE_Sign1 + ES256（alg=-7）**封装。**这是 v1 设计决定，待 11/24 设计审查确认**——裁决原文写的是“如使用 COSE 封装，ECDSA P-256 应采用对应的 ES256 alg=-7”，即 COSE 封装本身是 v1 为与现有 COSE_Sign1 层统一而作的设计选择，不是 GPT 直接强制的封装方式；11/24 审查未确认前，不得以其他封装代替，也不得把本节写成已批准的生产实现。COSE 保护头须含 `alg=-7` 与 `kid`，且保护头内的 `alg` 须与 proto `Handshake` 字段 12 一致、保护头内的 `kid` 须与字段 13 一致，不一致即拒绝（`POLICY_DENIED`）。
-- **签名编码**：ES256 签名为 **64 字节 r‖s 定长拼接（r 在前、s 在后，r、s 各 32 字节大端定长，非 DER 编码）**（RFC 9053），验签端按同一格式解析。不得使用 ASN.1 DER 编码的 ECDSA 签名；收到 DER 编码签名一律拒绝（`POLICY_DENIED`）。与 ADR-004 B.4 的 `NCryptSignHash` 输出 r‖s 口径一致：Windows 端 `NCryptSignHash` 输出即为此 r‖s 拼接格式，服务端验签侧按同一格式解析；拼接顺序与字节长度须在 Sprint 02 G2 真机验证时再核对（ADR-004 B.4 原文要求）。
-- **规范化签名输入（挑战应答规范化规则，本节落地）**：禁止直接对 Protobuf 序列化结果签名（同 §13.2）。COSE_Sign1 的 detached payload 即为按下述规则生成的规范化签名输入字节；签名方与验签方须按同一规则重建该字节，再按 RFC 9052 `Sig_structure`（context `"Signature1"`、protected header、detached payload）构造验签输入。规范化输入由以下字段**按下表顺序**拼接生成，**缺任一字段即拒绝**：
+- **封装与算法（已冻结，Q-11-1）**：设备注册与建连挑战应答统一强制使用 **COSE_Sign1 + ES256（alg=-7）**。裸 r‖s 只是签名算法输出，不可直接作线缆挑战应答；非法封装拒绝，不回退为裸签名；其他签名算法 v1 拒绝，不自动协商或降级。COSE 保护头须含 `alg=-7` 与 `kid`，且保护头内的 `alg` 须与 proto `Handshake` 字段 12 一致、保护头内的 `kid` 须与字段 13 一致，不一致即拒绝（`POLICY_DENIED`）。
+- **签名编码（已冻结，Q-11-8）**：ES256 签名为 **64 字节 R‖S 定长拼接（R 在前、S 在后，R、S 各 32 字节大端定长，非 DER 编码）**（RFC 9053），验签端按同一格式解析。不得使用 ASN.1 DER 编码的 ECDSA 签名；收到 DER 编码签名一律拒绝（`POLICY_DENIED`）。与 ADR-004 B.4 的 `NCryptSignHash` 输出 r‖s 口径一致：Windows 端 `NCryptSignHash` 输出即为此 R‖S 拼接格式，服务端验签侧按同一格式解析；拼接顺序与字节长度须在 Sprint 02 G2 真机验证时再核对（ADR-004 B.4 原文要求）。ECDSA 签名在不同运行中不要求字节相同，固定比较的是规范化 Payload、protected header、Sig_structure 与验签结果。
+- **规范化签名输入（已冻结，Q-11-9）**：禁止直接对 Protobuf 序列化结果签名（同 §13.2）。COSE_Sign1 的 detached payload 即为按下述规则生成的规范化签名输入字节；签名方与验签方须按同一规则重建该字节，再按 RFC 9052 `Sig_structure`（context `"Signature1"`、protected header、detached payload）构造验签输入。规范化签名输入定义为：
 
-  | 顺序 | 字段 | 编码 |
-  |---|---|---|
-  | 1 | 用途域 | 固定枚举值 `registration`（注册）或 `connection`（建连），二者之一，不得缺省、不得用自由文本；注册挑战签名只能用于注册，建连挑战签名只能用于建连，不得互相解释 |
-  | 2 | 挑战 nonce | 服务端签发的一次性随机挑战原始字节（注册挑战 60 秒、建连挑战随建连凭据 120 秒，单次使用） |
-  | 3 | `device_id` | 被控设备标识 UTF-8 字节，须与注册记录一致；可变长字段按固定规则加长度前缀 |
-  | 4 | `generation` | 本次握手所属会话代次（初始为 1，见 §4）；proto `uint64`，固定宽度大端编码（8 字节） |
-  | 5 | `device_key_id` | kid，即设备密钥指纹，32 字节原始摘要字节（见下） |
+  `DeviceProofPayloadV1 = LP4("qfcore.device-proof.v1") || LP4(purpose) || nonce[16] || LP4(UTF8(device_id)) || U64_BE(generation) || kid[32]`
 
-  编码规则沿用 §13.2／ADR-003 §2.9 已定的规范化模式：固定长度标识统一原始字节表示，无符号整数固定宽度大端编码，可变长字段固定规则长度前缀，字段顺序固定不变。`external_aad` 的固定取值随 §13.1 服务端封装的约定，待 11/24 确认。本条规则为 v1 设计决定，字节级布局冻结待 11/24 设计审查确认；确认前不得以临时候选编码作为实现依据。
-- **公钥格式与 kid 绑定**：设备公钥为 **65 字节未压缩点（0x04‖X‖Y）**，X、Y 各 32 字节大端。kid（`device_key_id`）为**设备密钥指纹 = SHA-256（65 字节未压缩点 0x04‖X‖Y）的 32 字节摘要**（待 11/24 确认，与 proto `Handshake` 字段 13 注释一致）。注册时登记公钥与 kid；每次验签须同时核对 kid 与公钥指纹——kid 须等于 SHA-256（登记公钥）的摘要，且签名须能以该公钥验证。
-- **proto 对应**：设备挑战应答须同时携带算法标识与 kid，对应 proto `Handshake` 字段 12 `int32 device_signature_alg`（COSE 算法值，v1 只允许 -7）与字段 13 `bytes device_key_id`（kid，即设备密钥指纹，与 C 线同步新增）。字段 12 为 proto3 普通 `int32`（非 `optional`），**缺失时线缆层默认值为 0；0 不是 -7，缺失与显式非法值同样拒绝（`POLICY_DENIED`）**。是否接受“缺失即拒绝、不区分缺失与显式非法值”留待 11/24 确认。字段 13 缺失、或任一值与登记记录不符，均按验签失败处理。
-- **验签规则**：算法不符（字段 12 ≠ -7）、kid 不符、公钥指纹不符、用途域不符（签名用途与本次流程不一致）、规范化输入字段缺失，**一律 `POLICY_DENIED`，不得静默忽略、不得降级猜测、不得按缺省用途或缺省算法补全**。验签失败不泄露密钥与凭据明文。
+  其中 `LP4 = 4 字节大端长度＋原始字节`；`purpose` 为 `"registration"`（注册）或 `"connection"`（建连），二者之一，不得缺省、不得用自由文本；注册 `generation = 0`（专用于注册，不代表存在 generation=0 的活跃会话），建连 `generation >= 1`（实际会话代次）；`nonce` 恰好 16 字节，由受信任协调服务签发；`device_id` 为被控设备标识 UTF-8 字节，须与注册记录一致；`generation` 为 8 字节大端无符号整数（`U64_BE`）；`kid` 为 32 字节原始摘要字节（见下）。`qfcore.device-proof.v1` 是本次新冻结的签名用途域，不是 kid 哈希的一部分。缺任一字段即拒绝。注册挑战签名只能用于注册，建连挑战签名只能用于建连，不得互相解释。
+- **挑战记录绑定（已冻结，Q-11-9）**：建连时服务端挑战记录须绑定本次 `session_id`、账号主体、设备身份、代次、有效期和已消耗状态；验证时先核对挑战记录与本次会话上下文，再执行密码学验签；不能只验签名有效就认定请求属于正确会话。注册没有已建立的会话，`generation=0` 是注册证明专用值，不能被解释为 PROTOCOL v1 的合法活跃会话代次；正常会话仍从 1 开始（见 §4）。
+- **COSE 结构（已冻结，Q-11-1／Q-11-9）**：protected header 固定为 deterministic CBOR `{1: -7, 4: kid[32]}`；`external_aad = h''`（本次新增的协议决定，不是声称现有代码已实现）；`Sig_structure = CBOR(["Signature1", bstr(protected_header), h'', bstr(DeviceProofPayloadV1)])`；`digest = SHA-256(Sig_structure)`；`signature = NCryptSignHash(P256_key_handle, digest)`；`wire_signature = COSE_Sign1(protected, unprotected={}, payload=null, signature=R‖S)`；外层 CBOR tag 18。Windows 端对完整 Sig_structure 做 SHA-256 后调 NCryptSignHash，不得签错原始对象。protected header 采用 deterministic CBOR 编码，重复 header label 一律拒绝；Sig_structure 使用收到的原始 protected-header 字节构造，不得随意重新序列化 protected header 后再签名／验签。unprotected header 为空，不接受安全关键字段覆盖。
+- **公钥格式与 kid 绑定（已冻结，Q-11-2／Q-11-3）**：设备公钥为 **65 字节未压缩点（0x04‖X‖Y）**，X、Y 各 32 字节大端。kid（`device_key_id`）为**设备密钥指纹 = SHA-256（65 字节未压缩点 0x04‖X‖Y）的 32 字节原始摘要**，不加其他前缀、后缀或域分隔；不包含 Windows 的 8 字节 ECC BLOB 头。Windows EccPublicBlob → SEC1 转换规则：输入 72 字节 `EccPublicBlob`（8 字节头 Magic + cbKey，后接 32 字节大端 X、32 字节大端 Y），输出 65 字节 `0x04‖X‖Y`；转换器必须检查：Blob 总长度恰好 72 字节；`dwMagic` 对应 `BCRYPT_ECDSA_PUBLIC_P256_MAGIC`；`cbKey` 等于 32，按 Windows 原生结构布局解析头部；X、Y 均为各 32 字节大端整数；目标公钥是 P-256 曲线上的有效非无穷远点，由成熟密码库检查；不把 8 字节 Blob 头加入 hash，也不把整个 72 字节 Blob 当作设备指纹。注册时登记公钥与 kid；每次验签须同时核对 kid 与公钥指纹——kid 须等于 SHA-256（登记公钥）的摘要，且签名须能以该公钥验证；不允许仅凭客户端自报的 kid 就接受设备身份，必须与受信任注册记录及签名验证结果一致。真实公钥提取与 Rust 互通留 Sprint 02 G2 验证。
+- **proto 对应（已冻结，Q-11-4）**：设备挑战应答须同时携带算法标识与 kid，对应 proto `Handshake` 字段 12 `int32 device_signature_alg`（COSE 算法值，v1 只允许 -7）与字段 13 `bytes device_key_id`（kid，即设备密钥指纹，与 C 线同步新增）。字段 12 为 proto3 普通 `int32`（非 `optional`），**缺失时线缆层默认值为 0；0 不是 -7，缺失与显式非法值同样拒绝（`POLICY_DENIED`），不要求 `optional`**；与 G-09 版本字段不同——版本 0 合法故需 `optional` 区分显式 0 与缺失，签名算法 0 始终非法。字段 13 kid 为 32 字节。验签前同时要求 `device_signature_alg == -7`、`device_key_id.length == 32`、COSE protected `alg == -7`、protected `kid == device_key_id`，任一失败均拒绝，不调用备用算法验签。字段 13 缺失、或任一值与登记记录不符，均按验签失败处理。
+- **验签规则**：算法不符（字段 12 ≠ -7）、kid 不符、公钥指纹不符、用途域不符（签名用途与本次流程不一致）、规范化输入字段缺失、挑战记录与本次会话上下文不符，**一律 `POLICY_DENIED`，不得静默忽略、不得降级猜测、不得按缺省用途或缺省算法补全**。验签失败不泄露密钥与凭据明文。
 - **与 §13.1 的用途隔离**：§13.1 的服务端短期授权签名（COSE_Sign1 + Ed25519，alg=-19）与本节的设备身份签名（COSE_Sign1 + ES256，alg=-7）**用途隔离、不得混用**：两者密钥不同、kid 不同、用途域不同、验证策略不同。设备注册／建连签名不得被重新解释成会话授权签名，反之亦然；任一签名以另一用途的算法标识（-19／-7）出现时，验签方一律拒绝。
-- **证据边界**：本节所依据的实测证据仅为四次 Windows Server 2022 软件 KSP 测试（P-256 建密钥／签名／验签成功、Export Policy = 0、.NET 公钥导出成功／私钥导出被拒）；自写探针的 NCryptExportKey 导出结果全部废止（QFC-KSP-TOOL-001），不得作为本节的验收依据；TPM 未测试（QFC-KSP-TPM-001，OPEN / NOT_TESTED）。Ed25519 在本测试环境软件 KSP 下不受支持（0x80090029），不得在设备身份路径中强制要求 Ed25519。
+- **证据边界**：COSE 封装、kid 定义、规范化签名输入与 COSE Sig_structure 字节布局已冻结（QFCORE-ADR-012，2026-11-22）。G2 待验项：真实公钥提取与 Rust 互通（Q-11-2）、Windows NCryptSignHash 实际输出与 Rust 验签互通（Q-11-8）、`device_identity_ecdsa_p256` 测试分组（Q-11-7）。本节所依据的实测证据仅为四次 Windows Server 2022 软件 KSP 测试（P-256 建密钥／签名／验签成功、Export Policy = 0、.NET 公钥导出成功／私钥导出被拒）；自写探针的 NCryptExportKey 导出结果全部废止（QFC-KSP-TOOL-001），不得作为本节的验收依据；TPM 未测试（QFC-KSP-TPM-001，OPEN / NOT_TESTED）。Ed25519 在本测试环境软件 KSP 下不受支持（0x80090029），不得在设备身份路径中强制要求 Ed25519。
 
 ## 14. 本规范不承诺的事（G1 门禁边界）
 

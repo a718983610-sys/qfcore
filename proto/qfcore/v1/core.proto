@@ -15,16 +15,26 @@
 // QFCORE-ADR-011 修订（2026-11-21 裁决，状态继续 DRAFT / OPEN，未批准）：
 // - Windows 设备长期身份算法定为 ECDSA P-256 + SHA-256；服务端短期授权
 //   签发仍为 COSE_Sign1 + Ed25519（alg=-19），不变；两者用途隔离，不得混用。
-// - 设备签名 v1 采用 COSE_Sign1 + ES256 封装（alg=-7）：这是 v1 设计决定，
-//   待 2026-11-24 设计审查确认，不得写成 GPT 直接强制的；裁决原文为
-//   “如使用 COSE 封装”，见 ADR-011 §二。
+// - 设备签名 v1 采用 COSE_Sign1 + ES256 封装（alg=-7）。
 // - 保护分级：L1 TPM-backed P-256（待独立真机验证后启用）；L2 软件 KSP +
 //   P-256 非导出密钥，作为 v1 基础方案；L3 需应用层掌握可复制私钥材料的
 //   文件存储方案，不纳入 v1 正式设备身份支持。
 // - 软件 KSP 非导出仅表示正常提供程序 API 按策略限制导出，不得描述为
 //   硬件级不可提取。
 // - 设备公钥格式：未压缩点 0x04‖X‖Y，65 字节；kid = 设备密钥指纹 =
-//   SHA-256（65 字节未压缩点）的 32 字节摘要（待 2026-11-24 确认）。
+//   SHA-256（65 字节未压缩点）的 32 字节原始摘要。
+//
+// QFCORE-ADR-012 修订（2026-11-22 裁决 Q-11-1～Q-11-9，审查基线 c284719，
+//   状态继续 DRAFT / OPEN，未改 verdict）：
+// - Q-11-1 APPROVED：设备注册与建连挑战应答统一强制 COSE_Sign1 + ES256
+//   （alg=-7）；裸 r‖s 不可直接作线缆挑战应答；external_aad=h''、
+//   deterministic CBOR 保护头、外层 CBOR tag 18 已冻结，见字段 4 注释。
+// - Q-11-2 APPROVED：72 字节 EccPublicBlob → 65 字节 SEC1 公钥转换规则已
+//   冻结，真实提取与 Rust 互通留 Sprint 02 G2。
+// - Q-11-3 APPROVED：kid = SHA-256(0x04‖X‖Y) 32 字节原始摘要已冻结，不加
+//   其他前缀、后缀或域分隔，见字段 13 注释。
+// - Q-11-4 APPROVED：字段 12 保持普通 int32，缺失得 0，所有非 -7 一律
+//   POLICY_DENIED，不要求 optional，见字段 12 注释。
 // - 本修订只改 Handshake 消息与文件头注释；字段编号唯一、稳定、永不复用。
 syntax = "proto3";
 
@@ -117,10 +127,16 @@ message Handshake {
   bytes device_id = 1; // 被控设备标识（字符串 UTF-8 字节）
   bytes account_id = 2; // 账号主体标识（字符串 UTF-8 字节）
   bytes challenge = 3; // 本次握手挑战（服务端签发的一次性 nonce）
-  // 挑战应答：装载 COSE_Sign1 结构字节（ES256，alg=-7；v1 设计决定，待
-  // 2026-11-24 设计审查确认），detached payload 为按
-  // docs/PROTOCOL-v1.md §13.4 规范化规则生成的挑战应答输入；禁止直接对
-  // 本消息的 Protobuf 序列化结果签名。
+  // 挑战应答：装载 COSE_Sign1 结构字节（ES256，alg=-7，已冻结，
+  // QFCORE-ADR-012 Q-11-1，2026-11-22）：外层 CBOR tag 18；protected
+  // header 为 deterministic CBOR {1: -7, 4: kid[32]}；unprotected header
+  // 为空；detached payload，COSE 对象内 payload=null；external_aad=h''；
+  // Sig_structure = CBOR(["Signature1", bstr(protected_header), h'',
+  // bstr(DeviceProofPayloadV1)])；digest = SHA-256(Sig_structure)；
+  // signature = NCryptSignHash(P256_key_handle, digest)；线缆签名固定
+  // 64 字节 R‖S（RFC 9053），DER 一律拒绝。detached payload 即按
+  // docs/PROTOCOL-v1.md §13.4 规范化规则生成的 DeviceProofPayloadV1；
+  // 禁止直接对本消息的 Protobuf 序列化结果签名。
   bytes challenge_response = 4;
   // 版本字段为 proto3 optional 标量（ADR-010 G-09）：显式 major=0
   // 合法、缺失非法；与 Envelope 同规则。
@@ -133,10 +149,15 @@ message Handshake {
   string error_detail = 11; // 响应侧：拒绝原因（不得含密钥、凭据明文）
   // 设备签名算法：COSE 算法标识值（线缆层显式算法标识）。v1 只允许 -7
   //（ES256，ECDSA P-256 + SHA-256）；其他值一律拒绝（POLICY_DENIED）。
-  // 本字段不得与 COSE 保护头内的 alg 不一致，不一致即拒绝。
+  // 本字段为 proto3 普通 int32（非 optional，QFCORE-ADR-012 Q-11-4）：
+  // 缺失时线缆层默认值为 0；0 不是 -7，缺失与显式非法值同样拒绝
+  //（POLICY_DENIED），不要求 optional；与 G-09 版本字段不同——版本 0
+  // 合法故需 optional 区分，签名算法 0 始终非法。本字段不得与 COSE
+  // 保护头内的 alg 不一致，不一致即拒绝。
   int32 device_signature_alg = 12;
   // 设备密钥标识 kid：设备密钥指纹，即 SHA-256（65 字节未压缩点
-  // 0x04‖X‖Y）的 32 字节摘要（待 2026-11-24 确认）。用途：轮换交接窗口内
+  // 0x04‖X‖Y）的 32 字节原始摘要（已冻结，QFCORE-ADR-012 Q-11-3，
+  // 2026-11-22；不加其他前缀、后缀或域分隔）。用途：轮换交接窗口内
   // 设备可能同时持有新旧两把密钥，仅凭 device_id 无法区分签名用的是哪一
   // 把，须以 kid 定位验签公钥；kid 与注册记录中的指纹不符即拒绝。
   bytes device_key_id = 13;
