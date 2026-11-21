@@ -1,7 +1,7 @@
 # 短期授权与会话租约 v1
 
 - **状态：DRAFT**（待 11 月 24 日设计审查；未通过审查前不得作为实现依据）
-- **QFCORE-ADR-010 修订（2026-11-21，E 项）**：本文件按 ADR-010 §三 Q-2 补共享权限规则（见“能力范围”一节）、按 Q-3 补紧急撤销制度引用（见“签发与撤销流程”一节，制度全文见 `docs/TRUST-MODEL.md`）；按 §四 Q3（U-12）同步 session_id 规则见“重放保护”与“撤销传播”。审查状态继续为 **OPEN**，未改 verdict。
+- **QFCORE-ADR-010 修订（2026-11-21，E 项）**：本文件按 ADR-010 §三 Q-2 补共享权限规则（见“能力范围”一节）、按 Q-3 补紧急撤销制度引用（见“签发与撤销流程”一节，制度全文见 `docs/TRUST-MODEL.md`）；按 §四 Q3（U-12）同步 session_id 规则见“短期授权凭据”一节。审查状态继续为 **OPEN**，未改 verdict。
 - **初始设计取值是 Sprint 01 设计和测试基线，不是已验证的生产参数。** 本文档只做设计，不含真实密码学实现；Sprint 02 才实现。
 - **裁决来源**：QFCORE-ADR-002 裁决 5（双向身份认证和短期授权）。
 - **关联文档**：`docs/adr/004-key-lifecycle.md`、`docs/DEVICE-REGISTRATION-AUTH-v1.md`、`docs/TRUST-MODEL.md`、`docs/PROTOCOL-v1.md`。
