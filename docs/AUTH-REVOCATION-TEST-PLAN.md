@@ -18,25 +18,25 @@
 
 | 用例 | 证据状态 | 依据 |
 |---|---|---|
-| T-01 | 模型部分 | lib `expected_sequence_reaches_input_ready` 与 sim 演示；12 用例中无正向建连用例 |
+| T-01 | 模型部分 | lib `expected_sequence_reaches_input_ready` 与 sim 演示；正向建连的真实握手无模型测试（S-01） |
 | T-02 | 模型已覆盖 | `renewal_extends_lease`、`lease_renewal_due_at_10_seconds_not_before` |
-| T-03 | 设计文字 | M-04 NOT_IMPLEMENTED：全仓库无能力校验代码 |
-| T-04 | 设计文字 | M-04 变体：连主体概念在 Session 中都不存在 |
-| T-05 | 模型部分 | nonce 复用有测试（M-06）；建连凭据作为对象的单次使用无测试（M-03 缺口，G-06 待补） |
-| T-06 | 模型已覆盖（含 U-13 差异） | 旧代次 M-09、旧序号 M-07 覆盖；跳号在 Session 层未实现（U-13，G-02 待修） |
-| T-07 | 模型部分 | 120 秒时间规则有测试；错误码 `SESSION_EXPIRED` 无模型凭据对象可返回，属未验证 |
-| T-08 | 模型部分 | 60 秒时间规则有契约测试；重复使用无任何测试 |
-| T-09 | 模型已覆盖（含错误码差异） | M-10 证据；T-09 要求到期后错误码为 `SESSION_EXPIRED`，而 lib `accept_input` 到期返回 `LeaseExpired`——到期瞬间与到期之后的码须按 ADR-009 §八 U-14 完整版区分（到期瞬间 `LeaseExpired`，到期之后 `SESSION_EXPIRED`），模型映射待 G-03 |
-| T-10 | 模型已覆盖 | M-08 证据 |
-| T-11 | 设计文字（组合场景待补） | M-08 与 M-11 各自有测试，但组合流程无测试；第二阶段补测（G-07） |
+| T-03 | 模型已覆盖 | G-01：`view_only_authorization_denies_input_and_file_write`、`file_write_requires_file_write_capability`、`automation_execute_is_denied_even_with_full_authorization`、`input_without_attached_authorization_is_policy_denied`；原场景（仅含 `view.desktop` 与 `input.pointer` 的凭据，尝试 `file.write`／`automation.execute` → POLICY_DENIED，会话不受影响）已直接测试；真实两层校验（服务端＋设备端）仍留待 Sprint 02 |
+| T-04 | 模型部分 | 键盘输入越权已由 G-01 视野受限测试覆盖（无能力输入 → PolicyDenied）；但解绑与密钥轮换在 Session 模型中无对应操作，无法在模型层测试，仍为设计文字；Q-2（共享细粒度授权例外）待 11/24 裁定 |
+| T-05 | 模型已覆盖 | G-06：`consumed_credential_cannot_be_reused_after_restart`、`failed_presentation_still_burns_the_credential`；旧缺口（凭据作为对象的单次使用无测试）已消除；真实协调服务侧拒绝仍留待 Sprint 02 |
+| T-06 | 模型已覆盖 | `old_generation_credentials_rejected_after_recovery`、`old_sequence_is_rejected`、`input_sequence_gap_is_rejected`；U-13 差异已消除 |
+| T-07 | 模型已覆盖 | G-06：`credential_expires_at_exactly_its_deadline`、`connect_credential_120_second_boundary`；`CredentialError::Expired → SESSION_EXPIRED`；旧缺口（错误码 SESSION_EXPIRED 无模型凭据对象可返回）已消除 |
+| T-08 | 模型已覆盖 | G-06：`registration_challenge_sixty_second_boundary`（A 支过期）、`consumed_credential_cannot_be_reused_after_restart` 与 `failed_presentation_still_burns_the_credential`（B 支重复使用）；两支均有模型测试 |
+| T-09 | 模型已覆盖 | `lease_expires_at_exactly_30_seconds`、`lease_valid_before_30_seconds`、`lease_clock_is_monotonic_disconnect_does_not_pause_it`、`renewal_extends_lease`；G-03 `lease_expiry_moment_vs_after`（到期瞬间 LeaseExpired，到期之后 SESSION_EXPIRED）；错误码差异已消除 |
+| T-10 | 模型已覆盖 | `input_after_transport_lost_is_rejected`、`transport_loss_releases_logical_keys_and_drops_unconfirmed` |
+| T-11 | 模型部分 | G-07：`revocation_during_transport_lost_blocks_recovery` 覆盖组合分支 A（恢复时续期被拒）与 B（恢复时重建被拒）；分支 D（恢复中租约到期进 Closed）与 E（恢复中授权被撤销进 Closed）由 F-03 测试 `recovery_failure_destinations` 覆盖；分支 C（断线期间设备解绑后恢复被拒）无模型操作——Session 模型中无解绑操作，仍为设计文字 |
 | T-12 | 模型已覆盖 | `revocation_is_terminal_and_not_recoverable` 已含撤销后 `AuthorizationRenewed` 拒绝 |
-| T-13 | 模型部分 | 重放续期由 M-06 机制覆盖；伪造续期（nonce 有效但签名无效）无任何测试（无签名验签代码，Sprint 02） |
-| T-14 | 设计文字（模型语义待补） | 12 用例不含进程重启；模型测试待补（G-08），真实语义留待 Sprint 02 |
-| T-15 | 设计文字（待补） | 第二阶段补测（G-04） |
-| T-16 | 设计文字（待补） | 第二阶段补测（G-03） |
-| T-17 | 设计文字（待补） | 第二阶段补测（F-04） |
+| T-13 | 模型部分 | 重放分支由 M-06 机制覆盖；伪造分支：签名层已有篡改测试（`field_mutations_fail_verification`、`tampered_payload_or_structure_fails_verification`），但续期请求层面的伪造签名测试不存在（模型内无带签名的续期请求对象），仍为未测分支 |
+| T-14 | 模型部分 | G-08：`process_restart_new_session_inherits_nothing` 覆盖组合分支 A（重启后旧租约续期被拒）与 B（重启后旧凭据重建被拒）；分支 D（新会话代次从 1 开始，旧代次输入被拒）由 `input_sequence_restarts_at_one_in_new_generation` 与 `recovery_new_generation_sequence_restarts_at_zero` 覆盖；分支 C（重启前已撤销的授权在重启后仍被拒）无单一直接组合测试，仅由“撤销终态＋新会话不继承”两条性质间接保证 |
+| T-15 | 模型已覆盖 | G-04：`input_in_transport_ready_and_first_frame_is_rejected`（TransportReady／FirstFrame 直接测试）；TransportLost 由 `input_after_transport_lost_is_rejected` 覆盖，Closed 由 G-03 测试覆盖；Connecting／Created／Recovering 三态无逐态测试，依赖同一条统一状态首检（非 InputReady 即拒绝） |
+| T-16 | 模型已覆盖 | G-03：`closed_input_returns_session_expired`、`invalid_transition_error_code_only_session_expired_when_closed`、`lease_expiry_moment_vs_after`；`apply()` 入口映射同步测试；完整七项枚举与检查顺序以取回补正完整版为准 |
+| T-17 | 模型已覆盖 | F-04：`recovery_three_attempts_then_closed`（第三次失败立即 `RecoveryAborted → Closed`）、`new_interruption_resets_recovery_count`、`recovery_failure_destinations`、`connect_timeout_during_recovery_is_a_transient_failure`；1s/2s/4s 退避值为模型常量 `RECOVERY_BACKOFF_MS [1000, 2000, 4000]`，由恢复逻辑消费，非墙钟实测；永久拒绝分支直接进 Closed，不消耗重试次数 |
 
-**合计**：17 用例中模型已覆盖 5 项（T-02、T-06、T-09、T-10、T-12）、模型部分 5 项（T-01、T-05、T-07、T-08、T-13）、设计文字 7 项（T-03、T-04、T-11、T-14、T-15、T-16、T-17）。真实网络层 17 项全部未验证，留待 Sprint 02。
+**合计**：17 用例中模型已覆盖 12 项（T-02、T-03、T-05、T-06、T-07、T-08、T-09、T-10、T-12、T-15、T-16、T-17）、模型部分 5 项（T-01、T-04、T-11、T-13、T-14）、设计文字 0 项。真实网络层 17 项全部未验证，留待 Sprint 02。原 5 项已覆盖／5 项部分／7 项设计文字为第一阶段（仅文档）收口时的旧数，已由第二阶段补测后逐项重对取代（见 `hidden_files/review-test-matrix-20261124-updated.md` §五）。
 
 ## 一、正常路径
 
