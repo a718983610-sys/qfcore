@@ -4,6 +4,7 @@
 |---|---|
 | 状态 | **DRAFT**（设计草案，待 GPT 架构与安全复核；未通过前不得据此开始实现） |
 | QFCORE-ADR-009 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**（12 项全部 OPEN，0 项 APPROVED）。本次修订按 ADR-009 §四、§五写入最小 `.proto` 初稿、规范化签名规则与 COSE_Sign1 选型；未改 verdict。 |
+| QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 A：实验主版本 0 合法、缺失版本字段非法，`Envelope`／`Handshake` 的版本字段改用 proto3 `optional` 标量（§2.4，字段编号不变，模型线同步实现）；Wire Protocol 不得提前宣布正式 1.0。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／协议负责人 |
@@ -50,9 +51,12 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 ### 2.4 版本协商与版本拒绝
 
 - 每条信封（envelope）携带 `protocol_major` / `protocol_minor`（与 PROTOCOL-v1 的文档版本区分：文档进 v1 不等于线缆协议已发布 1.0，见 QFCORE-ADR-002 裁决 2）。
+- **版本字段采用 proto3 `optional` 标量**（QFCORE-ADR-010 §二 A，模型线同步按此实现；本文档只定设计，不改 `proto/qfcore/v1/core.proto`）：`Envelope.protocol_major = 1`、`Envelope.protocol_minor = 2` 与 `Handshake.protocol_major = 5`、`Handshake.protocol_minor = 6` 均改为 `optional uint32`，字段编号不变。接收方须用存在性判断（`has_protocol_major`／`has_protocol_minor`）区分“显式 0”与“字段缺失”，不得用“值是否为 0”代替存在性判断。
+- **实验主版本 0 合法，缺失字段非法**：显式声明 `protocol_major = 0` 的消息是合法的实验版本消息（当前实验值 0/1），不得按“版本为 0 即非法”拒绝；`protocol_major`／`protocol_minor` 任一字段缺失时，一律按不兼容处理并拒绝（`INCOMPATIBLE_VERSION`）。此前本节“版本字段本身缺失或为 0（未指定）→ 按不兼容处理”的写法已按 QFCORE-ADR-010 废止，“为 0”与“未指定”不得混同。
 - 主版本号不同 → **直接拒绝连接/消息**，返回 `INCOMPATIBLE_VERSION`，不得尝试按旧版解析、不得自动降级。
 - 次版本号不同：仅当高版本是“纯新增可选字段”时才可互通；否则拒绝。是否可互通由 PROTOCOL-v1 的版本兼容表逐项规定，不由实现方自行判断。
-- 版本字段本身缺失或为 0（未指定）→ 按不兼容处理并拒绝。
+- **Wire Protocol 不得因此提前宣布正式 1.0**：主版本升 1 须另行审查裁决。
+- 正反测试（G-09，模型线执行，期限 11/23）：显式 0/1 的信封与握手必须通过版本检查；缺失任一版本字段的消息必须被拒绝并返回 `INCOMPATIBLE_VERSION`。
 
 ### 2.5 最大消息长度
 
@@ -162,3 +166,4 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 4. 各端 Protobuf 生成器/运行时具体选型与版本锁定待 PROTOCOL-v1 审查定。
 5. 64 KiB 上限为设计取值，待实测后复核，调整须重审。
 6. 本 ADR 继续 **OPEN**（QFCORE-ADR-009）：规范化编码、实现测试以及后续跨语言互通门禁分别取得实际证据前，不得改为 APPROVED。
+7. 版本字段存在性（QFCORE-ADR-010 §二 A）：`Envelope`／`Handshake` 的 `protocol_major`／`protocol_minor` 改为 proto3 `optional uint32`（§2.4，字段编号不变），由模型线在 `core.proto` 中落地并补 G-09 正反测试（期限 11/23）；本文档不直接改 `.proto` 文件。
