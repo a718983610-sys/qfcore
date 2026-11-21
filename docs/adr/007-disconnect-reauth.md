@@ -4,6 +4,7 @@
 |---|---|
 | 状态 | **DRAFT**（设计草案，待 GPT 架构与安全复核；未通过前不得据此开始实现） |
 | QFCORE-ADR-009 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**（12 项全部 OPEN，0 项 APPROVED）。本次修订按 ADR-009 §二 F-01～F-04 统一恢复落点、失败终态、3 次重试与退避，补旧输入拒绝、租约到期及撤权组合测试方向；纠正重鉴别误用“设备注册挑战”的写法；未改 verdict。 |
+| QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 C 拆分恢复失败事件（`ReauthenticationFailed` 仅临时失败 → `TransportLost`；`ReauthenticationRejected` 永久拒绝 → `Closed`；`RecoveryAborted`／`LeaseExpired` 转移明确）；按 §四 Q3（U-12）同步 session_id 规则见 §2.3／§2.5。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／会话负责人 |
@@ -57,7 +58,7 @@ PROTOCOL-v0（历史草案）的状态机已有 `InputReady → Closed` 与“�
 4. **重新确认授权**：确认授权策略仍然有效（未被撤销、未过期、能力范围未缩小）；授权已被撤销时拒绝恢复并进 `Closed`，不得以“断线前有效”为由放行。
 5. **会话代次递增**：新会话代次 = 旧代次 + 1（初始代次为 1）；新代次写入新会话上下文并回显给双方；旧代次的任何消息、凭据、序号在新代次下全部拒绝。
 6. **重建授权上下文与恢复落点**：按新凭据重建能力集合、租约计时（新租约最长 30 秒，从三方身份及业务握手完成、设备端验证并接受有效租约时起算）、nonce/序号基线（新代次下 `frame_seq` 从 0、`input_seq` 从 1 重起，旧序号拒绝）；恢复落点固定为 `TransportLost → Recovering → Authorized → Connecting → TransportReady → FirstFrame → InputReady`（QFCORE-ADR-009 §二 F-02）；`ReauthenticationSucceeded` 须重新验证设备身份、账号授权与新短期凭据后才进 `Authorized`，`Authorized` 不许直接输入；本次新租约必须在设备端接受有效租约后才允许进入 `InputReady`。
-7. **恢复失败终态**（QFCORE-ADR-009 §二 F-03）：暂时网络不可用／瞬时握手传输失败 → 回 `TransportLost`（消耗一次恢复次数）；账号授权已撤销／设备已解绑／身份伪造／有效期过期 → `Closed` 立即终止；用户主动取消恢复 → `Closed`；三次恢复尝试均失败 → `Closed`；恢复过程中租约到期 → `Closed`。
+7. **恢复失败终态**（QFCORE-ADR-009 §二 F-03；事件拆分按 QFCORE-ADR-010 §二 C）：`ReauthenticationFailed`（仅暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可，即身份／授权永久拒绝）→ `Closed` 立即终止；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。`ReauthenticationFailed` 与 `ReauthenticationRejected` 是两个不同事件，不得合在一条“鉴别失败 → Closed”箭头里。
 8. **恢复次数与退避**（QFCORE-ADR-009 §二 F-04）：每次传输中断最多 3 次恢复尝试，延迟分别为 1 秒、2 秒、4 秒；第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝，直接停止重试。
 
 ### 2.4 两种设备的恢复路径
@@ -89,10 +90,24 @@ PROTOCOL-v0（历史草案）的状态机已有 `InputReady → Closed` 与“�
 InputReady --传输丢失--> TransportLost --旧输入丢弃、按键释放-->
 Recovering --新安全握手（§2.3）--> Authorized --ConnectRequested--> Connecting --> TransportReady
     --> FirstFrame --> InputReady（新代次）
-Recovering --鉴别/授权/用户许可任一步失败--> Closed（须完整重新授权）
+Recovering --ReauthenticationFailed（仅临时网络／握手传输失败）--> TransportLost（消耗一次恢复次数）
+Recovering --ReauthenticationRejected（身份／授权永久拒绝）--> Closed（须完整重新授权）
+Recovering / TransportLost --RecoveryAborted（次数用尽或主动放弃）--> Closed
+任意有效会话状态 --LeaseExpired（租约到期）--> Closed
 TransportLost --用户主动结束/授权已撤销--> Closed
 Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 ```
+
+**转移表（QFCORE-ADR-010 §二 C，与 PROTOCOL-v1 §6.2 一致）**：
+
+| 事件 | 转移 |
+|---|---|
+| `ReauthenticationFailed`：仅临时网络／握手传输失败 | `Recovering → TransportLost` |
+| `ReauthenticationRejected`：身份／授权永久拒绝 | `Recovering → Closed` |
+| `RecoveryAborted`：次数用尽或主动放弃 | `Recovering`／`TransportLost → Closed` |
+| `LeaseExpired` | 任意有效会话状态 → `Closed` |
+
+`TransportLostDetected` 只能由确实存在传输的状态（`Connecting`／`TransportReady`／`FirstFrame`／`InputReady`）触发，不得把 `Created` 等无传输状态纳入。
 
 - `Recovering` 状态本身不接受输入；只有回到 `InputReady`（新代次）后才接受输入。
 - 非法恢复（如无握手直接发旧代次输入、代次不符、凭据复用）一律拒绝并记入日志；多次非法恢复可触发该设备的恢复节流（上限由 PROTOCOL-v1 定）。

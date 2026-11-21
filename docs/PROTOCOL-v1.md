@@ -151,11 +151,14 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 | FirstFrame | 输入通道就绪 | InputReady | 仅此状态可执行远程输入 |
 | *（任一非 Closed） | 用户主动关闭 | Closed | 终态，见 §10 |
 | *（任一非 Closed） | 授权撤销 | Closed | 终态，见 §10 |
-| *（任一非 Closed） | 传输丢失（网络意外断开） | TransportLost | 非终态，立即停输入 |
+| Connecting／TransportReady／FirstFrame／InputReady | 传输丢失（`TransportLostDetected`，网络意外断开） | TransportLost | 非终态，立即停输入。**只有确实存在传输的状态才能触发**：`Created`／`Authorized`／`Recovering`／`Closed` 无传输可丢失，不得触发本转移（QFCORE-ADR-010 §二 C） |
 | TransportLost | 开始恢复 | Recovering | 重新鉴别＋获取有效授权 |
 | Recovering | 重新鉴别成功（`ReauthenticationSucceeded`，须重新验证设备身份、账号授权与新短期凭据） | Authorized | 代次 +1（`generation += 1`），旧代次控制帧与未确认输入失效；须重做 `ConnectRequested` 与新握手；`Authorized` 不许直接输入（F-02） |
 | Authorized | 发起连接（`ConnectRequested`） | Connecting | 恢复路径与初次建连同一落点：`TransportLost → Recovering → Authorized → Connecting → TransportReady → FirstFrame → InputReady` |
-| Recovering | 恢复失败/恢复被拒 | Closed | 终态，须重新授权才能再建连；失败分类见 §11 |
+| Recovering | `ReauthenticationFailed`：仅临时网络／握手传输失败 | TransportLost | 消耗一次恢复次数；见 §11 |
+| Recovering | `ReauthenticationRejected`：身份／授权永久拒绝（账号授权已撤销、设备已解绑、身份伪造、有效期过期、用户拒绝许可） | Closed | 终态，须重新授权才能再建连；不消耗“临时失败”重试次数 |
+| Recovering／TransportLost | `RecoveryAborted`：恢复次数用尽（3 次）或主动放弃恢复 | Closed | 终态，见 §11 |
+| 任意有效会话状态（任一非 `Closed`） | `LeaseExpired`：租约到期 | Closed | 终态，无论联网与否一律进 `Closed`（F-01）；`Closed` 下再发操作统一 `SESSION_EXPIRED` |
 | Closed | 任何操作事件 | （拒绝） | 终态；须重新授权、从 Created 新建会话 |
 
 ### 6.3 关键不变量
@@ -255,17 +258,16 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
   1. 重新鉴别：重新出示设备身份证明（长期设备密钥不因此轮换），并重新验证账号授权与新的短期凭据；只有三者全部验证通过后，`ReauthenticationSucceeded` 才能使状态进入 `Authorized`。
   2. 获取有效授权：取得新的短期授权凭据；需要即时同意的设备必须重新获得用户许可；已明确允许无人值守访问的设备可按仍有效的授权策略自动获取新会话凭据。
   3. 新握手、新代次：`ReauthenticationSucceeded` 时 `generation += 1`，旧代次全部控制帧与未确认输入失效；必须再次执行 `ConnectRequested` 与新的握手，回到连接流程（`Recovering → Authorized → Connecting → TransportReady → FirstFrame → InputReady`）；`Authorized` 不允许直接执行输入；本次新租约必须在设备端接受有效租约后才允许进入 `InputReady`，不能把模型合成事件当成真实签发。
-  4. 失败终态（QFCORE-ADR-009 §二 F-03）：
+  4. 失败终态（QFCORE-ADR-009 §二 F-03；事件拆分按 QFCORE-ADR-010 §二 C）：
 
-     | 失败情形 | 状态 |
-     |---|---|
-     | 暂时网络不可用、瞬时握手传输失败 | `TransportLost`，消耗一次恢复次数 |
-     | 账号授权已撤销、设备已解绑、身份伪造、有效期过期 | `Closed`，立即终止 |
-     | 用户主动取消恢复 | `Closed` |
-     | 三次恢复尝试均失败 | `Closed` |
-     | 恢复过程中租约到期 | `Closed` |
+     | 事件 | 失败情形 | 状态 |
+     |---|---|---|
+     | `ReauthenticationFailed` | 暂时网络不可用、瞬时握手传输失败（仅临时失败） | `TransportLost`，消耗一次恢复次数 |
+     | `ReauthenticationRejected` | 账号授权已撤销、设备已解绑、身份伪造、有效期过期、用户拒绝许可（身份／授权永久拒绝） | `Closed`，立即终止 |
+     | `RecoveryAborted` | 用户主动取消恢复；或三次恢复尝试均失败 | `Closed` |
+     | `LeaseExpired` | 恢复过程中租约到期 | `Closed` |
 
-     不能把所有鉴别失败都当作“网络临时失败”，否则错误凭据可能无限循环尝试。
+     不能把所有鉴别失败都当作“网络临时失败”，否则错误凭据可能无限循环尝试。`ReauthenticationFailed` 与 `ReauthenticationRejected` 是两个不同事件，不得合在一条“恢复失败／恢复被拒 → Closed”箭头里。
 - 恢复次数与退避（QFCORE-ADR-009 §二 F-04，正式定数）：每次传输中断最多 **3 次**恢复尝试，延迟分别为 **1 秒、2 秒、4 秒**（第一次故障确认后 1 秒；第二次在第一次临时失败后 2 秒；第三次在第二次临时失败后 4 秒）。第三次失败立即 `RecoveryAborted → Closed`。**不允许同一故障反复重新开启三次计数**。任意时刻租约到期、撤销或身份明确拒绝，直接停止重试。后续如需增加抖动以防重连风暴，应通过安全评审后调整；不能由调用者自行无限重试。
 - 恢复禁令：
   - 断线恢复**不得自动重放未经确认的鼠标点击、文本提交或危险操作**（§9）。

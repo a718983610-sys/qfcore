@@ -35,14 +35,15 @@
 
 ## 2. 事件
 
-原有 7 事件不变，新增 9 事件，共 16 事件：
+原有 7 事件不变，新增 10 事件，共 17 事件（QFCORE-ADR-010 §二 C：`ReauthenticationFailed` 仅临时失败，永久拒绝另立 `ReauthenticationRejected` 事件）：
 
 | 事件 | 合法源状态 → 目标状态 | 说明 |
 |---|---|---|
 | `TransportLostDetected` | `Connecting` / `TransportReady` / `FirstFrame` / `InputReady` → `TransportLost` | 传输丢失信号。进入时释放逻辑按键、丢弃未确认输入 |
 | `ReauthenticationStarted` | `TransportLost` → `Recovering` | 开始重新鉴别 |
 | `ReauthenticationSucceeded` | `Recovering` → `Authorized` | 重新鉴别成功：**代次 +1**（初始代次为 1），签发新租约，清空 nonce 窗口与序号基线，回到连接流程。**须先重新验证设备身份、账号授权与新短期凭据**，三者全部通过后才进 `Authorized`；`Authorized` 不许直接输入，须重做 `ConnectRequested` 与新握手（F-02） |
-| `ReauthenticationFailed` | `Recovering` → `TransportLost`（仅暂时失败）或 → `Closed`（永久拒绝，见 §4） | 本次鉴别失败：暂时网络不可用／瞬时握手传输失败回 `TransportLost`，消耗一次恢复次数；账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户主动取消／三次尝试均失败／恢复中租约到期，一律进 `Closed`（F-03） |
+| `ReauthenticationFailed` | `Recovering` → `TransportLost`（仅暂时失败） | 本次鉴别失败：暂时网络不可用／瞬时握手传输失败回 `TransportLost`，消耗一次恢复次数（F-03；QFCORE-ADR-010 §二 C 事件拆分） |
+| `ReauthenticationRejected` | `Recovering` → `Closed`（永久拒绝） | 身份／授权永久拒绝：账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户主动取消恢复，一律进 `Closed`（F-03；QFCORE-ADR-010 §二 C 新增事件，与 `ReauthenticationFailed` 不得混同） |
 | `AuthorizationRenewed` | `Authorized` / `Connecting` / `TransportReady` / `FirstFrame` / `InputReady` → 状态不变 | 续期：租约到期点延至 `now + 30 秒`。`Created` / `TransportLost` / `Recovering` / `Closed` 下拒绝。**续期由被控端 Agent 每 10 秒向协调服务申请**；新租约只有验签通过后才生效 |
 | `LeaseExpired` | 任意非 `Closed` 状态 → `Closed` | 租约定时器到期（`now >= lease_deadline` 即过期）；**无论联网与否一律进 `Closed`**（F-01） |
 | `NonceReplayDetected` | 任意非 `Closed` 状态 → 状态不变（累计 3 次关闭会话，见 §6） | 检测到重放：计数 +1；`Closed` 下拒绝 |
@@ -106,7 +107,7 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 - 新代次建立后：`last_frame_seq` 清空（新代次首帧须为 frame_seq=0，之后严格连续）、`last_input_seq` 重置为 0（新代次首条输入 input_seq=1），nonce 窗口清空，`lease_deadline` 重新签发
   （`now + 30 秒`，新租约须设备端接受有效租约后才生效），逻辑按键保持释放、未确认输入保持丢弃。
 - 恢复次数与退避（F-04）：每次传输中断最多 3 次恢复尝试，延迟分别为 1 秒、2 秒、4 秒；第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝，直接停止重试；不自动重放旧鼠标点击、键盘输入或其他非幂等操作。
-- 恢复失败终态（F-03）：暂时网络不可用／瞬时握手传输失败 → 回 `TransportLost`（消耗一次恢复次数）；账号授权已撤销／设备已解绑／身份伪造／有效期过期 → `Closed` 立即终止；用户主动取消恢复 → `Closed`；三次恢复尝试均失败 → `Closed`；恢复过程中租约到期 → `Closed`。
+- 恢复失败终态（F-03；QFCORE-ADR-010 §二 C）：`ReauthenticationFailed`（暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可）→ `Closed` 立即终止；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。
 - 恢复后旧会话凭据失效：任何携带旧 `generation` 的输入提交一律拒绝
   （`InputRejection::GenerationMismatch`），与 nonce/序号是否新鲜无关。
 - 断线恢复**不得自动重放**未经确认的鼠标点击、文本提交或危险操作：
