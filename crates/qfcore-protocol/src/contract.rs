@@ -57,11 +57,99 @@ pub const IDLE_TIMEOUT_SECS: u64 = 120;
 /// * major mismatch -> `Err("INCOMPATIBLE_VERSION")`, no downgrade, no retry.
 /// * same major, peer minor newer -> negotiate down to our minor.
 /// * same major, peer minor older-or-equal -> use the peer minor.
+///
+/// This takes already-present values. Callers that receive a raw
+/// `Envelope` / `Handshake` must first run [`validate_wire_version`]
+/// (ADR-010 G-09): a missing version field is itself incompatible, and
+/// a plain `u16` cannot express "field absent".
 pub fn negotiate_version(peer_major: u16, peer_minor: u16) -> Result<(u16, u16), &'static str> {
     if peer_major != WIRE_MAJOR {
         return Err("INCOMPATIBLE_VERSION");
     }
     Ok((WIRE_MAJOR, peer_minor.min(WIRE_MINOR)))
+}
+
+// ---------------------------------------------------------------------------
+// §3 — Version field presence (ADR-010 G-09).
+// ---------------------------------------------------------------------------
+
+/// Wire version as carried on an `Envelope` / `Handshake`.
+///
+/// ADR-010 G-09: the proto3 `optional` scalar preserves field presence,
+/// so an explicitly-sent major 0 is distinguishable from a missing
+/// field. This struct models that presence in the Rust layer: `None`
+/// means the field was absent on the wire.
+///
+/// This is a MODEL-ONLY presence struct, not a protobuf codec.
+/// `proto/qfcore/v1/core.proto` is currently documentation-only and is
+/// NOT compiled into Rust (no `build.rs`, no prost/protobuf dependency
+/// anywhere in the workspace); the presence semantics live here until
+/// real code generation lands. Nothing here claims the wire codec exists.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct WireVersion {
+    /// `protocol_major` if present on the wire, else `None`.
+    pub major: Option<u32>,
+    /// `protocol_minor` if present on the wire, else `None`.
+    pub minor: Option<u32>,
+}
+
+impl WireVersion {
+    /// Build from explicitly present fields (both carried on the wire).
+    pub const fn present(major: u32, minor: u32) -> Self {
+        Self {
+            major: Some(major),
+            minor: Some(minor),
+        }
+    }
+
+    /// Build with the major field absent (the G-09 rejection case).
+    pub const fn missing_major(minor: u32) -> Self {
+        Self {
+            major: None,
+            minor: Some(minor),
+        }
+    }
+
+    /// Build with the minor field absent (the G-09 rejection case).
+    pub const fn missing_minor(major: u32) -> Self {
+        Self {
+            major: Some(major),
+            minor: None,
+        }
+    }
+
+    /// Build with both version fields absent.
+    pub const fn missing_both() -> Self {
+        Self {
+            major: None,
+            minor: None,
+        }
+    }
+}
+
+/// Validate a peer's declared wire version, presence included.
+///
+/// * either field missing -> `Err("INCOMPATIBLE_VERSION")`;
+/// * major != experimental 0 -> `Err("INCOMPATIBLE_VERSION")` — the Wire
+///   Protocol must NOT be announced as formal 1.0 yet;
+/// * same major 0, peer minor newer -> negotiate down to our minor;
+/// * same major 0, peer minor older-or-equal -> use the peer minor.
+///
+/// Explicit major 0 is legal (the current experimental Wire Protocol
+/// is 0.1); a missing major field is not.
+pub fn validate_wire_version(version: WireVersion) -> Result<(u16, u16), &'static str> {
+    let major = version.major.ok_or("INCOMPATIBLE_VERSION")?;
+    let minor = version.minor.ok_or("INCOMPATIBLE_VERSION")?;
+    if major != u32::from(WIRE_MAJOR) {
+        return Err("INCOMPATIBLE_VERSION");
+    }
+    let negotiated_minor = if minor > u32::from(WIRE_MINOR) {
+        WIRE_MINOR
+    } else {
+        // `minor <= WIRE_MINOR <= u16::MAX` here, so the cast is exact.
+        minor as u16
+    };
+    Ok((WIRE_MAJOR, negotiated_minor))
 }
 
 // ---------------------------------------------------------------------------
@@ -126,6 +214,20 @@ pub fn check_input_seq(last_seen: u64, incoming: u64) -> Result<u64, &'static st
         Some(expected) if incoming == expected => Ok(incoming),
         _ => Err("SEQUENCE_VIOLATION"),
     }
+}
+
+/// Merge unsent pointer-move deltas into one delta (ADR-010 G-11).
+///
+/// Coalescing is only legal BEFORE an `input_seq` is assigned: the
+/// merged delta is submitted as a single numbered input event, so no
+/// sequence number is ever skipped. Saturating addition keeps an
+/// extreme delta from wrapping. This is the single definition shared
+/// with [`crate::InputSequencer`]; the consistency tests compare both.
+/// An empty list merges to the zero delta.
+pub fn merge_pointer_moves(moves: &[(i32, i32)]) -> (i32, i32) {
+    moves.iter().fold((0i32, 0i32), |(dx, dy), &(mx, my)| {
+        (dx.saturating_add(mx), dy.saturating_add(my))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +310,84 @@ pub fn credential_valid(issued_at_mono_secs: u64, now_mono_secs: u64, max_secs: 
 }
 
 // ---------------------------------------------------------------------------
+// §11 — Recovery failure classification (ADR-010 G-10, §二 C).
+// ---------------------------------------------------------------------------
+
+/// One recovery-failure event in the ADR-010 §二 C transfer table.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum RecoveryFailureEvent {
+    /// Temporary network / handshake transport failure
+    /// (`ReauthenticationFailed`).
+    TransientFailure,
+    /// Permanent identity / authorization rejection
+    /// (`ReauthenticationRejected`).
+    PermanentRejection,
+    /// Attempts exhausted or recovery actively abandoned
+    /// (`RecoveryAborted`).
+    Aborted,
+    /// Lease timer fired (or expiry detected on use).
+    LeaseExpired,
+}
+
+/// Pure transfer table for recovery failures (ADR-010 §二 C).
+///
+/// Returns the destination state, or `None` when the event is not a
+/// valid transition from `from`:
+/// * transient failure: `Recovering` -> `TransportLost`, except that
+///   the third consecutive failure (F-04, `attempts_before + 1 >= 3`)
+///   closes the session instead;
+/// * permanent rejection: `TransportLost` / `Recovering` -> `Closed`;
+/// * aborted: `TransportLost` / `Recovering` -> `Closed`;
+/// * lease expiry: any state -> `Closed` (on an already-`Closed`
+///   session the event is idempotent).
+///
+/// This is the single definition shared with [`crate::Session::apply`];
+/// the consistency tests run the same inputs through both (U-15).
+/// `attempts_before` is the recovery-attempt count already consumed in
+/// the current interruption; it is only read for transient failures.
+pub fn recovery_transfer(
+    from: crate::SessionState,
+    event: RecoveryFailureEvent,
+    attempts_before: u32,
+) -> Option<crate::SessionState> {
+    use crate::SessionState;
+    match event {
+        RecoveryFailureEvent::TransientFailure => {
+            if from != SessionState::Recovering {
+                return None;
+            }
+            if attempts_before.saturating_add(1) >= crate::RECOVERY_MAX_ATTEMPTS {
+                Some(SessionState::Closed)
+            } else {
+                Some(SessionState::TransportLost)
+            }
+        }
+        RecoveryFailureEvent::PermanentRejection | RecoveryFailureEvent::Aborted => match from {
+            SessionState::TransportLost | SessionState::Recovering => Some(SessionState::Closed),
+            _ => None,
+        },
+        RecoveryFailureEvent::LeaseExpired => Some(SessionState::Closed),
+    }
+}
+
+/// Whether `TransportLostDetected` may fire from `state` (ADR-010 G-10).
+///
+/// Only states that actually hold a transport may detect its loss:
+/// `Connecting`, `TransportReady`, `FirstFrame`, `InputReady`.
+/// `Created` / `Authorized` hold no transport yet, and `TransportLost` /
+/// `Recovering` / `Closed` are not fresh losses — a loss event from any
+/// of those is an invalid transition, never a silent re-entry.
+pub const fn transport_lost_triggerable(state: crate::SessionState) -> bool {
+    matches!(
+        state,
+        crate::SessionState::Connecting
+            | crate::SessionState::TransportReady
+            | crate::SessionState::FirstFrame
+            | crate::SessionState::InputReady
+    )
+}
+
+// ---------------------------------------------------------------------------
 // §4 / §11 — Session generation binding and recovery.
 // ---------------------------------------------------------------------------
 
@@ -229,6 +409,68 @@ pub fn recovery_generation_valid(old_generation: u64, new_generation: u64) -> bo
 pub fn may_auto_replay(operation_confirmed: bool, is_dangerous: bool) -> bool {
     operation_confirmed || !is_dangerous
 }
+
+// ---------------------------------------------------------------------------
+// Q-1 — Registration / login failure rate limits (ADR-010 §三 Q-1).
+// ---------------------------------------------------------------------------
+
+/// One fixed-window failure bucket rule: `max_failures` failures
+/// inside `window_ms` trigger a `cooldown_ms` refusal; reaching
+/// `alert_threshold` failures inside the window raises an alert
+/// (without refusing yet).
+///
+/// This is the single definition of the four Q-1 rules. The model
+/// implementation in [`crate::ratelimit`] only applies them; the
+/// consistency tests drive the store with exactly these values.
+/// Real-service load / NAT-injury testing is G2 work, not modelled
+/// here.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct RateLimitRule {
+    /// Failure-counting window (ms).
+    pub window_ms: u64,
+    /// Failures inside the window that trigger the cooldown.
+    pub max_failures: u32,
+    /// Refusal duration once triggered (ms).
+    pub cooldown_ms: u64,
+    /// Failures inside the window that raise an alert.
+    pub alert_threshold: u32,
+}
+
+/// Device registration challenge failures, same device identity +
+/// source: 5 failures in 10 minutes, cool 15 minutes, alert at 3.
+pub const RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE: RateLimitRule = RateLimitRule {
+    window_ms: 10 * 60 * 1000,
+    max_failures: 5,
+    cooldown_ms: 15 * 60 * 1000,
+    alert_threshold: 3,
+};
+
+/// Device registration failures, same source IP: 20 failures in 10
+/// minutes, cool 10 minutes, alert at 10.
+pub const RATE_LIMIT_DEVICE_REGISTRATION_IP: RateLimitRule = RateLimitRule {
+    window_ms: 10 * 60 * 1000,
+    max_failures: 20,
+    cooldown_ms: 10 * 60 * 1000,
+    alert_threshold: 10,
+};
+
+/// Login failures, same account + source: 5 failures in 15 minutes,
+/// cool 15 minutes, alert at 3.
+pub const RATE_LIMIT_LOGIN_ACCOUNT: RateLimitRule = RateLimitRule {
+    window_ms: 15 * 60 * 1000,
+    max_failures: 5,
+    cooldown_ms: 15 * 60 * 1000,
+    alert_threshold: 3,
+};
+
+/// Login failures, same source IP: 30 failures in 10 minutes, cool
+/// 10 minutes, alert at 10.
+pub const RATE_LIMIT_LOGIN_IP: RateLimitRule = RateLimitRule {
+    window_ms: 10 * 60 * 1000,
+    max_failures: 30,
+    cooldown_ms: 10 * 60 * 1000,
+    alert_threshold: 10,
+};
 
 // ---------------------------------------------------------------------------
 // §8 — Error-code table: trigger -> retryable?

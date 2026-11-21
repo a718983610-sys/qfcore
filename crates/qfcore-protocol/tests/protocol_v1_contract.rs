@@ -46,6 +46,206 @@ fn version_major_mismatch_rejected_for_any_other_major() {
     assert_eq!(negotiate_version(u16::MAX, 0), Err("INCOMPATIBLE_VERSION"));
 }
 
+// --- G-09 (ADR-010 §二 A): version field presence -------------------------
+//
+// Experimental major 0 is legal; a missing version field is illegal.
+// The Wire Protocol must NOT be announced as formal 1.0 yet.
+
+#[test]
+fn g09_explicit_major_zero_is_accepted() {
+    // Current experimental Wire Protocol 0.1: explicit 0 / 1.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, 1)),
+        Ok((0, 1))
+    );
+    // Explicit major 0 with an older minor is also accepted.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, 0)),
+        Ok((0, 0))
+    );
+}
+
+#[test]
+fn g09_missing_version_field_is_rejected() {
+    // A missing major field must be rejected even though its "value"
+    // would default to 0 in plain proto3: absence is not explicit 0.
+    assert_eq!(
+        validate_wire_version(WireVersion::missing_major(1)),
+        Err("INCOMPATIBLE_VERSION")
+    );
+    assert_eq!(
+        validate_wire_version(WireVersion::missing_minor(0)),
+        Err("INCOMPATIBLE_VERSION")
+    );
+    assert_eq!(
+        validate_wire_version(WireVersion::missing_both()),
+        Err("INCOMPATIBLE_VERSION")
+    );
+}
+
+#[test]
+fn g09_formal_major_one_is_not_announced() {
+    // No formal Wire Protocol 1.0 yet: major 1 is incompatible even when
+    // both fields are explicitly present.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(1, 0)),
+        Err("INCOMPATIBLE_VERSION")
+    );
+    assert_eq!(WIRE_MAJOR, 0, "experimental major must stay 0");
+}
+
+#[test]
+fn g09_newer_minor_negotiates_down_with_presence() {
+    // Presence-checked path keeps the negotiate-down rule: peer 0.9
+    // negotiates down to local 0.1 instead of being rejected.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, 9)),
+        Ok((0, 1))
+    );
+    // A huge minor value must not truncate through a u16 cast.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, u32::MAX)),
+        Ok((0, 1))
+    );
+}
+
+// --- G-10 (ADR-010 §二 C): recovery failure transfer table (pure) --------
+
+#[test]
+fn g10_transient_failure_goes_back_to_transport_lost() {
+    use qfcore_protocol::SessionState;
+    // First and second consecutive transient failures return to
+    // TransportLost; the third closes the session (F-04).
+    assert_eq!(
+        recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            0
+        ),
+        Some(SessionState::TransportLost)
+    );
+    assert_eq!(
+        recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            1
+        ),
+        Some(SessionState::TransportLost)
+    );
+    assert_eq!(
+        recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            2
+        ),
+        Some(SessionState::Closed)
+    );
+    // A transient failure is only meaningful while recovering: from any
+    // other state it is not a valid transition.
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+        SessionState::TransportLost,
+        SessionState::Closed,
+    ] {
+        assert_eq!(
+            recovery_transfer(state, RecoveryFailureEvent::TransientFailure, 0),
+            None,
+            "transient failure from {state:?} must be invalid"
+        );
+    }
+}
+
+#[test]
+fn g10_permanent_rejection_and_abort_close_the_session() {
+    use qfcore_protocol::SessionState;
+    for event in [
+        RecoveryFailureEvent::PermanentRejection,
+        RecoveryFailureEvent::Aborted,
+    ] {
+        for state in [SessionState::TransportLost, SessionState::Recovering] {
+            assert_eq!(
+                recovery_transfer(state, event, 0),
+                Some(SessionState::Closed),
+                "{event:?} from {state:?} must close"
+            );
+        }
+        for state in [
+            SessionState::Created,
+            SessionState::Authorized,
+            SessionState::Connecting,
+            SessionState::TransportReady,
+            SessionState::FirstFrame,
+            SessionState::InputReady,
+            SessionState::Closed,
+        ] {
+            assert_eq!(
+                recovery_transfer(state, event, 0),
+                None,
+                "{event:?} from {state:?} must be invalid"
+            );
+        }
+    }
+}
+
+#[test]
+fn g10_lease_expired_closes_from_any_state() {
+    use qfcore_protocol::SessionState;
+    // §二 C: LeaseExpired -> any valid session state -> Closed.
+    // On an already-Closed session the event is idempotent.
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+        SessionState::TransportLost,
+        SessionState::Recovering,
+        SessionState::Closed,
+    ] {
+        assert_eq!(
+            recovery_transfer(state, RecoveryFailureEvent::LeaseExpired, 0),
+            Some(SessionState::Closed),
+            "lease expiry from {state:?} must close"
+        );
+    }
+}
+
+#[test]
+fn g10_transport_loss_only_from_states_with_transport() {
+    use qfcore_protocol::SessionState;
+    // Created / Authorized hold no transport yet; TransportLost /
+    // Recovering / Closed are not fresh losses.
+    for state in [
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+    ] {
+        assert!(
+            transport_lost_triggerable(state),
+            "{state:?} holds a transport and may detect its loss"
+        );
+    }
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::TransportLost,
+        SessionState::Recovering,
+        SessionState::Closed,
+    ] {
+        assert!(
+            !transport_lost_triggerable(state),
+            "{state:?} must not trigger TransportLostDetected"
+        );
+    }
+}
+
 #[test]
 fn frame_length_zero_declared_is_rejected() {
     // ADR-009 §三 (U-09): zero length is MALFORMED_FRAME, not POLICY_DENIED.
@@ -374,4 +574,56 @@ fn input_seq_overflow_does_not_wrap() {
         Err("SEQUENCE_VIOLATION"),
         "no successor exists for u64::MAX; it must not wrap to 0"
     );
+}
+
+// --- G-11 (ADR-010 §二 D): pre-numbering pointer-move merge (pure) --------
+
+#[test]
+fn g11_pointer_moves_merge_into_one_delta() {
+    // Merging is pure addition of unsent deltas: three raw moves become
+    // one delta, submitted as a single numbered event.
+    assert_eq!(merge_pointer_moves(&[(10, 0), (0, 5), (-3, 2)]), (7, 7));
+    assert_eq!(merge_pointer_moves(&[]), (0, 0));
+    assert_eq!(merge_pointer_moves(&[(5, -5)]), (5, -5));
+}
+
+#[test]
+fn g11_pointer_move_merge_saturates_instead_of_wrapping() {
+    assert_eq!(
+        merge_pointer_moves(&[(i32::MAX, i32::MIN), (1, -1)]),
+        (i32::MAX, i32::MIN)
+    );
+}
+
+// --- Q-1 (ADR-010 §三): rate-limit rule values ----------------------------
+//
+// The four buckets, exactly as frozen by the ruling. The store tests
+// prove the behaviour; these lock the numbers at the contract layer.
+
+#[test]
+fn q1_rate_limit_rule_values_match_ruling() {
+    // Device registration challenge, same device + source: 10 min / 5 /
+    // cool 15 min / alert 3.
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.window_ms, 600_000);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.max_failures, 5);
+    assert_eq!(
+        RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.cooldown_ms,
+        900_000
+    );
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.alert_threshold, 3);
+    // Device registration, same IP: 10 min / 20 / cool 10 min / alert 10.
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.window_ms, 600_000);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.max_failures, 20);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.cooldown_ms, 600_000);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.alert_threshold, 10);
+    // Login, same account + source: 15 min / 5 / cool 15 min / alert 3.
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.window_ms, 900_000);
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.max_failures, 5);
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.cooldown_ms, 900_000);
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.alert_threshold, 3);
+    // Login, same IP: 10 min / 30 / cool 10 min / alert 10.
+    assert_eq!(RATE_LIMIT_LOGIN_IP.window_ms, 600_000);
+    assert_eq!(RATE_LIMIT_LOGIN_IP.max_failures, 30);
+    assert_eq!(RATE_LIMIT_LOGIN_IP.cooldown_ms, 600_000);
+    assert_eq!(RATE_LIMIT_LOGIN_IP.alert_threshold, 10);
 }

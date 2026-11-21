@@ -16,6 +16,16 @@
 //!   (recoverable via re-auth); `ClosedByUser` / `AuthorizationRevoked` /
 //!   `LeaseExpired` -> `Closed` (terminal, no recovery; re-authorization
 //!   means a fresh session and the full authorization flow).
+//! - Session identity (ADR-010 G-12 / U-12): recovery keeps the same
+//!   `session_id` and bumps `generation` by exactly 1, but ONLY after
+//!   successful re-authentication — failed attempts never increment it.
+//!   After `Closed`, a replacement session MUST get a fresh id with
+//!   generation reset to 1 (`Session::reopen_after_closed`); a process
+//!   restart never inherits the old lease or authorization; an account
+//!   / device principal change always requires a fresh session
+//!   (`Session::reopen_after_principal_change`). The model id is a
+//!   TEST-ONLY process-local counter, NOT production randomness:
+//!   production ids must come from the OS CSPRNG (Sprint 02).
 //! - Recovery uses a NEW generation + NEW handshake back through the connect
 //!   flow: `Recovering --ReauthenticationSucceeded--> Authorized`
 //!   (generation + 1, fresh lease, `last_input_seq` reset to 0,
@@ -68,6 +78,13 @@
 //!   last_input_seq + 1`. A rejected input has no side effects. Unconfirmed
 //!   inputs are NEVER replayed after a drop: they are discarded on entering
 //!   `TransportLost` and only counted in `dropped_unconfirmed_total`.
+//! - Reliable control input (ADR-010 G-11): v1 sends ALL mouse / keyboard
+//!   input over the reliable, ordered control channel — there is no
+//!   unreliable input channel. The sender-side [`InputSequencer`]
+//!   merges unsent pointer moves BEFORE assigning `input_seq` (no gap
+//!   possible) and refuses to silently drop a numbered event
+//!   (`SequencerError::NumberedInputDropRefused`); the receiver detects
+//!   any post-numbering drop as a `SEQUENCE_VIOLATION` gap.
 //! - Initial design values: lease max 30 s (`LEASE_MAX_MS`), renewal rhythm
 //!   every 10 s (`LEASE_RENEW_INTERVAL_MS`, caller rhythm; the model only
 //!   offers `AuthorizationRenewed`), online revocation target P99 <= 10 s
@@ -78,11 +95,15 @@ pub mod authorization;
 pub mod contract;
 pub mod credential;
 pub mod frame;
+pub mod input;
+pub mod ratelimit;
 pub mod signature;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};
 pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
+pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
+pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;
@@ -246,11 +267,14 @@ pub struct Session {
     generation: u64,
     /// Model-only session identifier (128-bit).
     ///
-    /// Uniqueness comes from a process-local counter, NOT from randomness:
-    /// it distinguishes `Session` objects created in this process (e.g. a
-    /// fresh `Session` after a process restart never reuses the previous
-    /// object's id), but it is NOT a security identifier. Production
-    /// session ids must be 128-bit CSPRNG values (Sprint 02).
+    /// TEST-ONLY: uniqueness comes from a process-local counter, NOT
+    /// from randomness: it distinguishes `Session` objects created in
+    /// this process (e.g. a fresh `Session` after a process restart
+    /// never reuses the previous object's id), but it is NOT a security
+    /// identifier and must NEVER be presented as production randomness.
+    /// Production session ids must be 128-bit OS CSPRNG values
+    /// (Sprint 02). Any test that relies on the counter shape must say
+    /// so in its name (`test_only_...`).
     session_id: [u8; 16],
     now_ms: u64,
     lease_deadline: Option<u64>,
@@ -312,8 +336,10 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
-        // Model-only unique session id: process-local counter in the first
-        // 8 bytes (big-endian). NOT random; see the `session_id` field doc.
+        // TEST-ONLY session id: a process-local counter in the first
+        // 8 bytes (big-endian). NOT random, NOT production randomness;
+        // see the `session_id` field doc. Production ids must come
+        // from the operating system's CSPRNG (Sprint 02).
         static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut session_id = [0u8; 16];
@@ -345,8 +371,40 @@ impl Session {
     }
 
     /// Model-only session identifier (see the `session_id` field doc).
+    ///
+    /// TEST-ONLY: the value comes from a process-local counter, not
+    /// from the operating system's CSPRNG. It must never be used as a
+    /// production security identifier.
     pub const fn session_id(&self) -> [u8; 16] {
         self.session_id
+    }
+
+    /// Create the replacement session after this one reached `Closed`
+    /// (ADR-010 G-12 / U-12): a fresh TEST-ONLY id, generation 1, no
+    /// lease, no authorization. Returns `None` unless this session is
+    /// already `Closed` — a live session must never be "reopened" into
+    /// a second live object sharing its identity. The old id is
+    /// permanently terminated: no old-generation frame is accepted
+    /// afterwards (a new `Session` has no record of it at all).
+    ///
+    /// The fresh id comes from the same TEST-ONLY process-local counter
+    /// as [`Session::new`]: it is NOT production randomness. Production
+    /// session ids must be 128-bit OS CSPRNG values.
+    pub fn reopen_after_closed(&self) -> Option<Session> {
+        if self.state != SessionState::Closed {
+            return None;
+        }
+        Some(Session::new())
+    }
+
+    /// Create a fresh session after the account or device principal
+    /// changed (ADR-010 G-12): the old session, its lease and its
+    /// authorization must never be inherited — a principal change
+    /// always means a brand-new session, whatever state this one is
+    /// in. The new session has a fresh TEST-ONLY id (see
+    /// [`Session::new`]), generation 1, no lease, no authorization.
+    pub fn reopen_after_principal_change(&self) -> Session {
+        Session::new()
     }
 
     pub const fn state(&self) -> SessionState {
@@ -662,7 +720,9 @@ impl Session {
             | (TransportReady, AuthorizationRenewed)
             | (FirstFrame, AuthorizationRenewed)
             | (InputReady, AuthorizationRenewed) => self.state,
-            // Lease timer fired.
+            // Lease timer fired. ADR-010 G-10 (§二 C): LeaseExpired closes
+            // from any live session state; on an already-Closed session
+            // it is idempotent (Ok(Closed)), like ClosedByUser.
             (Created, LeaseExpired)
             | (Authorized, LeaseExpired)
             | (Connecting, LeaseExpired)
@@ -670,7 +730,8 @@ impl Session {
             | (FirstFrame, LeaseExpired)
             | (InputReady, LeaseExpired)
             | (TransportLost, LeaseExpired)
-            | (Recovering, LeaseExpired) => Closed,
+            | (Recovering, LeaseExpired)
+            | (Closed, LeaseExpired) => Closed,
             // Detection records: state unchanged, counters increment.
             // At the cumulative threshold the session closes (U-06).
             (_, NonceReplayDetected) if self.state != Closed => {
@@ -2203,5 +2264,405 @@ mod tests {
             .accept_input(Action::InputPointer, generation, 0xAAAA, 2)
             .is_ok());
         assert_eq!(session.last_input_seq(), 2);
+    }
+
+    // --- G-10 (ADR-010 §二 C): recovery failure classification ---
+
+    #[test]
+    fn g10_transient_failure_returns_to_transport_lost() {
+        // ReauthenticationFailed (temporary network / handshake failure)
+        // goes Recovering -> TransportLost, consumes one attempt, and
+        // does NOT change the generation: no successful re-auth happened.
+        let mut session = reach_transport_lost();
+        let generation = session.generation();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationFailed),
+            Ok(SessionState::TransportLost)
+        );
+        assert_eq!(session.generation(), generation);
+        assert_eq!(session.recovery_attempts(), 1);
+    }
+
+    #[test]
+    fn g10_reauthentication_failed_only_from_recovering() {
+        // A transient failure is only meaningful while recovering.
+        let mut lost = reach_transport_lost();
+        assert!(lost.apply(SessionEvent::ReauthenticationFailed).is_err());
+        assert_eq!(lost.state(), SessionState::TransportLost);
+        let mut created = Session::new();
+        assert!(created.apply(SessionEvent::ReauthenticationFailed).is_err());
+        assert_eq!(created.state(), SessionState::Created);
+    }
+
+    #[test]
+    fn g10_permanent_rejection_closes_from_transport_lost_and_recovering() {
+        // ReauthenticationRejected (permanent identity / authorization
+        // refusal) closes at once from both loss states.
+        let mut lost = reach_transport_lost();
+        assert_eq!(
+            lost.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            recovering.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        // From a live session it is not a valid transition.
+        let mut live = reach_input_ready();
+        assert!(live.apply(SessionEvent::ReauthenticationRejected).is_err());
+        assert_eq!(live.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn g10_recovery_aborted_closes_from_loss_states_only() {
+        // RecoveryAborted (attempts exhausted or actively abandoned)
+        // closes from TransportLost and from Recovering...
+        let mut lost = reach_transport_lost();
+        assert_eq!(
+            lost.apply(SessionEvent::RecoveryAborted),
+            Ok(SessionState::Closed)
+        );
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            recovering.apply(SessionEvent::RecoveryAborted),
+            Ok(SessionState::Closed)
+        );
+        // ...but is rejected from live states and from Created.
+        let mut live = reach_input_ready();
+        assert!(live.apply(SessionEvent::RecoveryAborted).is_err());
+        assert_eq!(live.state(), SessionState::InputReady);
+        let mut created = Session::new();
+        assert!(created.apply(SessionEvent::RecoveryAborted).is_err());
+        assert_eq!(created.state(), SessionState::Created);
+    }
+
+    #[test]
+    fn g10_lease_expired_closes_from_every_live_state() {
+        // LeaseExpired -> any valid session state -> Closed.
+        // Drive one session into each live state and expire it there.
+        let mut created = Session::new();
+        assert_eq!(
+            created.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut authorized = Session::new();
+        authorized
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        assert_eq!(
+            authorized.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut connecting = Session::new();
+        connecting
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        connecting.apply(SessionEvent::ConnectRequested).unwrap();
+        assert_eq!(
+            connecting.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut ready = Session::new();
+        let session_id = ready.session_id();
+        ready.attach_authorization(full_authorization(session_id, 1));
+        ready.apply(SessionEvent::AuthorizationApproved).unwrap();
+        ready.apply(SessionEvent::ConnectRequested).unwrap();
+        ready.apply(SessionEvent::TransportEstablished).unwrap();
+        assert_eq!(
+            ready.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut first_frame = Session::new();
+        let session_id = first_frame.session_id();
+        first_frame.attach_authorization(full_authorization(session_id, 1));
+        first_frame
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        first_frame.apply(SessionEvent::ConnectRequested).unwrap();
+        first_frame
+            .apply(SessionEvent::TransportEstablished)
+            .unwrap();
+        first_frame.apply(SessionEvent::FrameDecoded).unwrap();
+        assert_eq!(
+            first_frame.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut input_ready = reach_input_ready();
+        assert_eq!(
+            input_ready.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut lost = reach_transport_lost();
+        assert_eq!(
+            lost.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            recovering.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+    }
+
+    #[test]
+    fn g10_lease_expired_on_closed_is_idempotent() {
+        // An already-Closed session accepts LeaseExpired as Ok(Closed),
+        // like ClosedByUser — it is not an error to expire twice.
+        let mut session = reach_input_ready();
+        session.apply(SessionEvent::ClosedByUser).unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn g10_transport_lost_detected_only_from_states_with_transport() {
+        // Created / Authorized hold no transport: the loss event is
+        // rejected and the state is unchanged.
+        let mut created = Session::new();
+        assert!(created.apply(SessionEvent::TransportLostDetected).is_err());
+        assert_eq!(created.state(), SessionState::Created);
+        let mut authorized = Session::new();
+        authorized
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        assert!(authorized
+            .apply(SessionEvent::TransportLostDetected)
+            .is_err());
+        assert_eq!(authorized.state(), SessionState::Authorized);
+        // TransportLost / Recovering / Closed are not fresh losses.
+        let mut lost = reach_transport_lost();
+        assert!(lost.apply(SessionEvent::TransportLostDetected).is_err());
+        assert_eq!(lost.state(), SessionState::TransportLost);
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert!(recovering
+            .apply(SessionEvent::TransportLostDetected)
+            .is_err());
+        assert_eq!(recovering.state(), SessionState::Recovering);
+        let mut closed = reach_input_ready();
+        closed.apply(SessionEvent::ClosedByUser).unwrap();
+        assert!(closed.apply(SessionEvent::TransportLostDetected).is_err());
+        assert_eq!(closed.state(), SessionState::Closed);
+        // The four states that hold a transport accept the event.
+        for drive in [
+            [SessionEvent::ConnectRequested].as_slice(),
+            &[
+                SessionEvent::ConnectRequested,
+                SessionEvent::TransportEstablished,
+            ][..],
+            &[
+                SessionEvent::ConnectRequested,
+                SessionEvent::TransportEstablished,
+                SessionEvent::FrameDecoded,
+            ][..],
+            &[
+                SessionEvent::ConnectRequested,
+                SessionEvent::TransportEstablished,
+                SessionEvent::FrameDecoded,
+                SessionEvent::InputChannelReady,
+            ][..],
+        ] {
+            let mut session = Session::new();
+            let session_id = session.session_id();
+            session.attach_authorization(full_authorization(session_id, 1));
+            session.apply(SessionEvent::AuthorizationApproved).unwrap();
+            for event in drive {
+                session.apply(*event).unwrap();
+            }
+            assert_eq!(
+                session.apply(SessionEvent::TransportLostDetected),
+                Ok(SessionState::TransportLost)
+            );
+        }
+    }
+
+    // --- G-12 (ADR-010 §四 U-12): session_id recovery & rebuild ---
+
+    #[test]
+    fn g12_recovery_keeps_session_id_and_bumps_generation_only_on_success() {
+        // Same session_id across recovery; generation +1 exactly once,
+        // and only after successful re-authentication.
+        let mut session = reach_transport_lost();
+        let session_id = session.session_id();
+        assert_eq!(session.generation(), 1);
+        // A failed re-authentication changes neither id nor generation.
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        session.apply(SessionEvent::ReauthenticationFailed).unwrap();
+        assert_eq!(session.session_id(), session_id);
+        assert_eq!(session.generation(), 1);
+        // Success: same id, generation exactly +1.
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationSucceeded),
+            Ok(SessionState::Authorized)
+        );
+        assert_eq!(session.session_id(), session_id);
+        assert_eq!(session.generation(), 2);
+        // Reconnect with a fresh snapshot for the new generation: old
+        // generation input is then rejected as a generation mismatch.
+        session.attach_authorization(full_authorization(session_id, 2));
+        for event in [
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(session.state(), SessionState::InputReady);
+        assert_eq!(
+            session.accept_input(Action::InputPointer, 1, 1, 1),
+            Err(InputRejection::GenerationMismatch)
+        );
+        assert!(session.accept_input(Action::InputPointer, 2, 1, 1).is_ok());
+    }
+
+    #[test]
+    fn g12_failed_recovery_never_increments_generation() {
+        // Two transient failures in a row: the generation must not move
+        // at all without a successful re-authentication.
+        let mut session = reach_transport_lost();
+        for _ in 0..2 {
+            session
+                .apply(SessionEvent::ReauthenticationStarted)
+                .unwrap();
+            session.apply(SessionEvent::ReauthenticationFailed).unwrap();
+            assert_eq!(session.generation(), 1);
+            assert_eq!(session.state(), SessionState::TransportLost);
+        }
+        assert_eq!(session.recovery_attempts(), 2);
+    }
+
+    #[test]
+    fn g12_closed_session_reopen_gets_new_id_and_generation_one() {
+        // Closed -> replacement session: fresh id, generation reset to 1,
+        // no lease, no authorization. A live session cannot be reopened.
+        let mut live = reach_input_ready();
+        assert_eq!(live.reopen_after_closed(), None);
+        assert_eq!(live.state(), SessionState::InputReady);
+
+        let old_id = live.session_id();
+        let old_auth = full_authorization(old_id, 1);
+        live.apply(SessionEvent::ClosedByUser).unwrap();
+        assert_eq!(live.state(), SessionState::Closed);
+        let mut fresh = live.reopen_after_closed().expect("Closed must reopen");
+        assert_ne!(fresh.session_id(), old_id);
+        assert_eq!(fresh.generation(), 1);
+        assert_eq!(fresh.lease_deadline(), None);
+        assert!(!fresh.has_authorization());
+        // The old authorization snapshot (bound to the old id) does not
+        // authorize the new session even at the same generation number.
+        fresh.attach_authorization(old_auth);
+        assert_eq!(
+            fresh.authorize_action(Action::InputPointer),
+            Err(InputRejection::PolicyDenied)
+        );
+        // Only a fresh snapshot for the new id works.
+        let fresh_id = fresh.session_id();
+        fresh.attach_authorization(full_authorization(fresh_id, 1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            fresh.apply(event).unwrap();
+        }
+        assert!(fresh
+            .accept_input(Action::InputPointer, fresh.generation(), 1, 1)
+            .is_ok());
+    }
+
+    #[test]
+    fn g12_test_only_counter_session_id_is_not_production_randomness() {
+        // TEST-ONLY: model ids come from a process-local counter, not
+        // from the OS CSPRNG. Distinct objects get distinct ids, but
+        // that distinctness is NOT production randomness and must never
+        // be presented as such (see the `session_id` field doc).
+        let first = Session::new();
+        let second = Session::new();
+        let third = Session::new();
+        assert_ne!(first.session_id(), second.session_id());
+        assert_ne!(second.session_id(), third.session_id());
+        assert_ne!(first.session_id(), third.session_id());
+        for session in [&first, &second, &third] {
+            assert_eq!(session.generation(), 1);
+            assert_eq!(session.lease_deadline(), None);
+            assert!(!session.has_authorization());
+        }
+    }
+
+    #[test]
+    fn g12_principal_change_requires_fresh_session() {
+        // An account / device principal change always means a brand-new
+        // session: fresh id, generation 1, no inherited lease or
+        // authorization — even though the old session is still live.
+        let old = reach_input_ready();
+        let old_id = old.session_id();
+        let old_auth = full_authorization(old_id, 1);
+        assert!(old.has_authorization());
+
+        let mut fresh = old.reopen_after_principal_change();
+        assert_ne!(fresh.session_id(), old_id);
+        assert_eq!(fresh.generation(), 1);
+        assert_eq!(fresh.lease_deadline(), None);
+        assert!(!fresh.has_authorization());
+        // The old snapshot (old principal, old id) cannot authorize it.
+        fresh.attach_authorization(old_auth);
+        assert_eq!(
+            fresh.authorize_action(Action::InputPointer),
+            Err(InputRejection::PolicyDenied)
+        );
+        // The old session object itself is untouched: it keeps working
+        // under its own id until it is closed on its own terms.
+        assert_eq!(old.state(), SessionState::InputReady);
+        assert_eq!(old.session_id(), old_id);
+    }
+
+    #[test]
+    fn g12_process_restart_inherits_no_authorization_or_lease() {
+        // T-14, restated for G-12: a restart is a brand-new Session
+        // object (see also process_restart_new_session_inherits_nothing).
+        // The new object has a different TEST-ONLY id, generation 1,
+        // no lease and no authorization, and the old generation's
+        // credentials do not authorize it.
+        let old = reach_input_ready();
+        let old_id = old.session_id();
+        let mut fresh = Session::new();
+        assert_ne!(fresh.session_id(), old_id);
+        assert_eq!(fresh.generation(), 1);
+        assert_eq!(fresh.lease_deadline(), None);
+        assert!(!fresh.has_authorization());
+        assert!(fresh.apply(SessionEvent::AuthorizationRenewed).is_err());
     }
 }
