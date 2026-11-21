@@ -2,10 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **DRAFT**（设计草案，待 GPT 架构与安全复核；未通过前不得据此开始实现） |
+| 状态 | **APPROVED (DESIGN)**（QFCORE-ADR-014，2026-11-22 再审改判，关闭日期 2026-11-22；设计批准，不是已实施；真实网络测试留待 G2） |
 | QFCORE-ADR-009 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**（12 项全部 OPEN，0 项 APPROVED）。本次修订按 ADR-009 §二 F-01～F-04 统一恢复落点、失败终态、3 次重试与退避，补旧输入拒绝、租约到期及撤权组合测试方向；纠正重鉴别误用“设备注册挑战”的写法；未改 verdict。 |
 | QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 C 拆分恢复失败事件（`ReauthenticationFailed` 仅临时失败 → `TransportLost`；`ReauthenticationRejected` 永久拒绝 → `Closed`；`RecoveryAborted`／`LeaseExpired` 转移明确）；按 §四 Q3（U-12）同步 session_id 规则见 §2.8。 |
 | QFCORE-ADR-013 | 2026-11-22 提前正式复核裁决（完整核验版 v2 为准）：本 ADR 继续 **OPEN**（12 项中 5 项 APPROVED、7 项 OPEN、0 项 REJECTED）。缺口：断线与重授权模型仍不完整，须按新增的 6 条要求正式定义。本次修订按 ADR-013（v2）§三.1 新增 §2.7.1 六行事件转移表、§三.2 新增 §2.9 `RECOVERY_DENIED` 临时／永久拆分、§三.3 替换 §2.3 步骤 2 并修正文件头 U-12 交叉引用为 §2.8；未改 verdict。06 号期限 **11/23**。对象 06 还须完成 A 线的 Rust 与契约测试同步才能改判 APPROVED，本线只做文档部分。 |
+| QFCORE-ADR-014 | 2026-11-22 针对性再审裁决：本 ADR 改判 **APPROVED (DESIGN)**，关闭日期 2026-11-22。本次修订按 ADR-014 §八清理 §2.9 尾部旧修复记录（已由 G-13 修复，真实网络待 G2）；`temporary_rejection_reason`／`permanent_rejection_reason` 为内部失败原因分类，不新增 `.proto` 线缆字段。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／会话负责人 |
@@ -13,7 +14,7 @@
 | 关联文档 | `docs/PROTOCOL-v1.md`（会话状态机）、ADR-003（序列化）、ADR-004（密钥生命周期，另线负责，详见 ADR-004）、ADR-005（传输分界）、ADR-006（LEA/USH 映射） |
 | 检查点 | 2026-11-24 设计审查；2026-11-26 Sprint 01 安全门禁复核 |
 
-> **状态说明**：本 ADR 为设计草案，不是已实施、不是已批准。审查结论若为不通过，本 ADR 标记为 **REJECTED** 或 **OPEN**，相关实现**不得默认开始**，须按审查意见修改后重新送审。
+> **状态说明**：本 ADR 已由 QFCORE-ADR-014（2026-11-22 再审）改判 **APPROVED (DESIGN)**，关闭日期 2026-11-22；此为设计批准，不是已实施。真实网络恢复测试留待 G2（12 月 3 日），未通过前不得声称真实恢复已验证。
 
 > **代码托管平台待定**：代码托管平台待 GPT 重新裁决（ADR-001/ADR-002 平台决定变更中），裁决未回前不迁移。本 ADR 涉及 CI、代码仓库、放行路径的表述均保持平台中立，只写免费路线，不预设平台，不含任何平台专属配置。零花钱硬线：不走任何付费路线；分支保护缺口待 GPT 裁决免费替代路线，不走付费升级。
 
@@ -207,3 +208,4 @@ Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 5. 租约取值（30 秒／10 秒续期／P99 ≤ 10 秒撤权）为 Sprint 01 设计基线，非已验证的生产参数；正式实现前须评估短租约的服务端负载与弱网误断风险，调整须重新审查。
 6. 本 ADR 继续 **OPEN**（QFCORE-ADR-009）：恢复落点、失败终态、重试与退避已按裁决统一写入本文档；模型实现与测试证据待第二阶段提交。
 7. QFCORE-ADR-013（2026-11-22 提前复核，完整核验版 v2 为准）：本 ADR 继续 **OPEN**，断线与重授权模型仍不完整。§2.3 步骤 2 已按 v2 §三.3 替换、§2.7.1 六行事件转移表已按 v2 §三.1 写入、§2.9 `RECOVERY_DENIED` 临时／永久拆分已按 v2 §三.2 写入；06 号期限 **11/23**，11/24 只作针对性再审。以下三处属 A 线（PROTOCOL-v1／STATE-MACHINE-CONTRACT／Rust 模型）待修项，本文件只登记、不擅自改动，由协调人统一：(a) PROTOCOL-v1 §6.2 须显式补 `TransportLost`＋`ReauthenticationRejected → InvalidTransition` 一行；(b) PROTOCOL-v1 §8 `RECOVERY_DENIED` 行及 §11 错误码说明须按 §2.9 拆分并明确“临时失败绝不使用永久拒绝码”，期限 11/23；(c) Rust 模型须移除 `(TransportLost, ReauthenticationRejected)` 合法分支（`lib.rs:712`、`contract.rs` 的 `recovery_transfer()`：`PermanentRejection` 只接受 `Recovering`；`Aborted` 仍可从两种恢复状态关闭），相关测试把原先“`TransportLost` 永久拒绝合法”的预期改为非法迁移（旧测试不是直接删掉，而是保留测试场景并修正符合新契约的预期），同时增加撤权从 `TransportLost` 直达 `Closed` 的独立测试；建议新增回归编号 G-13-REAUTH-SOURCE。对象 06 须完成上述 Rust 与契约测试同步才能改判 APPROVED。
+8. QFCORE-ADR-014（2026-11-22 针对性再审）：本 ADR 已改判 **APPROVED (DESIGN)**，关闭日期 2026-11-22；§2.9 尾部旧修复记录已清理为“已由 G-13 修复，真实网络待 G2”；真实网络恢复测试留 G2（12 月 3 日）。
