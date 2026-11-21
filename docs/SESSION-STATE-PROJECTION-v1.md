@@ -26,7 +26,7 @@
 | `ENDED`（新增） | `Closed` | 所有旧会话操作拒绝 |
 | `ERROR`／拒绝原因（新增） | 任一无法继续的失败路径，附具体错误码；终止后对应 `Closed` | 不允许输入 |
 
-- `AUTHORIZING` 是内部认证步骤的对外投影，**不需要在 QFCore 九态中再新增一个同名状态**。它可能发生在 `Created` 内，也可能发生在 `Recovering` 内。
+- `AUTHORIZING` 是内部鉴别步骤的对外投影，**不需要在 QFCore 九态中再新增一个同名状态**。它可能发生在 `Created` 内，也可能发生在 `Recovering` 内。
 - `ERROR` 必须附具体错误码（见 §5），不得只显示笼统的“连接失败”；终止后的会话对应 `Closed`，须重新授权、从 `Created` 新建会话。
 
 ## 2. 展示顺序
@@ -37,7 +37,7 @@
 
 ## 3. 身份验证阶段
 
-- `AUTHORIZING` 覆盖的验证内容：设备身份认证、账号授权校验、新短期凭据校验（三方验证，见 `docs/DEVICE-REGISTRATION-AUTH-v1.md`）；恢复时为重新鉴别（`Recovering` 内的 `ReauthenticationSucceeded` 前置步骤）。
+- `AUTHORIZING` 覆盖的验证内容：设备身份鉴别、账号授权校验、新短期凭据校验（三方验证，见 `docs/DEVICE-REGISTRATION-AUTH-v1.md`）；恢复时为重新鉴别（`Recovering` 内的 `ReauthenticationSucceeded` 前置步骤）。
 - 验证失败时按失败性质投影：临时网络／握手传输失败（`ReauthenticationFailed`）→ `RECONNECTING`（消耗一次恢复次数）；身份／授权永久拒绝（`ReauthenticationRejected`）→ `ERROR`（附错误码）并终止为 `ENDED`；恢复次数用尽或主动放弃（`RecoveryAborted`）→ `ENDED`。
 - 验证期间不得接受、缓存或代执行任何输入；不得显示为“已连接”或“可操作”。
 

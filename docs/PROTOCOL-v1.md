@@ -188,6 +188,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 | Authorized | 发起连接（`ConnectRequested`） | Connecting | 恢复路径与初次建连同一落点：`TransportLost → Recovering → Authorized → Connecting → TransportReady → FirstFrame → InputReady` |
 | Recovering | `ReauthenticationFailed`：仅临时网络／握手传输失败 | TransportLost | 消耗一次恢复次数；见 §11 |
 | Recovering | `ReauthenticationRejected`：身份／授权永久拒绝（账号授权已撤销、设备已解绑、身份伪造、有效期过期、用户拒绝许可） | Closed | 终态，须重新授权才能再建连；不消耗“临时失败”重试次数 |
+| TransportLost | `ReauthenticationRejected` | `InvalidTransition`，保持 `TransportLost` | 该状态下并无进行中的重新鉴别可供拒绝，事件本身被拒绝、状态不变、不消耗恢复次数；断线期间的撤权走 `AuthorizationRevoked`（→ `Closed`）。与 STATE-MACHINE-CONTRACT §2、ADR-007 §2.7.1 第 2 行一致（QFCORE-ADR-013 v2 §三.1，合并时补齐） |
 | Recovering／TransportLost | `RecoveryAborted`：恢复次数用尽（3 次）或主动放弃恢复 | Closed | 终态，见 §11 |
 | 任意有效会话状态（任一非 `Closed`） | `LeaseExpired`：租约到期 | Closed | 终态，无论联网与否一律进 `Closed`（F-01）；`Closed` 下再发操作统一 `SESSION_EXPIRED` |
 | Closed | 任何操作事件 | （拒绝） | 终态；须重新授权、从 Created 新建会话 |
@@ -253,7 +254,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 
 **模型错误映射（QFCORE-ADR-009 §八 U-14 完整版，文档侧冻结、模型实现由第二阶段完成，`e769bd0` 截止）**：`InputRejection` 枚举完整七项为 `SessionExpired`、`NotInputReady`、`LeaseExpired`、`GenerationMismatch`、`NonceReplay`、`SequenceViolation`、`PolicyDenied`。`accept_input()` 前置检查顺序固定为：**先判 Closed → `SessionExpired`；再判租约过期 → 进入 Closed → `LeaseExpired`；再判非 `InputReady` → `NotInputReady`**。`apply()` 事件入口也要有可明确映射为 `SESSION_EXPIRED` 的错误结果，不能只修 `accept_input()` 而留下另一条通道语义不一致。
 
-**错误映射（QFCORE-ADR-013 §四.10，2026-11-22）**：恢复中设备证明验签发生永久策略拒绝时，`POLICY_DENIED` → `ReauthenticationRejected` → `Closed`（仅当处于 `Recovering` 时）。若永久策略拒绝发生在 `TransportLost`（尚未开始重鉴别），不得凭空发起 `ReauthenticationRejected`，改用已有的全局撤销事件（`AuthorizationRevoked` 或 `RecoveryAborted`）→ `Closed`。本映射只定文档语义；Rust 模型对 `TransportLost + ReauthenticationRejected` 的处理仍与本文档不一致（`lib.rs:712` 仍接受该转移），属 10 号 STATE-MACHINE-CONTRACT 的 OPEN 项，由状态机线按裁决 §三.1 修复（新增 G-13 回归），本线不改 Rust 状态机代码。
+**错误映射（QFCORE-ADR-013 §四.10，2026-11-22）**：恢复中设备证明验签发生永久策略拒绝时，`POLICY_DENIED` → `ReauthenticationRejected` → `Closed`（仅当处于 `Recovering` 时）。若永久策略拒绝发生在 `TransportLost`（尚未开始重鉴别），不得凭空发起 `ReauthenticationRejected`，改用已有的全局撤销事件（`AuthorizationRevoked` 或 `RecoveryAborted`）→ `Closed`。本映射的文档语义与 Rust 模型已由 A 线 G-13 修复对齐（`lib.rs` 已移除 `(TransportLost, ReauthenticationRejected)` 合法分支，`contract.rs` 的 `recovery_transfer` 同步拆分，回归测试 G-13-REAUTH-SOURCE 已落地；STATE-MACHINE-CONTRACT §2 与 ADR-007 §2.7.1 的六行转移表一致），待 11 月 24 日针对性再审确认。
 
 ## 9. 重放防护
 
