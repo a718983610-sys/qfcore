@@ -7,6 +7,7 @@
 | QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 A：实验主版本 0 合法、缺失版本字段非法，`Envelope`／`Handshake` 的版本字段改用 proto3 `optional` 标量（§2.4，字段编号不变，模型线同步实现）；Wire Protocol 不得提前宣布正式 1.0。 |
 | QFCORE-ADR-013 | 2026-11-22 正式裁决（完整核验版 v2，B 线：协议与序列化）：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-013 v2 §三.6 补解析安全契约（§2.10）、§四.10 补错误映射（§2.11）、§三.4 核对字段 12 一致性（§2.8 注释）。01 号期限 11/23、02 号 11/24 设计再审、12/03 G2 检查；真实解析器与恶意字节测试列入 G2。 |
 | QFCORE-ADR-014 | 2026-11-22 针对性再审裁决（基线 f9d02fa）：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-014 §四修正 §2.10.2 内层解析自相矛盾（`Envelope.payload` 不是不透明字节串，按裁定六步流程解析，见 §2.10.2a）与 §2.10.6 黄金字节向量（V-01～V-12 补齐完整输入 bytes、预期错误码、拒绝层次、“未执行授权”断言，状态 GOLDEN／DESIGN／NOT_EXECUTED）；同步 PROTOCOL-v1 §2.4（新增 R8）。02 号 11/24 再审、12/03 G2 在真实解析器上执行向量。 |
+| QFCORE-ADR-015 | 2026-11-22 针对性再审第二轮裁决（基线 b4580ef）：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-015 §三冻结 QFCore Control Framing v1（§2.10.5／§2.10.6、PROTOCOL-v1 §2.2 同文）、V-09 说明外层前缀预检查、V-10 更正 `FF FF 0F` 为 262,143 字节、V-01～V-12 标明 test_entrypoint、补 V-13 完整接收链负向向量；PROTOCOL-v1 首页同步 01 已 APPROVED (DESIGN)、02／03 仍 OPEN。真实生成代码与恶意字节测试继续列 G2，12 月 3 日检查。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／协议负责人 |
@@ -152,7 +153,7 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 **解析流程（QFCORE-ADR-014 §四直接裁定；实施时按此顺序执行，任一步失败即整条消息拒绝、不进入下一步）：**
 
-1. **校验帧长度与资源预算**（§2.10.5）：先验长度前缀——单帧 > 1 MiB → `FRAME_TOO_LARGE` 并关闭会话；长度声明值 ≤ 0、或与实际到达字节数不符 → `MALFORMED_FRAME`；校验通过前不分配载荷缓冲、不开始解析。
+1. **校验帧长度与资源预算**（§2.10.5，QFCore Control Framing v1）：先读 4 字节大端长度前缀 `L`——`L = 0`、截断或非法编码 → `MALFORMED_FRAME`；`L > 1,048,572`（总线缆帧 `4+L > 1,048,576`）→ `FRAME_TOO_LARGE` 并关闭会话；校验通过前不分配载荷缓冲、不开始解析。长度预检查在等待或分配超长载荷前就拒绝（见 V-09）。
 2. **扫描／受限解析 `Envelope`**：逐字段读原始字段编号，信封层未知、重复、非法字段先拒绝（未知字段 `POLICY_DENIED`，重复的应唯一字段按 §2.10.4 拒绝）。
 3. **根据 `message_type` 选择唯一内层消息类型**（Handshake／Authorization／Control／Error）；`message_type` 缺失、为 `UNSPECIFIED` 或未知枚举值即拒绝。
 4. **检查并解析 `payload` 内的 Protobuf 消息**：按内层消息的已知字段编号表逐字段检查，未知、重复、非法字段即拒绝（`POLICY_DENIED`）；内层解析不完整、长度超出剩余字节即 `MALFORMED_FRAME`。
@@ -175,7 +176,32 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 #### 2.10.5 长度与深度限制
 
-- **先验证最大长度，再受限解析**：帧长度前缀先验（PROTOCOL-v1 §2.2：单帧 > 1 MiB → `FRAME_TOO_LARGE`，立即拒绝并关闭会话；控制帧载荷 > 64 KiB 同码）；长度声明值 ≤ 0、或与实际到达字节数不符 → `MALFORMED_FRAME`；长度校验通过前不得分配载荷缓冲、不得开始解析。
+**QFCore Control Framing v1**（QFCORE-ADR-015 §三，已冻结；PROTOCOL-v1 §2.2 同文）：
+
+```
+Frame := LengthPrefix[4] || EnvelopeBytes[L]
+
+LengthPrefix：uint32，大端
+  L = 后续 EnvelopeBytes 的字节数，不包含 LengthPrefix 自身
+
+有效范围：1 ≤ L ≤ 1,048,572
+总线缆帧：4 + L ≤ 1,048,576
+
+接收顺序：
+  先读 4 字节前缀
+  → 检查长度上限
+  → 受限读取恰好 L 字节
+  → 检查 Envelope
+  → 检查内层消息
+  → 鉴别、验签与授权
+
+长度为 0、截断或非法编码 → MALFORMED_FRAME
+超过最大长度 → FRAME_TOO_LARGE，并关闭当前会话
+```
+
+- **适用范围**：此规则只冻结本版流式控制信令 framing，不直接规定 QUIC DATAGRAM、视频帧、文件数据块必须采用同一格式；其他通道仍按 ADR-005 专项定义。
+- **与 §13.4 LP4 的关系**：§13.4 的 `LP4`（`4 字节大端长度＋原始字节`）是签名载荷内部的长度编码约定，不能仅因二者都用 4 字节大端就视为网络 framing 自动定稿。本节的帧长度前缀是独立的网络 framing 规则，以上规则块为准。
+- **先验证最大长度，再受限解析**：长度校验通过前不得分配载荷缓冲、不得开始解析；控制帧载荷 > 64 KiB 同样 `FRAME_TOO_LARGE`（见 §2.5／PROTOCOL-v1 §2.2）。
 - **嵌套深度**：本模式无嵌套消息字段，解析深度上限为 1（信封 → 内层消息）；任何声称更深嵌套的结构一律拒绝。
 - **资源消耗**：单条消息解析须在长度上限内完成；长度前缀声明的内层长度超过剩余字节即 `MALFORMED_FRAME`，不得按声明长度分配缓冲；`repeated` 字段条目数受消息总长度约束，不得另设无界分配。
 
@@ -183,7 +209,12 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 - 后续使用真实 `.proto` 编译后的解析器，对人工构造的非法线缆字节**直接测试**（G2，12/03 检查）；测试须在解析器层面构造非法字节、喂给真实解析器、断言拒绝码与“未执行任何授权”的结果，不得只测模型层的布尔标志。
 - 后续使用真实 `.proto` 编译后的解析器，对人工构造的非法线缆字节**直接测试**（G2，12/03 检查）；测试须在解析器层面构造非法字节、喂给真实解析器、断言拒绝码、拒绝层次与“未执行任何授权”的结果，不得只测模型层的布尔标志。
-- **状态：GOLDEN／DESIGN／NOT_EXECUTED**——以下 V-01～V-12 是完整、可重复运行的黄金字节样本（完整输入 bytes、预期错误码、拒绝层次、“未执行授权”断言四项齐全），不再是“测试向量设计清单”。G2 用真实解析器执行它们；执行前不得记为已通过。
+- **状态：GOLDEN／DESIGN／NOT_EXECUTED**——以下 V-01～V-13 是完整、可重复运行的黄金字节样本（完整输入 bytes、预期错误码、拒绝层次、“未执行授权”断言四项齐全），不再是“测试向量设计清单”。G2 用真实解析器执行它们；执行前不得记为已通过。
+- **test_entrypoint（QFCORE-ADR-015 §三）**：每条向量标明其测试入口，G2 不得把不同层次的输入不加区分地喂给同一个完整网络接收函数——
+  - `FRAME_PREFIX`：测试外层帧长度预检查（仅 4 字节大端长度前缀）。
+  - `ENVELOPE_PARSER`：测试已截取的 Envelope 字节（裸 Envelope 输入）。
+  - `INNER_MESSAGE_PARSER`：测试指定类型的内层消息（裸内层 Protobuf 输入；括号内注明消息类型）。
+  - `FULL_CHAIN`：测试完整接收链（长度前缀 → Envelope → 内层消息，沿链逐层通过、在指定安全层拒绝）。
 
 **最小合法基线消息**（所有向量由此派生；固定输入、固定字节）：
 
@@ -194,20 +225,21 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 约定：时间戳取值（1000／2000）仅为结构占位，不作有效期断言；`kid` A=`A0..BF`、B=`C0..DF`（A ≠ B）；`request_id`／`session_id`／`credential_id` 取固定递增字节，收到方不得把固定测试值当成生产有效凭据。十六进制一律小写、无空格；`‖` 仅用于说明拼接关系，向量正文以完整十六进制为准。
 
-- **V-01**（信封未知字段）：输入（104 B）`08001001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf980601`（最小合法 `Envelope` ‖ 未知字段 99 varint `98 06 01`，字段 99 标签 `(99<<3)|0=792`，值 1）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：信封字段扫描层（§2.10.2a 步骤 2）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-02**（握手未知字段）：输入（54 B）`28003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf980601`（最小合法 `Handshake` ‖ `98 06 01`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Handshake）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-03**（授权未知字段）：输入（161 B）`0a05636f6f726412102122232425262728292a2b2c2d2e2f301a07616363742d303122066465762d30312a101112131415161718191a1b1c1d1e1f2030013a010140e80748e80750d00f5a103132333435363738393a3b3c3d3e3f40624055555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555980601`（最小合法 `Authorization` ‖ `98 06 01`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Authorization）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-04**（控制未知字段）：输入（33 B）`080110011a040102030422104142434445464748494a4b4c4d4e4f502801980601`（最小合法 `Control` ‖ `98 06 01`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Control）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-05**（未知能力枚举）：输入（158 B）`0a05636f6f726412102122232425262728292a2b2c2d2e2f301a07616363742d303122066465762d30312a101112131415161718191a1b1c1d1e1f2030013a016340e80748e80750d00f5a103132333435363738393a3b3c3d3e3f40624055555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555`（最小合法 `Authorization`，但 `capabilities` 字段 7 packed 内容为未知枚举 99：`3A 01 63`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：枚举校验层（§2.10.3，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-06**（签名算法字段重复且值冲突）：输入（53 B）`28003001400160f9ffffffffffffffff0160006a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Handshake`，但 `device_signature_alg`（字段 12）出现两次：先 `-7` 的 10 字节 varint `60 F9 FF FF FF FF FF FF FF FF 01`，再 `0` 的 `60 00`）。预期 `POLICY_DENIED`（重复的应唯一字段）。拒绝层次：重复字段层（§2.10.4，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-07**（kid 字段重复且值不同）：输入（85 B）`28003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf6a20c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf`（最小合法 `Handshake`，但 `device_key_id`（字段 13）出现两次：`6A 20` ‖ 32 字节 A（`A0..BF`）‖ `6A 20` ‖ 32 字节 B（`C0..DF`），A ≠ B）。预期 `POLICY_DENIED`（重复的应唯一字段）。拒绝层次：重复字段层（§2.10.4，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-08**（版本字段重复）：输入（103 B）`080008001001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Envelope`，但 `protocol_major`（字段 1）出现两次：`08 00 08 00` ‖ 其余字段）。预期 `POLICY_DENIED`（重复的应唯一字段；在版本判定前拒绝）。拒绝层次：重复字段层（§2.10.4，信封解析步骤 2 内）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-09**（帧超长）：输入（4 B）`00100001`（帧长度前缀，声明 1,048,577 字节；其后 0 字节载荷。帧长度前缀采用 4 字节大端无符号长度，与 §13.4 `LP4` 约定一致，本次修订冻结为帧头长度前缀格式；G2 执行时以此为准）。预期 `FRAME_TOO_LARGE`，立即拒绝并关闭会话。拒绝层次：帧长度校验层（§2.10.2a 步骤 1）。断言：不按声明长度分配缓冲、无授权执行。
-- **V-10**（LEN 字段声明长度超出剩余字节）：输入（7 B）`9a06ffff0f0000`（未知 LEN 字段 99，标签 `9A 06`，声明长度 `FF FF 0F`=65,535，其后只跟 2 字节 `00 00`）。预期 `MALFORMED_FRAME`，拒绝且不按声明长度分配缓冲。拒绝层次：字段长度校验层——长度校验先于未知字段判定（声明长度与剩余字节不符时不进入字段语义解释）。断言：不按声明长度分配缓冲、无授权执行。
-- **V-11**（设备签名算法非法值）：输入（51 B）`28003001400160edffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Handshake`，但 `device_signature_alg` = -19：`60 ED FF FF FF FF FF FF FF FF 01`，-19 的 10 字节 varint）。预期 `POLICY_DENIED`（唯一允许值 -7；-19 为服务端授权算法，不得用于设备签名）。拒绝层次：算法值校验层（§2.8／PROTOCOL-v1 §13.4，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
-- **V-12**（缺失版本字段）：输入（99 B）`1001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Envelope` 去掉 `protocol_major` 字段 `08 00`）。预期 `INCOMPATIBLE_VERSION`（模型层 G-09 已有测试；G2 在真实解析器上重执行）。拒绝层次：版本存在性校验层（§2.10.2a 步骤 2 内，字段缺失非法）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-01**（信封未知字段；test_entrypoint：`ENVELOPE_PARSER`）：输入（104 B）`08001001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf980601`（最小合法 `Envelope` ‖ 未知字段 99 varint `98 06 01`，字段 99 标签 `(99<<3)|0=792`，值 1）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：信封字段扫描层（§2.10.2a 步骤 2）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-02**（握手未知字段；test_entrypoint：`INNER_MESSAGE_PARSER`（Handshake））：输入（54 B）`28003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf980601`（最小合法 `Handshake` ‖ `98 06 01`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Handshake）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-03**（授权未知字段；test_entrypoint：`INNER_MESSAGE_PARSER`（Authorization））：输入（161 B）`0a05636f6f726412102122232425262728292a2b2c2d2e2f301a07616363742d303122066465762d30312a101112131415161718191a1b1c1d1e1f2030013a010140e80748e80750d00f5a103132333435363738393a3b3c3d3e3f40624055555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555980601`（最小合法 `Authorization` ‖ `98 06 01`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Authorization）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-04**（控制未知字段；test_entrypoint：`INNER_MESSAGE_PARSER`（Control））：输入（33 B）`080110011a040102030422104142434445464748494a4b4c4d4e4f502801980601`（最小合法 `Control` ‖ `98 06 01`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Control）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-05**（未知能力枚举；test_entrypoint：`INNER_MESSAGE_PARSER`（Authorization））：输入（158 B）`0a05636f6f726412102122232425262728292a2b2c2d2e2f301a07616363742d303122066465762d30312a101112131415161718191a1b1c1d1e1f2030013a016340e80748e80750d00f5a103132333435363738393a3b3c3d3e3f40624055555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555`（最小合法 `Authorization`，但 `capabilities` 字段 7 packed 内容为未知枚举 99：`3A 01 63`）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：枚举校验层（§2.10.3，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-06**（签名算法字段重复且值冲突；test_entrypoint：`INNER_MESSAGE_PARSER`（Handshake））：输入（53 B）`28003001400160f9ffffffffffffffff0160006a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Handshake`，但 `device_signature_alg`（字段 12）出现两次：先 `-7` 的 10 字节 varint `60 F9 FF FF FF FF FF FF FF FF 01`，再 `0` 的 `60 00`）。预期 `POLICY_DENIED`（重复的应唯一字段）。拒绝层次：重复字段层（§2.10.4，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-07**（kid 字段重复且值不同；test_entrypoint：`INNER_MESSAGE_PARSER`（Handshake））：输入（85 B）`28003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf6a20c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf`（最小合法 `Handshake`，但 `device_key_id`（字段 13）出现两次：`6A 20` ‖ 32 字节 A（`A0..BF`）‖ `6A 20` ‖ 32 字节 B（`C0..DF`），A ≠ B）。预期 `POLICY_DENIED`（重复的应唯一字段）。拒绝层次：重复字段层（§2.10.4，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-08**（版本字段重复；test_entrypoint：`ENVELOPE_PARSER`）：输入（103 B）`080008001001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Envelope`，但 `protocol_major`（字段 1）出现两次：`08 00 08 00` ‖ 其余字段）。预期 `POLICY_DENIED`（重复的应唯一字段；在版本判定前拒绝）。拒绝层次：重复字段层（§2.10.4，信封解析步骤 2 内）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-09**（帧超长；test_entrypoint：`FRAME_PREFIX`）：输入（4 B）`00100001`（仅外层帧长度前缀，`0x00100001` = 1,048,577 字节；其后 0 字节载荷。1,048,577 > 1,048,572，故超过 QFCore Control Framing v1 的最大 Envelope 长度）。预期 `FRAME_TOO_LARGE`，立即拒绝并关闭会话。拒绝层次：帧长度校验层（§2.10.2a 步骤 1）。补充说明：本向量为外层前缀预检查——解析器应在等待或分配超长载荷前就拒绝，不得先等 1,048,577 字节到达、不得按声明长度分配缓冲。断言：不按声明长度分配缓冲、无授权执行。
+- **V-10**（LEN 字段声明长度超出剩余字节；test_entrypoint：`ENVELOPE_PARSER`）：输入（7 B）`9a06ffff0f0000`（未知 LEN 字段 99，标签 `9A 06`，声明长度 `FF FF 0F`=262,143 字节——Protobuf varint 每字节低 7 位连续移位：127 + 127×128 + 15×16384 = 262,143；其后只跟 2 字节 `00 00`）。预期 `MALFORMED_FRAME`，拒绝且不按声明长度分配缓冲。拒绝层次：字段长度校验层——长度校验先于未知字段判定（声明长度与剩余字节不符时不进入字段语义解释）。注：本向量为字段级长度校验，在 Envelope 与内层消息解析器中同规则执行，G2 默认以 Envelope 解析器执行。断言：不按声明长度分配缓冲、无授权执行。
+- **V-11**（设备签名算法非法值；test_entrypoint：`INNER_MESSAGE_PARSER`（Handshake））：输入（51 B）`28003001400160edffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Handshake`，但 `device_signature_alg` = -19：`60 ED FF FF FF FF FF FF FF FF 01`，-19 的 10 字节 varint）。预期 `POLICY_DENIED`（唯一允许值 -7；-19 为服务端授权算法，不得用于设备签名）。拒绝层次：算法值校验层（§2.8／PROTOCOL-v1 §13.4，内层解析步骤 4 内）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-12**（缺失版本字段；test_entrypoint：`ENVELOPE_PARSER`）：输入（99 B）`1001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`（最小合法 `Envelope` 去掉 `protocol_major` 字段 `08 00`）。预期 `INCOMPATIBLE_VERSION`（模型层 G-09 已有测试；G2 在真实解析器上重执行）。拒绝层次：版本存在性校验层（§2.10.2a 步骤 2 内，字段缺失非法）。断言：无能力授予、无会话状态转移、无输入执行。
+- **V-13**（完整接收链负向向量；test_entrypoint：`FULL_CHAIN`，自 `FRAME_PREFIX` 进入，逐层通过 `ENVELOPE_PARSER`，在 `INNER_MESSAGE_PARSER`（Handshake）拒绝）：输入（108 B）`0000006808001001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3628003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf980601`（完整输入 bytes = 4 字节大端长度前缀 `00000068`（L = 104）‖ 104 字节 Envelope ‖ 其中 payload 字段为 `4A 36` ‖ 54 字节 V-02 内层 Handshake；Envelope 本身与最小合法 Envelope 仅 payload 长度不同，`4A 33`→`4A 36`。由现有 V-02 包装得到，不推翻 V-01～V-12）。预期 `POLICY_DENIED`，整条拒绝。拒绝层次：内层消息字段扫描层（§2.10.2a 步骤 4，Handshake；外层前缀检查与 Envelope 检查均已通过，拒绝发生在内层解析层）。断言：帧长度预检查通过（104 在 1 ≤ L ≤ 1,048,572 内）、Envelope 层通过、内层 Handshake 未知字段 99 拒绝；无能力授予、无会话状态转移、无输入执行、无凭据签发；拒绝不泄露未知字段内容。
 
-- 每条向量须同时断言：拒绝码正确、拒绝层次正确、会话未执行任何授权操作（无能力授予、无状态转移、无输入执行、无凭据签发）、拒绝不泄露未知字段内容；通过标准为 12 条全部通过。
+- 每条向量须同时断言：拒绝码正确、拒绝层次正确、会话未执行任何授权操作（无能力授予、无状态转移、无输入执行、无凭据签发）、拒绝不泄露未知字段内容；通过标准为 13 条全部通过。
 
 #### 2.10.7 运行时选型约束
 
@@ -265,4 +297,5 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 4. 各端 Protobuf 生成器/运行时具体选型与版本锁定待 PROTOCOL-v1 审查定。
 5. 64 KiB 上限为设计取值，待实测后复核，调整须重审。
 6. 本 ADR 继续 **OPEN**（QFCORE-ADR-009）：规范化编码、实现测试以及后续跨语言互通门禁分别取得实际证据前，不得改为 APPROVED。QFCORE-ADR-014 §四关闭条件（内层解析规则修正＋完整黄金字节向量）已由本次修订落实，待 11/24 针对性再审改判。
-7. 版本字段存在性（QFCORE-ADR-010 §二 A）：`Envelope`／`Handshake` 的 `protocol_major`／`protocol_minor` 改为 proto3 `optional uint32`（§2.4，字段编号不变），由模型线在 `core.proto` 中落地并补 G-09 正反测试（期限 11/23）；本文档不直接改 `.proto` 文件。
+7. QFCORE-ADR-015（2026-11-22，第二轮针对性再审，基线 b4580ef）：本 ADR 继续 **OPEN**。ADR-015 §三关闭条件（QFCore Control Framing v1 冻结、V-09 外层前缀预检查说明、V-10 更正为 262,143、V-01～V-12 标明 test_entrypoint、补 V-13 完整接收链负向向量、PROTOCOL-v1 §2.2 同文）已由本次修订落实；真实生成代码与恶意字节测试继续列 G2，待再审改判。
+8. 版本字段存在性（QFCORE-ADR-010 §二 A）：`Envelope`／`Handshake` 的 `protocol_major`／`protocol_minor` 改为 proto3 `optional uint32`（§2.4，字段编号不变），由模型线在 `core.proto` 中落地并补 G-09 正反测试（期限 11/23）；本文档不直接改 `.proto` 文件。

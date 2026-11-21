@@ -6,6 +6,7 @@
 - **QFCORE-ADR-011 修订（2026-11-21）**：本文件按 GPT 正式裁决 QFCORE-ADR-011（四次 Windows Server 2022 软件 KSP 实测）修订：Windows 设备长期身份算法定为 ECDSA P-256 + SHA-256（§4）；新增 §13.4 设备身份签名契约（COSE_Sign1 + ES256，alg=-7，当时为 v1 设计决定、待确认）；§12 增加设备签名差异行；§14 补设备身份真实签名未实现声明。本文件审查状态继续为 **OPEN**，未改 verdict；其中当时待确认的项已由 QFCORE-ADR-012（2026-11-22）确认冻结，见 ADR-012 修订行。
 - **QFCORE-ADR-012 修订（2026-11-22）**：本文件按 GPT 正式裁决 QFCORE-ADR-012（审查基线 c284719）Q-11-1～Q-11-9 修订：设备签名封装冻结为 COSE_Sign1 + ES256（§13.1、§13.4）；规范化签名输入 DeviceProofPayloadV1 与 COSE Sig_structure 字节级冻结（§13.4）；kid 定义冻结（§13.4）；字段 12 缺失语义冻结（§13.4）；§12 设备签名行同步更新。本文件审查状态继续为 **OPEN**，未改 verdict；真实签名与跨平台验证未实现，仍由 Sprint 02 G2 把关。
 - **QFCORE-ADR-013 修订（2026-11-22，B 线：协议与序列化；依据为完整核验版 v2，33,269 字节）**：本文件按 GPT 正式裁决 QFCORE-ADR-013 v2（审查基线 1501d0f）修订 01／02 两项：未知安全字段解析硬性规则（§2.4）、可强制执行的协议版本升级策略（§3.1）、RECOVERY_DENIED 永久拒绝限定（§8、§11，v2 §三.2）、错误映射落地（§8、§11，v2 §四.10）、字段 12 与 external_aad 一致性确认（§13.4 补遗，v2 §三.4／§三.5，不重议、不改动）。本文件审查状态继续为 **OPEN**，未改 verdict；01 号期限 11/23、02 号 11/24 设计再审、11/26 G1。**勘误**：首版裁决存档（14,565 字节）漏了大段内容，已作废，不作依据；v2 §三.4 确认字段 12 即 `device_signature_alg`，不存在所谓“字段 12 = Device ID（16 字节 bstr）”的冻结定义，原任务书该表述以 v2 为准作废。
+- **QFCORE-ADR-015 修订（2026-11-22，针对性再审第二轮，基线 b4580ef）**：本文件按 GPT 正式裁决 QFCORE-ADR-015 §二末尾同步状态登记并按 §三修订 02 项：**01 PROTOCOL-v1 已 APPROVED (DESIGN)**（ADR-014 §三关闭条件已满足；真实版本握手检查留 G2）；**02 ADR-003、03 ADR-004 仍 OPEN**。本次只同步状态登记，不改 01 的结论本身。02 项修订：§2.2 与 ADR-003 §2.10.5 同文冻结 QFCore Control Framing v1，§2.4 R7 向量清单扩为 V-01～V-13；03／04／05 不由本次修订改动。
 - 依据：GPT 裁决 QFCORE-ADR-002（2026-11-20 21:27），`PROTOCOL-v0.md` 为历史草案，本文档为其继任者。
 - 范围：本规范只定义协议语义与契约，不包含任何真实网络实现、密码学实现与传输代码。
 
@@ -60,8 +61,33 @@
 
 ### 2.2 最大消息长度与长度校验
 
+**QFCore Control Framing v1**（QFCORE-ADR-015 §三，已冻结；ADR-003 §2.10.5 同文）：
+
+```
+Frame := LengthPrefix[4] || EnvelopeBytes[L]
+
+LengthPrefix：uint32，大端
+  L = 后续 EnvelopeBytes 的字节数，不包含 LengthPrefix 自身
+
+有效范围：1 ≤ L ≤ 1,048,572
+总线缆帧：4 + L ≤ 1,048,576
+
+接收顺序：
+  先读 4 字节前缀
+  → 检查长度上限
+  → 受限读取恰好 L 字节
+  → 检查 Envelope
+  → 检查内层消息
+  → 鉴别、验签与授权
+
+长度为 0、截断或非法编码 → MALFORMED_FRAME
+超过最大长度 → FRAME_TOO_LARGE，并关闭当前会话
+```
+
+- **适用范围**：此规则只冻结本版流式控制信令 framing，不直接规定 QUIC DATAGRAM、视频帧、文件数据块必须采用同一格式；其他通道仍按 ADR-005 专项定义。
+- **与 §13.4 LP4 的关系**：§13.4 的 `LP4`（`4 字节大端长度＋原始字节`）是签名载荷内部的长度编码约定，不能仅因二者都用 4 字节大端就视为网络 framing 自动定稿。本节的帧长度前缀是独立的网络 framing 规则，以上规则块为准。
 - 单帧总长度（含帧头）不得超过 `MAX_MESSAGE_BYTES`（1 MiB）。超过即为非法帧。
-- 接收方必须**先读长度前缀、校验长度、再分配载荷缓冲**：长度前缀声明值 ≤ 0、或 > `MAX_MESSAGE_BYTES`、或与实际到达字节数不符时，拒绝该帧，不分配对应大小的缓冲。
+- 接收方必须**先读长度前缀、校验长度、再分配载荷缓冲**：长度前缀声明值 `L = 0`、截断或非法编码、或与实际到达字节数不符时，拒绝该帧，不分配对应大小的缓冲；`L > 1,048,572`（总帧 `4+L > 1,048,576`）时同样不分配缓冲。
 - 拒绝规则（QFCORE-ADR-009 §三，错误码分工已冻结）：
   - 单帧总长度超过 1 MiB，或控制帧载荷超过 64 KiB：`FRAME_TOO_LARGE`，**立即拒绝并关闭当前会话**。
   - 长度为零、非法前缀、声明长度与实际消息不一致：`MALFORMED_FRAME`，**拒绝并关闭当前会话**。
@@ -85,7 +111,7 @@
 - **R4 重复即拒绝**：应唯一的安全字段重复出现即拒绝整条消息，不论两次值是否相同（不同解析器可能取不同值，见 ADR-003 §2.10）。
 - **R5 检查点**：安全字段检查在解析时执行、在验签与授权决策之前（见 ADR-003 §2.10 的解析安全契约）；未经安全字段检查的消息不得进入授权决策。
 - **R6 拒绝不泄露**：错误帧只带 `trace_id`／`session_id` 与错误码，不得回显未知字段内容。
-- **R7 测试**：负面测试覆盖每类安全消息的未知字段、未知枚举值与重复字段（向量清单见 ADR-003 §2.10 V-01～V-12，现为完整黄金字节向量：完整输入、预期错误码、拒绝层次、“未执行授权”断言四项齐全）；真实解析器上线前（G2，12/03）须对人工构造的非法线缆字节直接测试通过。
+- **R7 测试**：负面测试覆盖每类安全消息的未知字段、未知枚举值与重复字段（向量清单见 ADR-003 §2.10 V-01～V-13，现为完整黄金字节向量：完整输入、预期错误码、拒绝层次、“未执行授权”断言四项齐全；每条向量标明 test_entrypoint，V-13 为完整接收链负向向量）；真实解析器上线前（G2，12/03）须对人工构造的非法线缆字节直接测试通过。
 - **R8 内层解析**（QFCORE-ADR-014 02）：`Envelope.payload` 不是不透明字节串——它是内层 Protobuf 消息（Handshake／Authorization／Control／Error 之一，按 `message_type` 唯一确定）的完整字节，必须按 ADR-003 §2.10.2a 六步流程逐层解析并逐字段检查，不得跳过内层检查；`Control.parameters` 可按操作类型作不透明业务载荷，但使用前须按对应操作规范做长度、格式与权限检查；`Authorization.signature` 与 `Handshake.challenge_response` 由严格 COSE 解析器处理，不得当作已验证的普通 bytes。
 
 ## 3. 协议版本兼容
@@ -399,7 +425,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 
   `DeviceProofPayloadV1 = LP4("qfcore.device-proof.v1") || LP4(purpose) || nonce[16] || LP4(UTF8(device_id)) || U64_BE(generation) || kid[32]`
 
-  其中 `LP4 = 4 字节大端长度＋原始字节`；`purpose` 为 `"registration"`（注册）或 `"connection"`（建连），二者之一，不得缺省、不得用自由文本；注册 `generation = 0`（专用于注册，不代表存在 generation=0 的活跃会话），建连 `generation >= 1`（实际会话代次）；`nonce` 恰好 16 字节，由受信任协调服务签发；`device_id` 为被控设备标识 UTF-8 字节，须与注册记录一致；`generation` 为 8 字节大端无符号整数（`U64_BE`）；`kid` 为 32 字节原始摘要字节（见下）。`qfcore.device-proof.v1` 是本次新冻结的签名用途域，不是 kid 哈希的一部分。缺任一字段即拒绝。注册挑战签名只能用于注册，建连挑战签名只能用于建连，不得互相解释。
+  其中 `LP4 = 4 字节大端长度＋原始字节`；`purpose` 为 `"registration"`（注册）或 `"connection"`（建连），二者之一，不得缺省、不得用自由文本；注册 `generation = 0`（专用于注册，不代表存在 generation=0 的活跃会话），建连 `generation >= 1`（实际会话代次）；`nonce` 恰好 16 字节，由受信任协调服务签发；`device_id` 为被控设备标识 UTF-8 字节，须与注册记录一致；`generation` 为 8 字节大端无符号整数（`U64_BE`）；`kid` 为 32 字节原始摘要字节（见下）。`qfcore.device-proof.v1` 是本次新冻结的签名用途域，不是 kid 哈希的一部分。缺任一字段即拒绝。注册挑战签名只能用于注册，建连挑战签名只能用于建连，不得互相解释。**注意**：此处的 `LP4` 只是签名载荷内部的长度编码约定，不能仅因它与网络帧长度前缀同为 4 字节大端，就视为网络 framing 自动定稿；网络 framing 以 §2.2 的 QFCore Control Framing v1 规则块为准（QFCORE-ADR-015 §三）。
 - **挑战记录绑定（已冻结，Q-11-9）**：建连时服务端挑战记录须绑定本次 `session_id`、账号主体、设备身份、代次、有效期和已消耗状态；验证时先核对挑战记录与本次会话上下文，再执行密码学验签；不能只验签名有效就认定请求属于正确会话。注册没有已建立的会话，`generation=0` 是注册证明专用值，不能被解释为 PROTOCOL v1 的合法活跃会话代次；正常会话仍从 1 开始（见 §4）。
 - **COSE 结构（已冻结，Q-11-1／Q-11-9）**：protected header 固定为 deterministic CBOR `{1: -7, 4: kid[32]}`；`external_aad = h''`（本次新增的协议决定，不是声称现有代码已实现）；`Sig_structure = CBOR(["Signature1", bstr(protected_header), h'', bstr(DeviceProofPayloadV1)])`；`digest = SHA-256(Sig_structure)`；`signature = NCryptSignHash(P256_key_handle, digest)`；`wire_signature = COSE_Sign1(protected, unprotected={}, payload=null, signature=R‖S)`；外层 CBOR tag 18。Windows 端对完整 Sig_structure 做 SHA-256 后调 NCryptSignHash，不得签错原始对象。protected header 采用 deterministic CBOR 编码，重复 header label 一律拒绝；Sig_structure 使用收到的原始 protected-header 字节构造，不得随意重新序列化 protected header 后再签名／验签。unprotected header 为空，不接受安全关键字段覆盖。
 - **公钥格式与 kid 绑定（已冻结，Q-11-2／Q-11-3）**：设备公钥为 **65 字节未压缩点（0x04‖X‖Y）**，X、Y 各 32 字节大端。kid（`device_key_id`）为**设备密钥指纹 = SHA-256（65 字节未压缩点 0x04‖X‖Y）的 32 字节原始摘要**，不加其他前缀、后缀或域分隔；不包含 Windows 的 8 字节 ECC BLOB 头。Windows EccPublicBlob → SEC1 转换规则：输入 72 字节 `EccPublicBlob`（8 字节头 Magic + cbKey，后接 32 字节大端 X、32 字节大端 Y），输出 65 字节 `0x04‖X‖Y`；转换器必须检查：Blob 总长度恰好 72 字节；`dwMagic` 对应 `BCRYPT_ECDSA_PUBLIC_P256_MAGIC`；`cbKey` 等于 32，按 Windows 原生结构布局解析头部；X、Y 均为各 32 字节大端整数；目标公钥是 P-256 曲线上的有效非无穷远点，由成熟密码库检查；不把 8 字节 Blob 头加入 hash，也不把整个 72 字节 Blob 当作设备指纹。注册时登记公钥与 kid；每次验签须同时核对 kid 与公钥指纹——kid 须等于 SHA-256（登记公钥）的摘要，且签名须能以该公钥验证；不允许仅凭客户端自报的 kid 就接受设备身份，必须与受信任注册记录及签名验证结果一致。真实公钥提取与 Rust 互通留 Sprint 02 G2 验证。
