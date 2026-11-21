@@ -66,6 +66,8 @@
 ### AUTH-REV-T-04：被共享人越权操作被拒绝
 
 - **分层**：Sprint 01 模拟；Sprint 02 真实网络复测。
+- **证据状态**：模型部分（见“实际证据总览”）。
+- **共享权限（QFCORE-ADR-010 §三 Q-2）**：被共享人默认只可获得 `view.desktop`；`input.pointer`／`input.keyboard`、`clipboard.read`、`file.read` 须所有者逐项显式授予；`clipboard.write`、`file.write`、`automation.execute`、设备解绑、密钥轮换、SYSTEM／UAC 操作一律禁止授予。持续共享授权最长 7 天；每次实际会话仍需独立的短期凭据和最长 30 秒租约；撤销立即生效。全文见 `docs/TRUST-MODEL.md`“共享权限（Q-2）”一节。
 - **前置条件**：被共享人账号仅被授予 `view.desktop`；设备所有权仍属所有者。
 - **操作步骤**：1）被共享人尝试键盘输入；2）被共享人尝试解绑设备；3）被共享人尝试发起密钥轮换。
 - **预期结果**：三项操作全部被拒绝；解绑与轮换请求不得到达执行层；拒绝原因与权限矩阵（`TRUST-MODEL.md`）一致。
