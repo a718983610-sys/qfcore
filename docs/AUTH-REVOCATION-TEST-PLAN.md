@@ -121,7 +121,7 @@
 ### AUTH-REV-T-11：断线期间撤权，恢复后不得继续操作
 
 - **分层**：Sprint 01 模拟；Sprint 02 真实网络复测。
-- **证据状态**：设计文字（组合场景待补，第二阶段补测 G-07）。M-08 与 M-11 各自有模型测试，但本组合流程无测试。
+- **证据状态**：模型部分。G-07 测试 `revocation_during_transport_lost_blocks_recovery` 覆盖组合分支 A（恢复时续期被拒）与 B（恢复时重建被拒）；分支 D（恢复中租约到期进 Closed）与 E（恢复中授权被撤销进 Closed）由 F-03 测试 `recovery_failure_destinations` 覆盖；分支 C（断线期间设备解绑后恢复被拒）无模型操作——Session 模型中无解绑操作，仍为设计文字。
 - **前置条件**：会话处于 InputReady；模拟网络断开；断开期间协调服务撤销该会话授权。
 - **操作步骤**：1）断开期间保持 Agent 离线；2）网络恢复后 Agent 尝试续期旧租约；3）Agent 尝试用旧凭据重建连接。
 - **预期结果**：续期与重建均被拒绝；Agent 在剩余租约 30 秒内自动停止（租约到期兜底）；恢复须重新走完整三方身份验证与新授权签发，且因授权已撤销而被拒绝。
@@ -146,7 +146,7 @@
 ### AUTH-REV-T-14：本地进程重启后旧凭据失效
 
 - **分层**：Sprint 01 模拟（状态机重启语义）；Sprint 02 真实网络复测。
-- **证据状态**：设计文字（模型语义待补，第二阶段补测 G-08）；12 用例不含进程重启。
+- **证据状态**：模型部分。G-08 测试 `process_restart_new_session_inherits_nothing` 覆盖组合分支 A（重启后旧租约续期被拒）与 B（重启后旧凭据重建被拒）；分支 D（新会话代次从 1 开始，旧代次输入被拒）由 `input_sequence_restarts_at_one_in_new_generation` 与 `recovery_new_generation_sequence_restarts_at_zero` 覆盖；分支 C（重启前已撤销的授权在重启后仍被拒）无单一直接组合测试，仅由“撤销终态＋新会话不继承”两条性质间接保证。
 - **前置条件**：会话处于 InputReady；模拟 Agent 进程重启（状态机复位）。
 - **操作步骤**：1）重启后持旧租约标识请求续期；2）重启后持旧建连凭据请求重建连接；3）观察是否须重新鉴别。
 - **预期结果**：旧租约与旧凭据均失效，续期与重建均被拒绝；重启后必须重新走三方身份验证与新授权签发；重启前已按下的逻辑按键状态不得在重启后继续生效。
@@ -157,7 +157,7 @@
 ### AUTH-REV-T-15：非 InputReady 状态发输入被拒绝
 
 - **分层**：Sprint 01 模拟（第二阶段补测 G-04）；Sprint 02 真实网络复测。
-- **证据状态**：设计文字（待补）。
+- **证据状态**：模型已覆盖。G-04 测试 `input_in_transport_ready_and_first_frame_is_rejected`（TransportReady／FirstFrame 直接测试）；TransportLost 由 `input_after_transport_lost_is_rejected` 覆盖，Closed 由 G-03 测试覆盖；Connecting／Created／Recovering 三态无逐态测试，依赖同一条统一状态首检（非 InputReady 即拒绝）。
 - **前置条件**：会话分别处于 `TransportReady`、`FirstFrame`（及 `Connecting`、`Created`、`TransportLost`、`Recovering`、`Closed`）。
 - **操作步骤**：在上述各状态下经 `accept_input` 提交输入帧。
 - **预期结果**：`TransportReady`／`FirstFrame` 下返回 `INPUT_NOT_READY`（可重试，发送方待进入 InputReady 后重新发送；接收方不缓存、不代执行），状态不变；`Closed` 下返回 `SessionExpired`（见 T-16）；其余非 InputReady 状态同样拒绝，不执行、不缓存。
@@ -165,7 +165,7 @@
 ### AUTH-REV-T-16：Closed 状态再发控制帧返回 SESSION_EXPIRED
 
 - **分层**：Sprint 01 模拟（第二阶段补测 G-03）；Sprint 02 真实网络复测。
-- **证据状态**：设计文字（待补）。
+- **证据状态**：模型已覆盖。G-03 测试 `closed_input_returns_session_expired`、`invalid_transition_error_code_only_session_expired_when_closed`、`lease_expiry_moment_vs_after`；`apply()` 入口映射同步测试。完整七项枚举与检查顺序以取回补正完整版为准。
 - **前置条件**：会话已 Closed（主动关闭／撤销／租约到期任一路径）。
 - **操作步骤**：再发控制／输入／文件帧；另在 `apply()` 事件入口发事件。
 - **预期结果**：一律拒绝，返回 `SESSION_EXPIRED`；`accept_input()` 检查顺序为先判 Closed → `SessionExpired`，再判租约过期 → `LeaseExpired`，再判非 InputReady → `NotInputReady`（ADR-009 取回补正完整版；`InputRejection` 完整七项含 `PolicyDenied`）；`apply()` 事件入口的错误结果也可明确映射为 `SESSION_EXPIRED`；不得以“重连旧会话”名义复活；须重新授权、从 Created 新建会话。租约到期瞬间的错误码为 `LEASE_EXPIRED`，到期之后的操作为 `SESSION_EXPIRED`。
@@ -173,7 +173,7 @@
 ### AUTH-REV-T-17：恢复次数耗尽与退避
 
 - **分层**：Sprint 01 模拟（第二阶段补测 F-04）；Sprint 02 真实网络复测。
-- **证据状态**：设计文字（待补）。
+- **证据状态**：模型已覆盖。F-04 测试 `recovery_three_attempts_then_closed`（第三次失败立即 `RecoveryAborted → Closed`）、`new_interruption_resets_recovery_count`、`recovery_failure_destinations`、`connect_timeout_during_recovery_is_a_transient_failure`；1s/2s/4s 退避值为模型常量 `RECOVERY_BACKOFF_MS [1000, 2000, 4000]`，由恢复逻辑消费，非墙钟实测；永久拒绝分支直接进 Closed，不消耗重试次数。
 - **前置条件**：会话处于 InputReady；模拟传输中断（暂时网络不可用）。
 - **操作步骤**：1）第一次恢复尝试在故障确认后 1 秒发起，失败；2）第二次在第一次失败后 2 秒发起，失败；3）第三次在第二次失败后 4 秒发起，失败。
 - **预期结果**：第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝直接停止重试；恢复期间不自动重放旧鼠标点击、键盘输入或其他非幂等操作。永久拒绝分支（撤权／解绑／伪造／过期／用户取消／恢复中租约到期）直接进 `Closed`，不消耗重试次数作“临时失败”处理。
@@ -193,12 +193,12 @@
 | 类别 | 用例 | Sprint 01 模拟 | Sprint 02 真实网络 | 证据状态 |
 |---|---|---|---|---|
 | 正常路径 | AUTH-REV-T-01～02 | 执行 | 复测 | T-01 模型部分；T-02 模型已覆盖 |
-| 越权 | AUTH-REV-T-03～04 | 执行 | 复测 | 设计文字（M-04 NOT_IMPLEMENTED，G-01 待补） |
+| 越权 | AUTH-REV-T-03～04 | 执行 | 复测 | T-03 模型已覆盖（G-01）；T-04 模型部分（解绑与密钥轮换无模型操作） |
 | 重放 | AUTH-REV-T-05～06 | 执行 | 复测 | T-05 模型部分；T-06 模型已覆盖（含 U-13 差异） |
 | 过期 | AUTH-REV-T-07～09 | 执行 | 复测 | T-07/T-08 模型部分；T-09 模型已覆盖（含错误码差异） |
-| 断线 | AUTH-REV-T-10～11 | 执行 | 复测 | T-10 模型已覆盖；T-11 设计文字（组合待补，G-07） |
-| 错误续期 | AUTH-REV-T-12～14 | 执行 | 复测 | T-12 模型已覆盖；T-13 模型部分；T-14 设计文字（G-08 待补） |
-| 状态与恢复 | AUTH-REV-T-15～17 | 执行（第二阶段补测） | 复测 | 设计文字（G-04/G-03/F-04 待补） |
+| 断线 | AUTH-REV-T-10～11 | 执行 | 复测 | T-10 模型已覆盖；T-11 模型部分（分支 C 未测） |
+| 错误续期 | AUTH-REV-T-12～14 | 执行 | 复测 | T-12 模型已覆盖；T-13 模型部分；T-14 模型部分（分支 C 无单一直接组合测试） |
+| 状态与恢复 | AUTH-REV-T-15～17 | 执行（第二阶段补测） | 复测 | T-15～T-17 模型已覆盖（G-04/G-03/F-04） |
 
 **说明**：上表“执行”指计划内安排，不等于已执行通过；实际证据状态以“实际证据总览”一节为准。模拟通过不得作为真实网络通过的证据。
 
