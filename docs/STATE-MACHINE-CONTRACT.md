@@ -110,6 +110,7 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 - 恢复失败终态（F-03；QFCORE-ADR-010 §二 C）：`ReauthenticationFailed`（暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可）→ `Closed` 立即终止；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。
 - 恢复后旧会话凭据失效：任何携带旧 `generation` 的输入提交一律拒绝
   （`InputRejection::GenerationMismatch`），与 nonce/序号是否新鲜无关。
+- 会话标识（U-12，QFCORE-ADR-010 §四）：可恢复的传输中断沿用同一 `session_id`，`ReauthenticationSucceeded` 后 `generation +1`；会话进入 `Closed` 后原 ID 永久终止，重新授权须生成全新 128-bit 随机 `session_id`、`generation` 从 1 开始；进程重启不继承旧授权，账号／设备主体变化必须全新会话。有效会话身份至少绑定 (`session_id`, `generation`, `device_id`, `account_principal`)。生产 `session_id` 须由操作系统安全随机源生成；Rust 模型计数器只作测试。
 - 断线恢复**不得自动重放**未经确认的鼠标点击、文本提交或危险操作：
   进入 `TransportLost` 时 `pending_unconfirmed` 被丢弃且只计入累计丢弃数，
   没有任何“恢复后重发”路径；用户/控制端如需重做，必须在新代次下重新提交
