@@ -411,6 +411,68 @@ pub fn may_auto_replay(operation_confirmed: bool, is_dangerous: bool) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Q-1 — Registration / login failure rate limits (ADR-010 §三 Q-1).
+// ---------------------------------------------------------------------------
+
+/// One fixed-window failure bucket rule: `max_failures` failures
+/// inside `window_ms` trigger a `cooldown_ms` refusal; reaching
+/// `alert_threshold` failures inside the window raises an alert
+/// (without refusing yet).
+///
+/// This is the single definition of the four Q-1 rules. The model
+/// implementation in [`crate::ratelimit`] only applies them; the
+/// consistency tests drive the store with exactly these values.
+/// Real-service load / NAT-injury testing is G2 work, not modelled
+/// here.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct RateLimitRule {
+    /// Failure-counting window (ms).
+    pub window_ms: u64,
+    /// Failures inside the window that trigger the cooldown.
+    pub max_failures: u32,
+    /// Refusal duration once triggered (ms).
+    pub cooldown_ms: u64,
+    /// Failures inside the window that raise an alert.
+    pub alert_threshold: u32,
+}
+
+/// Device registration challenge failures, same device identity +
+/// source: 5 failures in 10 minutes, cool 15 minutes, alert at 3.
+pub const RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE: RateLimitRule = RateLimitRule {
+    window_ms: 10 * 60 * 1000,
+    max_failures: 5,
+    cooldown_ms: 15 * 60 * 1000,
+    alert_threshold: 3,
+};
+
+/// Device registration failures, same source IP: 20 failures in 10
+/// minutes, cool 10 minutes, alert at 10.
+pub const RATE_LIMIT_DEVICE_REGISTRATION_IP: RateLimitRule = RateLimitRule {
+    window_ms: 10 * 60 * 1000,
+    max_failures: 20,
+    cooldown_ms: 10 * 60 * 1000,
+    alert_threshold: 10,
+};
+
+/// Login failures, same account + source: 5 failures in 15 minutes,
+/// cool 15 minutes, alert at 3.
+pub const RATE_LIMIT_LOGIN_ACCOUNT: RateLimitRule = RateLimitRule {
+    window_ms: 15 * 60 * 1000,
+    max_failures: 5,
+    cooldown_ms: 15 * 60 * 1000,
+    alert_threshold: 3,
+};
+
+/// Login failures, same source IP: 30 failures in 10 minutes, cool
+/// 10 minutes, alert at 10.
+pub const RATE_LIMIT_LOGIN_IP: RateLimitRule = RateLimitRule {
+    window_ms: 10 * 60 * 1000,
+    max_failures: 30,
+    cooldown_ms: 10 * 60 * 1000,
+    alert_threshold: 10,
+};
+
+// ---------------------------------------------------------------------------
 // §8 — Error-code table: trigger -> retryable?
 // ---------------------------------------------------------------------------
 

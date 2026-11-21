@@ -13,7 +13,8 @@
 use qfcore_protocol::contract::*;
 use qfcore_protocol::{
     Action, AuthorizationSnapshot, Capability, FrameError, InputKind, InputRejection,
-    InputSequencer, SequencerError, Session, SessionEvent, SessionState,
+    InputSequencer, RateLimitDecision, RateLimitStore, SequencerError, Session, SessionEvent,
+    SessionState,
 };
 
 fn full_authorization(session_id: [u8; 16], generation: u64) -> AuthorizationSnapshot {
@@ -581,4 +582,83 @@ fn g12_generation_contract_and_session_agree() {
     // A live session cannot be reopened into a second live object.
     let live = reach_input_ready();
     assert_eq!(live.reopen_after_closed(), None);
+}
+
+// --- Q-1 (ADR-010 §三): rate-limit rules, contract vs. store -------------
+//
+// The store must apply exactly the thresholds the contract declares:
+// drive each bucket with the contract's own `max_failures` /
+// `cooldown_ms` and require the trip to happen exactly there (U-15).
+// All times are injected `now_ms` values — a fake clock, never sleep.
+
+#[test]
+fn q1_rate_limit_rules_match_contract() {
+    // Device registration challenge, per (device, source).
+    let rule = RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE;
+    let mut store = RateLimitStore::new();
+    for attempt in 1..=rule.max_failures {
+        let decision =
+            store.record_device_registration_failure("dev-1", "10.0.0.1", u64::from(attempt));
+        if attempt < rule.max_failures {
+            assert!(decision.is_allowed(), "attempt {attempt} must be allowed");
+        } else {
+            assert_eq!(
+                decision,
+                RateLimitDecision::Cooling {
+                    retry_after_ms: rule.cooldown_ms
+                }
+            );
+        }
+    }
+    // Login, per (account, source).
+    let rule = RATE_LIMIT_LOGIN_ACCOUNT;
+    let mut store = RateLimitStore::new();
+    for attempt in 1..=rule.max_failures {
+        let decision = store.record_login_failure("acct-1", "10.0.0.2", u64::from(attempt));
+        if attempt < rule.max_failures {
+            assert!(decision.is_allowed(), "attempt {attempt} must be allowed");
+        } else {
+            assert_eq!(
+                decision,
+                RateLimitDecision::Cooling {
+                    retry_after_ms: rule.cooldown_ms
+                }
+            );
+        }
+    }
+    // The IP buckets need a fresh identity per failure so the
+    // per-identity bucket never trips first.
+    let rule = RATE_LIMIT_DEVICE_REGISTRATION_IP;
+    let mut store = RateLimitStore::new();
+    for attempt in 1..=rule.max_failures {
+        let device = format!("dev-{attempt}");
+        let decision =
+            store.record_device_registration_failure(&device, "10.0.0.9", u64::from(attempt));
+        if attempt < rule.max_failures {
+            assert!(decision.is_allowed(), "attempt {attempt} must be allowed");
+        } else {
+            assert_eq!(
+                decision,
+                RateLimitDecision::Cooling {
+                    retry_after_ms: rule.cooldown_ms
+                }
+            );
+        }
+    }
+    let rule = RATE_LIMIT_LOGIN_IP;
+    let mut store = RateLimitStore::new();
+    for attempt in 1..=rule.max_failures {
+        let account = format!("acct-{attempt}");
+        let decision = store.record_login_failure(&account, "10.0.0.3", u64::from(attempt));
+        if attempt < rule.max_failures {
+            assert!(decision.is_allowed(), "attempt {attempt} must be allowed");
+        } else {
+            assert_eq!(
+                decision,
+                RateLimitDecision::Cooling {
+                    retry_after_ms: rule.cooldown_ms
+                }
+            );
+        }
+    }
 }

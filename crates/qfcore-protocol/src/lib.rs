@@ -96,12 +96,14 @@ pub mod contract;
 pub mod credential;
 pub mod frame;
 pub mod input;
+pub mod ratelimit;
 pub mod signature;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};
 pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
+pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;

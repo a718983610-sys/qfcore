@@ -594,3 +594,36 @@ fn g11_pointer_move_merge_saturates_instead_of_wrapping() {
         (i32::MAX, i32::MIN)
     );
 }
+
+// --- Q-1 (ADR-010 §三): rate-limit rule values ----------------------------
+//
+// The four buckets, exactly as frozen by the ruling. The store tests
+// prove the behaviour; these lock the numbers at the contract layer.
+
+#[test]
+fn q1_rate_limit_rule_values_match_ruling() {
+    // Device registration challenge, same device + source: 10 min / 5 /
+    // cool 15 min / alert 3.
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.window_ms, 600_000);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.max_failures, 5);
+    assert_eq!(
+        RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.cooldown_ms,
+        900_000
+    );
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE.alert_threshold, 3);
+    // Device registration, same IP: 10 min / 20 / cool 10 min / alert 10.
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.window_ms, 600_000);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.max_failures, 20);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.cooldown_ms, 600_000);
+    assert_eq!(RATE_LIMIT_DEVICE_REGISTRATION_IP.alert_threshold, 10);
+    // Login, same account + source: 15 min / 5 / cool 15 min / alert 3.
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.window_ms, 900_000);
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.max_failures, 5);
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.cooldown_ms, 900_000);
+    assert_eq!(RATE_LIMIT_LOGIN_ACCOUNT.alert_threshold, 3);
+    // Login, same IP: 10 min / 30 / cool 10 min / alert 10.
+    assert_eq!(RATE_LIMIT_LOGIN_IP.window_ms, 600_000);
+    assert_eq!(RATE_LIMIT_LOGIN_IP.max_failures, 30);
+    assert_eq!(RATE_LIMIT_LOGIN_IP.cooldown_ms, 600_000);
+    assert_eq!(RATE_LIMIT_LOGIN_IP.alert_threshold, 10);
+}
