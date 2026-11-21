@@ -296,30 +296,30 @@
 
 ## 8. QFCORE-ADR-013 提前正式复核登记（2026-11-22，完整核验版 v2 为准）
 
-QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 4m 9s；基线 feat/s01-foundation = 1501d0f；GitHub Actions 运行 44938634291 success；Rust 测试 159/159 通过：99＋46＋14）。结论：**5 项 APPROVED、7 项 OPEN、0 项 REJECTED**。11/24 只对整改完成的 OPEN 项作针对性再审；11/26 G1 按期执行，绝不顺延；main 继续冻结（f429bf9）。
+QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 4m 9s；基线 feat/s01-foundation = 1501d0f；GitHub Actions 运行 44938634291 success；Rust 测试 159/159 通过：99＋46＋14）。结论（ADR-013 当时）：**5 项 APPROVED、7 项 OPEN、0 项 REJECTED**。经三轮针对性再审——ADR-014（06、10）、ADR-015（01）、ADR-016（02、03）——累计为 **10 项 APPROVED、2 项 OPEN、0 项 REJECTED**（QFCORE-ADR-016，2026-11-22）。11/24 只对整改完成的 OPEN 项作针对性再审；11/26 G1 按期执行，绝不顺延；main 继续冻结（f429bf9）。
 
 裁决依据以完整核验版 v2 为准：`~/workspace/goals/qfremote-meshcentral/hidden_files/gpt-review-1124-final-ruling-20261122-full-v2.md`（33,269 字节）。首版存档（14,565 字节）漏了大段内容，仅作取回过程记录，不作裁决依据。Canvas 部分与首版 Canvas 存档 `gpt-review-1124-final-ruling-20261122.md` 内容一致。
 
 **G1 总体状态（v2 §五）：截至 1501d0f 为 NO-GO · 待整改，不允许把整体安全协议与设备身份链宣布为 G1 全面通过；若 11/26 仍有阻塞项，结论为 PARTIAL DESIGN GO / FULL G1 NO-GO，不因为日程到了就自动通过。**
 
-### 8.1 十二项 verdict 总表（与裁决 v2 §二一致）
+### 8.1 十二项 verdict 总表（基线为裁决 v2 §二；01、06、10、02、03 行已按 ADR-014／ADR-015／ADR-016 更新，见 8.5）
 
 | 编号 | 检查项 | 裁决 | 负责人／期限（v2 §二） | 状态 |
 |---|---|---|---|---|
-| 01 | PROTOCOL-v1 | OPEN | Muse／协议与会话；11/23 | OPEN（见 8.2） |
-| 02 | ADR-003 序列化 | OPEN | Muse／协议与序列化；11/24 设计再审，12/03 G2 检查 | OPEN（见 8.2） |
-| 03 | ADR-004 密钥生命周期 | OPEN | Muse／Windows 安全与身份；11/23 修订，11/24 再审 | OPEN（见 8.2） |
+| 01 | PROTOCOL-v1 | APPROVED | Muse／协议与会话；QFCORE-ADR-015 改判 APPROVED (DESIGN)，真实版本握手检查留 G2（12/03 检查） | APPROVED（见 8.3） |
+| 02 | ADR-003 序列化 | APPROVED | Muse／协议与序列化；QFCORE-ADR-016 改判 APPROVED (DESIGN)，12/03 G2 检查（真实生成代码与恶意字节测试） | APPROVED（见 8.3） |
+| 03 | ADR-004 密钥生命周期 | APPROVED | Muse／Windows 安全与身份；QFCORE-ADR-016 改判 APPROVED (DESIGN)，Q-11-9 六项全部 PASS (DESIGN)，12/03 G2 检查 | APPROVED（见 8.3） |
 | 04 | ADR-005 传输分界 | OPEN | Muse／传输负责人；11/26 初稿，12/03 选型门禁 | OPEN（见 8.2） |
 | 05 | ADR-006 LEA/USH | OPEN | Muse／Windows 安全负责人；11/23 计划，12/10 审计结论 | OPEN（见 8.2） |
-| 06 | ADR-007 断线重授权 | OPEN | Muse／会话负责人；11/23 | OPEN（见 8.2） |
+| 06 | ADR-007 断线重授权 | APPROVED | Muse／会话负责人；QFCORE-ADR-014 改判 APPROVED (DESIGN)，12/03 G2 检查（真实恢复鉴别等） | APPROVED（见 8.3） |
 | 07 | DEVICE-REGISTRATION-AUTH-v1 | APPROVED | Muse／身份安全；11/23 文字收尾，12/03 G2 检查 | APPROVED（见 8.3） |
 | 08 | SESSION-AUTHORIZATION-v1 | APPROVED | Muse／会话授权；设计已关闭，12/03 G2 检查 | APPROVED（见 8.3） |
 | 09 | TRUST-MODEL | APPROVED | Muse／安全架构；设计已关闭，11/23 清理引用 | APPROVED（见 8.3） |
-| 10 | STATE-MACHINE-CONTRACT | OPEN | Muse／Rust 状态机；11/23 修复复测 | OPEN（见 8.2） |
+| 10 | STATE-MACHINE-CONTRACT | APPROVED | Muse／Rust 状态机；QFCORE-ADR-014 恢复 APPROVED (DESIGN)，12/03 G2 检查 | APPROVED（见 8.3） |
 | 11 | AUTH-REVOCATION-TEST-PLAN | APPROVED | Muse／测试与安全；11/23 补计划，11/26 检查 | APPROVED（见 8.3） |
 | 12 | THREAT-MODEL | APPROVED | Muse／安全负责人；11/23 文字修订，G2 持续验收 | APPROVED（见 8.3） |
 
-### 8.2 七项 OPEN（逐项登记：问题编号、来源、影响范围、缓解措施、负责人、完成时间）
+### 8.2 七项 OPEN（逐项登记：问题编号、来源、影响范围、缓解措施、负责人、完成时间；历史记述：ADR-013 当时的七项，其中 01、02、03、06、10 已由 ADR-014／ADR-015／ADR-016 关闭设计，见 8.5；仅 04、05 仍 OPEN）
 
 #### ADR013-01 — PROTOCOL-v1：未知安全字段解析行为未硬性限定，缺可强制执行的协议版本升级策略；§6.2 与 Rust 对 `ReauthenticationRejected` 源状态不一致，§8 的 `RECOVERY_DENIED` 仍混淆临时与永久失败
 
@@ -329,6 +329,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **缓解措施：** 在 PROTOCOL-v1 中以硬性规则限定未知安全字段的解析行为（未知安全授权字段一律 `POLICY_DENIED`，不得据未识别字段执行任何授权）；补一个已实施、可强制执行的协议版本升级策略（版本协商与不兼容拒绝见 PROTOCOL-v1 §3）；修正文档和模型（§6.2 显式冻结六行转移表，§8 的 `RECOVERY_DENIED` 仅用于永久拒绝）并补回归测试。
 - **负责人：** Muse／协议与会话负责人。
 - **完成时间：** **11/23**；11/24 针对性再审；最终结论 12/10。
+- **关闭登记：** 已由 QFCORE-ADR-015（2026-11-22，基线 b4580ef）改判 APPROVED (DESIGN)，设计已关闭；真实版本握手检查留 G2（12/03 检查）。
 
 #### ADR013-02 — ADR-003 序列化：字段 12 已冻结但未知安全字段真实解析路径未证明
 
@@ -338,6 +339,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **缓解措施：** 补一份真正可实施的解析安全契约（解析过程中必须保留或检查原始字段编号；Envelope、Handshake、Authorization、Control 及嵌套安全消息逐层检查；安全决策字段出现未知枚举值即拒绝；身份／授权／签名相关应唯一字段重复出现时拒绝；先验证最大长度再受限解析，限制嵌套深度和资源消耗；后续用真实 `.proto` 编译后的解析器对人工构造的非法线缆字节直接测试）。字段 12 冻结定义（Device ID，bstr，固定 16 字节，CBOR 字节串）已由 ADR-012 落地，不重新争议。线缆实测留 G2。
 - **负责人：** Muse／协议与序列化负责人。
 - **完成时间：** **11/24 设计再审**（提交解析器安全设计、覆盖消息清单和非法字节测试向量，复核后允许 ADR-003 获得 APPROVED (DESIGN)）；**12/03 G2 检查**（接入真实生成代码及解析器，完成直接线缆测试）。
+- **关闭登记：** 已由 QFCORE-ADR-016（2026-11-22，基线 19ac28d）改判 APPROVED (DESIGN)，设计已关闭；真实生成代码与恶意字节测试继续列 G2（12/03 检查）。
 
 #### ADR013-03 — ADR-004 密钥生命周期：Q-11-9 六项门禁中安全威胁边界仍 OPEN（缺口 A／B）
 
@@ -347,6 +349,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **缓解措施：** 修改 ADR-004 §2.7、ADR-006 §2.7.1 与 DEVICE 注册规范：Broker 使用独立的服务安全主体和专用服务 SID，密钥 DACL 只允许该身份取得必要的签名使用权，其他 QFCore 服务、USH、普通用户进程不共享 Broker 的授权身份；明确两种授权路径（首次设备注册：受信任协调服务签发的注册挑战＋有效注册流程上下文＋必要的本地注册同意或预先授权的安装／注册策略；已注册设备重新建连：已登记设备身份、有效建连挑战、对应账号／会话授权、当前设备端策略）；Broker 须可信验证挑战确实来自协调服务或其可验证记录，重复、过期、错误用途和未经授权的注册请求一律拒绝。交付 `Broker-isolation-design.md` 与密钥 DACL 隔离测试。禁令：不修改现役 USH／LEA 生产服务，不直接继承高权限调用能力。
 - **负责人：** Muse／Windows 安全与身份负责人。
 - **完成时间：** **11/23 提交修订及对应负向测试计划；11/24 快速设计再审**；`Broker-isolation-design.md` 与隔离测试 11/26 G1 检查交付；最终结论 12/10。
+- **关闭登记：** 已由 QFCORE-ADR-016（2026-11-22，基线 19ac28d）改判 APPROVED (DESIGN)，Q-11-9 六项全部 PASS (DESIGN)，设计已关闭；真实 ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2（12/03 检查）。
 
 #### ADR013-04 — ADR-005 传输分界：传输层与应用层职责未严格分离；QUIC 中继选型未闭合
 
@@ -374,6 +377,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **缓解措施：** 按 v2 §三.3 替换 ADR-007 §2.3 步骤 2（明确的永久身份／授权拒绝 → `ReauthenticationRejected → Closed`；暂时网络不可用或握手传输失败而未完成鉴别 → `ReauthenticationFailed`，按步骤 7 回 `TransportLost` 并消耗一次尝试；不得把未完成鉴别误判为永久鉴别拒绝），并修正文件头 U-12 交叉引用为 §2.8；按 §三.1 新增六行事件转移表（ADR-007 §2.7.1，含 `TransportLost`＋`ReauthenticationRejected → InvalidTransition` 保持 `TransportLost`）；按 §三.2 在 ADR-007 §2.9 把 `RECOVERY_DENIED` 拆分为 `temporary_rejection_reason`／`permanent_rejection_reason`（临时失败绝不使用永久拒绝码；三次耗尽原因记为内部标识 `RECOVERY_EXHAUSTED`，不新增线缆 ErrorCode）。PROTOCOL-v1 §6.2／§8／§11、STATE-MACHINE-CONTRACT §2／§8 与 Rust 模型的同步修正及两类回归测试（`Recovering` 下永久拒绝、`TransportLost` 下非法转移；建议 G-13-REAUTH-SOURCE）由 A 线落地，对象 06 须完成该同步才能改判 APPROVED。
 - **负责人：** Muse／会话负责人。
 - **完成时间：** **11/23**；11/24 针对性再审；最终结论 12/10。
+- **关闭登记：** 已由 QFCORE-ADR-014（2026-11-22，基线 f9d02fa）改判 APPROVED (DESIGN)，设计已关闭；真实恢复鉴别等留 G2（12/03 检查）。
 
 #### ADR013-10 — STATE-MACHINE-CONTRACT：文档与 Rust 模型对 `ReauthenticationRejected` 合法源状态不一致；回归测试把无效转移当作成功结果
 
@@ -383,16 +387,22 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **缓解措施：** 收紧模型、保持规范语义（不批准为适应错误模型而把三份文档放宽到 `TransportLost`／`Recovering`）：`lib.rs` 移除 `(TransportLost, ReauthenticationRejected)` 合法分支；`contract.rs` 的 `PermanentRejection` 只接受 `Recovering`，`Aborted` 仍可从两种恢复状态关闭；相关测试把原先“`TransportLost` 永久拒绝合法”的预期改为非法迁移（旧测试不是直接删掉，而是保留测试场景并修正符合新契约的预期），同时增加撤权从 `TransportLost` 直达 `Closed` 的独立测试；建议新增回归编号 G-13-REAUTH-SOURCE。ADR-007 侧的模型定义见 ADR-007 §2.7.1／§2.9（D 线已写入，A 线负责模型落地）。
 - **负责人：** Muse／Rust 状态机负责人。
 - **完成时间：** **11/23 修复复测**；11/24 针对性再审；最终结论 12/10。11/26 G1 须看到：文档和模型自洽、所有 P0 状态机问题有直接回归测试。
+- **关闭登记：** 已由 QFCORE-ADR-014（2026-11-22，基线 f9d02fa）恢复 APPROVED (DESIGN)，设计已关闭；真实恢复鉴别等留 G2（12/03 检查）。
 
-### 8.3 五项 APPROVED（状态更新：已批准，不再 OPEN）
+### 8.3 十项 APPROVED（状态更新：已批准，不再 OPEN）
 
-以下五项由 QFCORE-ADR-013（v2）§二正式裁决 APPROVED；本登记相应更新状态，**不得再写成仍 OPEN**：
+以下十项累计 APPROVED：其中 07、08、09、11、12 由 QFCORE-ADR-013（v2）§二正式裁决 APPROVED；01 由 QFCORE-ADR-015、06／10 由 QFCORE-ADR-014、02／03 由 QFCORE-ADR-016 改判 APPROVED (DESIGN)。本登记相应更新状态，**不得再写成仍 OPEN**：
 
 | 编号 | 检查项 | 裁决要点 | 期限／跟进（v2 §二） | 状态 |
 |---|---|---|---|---|
+| 01 | PROTOCOL-v1 | ADR-015 §二：ADR-014 §三关闭条件已满足（未知安全字段硬性规则、版本升级策略、RECOVERY_DENIED 永久拒绝限定、错误映射落地）；真实版本握手检查留 G2 | ADR-015 改判 2026-11-22（基线 b4580ef），G2 12/03 检查 | APPROVED |
+| 02 | ADR-003 序列化 | ADR-016 §二：Framing 契约跨文档一致（§2.10.5／PROTOCOL-v1 §2.2 同文）、V-09／V-10 复核通过、V-13 独立字节检查通过、FULL_CHAIN 命名批准；真实生成代码与恶意字节测试留 G2 | ADR-016 改判 2026-11-22（基线 19ac28d），G2 12/03 检查 | APPROVED |
+| 03 | ADR-004 密钥生命周期 | ADR-016 §三：三阶段启动逻辑自洽（PRECHECK → VERIFYING → ACTIVE）、T-ISO-4a／4b／4c 测试分组批准、Q-11-9 六项全部 PASS (DESIGN)；真实 ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通留 G2 | ADR-016 改判 2026-11-22（基线 19ac28d），G2 12/03 检查 | APPROVED |
+| 06 | ADR-007 断线重授权 | ADR-014 §八：恢复事件、失败分类、U-12 与 Rust 模型已一致；真实恢复鉴别、授权验签、超时、撤销、重试与进程重启测试留 G2 | ADR-014 改判 2026-11-22（基线 f9d02fa），G2 12/03 检查 | APPROVED |
 | 07 | DEVICE-REGISTRATION-AUTH-v1 | 5 项检查全部通过；证书的生成、存储与传输均有可验证的运行证据。两处旧“待裁定／待提交”文字须清理（Q-1）；真实签名与密钥权限仍受 G2 约束 | 11/23 文字收尾（C 线），12/03 G2 检查 | APPROVED |
 | 08 | SESSION-AUTHORIZATION-v1 | 5 项检查全部通过；六计时器、30 秒租约、10 秒续签、能力快照、撤销、U-12 一致；无新增设计阻塞。真实签发、验签、撤销传播尚未验收 | 设计已关闭，12/03 G2 检查 | APPROVED |
 | 09 | TRUST-MODEL | Q-2 共享权限已写入，M-04 已有模型能力校验；T-04 保留 MODEL-PARTIAL 正确，且未声称设备解绑／轮换已有实现 | 设计已关闭，11/23 清理引用（D 线：TRUST-MODEL T-04 保留 MODEL-PARTIAL，见该文件 ADR-013 注） | APPROVED |
+| 10 | STATE-MACHINE-CONTRACT | ADR-014 §九：原暂停原因已消除，G-13 四项直接回归及契约一致性证据成立；文档与模型自洽，真实恢复鉴别等留 G2 | ADR-014 恢复批准 2026-11-22（基线 f9d02fa），G2 12/03 检查 | APPROVED |
 | 11 | AUTH-REVOCATION-TEST-PLAN | T-01～T-17 的 12 项模型覆盖、5 项部分覆盖、真实网络 0/17 分类成立；缺测分支明确登记。Q-3 紧急撤销应补专项测试计划，不影响已审范围 | 11/23 补计划（D 线：新增 AUTH-REV-T-18，DESIGN／NOT_IMPLEMENTED），11/26 检查 | APPROVED |
 | 12 | THREAT-MODEL | TH-01～TH-21 风险登记完整，未将真实控制措施虚报通过；TH-15／TH-21 已同步软件 KSP 和 TPM 边界。TH-19、20、09 的模型覆盖描述需要更新 | 11/23 文字修订（D 线：TH-19／TH-20／TH-09／TH-15／TH-21 订正），G2 持续验收 | APPROVED |
 
@@ -402,7 +412,17 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **QFC-KSP-TOOL-001**（原生 `NCryptExportKey` 探针缺陷）：继续 OPEN；修复前不得复用其导出测试作为验收依据；工具修复不作为 ADR-004 设计批准的前置条件。
 - **QFC-KSP-ADMIN-001**（软件 KSP 管理员级剩余风险，L2）：继续 OPEN（剩余风险，已识别并登记；不是待修复的缺陷项）；随 L2 方案一直保留，任何情况下不得把 L2 写成硬件保护。
 
-### 8.5 期限总览（v2 §二）
+### 8.5 针对性再审关闭登记（ADR-014／ADR-015／ADR-016）
+
+本节登记三轮针对性再审关闭设计的五项（01、02、03、06、10）；仅 04 ADR-005、05 ADR-006 仍 OPEN，见 8.1／8.2。设计关闭不等于 G2 已验证：真实解析器、真实 ACL 配置、真实恢复鉴别与跨语言互通仍由 12 月 3 日 G2 检查验收。
+
+- **01 PROTOCOL-v1**：关闭日期 **2026-11-22**，裁决 **QFCORE-ADR-015**（第二轮针对性再审），基线 **b4580ef**（b4580ef997a74f3e44309e40e99050720030c494）；关闭依据为 ADR-014 §三关闭条件已满足。G2 跟进：真实版本握手检查，**12/03 检查**。
+- **06 ADR-007 断线重授权**：关闭日期 **2026-11-22**，裁决 **QFCORE-ADR-014**（第一轮针对性再审），基线 **f9d02fa**（f9d02fa1d6f23854634ec06af841f8db93b79de7）；关闭依据为恢复事件、失败分类、U-12 与 Rust 模型已一致。G2 跟进：真实恢复鉴别、授权验签、超时、撤销、重试与进程重启测试，**12/03 检查**。
+- **10 STATE-MACHINE-CONTRACT**：关闭日期 **2026-11-22**，裁决 **QFCORE-ADR-014**（第一轮针对性再审），基线 **f9d02fa**（f9d02fa1d6f23854634ec06af841f8db93b79de7）；关闭依据为原暂停原因已消除，G-13 四项直接回归及契约一致性证据成立。G2 跟进：真实恢复鉴别等，**12/03 检查**。
+- **02 ADR-003 序列化**：关闭日期 **2026-11-22**，裁决 **QFCORE-ADR-016**（第三轮针对性再审，原 11 月 24 日审查提前完成），基线 **19ac28d**（19ac28d9710e5da2075885cf97f737f73376e06b），裁决全文 SHA-256 前 8 位 **38f60919**；关闭依据为 Framing 契约跨文档一致、V-09／V-10 复核通过、V-13 独立字节检查通过、FULL_CHAIN 命名批准。G2 跟进：真实生成代码、V-01～V-13 恶意字节测试、跨语言互通、权限副作用与实际解析资源上限，**12/03 检查**。不需要第四轮审 02。
+- **03 ADR-004 密钥生命周期**：关闭日期 **2026-11-22**，裁决 **QFCORE-ADR-016**（第三轮针对性再审，原 11 月 24 日审查提前完成），基线 **19ac28d**（19ac28d9710e5da2075885cf97f737f73376e06b），裁决全文 SHA-256 前 8 位 **38f60919**；关闭依据为三阶段启动逻辑自洽、T-ISO-4a／4b／4c 测试分组批准、Q-11-9 六项全部 PASS (DESIGN)。QFC-KSP-ACL-001 相应记为 DESIGN_CLOSED / G2_NOT_VERIFIED（见 8.7）。G2 跟进：真实密钥 DACL、专用服务 SID、Windows 签名及 Windows↔Rust 互通，**12/03 检查**。不需要第四轮审 03。
+
+### 8.6 期限总览（v2 §二）
 
 | 期限 | 内容 |
 |---|---|
@@ -412,7 +432,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 | 2026-12-03 | G2 检查：02 真实解析器与恶意字节测试；04 选型安全复核与 Sprint 03 实施准备；07／08 真实签名与密钥权限；IPC 安全实现检查 |
 | 2026-12-10 | 最终结论：05 USH 复用正式结论（REUSE_APPROVED／REUSE_WITH_REWORK／REJECT_REUSE）；03 Broker 隔离最终结论（同格式）；QFC-KSP-TPM-001 首次复查 |
 
-### 8.6 ADR-013 新增跟踪项（v2 §五，在修复复核完成前保持 OPEN）
+### 8.7 ADR-013 新增跟踪项（v2 §五；QFC-STATE-001 仍 OPEN，QFC-KSP-ACL-001 设计已关闭／G2 未验证，见 8.5）
 
 #### QFC-STATE-001 — `ReauthenticationRejected` 文档／模型／契约测试不一致
 
@@ -424,17 +444,17 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **完成时间：** 11/23 修复复测；11/24 针对性再审；修复复核完成前保持 OPEN。
 - **状态：** OPEN。
 
-#### QFC-KSP-ACL-001 — Broker 服务身份、机器密钥 ACL 与首次设备注册授权边界尚未设计闭合
+#### QFC-KSP-ACL-001 — Broker 服务身份、机器密钥 ACL 与首次设备注册授权边界（设计已关闭，G2 未验证）
 
 - **问题编号：** QFC-KSP-ACL-001。
 - **来源：** QFCORE-ADR-013（v2）§五（2026-11-22 提前正式复核新增跟踪；对应 v2 §三.7 缺口 A／B）。
 - **影响范围：** Broker 签名边界：缺口 A——同一专用服务身份下不同进程不能由密钥 ACL 自动区别对待；缺口 B——首次注册不能要求已有的远控会话凭据，但也不能允许任意本地程序无限调用机器密钥签名。两处均涉 ADR-004 §2.7 与 ADR-006 §2.7.1 的设计闭合。
 - **缓解措施：** 修改 ADR-004 §2.7、ADR-006 §2.7.1 与 DEVICE 注册规范：独立服务安全主体＋专用服务 SID＋可审核的密钥 DACL；首次注册走独立的注册授权／协调服务挑战验证路径，不要求已存在的远控租约；Broker 可信验证挑战来源，重复、过期、错误用途和未经授权的注册请求一律拒绝。修改位置属 B／C 线（ADR-004／ADR-006），本线只登记跟踪，不擅自改动他线文件。
 - **负责人：** Muse／Windows 安全与身份负责人。
-- **完成时间：** 11/23 提交修订及对应负向测试计划；11/24 快速设计再审；修复复核完成前保持 OPEN。
-- **状态：** OPEN。
+- **完成时间：** 设计关闭 **2026-11-22**（QFCORE-ADR-016 改判 Q-11-9 ⑤ PASS (DESIGN)，ADR-004 APPROVED (DESIGN)）；G2 验证 **2026-12-03 检查**（真实密钥 DACL、专用服务 SID、Windows 签名及 Windows↔Rust 互通）。
+- **状态：** **DESIGN_CLOSED / G2_NOT_VERIFIED**（QFCORE-ADR-016 依据；本条目保留，不删除）。
 
-### 8.7 G1 当天证据清单对照（v2 §五；仅列 D 线内交付物对应情况）
+### 8.8 G1 当天证据清单对照（v2 §五；仅列 D 线内交付物对应情况）
 
 | G1 证据（v2 §五） | D 线对应情况 |
 |---|---|
