@@ -109,6 +109,143 @@ fn g09_newer_minor_negotiates_down_with_presence() {
     );
 }
 
+// --- G-10 (ADR-010 §二 C): recovery failure transfer table (pure) --------
+
+#[test]
+fn g10_transient_failure_goes_back_to_transport_lost() {
+    use qfcore_protocol::SessionState;
+    // First and second consecutive transient failures return to
+    // TransportLost; the third closes the session (F-04).
+    assert_eq!(
+        recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            0
+        ),
+        Some(SessionState::TransportLost)
+    );
+    assert_eq!(
+        recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            1
+        ),
+        Some(SessionState::TransportLost)
+    );
+    assert_eq!(
+        recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            2
+        ),
+        Some(SessionState::Closed)
+    );
+    // A transient failure is only meaningful while recovering: from any
+    // other state it is not a valid transition.
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+        SessionState::TransportLost,
+        SessionState::Closed,
+    ] {
+        assert_eq!(
+            recovery_transfer(state, RecoveryFailureEvent::TransientFailure, 0),
+            None,
+            "transient failure from {state:?} must be invalid"
+        );
+    }
+}
+
+#[test]
+fn g10_permanent_rejection_and_abort_close_the_session() {
+    use qfcore_protocol::SessionState;
+    for event in [
+        RecoveryFailureEvent::PermanentRejection,
+        RecoveryFailureEvent::Aborted,
+    ] {
+        for state in [SessionState::TransportLost, SessionState::Recovering] {
+            assert_eq!(
+                recovery_transfer(state, event, 0),
+                Some(SessionState::Closed),
+                "{event:?} from {state:?} must close"
+            );
+        }
+        for state in [
+            SessionState::Created,
+            SessionState::Authorized,
+            SessionState::Connecting,
+            SessionState::TransportReady,
+            SessionState::FirstFrame,
+            SessionState::InputReady,
+            SessionState::Closed,
+        ] {
+            assert_eq!(
+                recovery_transfer(state, event, 0),
+                None,
+                "{event:?} from {state:?} must be invalid"
+            );
+        }
+    }
+}
+
+#[test]
+fn g10_lease_expired_closes_from_any_state() {
+    use qfcore_protocol::SessionState;
+    // §二 C: LeaseExpired -> any valid session state -> Closed.
+    // On an already-Closed session the event is idempotent.
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+        SessionState::TransportLost,
+        SessionState::Recovering,
+        SessionState::Closed,
+    ] {
+        assert_eq!(
+            recovery_transfer(state, RecoveryFailureEvent::LeaseExpired, 0),
+            Some(SessionState::Closed),
+            "lease expiry from {state:?} must close"
+        );
+    }
+}
+
+#[test]
+fn g10_transport_loss_only_from_states_with_transport() {
+    use qfcore_protocol::SessionState;
+    // Created / Authorized hold no transport yet; TransportLost /
+    // Recovering / Closed are not fresh losses.
+    for state in [
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+    ] {
+        assert!(
+            transport_lost_triggerable(state),
+            "{state:?} holds a transport and may detect its loss"
+        );
+    }
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::TransportLost,
+        SessionState::Recovering,
+        SessionState::Closed,
+    ] {
+        assert!(
+            !transport_lost_triggerable(state),
+            "{state:?} must not trigger TransportLostDetected"
+        );
+    }
+}
+
 #[test]
 fn frame_length_zero_declared_is_rejected() {
     // ADR-009 §三 (U-09): zero length is MALFORMED_FRAME, not POLICY_DENIED.

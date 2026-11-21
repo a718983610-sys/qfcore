@@ -255,3 +255,178 @@ fn error_code_contract_and_session_agree() {
     assert_eq!(error_retryable("MALFORMED_FRAME"), Some(false));
     assert_eq!(error_retryable("INPUT_NOT_READY"), Some(true));
 }
+
+// --- G-10 (ADR-010 §二 C): recovery failure classification -----------------
+//
+// The pure transfer table in `contract::recovery_transfer` and the real
+// `Session::apply` must give the same verdict for the same input (U-15):
+// the table is not allowed to drift from the implementation.
+
+/// Drive a fresh session into `target` (lease kept alive, no clock
+/// advance). Used to exercise every state from both sides.
+fn drive_to(target: SessionState) -> Session {
+    let mut session = Session::new();
+    if target == SessionState::Created {
+        return session;
+    }
+    let session_id = session.session_id();
+    session.attach_authorization(full_authorization(session_id, 1));
+    session.apply(SessionEvent::AuthorizationApproved).unwrap();
+    if target == SessionState::Authorized {
+        return session;
+    }
+    session.apply(SessionEvent::ConnectRequested).unwrap();
+    if target == SessionState::Connecting {
+        return session;
+    }
+    session.apply(SessionEvent::TransportEstablished).unwrap();
+    if target == SessionState::TransportReady {
+        return session;
+    }
+    session.apply(SessionEvent::FrameDecoded).unwrap();
+    if target == SessionState::FirstFrame {
+        return session;
+    }
+    session.apply(SessionEvent::InputChannelReady).unwrap();
+    if target == SessionState::InputReady {
+        return session;
+    }
+    session.apply(SessionEvent::TransportLostDetected).unwrap();
+    if target == SessionState::TransportLost {
+        return session;
+    }
+    session
+        .apply(SessionEvent::ReauthenticationStarted)
+        .unwrap();
+    if target == SessionState::Recovering {
+        return session;
+    }
+    session.apply(SessionEvent::ClosedByUser).unwrap();
+    assert_eq!(target, SessionState::Closed);
+    session
+}
+
+fn reach_transport_lost_here() -> Session {
+    drive_to(SessionState::TransportLost)
+}
+
+#[test]
+fn recovery_transfer_contract_and_session_agree() {
+    // Transient failure, three-attempt cycle: the pure table (given the
+    // attempts already consumed) and the Session must agree step by step.
+    let mut session = reach_transport_lost_here();
+    for expected_attempts in 0..3u32 {
+        // A transient failure is invalid from TransportLost itself.
+        assert_eq!(
+            recovery_transfer(
+                SessionState::TransportLost,
+                RecoveryFailureEvent::TransientFailure,
+                session.recovery_attempts()
+            ),
+            None
+        );
+        assert!(session.apply(SessionEvent::ReauthenticationFailed).is_err());
+        assert_eq!(session.state(), SessionState::TransportLost);
+        // ...but valid from Recovering.
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(session.recovery_attempts(), expected_attempts);
+        let contract = recovery_transfer(
+            SessionState::Recovering,
+            RecoveryFailureEvent::TransientFailure,
+            session.recovery_attempts(),
+        );
+        let outcome = session.apply(SessionEvent::ReauthenticationFailed);
+        match contract {
+            Some(destination) => {
+                assert_eq!(outcome, Ok(destination));
+                assert_eq!(session.state(), destination);
+            }
+            None => assert!(outcome.is_err()),
+        }
+        if session.state() == SessionState::Closed {
+            assert_eq!(expected_attempts, 2, "third failure must close");
+            break;
+        }
+        assert_eq!(session.state(), SessionState::TransportLost);
+    }
+
+    // Permanent rejection and abort close from both loss states.
+    for event in [
+        SessionEvent::ReauthenticationRejected,
+        SessionEvent::RecoveryAborted,
+    ] {
+        let failure = match event {
+            SessionEvent::ReauthenticationRejected => RecoveryFailureEvent::PermanentRejection,
+            _ => RecoveryFailureEvent::Aborted,
+        };
+        for from in [SessionState::TransportLost, SessionState::Recovering] {
+            let mut session = drive_to(from);
+            assert_eq!(
+                recovery_transfer(from, failure, 0),
+                Some(SessionState::Closed)
+            );
+            assert_eq!(session.apply(event), Ok(SessionState::Closed));
+        }
+        // ...and are invalid from a live session.
+        let mut live = reach_input_ready();
+        assert_eq!(
+            recovery_transfer(SessionState::InputReady, failure, 0),
+            None
+        );
+        assert!(live.apply(event).is_err());
+        assert_eq!(live.state(), SessionState::InputReady);
+    }
+
+    // Lease expiry closes from a live state, and is idempotent on Closed.
+    let mut live = reach_input_ready();
+    assert_eq!(
+        recovery_transfer(
+            SessionState::InputReady,
+            RecoveryFailureEvent::LeaseExpired,
+            0
+        ),
+        Some(SessionState::Closed)
+    );
+    assert_eq!(
+        live.apply(SessionEvent::LeaseExpired),
+        Ok(SessionState::Closed)
+    );
+    assert_eq!(
+        recovery_transfer(SessionState::Closed, RecoveryFailureEvent::LeaseExpired, 0),
+        Some(SessionState::Closed)
+    );
+    assert_eq!(
+        live.apply(SessionEvent::LeaseExpired),
+        Ok(SessionState::Closed)
+    );
+}
+
+#[test]
+fn transport_lost_triggerable_contract_and_session_agree() {
+    // All nine states: the pure predicate and the Session must agree on
+    // whether TransportLostDetected is a valid transition.
+    for state in [
+        SessionState::Created,
+        SessionState::Authorized,
+        SessionState::Connecting,
+        SessionState::TransportReady,
+        SessionState::FirstFrame,
+        SessionState::InputReady,
+        SessionState::TransportLost,
+        SessionState::Recovering,
+        SessionState::Closed,
+    ] {
+        let mut session = drive_to(state);
+        assert_eq!(session.state(), state);
+        let contract = transport_lost_triggerable(state);
+        let outcome = session.apply(SessionEvent::TransportLostDetected);
+        if contract {
+            assert_eq!(outcome, Ok(SessionState::TransportLost));
+        } else {
+            assert!(outcome.is_err(), "{state:?} must reject the loss event");
+            assert_eq!(session.state(), state);
+        }
+    }
+}

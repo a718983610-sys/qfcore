@@ -296,6 +296,84 @@ pub fn credential_valid(issued_at_mono_secs: u64, now_mono_secs: u64, max_secs: 
 }
 
 // ---------------------------------------------------------------------------
+// §11 — Recovery failure classification (ADR-010 G-10, §二 C).
+// ---------------------------------------------------------------------------
+
+/// One recovery-failure event in the ADR-010 §二 C transfer table.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum RecoveryFailureEvent {
+    /// Temporary network / handshake transport failure
+    /// (`ReauthenticationFailed`).
+    TransientFailure,
+    /// Permanent identity / authorization rejection
+    /// (`ReauthenticationRejected`).
+    PermanentRejection,
+    /// Attempts exhausted or recovery actively abandoned
+    /// (`RecoveryAborted`).
+    Aborted,
+    /// Lease timer fired (or expiry detected on use).
+    LeaseExpired,
+}
+
+/// Pure transfer table for recovery failures (ADR-010 §二 C).
+///
+/// Returns the destination state, or `None` when the event is not a
+/// valid transition from `from`:
+/// * transient failure: `Recovering` -> `TransportLost`, except that
+///   the third consecutive failure (F-04, `attempts_before + 1 >= 3`)
+///   closes the session instead;
+/// * permanent rejection: `TransportLost` / `Recovering` -> `Closed`;
+/// * aborted: `TransportLost` / `Recovering` -> `Closed`;
+/// * lease expiry: any state -> `Closed` (on an already-`Closed`
+///   session the event is idempotent).
+///
+/// This is the single definition shared with [`crate::Session::apply`];
+/// the consistency tests run the same inputs through both (U-15).
+/// `attempts_before` is the recovery-attempt count already consumed in
+/// the current interruption; it is only read for transient failures.
+pub fn recovery_transfer(
+    from: crate::SessionState,
+    event: RecoveryFailureEvent,
+    attempts_before: u32,
+) -> Option<crate::SessionState> {
+    use crate::SessionState;
+    match event {
+        RecoveryFailureEvent::TransientFailure => {
+            if from != SessionState::Recovering {
+                return None;
+            }
+            if attempts_before.saturating_add(1) >= crate::RECOVERY_MAX_ATTEMPTS {
+                Some(SessionState::Closed)
+            } else {
+                Some(SessionState::TransportLost)
+            }
+        }
+        RecoveryFailureEvent::PermanentRejection | RecoveryFailureEvent::Aborted => match from {
+            SessionState::TransportLost | SessionState::Recovering => Some(SessionState::Closed),
+            _ => None,
+        },
+        RecoveryFailureEvent::LeaseExpired => Some(SessionState::Closed),
+    }
+}
+
+/// Whether `TransportLostDetected` may fire from `state` (ADR-010 G-10).
+///
+/// Only states that actually hold a transport may detect its loss:
+/// `Connecting`, `TransportReady`, `FirstFrame`, `InputReady`.
+/// `Created` / `Authorized` hold no transport yet, and `TransportLost` /
+/// `Recovering` / `Closed` are not fresh losses — a loss event from any
+/// of those is an invalid transition, never a silent re-entry.
+pub const fn transport_lost_triggerable(state: crate::SessionState) -> bool {
+    matches!(
+        state,
+        crate::SessionState::Connecting
+            | crate::SessionState::TransportReady
+            | crate::SessionState::FirstFrame
+            | crate::SessionState::InputReady
+    )
+}
+
+// ---------------------------------------------------------------------------
 // §4 / §11 — Session generation binding and recovery.
 // ---------------------------------------------------------------------------
 

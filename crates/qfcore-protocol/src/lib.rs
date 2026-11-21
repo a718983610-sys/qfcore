@@ -662,7 +662,9 @@ impl Session {
             | (TransportReady, AuthorizationRenewed)
             | (FirstFrame, AuthorizationRenewed)
             | (InputReady, AuthorizationRenewed) => self.state,
-            // Lease timer fired.
+            // Lease timer fired. ADR-010 G-10 (§二 C): LeaseExpired closes
+            // from any live session state; on an already-Closed session
+            // it is idempotent (Ok(Closed)), like ClosedByUser.
             (Created, LeaseExpired)
             | (Authorized, LeaseExpired)
             | (Connecting, LeaseExpired)
@@ -670,7 +672,8 @@ impl Session {
             | (FirstFrame, LeaseExpired)
             | (InputReady, LeaseExpired)
             | (TransportLost, LeaseExpired)
-            | (Recovering, LeaseExpired) => Closed,
+            | (Recovering, LeaseExpired)
+            | (Closed, LeaseExpired) => Closed,
             // Detection records: state unchanged, counters increment.
             // At the cumulative threshold the session closes (U-06).
             (_, NonceReplayDetected) if self.state != Closed => {
@@ -2203,5 +2206,240 @@ mod tests {
             .accept_input(Action::InputPointer, generation, 0xAAAA, 2)
             .is_ok());
         assert_eq!(session.last_input_seq(), 2);
+    }
+
+    // --- G-10 (ADR-010 §二 C): recovery failure classification ---
+
+    #[test]
+    fn g10_transient_failure_returns_to_transport_lost() {
+        // ReauthenticationFailed (temporary network / handshake failure)
+        // goes Recovering -> TransportLost, consumes one attempt, and
+        // does NOT change the generation: no successful re-auth happened.
+        let mut session = reach_transport_lost();
+        let generation = session.generation();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationFailed),
+            Ok(SessionState::TransportLost)
+        );
+        assert_eq!(session.generation(), generation);
+        assert_eq!(session.recovery_attempts(), 1);
+    }
+
+    #[test]
+    fn g10_reauthentication_failed_only_from_recovering() {
+        // A transient failure is only meaningful while recovering.
+        let mut lost = reach_transport_lost();
+        assert!(lost.apply(SessionEvent::ReauthenticationFailed).is_err());
+        assert_eq!(lost.state(), SessionState::TransportLost);
+        let mut created = Session::new();
+        assert!(created.apply(SessionEvent::ReauthenticationFailed).is_err());
+        assert_eq!(created.state(), SessionState::Created);
+    }
+
+    #[test]
+    fn g10_permanent_rejection_closes_from_transport_lost_and_recovering() {
+        // ReauthenticationRejected (permanent identity / authorization
+        // refusal) closes at once from both loss states.
+        let mut lost = reach_transport_lost();
+        assert_eq!(
+            lost.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            recovering.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        // From a live session it is not a valid transition.
+        let mut live = reach_input_ready();
+        assert!(live.apply(SessionEvent::ReauthenticationRejected).is_err());
+        assert_eq!(live.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn g10_recovery_aborted_closes_from_loss_states_only() {
+        // RecoveryAborted (attempts exhausted or actively abandoned)
+        // closes from TransportLost and from Recovering...
+        let mut lost = reach_transport_lost();
+        assert_eq!(
+            lost.apply(SessionEvent::RecoveryAborted),
+            Ok(SessionState::Closed)
+        );
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            recovering.apply(SessionEvent::RecoveryAborted),
+            Ok(SessionState::Closed)
+        );
+        // ...but is rejected from live states and from Created.
+        let mut live = reach_input_ready();
+        assert!(live.apply(SessionEvent::RecoveryAborted).is_err());
+        assert_eq!(live.state(), SessionState::InputReady);
+        let mut created = Session::new();
+        assert!(created.apply(SessionEvent::RecoveryAborted).is_err());
+        assert_eq!(created.state(), SessionState::Created);
+    }
+
+    #[test]
+    fn g10_lease_expired_closes_from_every_live_state() {
+        // LeaseExpired -> any valid session state -> Closed.
+        // Drive one session into each live state and expire it there.
+        let mut created = Session::new();
+        assert_eq!(
+            created.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut authorized = Session::new();
+        authorized
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        assert_eq!(
+            authorized.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut connecting = Session::new();
+        connecting
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        connecting.apply(SessionEvent::ConnectRequested).unwrap();
+        assert_eq!(
+            connecting.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut ready = Session::new();
+        let session_id = ready.session_id();
+        ready.attach_authorization(full_authorization(session_id, 1));
+        ready.apply(SessionEvent::AuthorizationApproved).unwrap();
+        ready.apply(SessionEvent::ConnectRequested).unwrap();
+        ready.apply(SessionEvent::TransportEstablished).unwrap();
+        assert_eq!(
+            ready.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut first_frame = Session::new();
+        let session_id = first_frame.session_id();
+        first_frame.attach_authorization(full_authorization(session_id, 1));
+        first_frame
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        first_frame.apply(SessionEvent::ConnectRequested).unwrap();
+        first_frame
+            .apply(SessionEvent::TransportEstablished)
+            .unwrap();
+        first_frame.apply(SessionEvent::FrameDecoded).unwrap();
+        assert_eq!(
+            first_frame.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut input_ready = reach_input_ready();
+        assert_eq!(
+            input_ready.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut lost = reach_transport_lost();
+        assert_eq!(
+            lost.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            recovering.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+    }
+
+    #[test]
+    fn g10_lease_expired_on_closed_is_idempotent() {
+        // An already-Closed session accepts LeaseExpired as Ok(Closed),
+        // like ClosedByUser — it is not an error to expire twice.
+        let mut session = reach_input_ready();
+        session.apply(SessionEvent::ClosedByUser).unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::LeaseExpired),
+            Ok(SessionState::Closed)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn g10_transport_lost_detected_only_from_states_with_transport() {
+        // Created / Authorized hold no transport: the loss event is
+        // rejected and the state is unchanged.
+        let mut created = Session::new();
+        assert!(created.apply(SessionEvent::TransportLostDetected).is_err());
+        assert_eq!(created.state(), SessionState::Created);
+        let mut authorized = Session::new();
+        authorized
+            .apply(SessionEvent::AuthorizationApproved)
+            .unwrap();
+        assert!(authorized
+            .apply(SessionEvent::TransportLostDetected)
+            .is_err());
+        assert_eq!(authorized.state(), SessionState::Authorized);
+        // TransportLost / Recovering / Closed are not fresh losses.
+        let mut lost = reach_transport_lost();
+        assert!(lost.apply(SessionEvent::TransportLostDetected).is_err());
+        assert_eq!(lost.state(), SessionState::TransportLost);
+        let mut recovering = reach_transport_lost();
+        recovering
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert!(recovering
+            .apply(SessionEvent::TransportLostDetected)
+            .is_err());
+        assert_eq!(recovering.state(), SessionState::Recovering);
+        let mut closed = reach_input_ready();
+        closed.apply(SessionEvent::ClosedByUser).unwrap();
+        assert!(closed.apply(SessionEvent::TransportLostDetected).is_err());
+        assert_eq!(closed.state(), SessionState::Closed);
+        // The four states that hold a transport accept the event.
+        for drive in [
+            [SessionEvent::ConnectRequested].as_slice(),
+            &[
+                SessionEvent::ConnectRequested,
+                SessionEvent::TransportEstablished,
+            ][..],
+            &[
+                SessionEvent::ConnectRequested,
+                SessionEvent::TransportEstablished,
+                SessionEvent::FrameDecoded,
+            ][..],
+            &[
+                SessionEvent::ConnectRequested,
+                SessionEvent::TransportEstablished,
+                SessionEvent::FrameDecoded,
+                SessionEvent::InputChannelReady,
+            ][..],
+        ] {
+            let mut session = Session::new();
+            let session_id = session.session_id();
+            session.attach_authorization(full_authorization(session_id, 1));
+            session.apply(SessionEvent::AuthorizationApproved).unwrap();
+            for event in drive {
+                session.apply(*event).unwrap();
+            }
+            assert_eq!(
+                session.apply(SessionEvent::TransportLostDetected),
+                Ok(SessionState::TransportLost)
+            );
+        }
     }
 }
