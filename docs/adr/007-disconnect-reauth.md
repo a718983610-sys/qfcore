@@ -4,7 +4,8 @@
 |---|---|
 | 状态 | **DRAFT**（设计草案，待 GPT 架构与安全复核；未通过前不得据此开始实现） |
 | QFCORE-ADR-009 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**（12 项全部 OPEN，0 项 APPROVED）。本次修订按 ADR-009 §二 F-01～F-04 统一恢复落点、失败终态、3 次重试与退避，补旧输入拒绝、租约到期及撤权组合测试方向；纠正重鉴别误用“设备注册挑战”的写法；未改 verdict。 |
-| QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 C 拆分恢复失败事件（`ReauthenticationFailed` 仅临时失败 → `TransportLost`；`ReauthenticationRejected` 永久拒绝 → `Closed`；`RecoveryAborted`／`LeaseExpired` 转移明确）；按 §四 Q3（U-12）同步 session_id 规则见 §2.3／§2.5。 |
+| QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 C 拆分恢复失败事件（`ReauthenticationFailed` 仅临时失败 → `TransportLost`；`ReauthenticationRejected` 永久拒绝 → `Closed`；`RecoveryAborted`／`LeaseExpired` 转移明确）；按 §四 Q3（U-12）同步 session_id 规则见 §2.8。 |
+| QFCORE-ADR-013 | 2026-11-22 提前正式复核裁决（完整核验版 v2 为准）：本 ADR 继续 **OPEN**（12 项中 5 项 APPROVED、7 项 OPEN、0 项 REJECTED）。缺口：断线与重授权模型仍不完整，须按新增的 6 条要求正式定义。本次修订按 ADR-013（v2）§三.1 新增 §2.7.1 六行事件转移表、§三.2 新增 §2.9 `RECOVERY_DENIED` 临时／永久拆分、§三.3 替换 §2.3 步骤 2 并修正文件头 U-12 交叉引用为 §2.8；未改 verdict。06 号期限 **11/23**。对象 06 还须完成 A 线的 Rust 与契约测试同步才能改判 APPROVED，本线只做文档部分。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／会话负责人 |
@@ -18,7 +19,7 @@
 
 ## 一、背景
 
-远控会话跑在不可靠的网络上：Wi-Fi 切换、移动网络抖动、中继故障、被控端短暂离线都会导致传输中断。中断之后最危险的问题不是“连不上”，而是“连上之后该信什么”：
+远控会话跑在不可靠的网络上：Wi-Fi 切换、移动网络抖动、中继故障、被控端短暂断线都会导致传输中断。中断之后最危险的问题不是“连不上”，而是“连上之后该信什么”：
 
 - 旧通道里还没确认执行的输入（一次点击、一段粘贴文本、一个危险按键组合），能不能在新通道上补发？
 - 旧会话的授权凭据还作不作数？攻击者能不能劫持旧会话 ID 冒充合法控制端续上？
@@ -29,7 +30,7 @@ PROTOCOL-v0（历史草案）的状态机已有 `InputReady → Closed` 与“�
 ### 1.1 关键概念
 
 - **会话代次（session generation / epoch）**：每次成功建立（或重建）会话时递增的代次号，**初始 generation = 1**（QFCORE-ADR-009 §二 F-02）。代次是会话身份的一部分：旧代次的凭据、序号、nonce 在新代次下全部失效。
-- **重新鉴别（re-authentication）**：用密码学手段重新证明“我是注册设备／我是授权控制端”，即设备身份认证＋短期授权凭据校验。重新鉴别是每次恢复的必经步骤。
+- **重新鉴别（re-authentication）**：用密码学手段重新证明“我是注册设备／我是授权控制端”，即设备身份鉴别＋短期授权凭据校验。重新鉴别是每次恢复的必经步骤。
 - **重新获得用户许可（re-consent）**：设备所有者／当前用户再次明确同意本次远控（通常表现为弹窗确认）。是否需要重新弹窗，取决于设备授权策略（见 §2.4），与重新鉴别是两回事。
 - **租约（lease）**：短期授权的有效期上限（裁决 5 初始取值：活跃会话租约最长 30 秒，每 10 秒续期）。租约由设备端本地单调时钟执行，不可延长；网络断开不能暂停计时。
 
@@ -45,7 +46,7 @@ PROTOCOL-v0（历史草案）的状态机已有 `InputReady → Closed` 与“�
 
 ### 2.2 恢复必须重新鉴别，但不一定重新弹窗
 
-- **必须重新鉴别**：任何恢复都必须完成一次新的安全握手——设备身份重新认证（设备私钥签名建连挑战，挑战单次有效，见 ADR-004）＋新的短期建连授权凭据校验（凭据最长 120 秒、单次使用，见裁决 5）。旧凭据、旧握手结果一律作废。**注意：重鉴别用的是建连挑战（新的短期建连授权凭据配套挑战），不是设备注册挑战（60 秒注册挑战只用于首次注册／重注册，见 `DEVICE-REGISTRATION-AUTH-v1.md`）；此前把“设备注册挑战”写进重鉴别步骤的写法已纠正。**
+- **必须重新鉴别**：任何恢复都必须完成一次新的安全握手——设备身份重新鉴别（设备私钥签名建连挑战，挑战单次有效，见 ADR-004）＋新的短期建连授权凭据校验（凭据最长 120 秒、单次使用，见裁决 5）。旧凭据、旧握手结果一律作废。**注意：重鉴别用的是建连挑战（新的短期建连授权凭据配套挑战），不是设备注册挑战（60 秒注册挑战只用于首次注册／重注册，见 `DEVICE-REGISTRATION-AUTH-v1.md`）；此前把“设备注册挑战”写进重鉴别步骤的写法已纠正。**
 - **不一定重新弹窗**：重新鉴别（密码学证明）与重新获得用户许可（弹窗同意）是两个独立步骤。是否需要重新弹窗，取决于 §2.4 的设备授权策略：无人值守设备可自动恢复，即时同意设备必须重新弹窗。**没有任何情况下可以跳过重新鉴别去恢复会话**，弹窗的省略不等于鉴别的省略。
 
 ### 2.3 网络恢复后必须进行新的安全握手，重新确认授权和会话代次
@@ -53,12 +54,12 @@ PROTOCOL-v0（历史草案）的状态机已有 `InputReady → Closed` 与“�
 新安全握手的必备步骤（顺序固定，不得跳步、不得并行绕过）：
 
 1. **建立新传输通道**（见 ADR-005：新 QUIC 连接或新 WebRTC 数据通道；旧通道不得复用）。
-2. **设备双向身份认证**：控制端与被控端互相证明身份（设备私钥签名建连挑战，挑战单次有效；建连授权凭据最长 120 秒、单次使用）；任一方认证失败即终止恢复，进 `Closed`。
+2. **设备双向身份鉴别**：控制端与被控端互相证明身份（设备私钥签名建连挑战，挑战单次有效；建连授权凭据最长 120 秒、单次使用）。双向身份鉴别如得到明确的永久身份／授权拒绝，则触发 `ReauthenticationRejected` 并进入 `Closed`；若因暂时网络不可用或握手传输失败而未完成鉴别，则触发 `ReauthenticationFailed`，按步骤 7 返回 `TransportLost` 并消耗一次恢复尝试。**不得把未完成鉴别误判为永久鉴别拒绝**（QFCORE-ADR-013 v2 §三.3 批准口径；此前“任一方鉴别失败即终止恢复，进 `Closed`”的写法把所有鉴别失败都写为 `Closed`，已替换）。
 3. **出示新的短期建连授权凭据**：由控制平面签发的新凭据（最长 120 秒、单次使用）；服务端校验凭据有效性、能力范围、目标设备；被控端独立校验凭据签名与能力范围（双重校验，见 ADR-006 §2.1）。
 4. **重新确认授权**：确认授权策略仍然有效（未被撤销、未过期、能力范围未缩小）；授权已被撤销时拒绝恢复并进 `Closed`，不得以“断线前有效”为由放行。
 5. **会话代次递增**：新会话代次 = 旧代次 + 1（初始代次为 1）；新代次写入新会话上下文并回显给双方；旧代次的任何消息、凭据、序号在新代次下全部拒绝。
 6. **重建授权上下文与恢复落点**：按新凭据重建能力集合、租约计时（新租约最长 30 秒，从三方身份及业务握手完成、设备端验证并接受有效租约时起算）、nonce/序号基线（新代次下 `frame_seq` 从 0、`input_seq` 从 1 重起，旧序号拒绝）；恢复落点固定为 `TransportLost → Recovering → Authorized → Connecting → TransportReady → FirstFrame → InputReady`（QFCORE-ADR-009 §二 F-02）；`ReauthenticationSucceeded` 须重新验证设备身份、账号授权与新短期凭据后才进 `Authorized`，`Authorized` 不许直接输入；本次新租约必须在设备端接受有效租约后才允许进入 `InputReady`。
-7. **恢复失败终态**（QFCORE-ADR-009 §二 F-03；事件拆分按 QFCORE-ADR-010 §二 C）：`ReauthenticationFailed`（仅暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可，即身份／授权永久拒绝）→ `Closed` 立即终止；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。`ReauthenticationFailed` 与 `ReauthenticationRejected` 是两个不同事件，不得合在一条“鉴别失败 → Closed”箭头里。
+7. **恢复失败终态**（QFCORE-ADR-009 §二 F-03；事件拆分按 QFCORE-ADR-010 §二 C；规范转移表见 §2.7.1，QFCORE-ADR-013 v2 §三.1 六行冻结表——本项与 §2.7.1 不一致时以 §2.7.1 为准）：`ReauthenticationFailed`（仅暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可，即身份／授权永久拒绝）→ `Closed` 立即终止；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。`ReauthenticationFailed` 与 `ReauthenticationRejected` 是两个不同事件，不得合在一条“鉴别失败 → Closed”箭头里。`TransportLost` 下出现 `ReauthenticationRejected` 不属于任一合法转移（见 §2.7.1 第 2 行）。
 8. **恢复次数与退避**（QFCORE-ADR-009 §二 F-04）：每次传输中断最多 3 次恢复尝试，延迟分别为 1 秒、2 秒、4 秒；第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝，直接停止重试。
 
 ### 2.4 两种设备的恢复路径
@@ -112,6 +113,27 @@ Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 - `Recovering` 状态本身不接受输入；只有回到 `InputReady`（新代次）后才接受输入。
 - 非法恢复（如无握手直接发旧代次输入、代次不符、凭据复用）一律拒绝并记入日志；多次非法恢复可触发该设备的恢复节流（上限由 PROTOCOL-v1 定）。
 
+### 2.7.1 QFCORE-ADR-013 事件转移表（2026-11-22 冻结，六条）
+
+本表为 QFCORE-ADR-013（v2）§三.1 冻结的断线与重授权事件转移表，是本 ADR §2.3 第 7 项与 §2.7 转移表的规范版本；与 PROTOCOL-v1 §6.2、STATE-MACHINE-CONTRACT §2 对齐（A 线负责修订那两处，见 §六第 7 项；本文件不擅自改动 A 线文件）。六行缺一不可，不得合并、不得省略：
+
+| # | 当前状态 | 事件 | 目标状态 | 说明 |
+|---|---|---|---|---|
+| 1 | `Recovering` | `ReauthenticationRejected`（永久拒绝） | `Closed` | 身份／授权永久拒绝：账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可。立即终止，不再重试；须完整重新授权才能再建连 |
+| 2 | `TransportLost` | `ReauthenticationRejected` | `InvalidTransition`，保持 `TransportLost` | `ReauthenticationRejected` 仅可从 `Recovering` 发起。`TransportLost` 下出现该事件视为非法转移：事件本身被拒绝、状态不变、不进 `Closed`、不消耗恢复尝试；实现须返回 `InvalidTransition` 并记入日志，不得把非法转移写成成功结果 |
+| 3 | `TransportLost` | `AuthorizationRevoked` | `Closed` | 断线期间撤权同样终结会话：拒绝所有续期与新的授权签发，恢复握手时服务端须重新核对撤销状态；不得以“断线前有效”为由放行 |
+| 4 | `TransportLost` | `RecoveryAborted` | `Closed` | 用户主动取消恢复，或三次恢复尝试均失败（1s／2s／4s 退避耗尽），立即进终态 |
+| 5 | `Recovering` | `ReauthenticationFailed`（暂时失败） | `TransportLost`，消耗一次尝试 | 仅暂时网络不可用／瞬时握手传输失败。回 `TransportLost` 后可按 §2.3 第 8 项退避再次尝试；第三次失败立即 `RecoveryAborted → Closed` |
+| 6 | `Recovering` | `ReauthenticationRejected`（永久拒绝） | `Closed`，不再重试 | 与第 1 行同一转移（裁决原文两处并列，本表保留两行以便与裁决逐行核对）。永久拒绝绝不可重试恢复：实现不得把 `ReauthenticationRejected` 归入恢复重试路径 |
+
+与本表一致性说明：
+
+- 第 1／6 行与 PROTOCOL-v1 §6.2（`Recovering`＋`ReauthenticationRejected → Closed`）、STATE-MACHINE-CONTRACT §2 同表述，已对齐。
+- 第 3 行与 PROTOCOL-v1 §6.2“任一非 `Closed` 状态＋授权撤销 → `Closed`”一致，本表将其在 `TransportLost` 下显式写出。
+- 第 4 行与 STATE-MACHINE-CONTRACT §2（`RecoveryAborted`：`TransportLost`／`Recovering → Closed`）一致。
+- 第 2 行是本次新增的显式行：此前 PROTOCOL-v1 §6.2 与 STATE-MACHINE-CONTRACT §2 均未逐行写出 `TransportLost`＋`ReauthenticationRejected` 的非法转移，只靠“未列出的组合一律 `InvalidTransition`”兜底；ADR-013（v2）§三.1 要求显式冻结。A 线须在 PROTOCOL-v1 §6.2／STATE-MACHINE-CONTRACT §2 与 Rust 模型（`lib.rs`、`contract.rs`）中同步落地本行，并补回归测试（v2 §三.1／§三.2、Canvas §二；建议新增回归编号 G-13-REAUTH-SOURCE）。
+- 恢复过程中租约到期（`LeaseExpired`）→ `Closed`（§2.3 第 7 项、§2.6）不在六行表内，仍按 F-01 执行：无论联网与否一律进 `Closed`。
+
 ### 2.8 U-12：恢复是否更换 session_id（QFCORE-ADR-010 §四）
 
 - 可恢复的传输中断沿用同一个 `session_id`，重新鉴别成功后 `generation +1`；恢复失败后再次临时重试时保持原 ID，未经成功鉴别不得递增代次。
@@ -120,6 +142,25 @@ Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 - 安全前提：鉴权、缓存、重放保护与审计的有效会话身份必须至少绑定 (`session_id`, `generation`, `device_id`, `account_principal`)，不能单独凭一个 `session_id` 判断控制权。
 - 生产 `session_id` 必须由操作系统安全随机源生成；当前 Rust 模型使用进程内计数器，仅适用于测试，不得直接作为生产安全标识生成方式。
 - 模型测试（G-12，模型线执行，期限 11/24）：恢复保持 ID、Closed 后换新 ID、旧代次拒绝三项直接测试。
+
+### 2.9 `RECOVERY_DENIED` 拆分：临时失败与永久失败（QFCORE-ADR-013 v2 §三.2）
+
+`RECOVERY_DENIED` 不得再作为“恢复失败”的单一笼统错误码。按 ADR-013（v2）§三.2，仅永久拒绝或不可恢复的安全策略拒绝才使用 `RECOVERY_DENIED`；**临时失败绝不使用永久拒绝码**。恢复拒绝须拆分为两个字段，临时失败可重试、永久失败立即关闭且不再重试：
+
+| 字段 | 含义 | 触发情形 | 去向 |
+|---|---|---|---|
+| `temporary_rejection_reason`（临时失败） | 本次恢复因暂时性原因失败，会话本身未被否定 | 暂时网络不可用／瞬时握手传输失败（即 `ReauthenticationFailed` 的情形） | 回 `TransportLost`，消耗一次恢复尝试（§2.7.1 第 5 行）；不得用 `RECOVERY_DENIED` 报告临时失败 |
+| `permanent_rejection_reason`（永久失败） | 恢复因身份／授权原因被永久拒绝，会话不得再恢复 | 账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可（即 `ReauthenticationRejected` 的情形） | `RECOVERY_DENIED` → `Closed`，不再重试（§2.7.1 第 1／6 行） |
+
+规则：
+
+- 暂时网络故障、短时握手传输错误：不发 `RECOVERY_DENIED`，按 `ReauthenticationFailed → TransportLost` 及对应传输错误处理（§2.7.1 第 5 行）。
+- 三次尝试耗尽：`RecoveryAborted → Closed`，原因记录为 `RECOVERY_EXHAUSTED`——这是内部原因标识，不擅自添加新的线缆 ErrorCode（v2 §三.2）。
+- 租约过期：优先使用既定 `LEASE_EXPIRED`／`SESSION_EXPIRED` 规则（§2.6）。
+- 对于更具体的设备撤销场景可以保留 `DEVICE_REVOKED`，但状态一律 `Closed`（v2 §三.2）。
+- 撤权应使用已经存在的 `AuthorizationRevoked` 事件，立即关闭；恢复失败应使用已经存在的 `RecoveryAborted` 事件，不得为这两类情形新造错误码或新造事件。
+- 恢复中设备证明验签发生永久策略拒绝时，`POLICY_DENIED → ReauthenticationRejected → Closed`；若发生在 `TransportLost`，使用相应全局撤销事件，不凭空发起重鉴别拒绝（ADR-013 §四.4／v2 §四“10 错误映射”）。
+- 与 A 线的待修项（本文件只登记，不擅自改动）：PROTOCOL-v1 §8 现仍为单行 `RECOVERY_DENIED`（“恢复时重新鉴别失败、无有效授权、或设备须即时用户许可而未获得……恢复失败进 `Closed`”），未区分临时与永久；STATE-MACHINE-CONTRACT §8 测试矩阵亦未单列临时／永久拆分用例；Rust 模型 `lib.rs:712` 与 `contract.rs` 的 `recovery_transfer()` 仍接受 `TransportLost` 与 `Recovering` 两种源状态，测试还认定该路径合法（v2 §二（10）／§三.1）。三处均须由 A 线按本节定义同步修正并补回归测试（v2 §三.1／§三.2；PROTOCOL-v1 §8 的 `RECOVERY_DENIED` 行及 §11 的错误码说明须同步修改，明确“临时失败绝不使用永久拒绝码”，期限 11/23）。见 §六第 7 项。
 
 ## 三、被否决的备选方案及否决理由
 
@@ -165,3 +206,4 @@ Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 4. 短期授权凭据签发服务的实现细节见 `docs/SESSION-AUTHORIZATION-v1.md`；本 ADR 只规定恢复时“必须出示新凭据”。
 5. 租约取值（30 秒／10 秒续期／P99 ≤ 10 秒撤权）为 Sprint 01 设计基线，非已验证的生产参数；正式实现前须评估短租约的服务端负载与弱网误断风险，调整须重新审查。
 6. 本 ADR 继续 **OPEN**（QFCORE-ADR-009）：恢复落点、失败终态、重试与退避已按裁决统一写入本文档；模型实现与测试证据待第二阶段提交。
+7. QFCORE-ADR-013（2026-11-22 提前复核，完整核验版 v2 为准）：本 ADR 继续 **OPEN**，断线与重授权模型仍不完整。§2.3 步骤 2 已按 v2 §三.3 替换、§2.7.1 六行事件转移表已按 v2 §三.1 写入、§2.9 `RECOVERY_DENIED` 临时／永久拆分已按 v2 §三.2 写入；06 号期限 **11/23**，11/24 只作针对性再审。以下三处属 A 线（PROTOCOL-v1／STATE-MACHINE-CONTRACT／Rust 模型）待修项，本文件只登记、不擅自改动，由协调人统一：(a) PROTOCOL-v1 §6.2 须显式补 `TransportLost`＋`ReauthenticationRejected → InvalidTransition` 一行；(b) PROTOCOL-v1 §8 `RECOVERY_DENIED` 行及 §11 错误码说明须按 §2.9 拆分并明确“临时失败绝不使用永久拒绝码”，期限 11/23；(c) Rust 模型须移除 `(TransportLost, ReauthenticationRejected)` 合法分支（`lib.rs:712`、`contract.rs` 的 `recovery_transfer()`：`PermanentRejection` 只接受 `Recovering`；`Aborted` 仍可从两种恢复状态关闭），相关测试把原先“`TransportLost` 永久拒绝合法”的预期改为非法迁移（旧测试不是直接删掉，而是保留测试场景并修正符合新契约的预期），同时增加撤权从 `TransportLost` 直达 `Closed` 的独立测试；建议新增回归编号 G-13-REAUTH-SOURCE。对象 06 须完成上述 Rust 与契约测试同步才能改判 APPROVED。
