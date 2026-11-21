@@ -528,3 +528,57 @@ fn post_numbering_drop_is_detected_not_skipped() {
         .is_ok());
     assert_eq!(session.last_input_seq(), 2);
 }
+
+// --- G-12 (ADR-010 §四 U-12): session_id recovery & rebuild -------------
+//
+// The contract's `recovery_generation_valid` and the real `Session`
+// must agree: a failed re-authentication never advances the generation,
+// a successful one advances it by exactly one, and the session_id is
+// unchanged throughout recovery (U-15).
+
+#[test]
+fn g12_generation_contract_and_session_agree() {
+    let mut session = reach_transport_lost_here();
+    let session_id = session.session_id();
+    let old_generation = session.generation();
+
+    // Failed re-authentication: the contract says staying on the old
+    // generation is not a recovery, and the Session agrees — the
+    // generation does not move and the id does not change.
+    assert!(!recovery_generation_valid(old_generation, old_generation));
+    session
+        .apply(SessionEvent::ReauthenticationStarted)
+        .unwrap();
+    session.apply(SessionEvent::ReauthenticationFailed).unwrap();
+    assert_eq!(session.generation(), old_generation);
+    assert_eq!(session.session_id(), session_id);
+
+    // Successful re-authentication: exactly old + 1, same id.
+    assert!(recovery_generation_valid(
+        old_generation,
+        old_generation + 1
+    ));
+    assert!(!recovery_generation_valid(
+        old_generation,
+        old_generation + 2
+    ));
+    session
+        .apply(SessionEvent::ReauthenticationStarted)
+        .unwrap();
+    assert_eq!(
+        session.apply(SessionEvent::ReauthenticationSucceeded),
+        Ok(SessionState::Authorized)
+    );
+    assert_eq!(session.generation(), old_generation + 1);
+    assert_eq!(session.session_id(), session_id);
+
+    // Closed -> replacement: a fresh Session has a different id and
+    // generation 1, and the old id is gone for good.
+    session.apply(SessionEvent::ClosedByUser).unwrap();
+    let fresh = session.reopen_after_closed().expect("Closed must reopen");
+    assert_ne!(fresh.session_id(), session_id);
+    assert_eq!(fresh.generation(), 1);
+    // A live session cannot be reopened into a second live object.
+    let live = reach_input_ready();
+    assert_eq!(live.reopen_after_closed(), None);
+}
