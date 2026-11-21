@@ -79,11 +79,13 @@ enum ErrorCode {
 //   frame_seq 首帧为 0（握手/帧级序号）；input_seq 首条输入为 1（输入事件
 //   序号）。非输入类消息的 input_seq 必须为 0（未指定），不得用输入序号
 //   解释握手帧序号；反之亦然。
-// - request_id / session_id 为 128-bit 原始字节（16 字节）；generation
-//   初始为 1（ADR-009 F-02）。
+// - 版本字段为 proto3 optional 标量（ADR-010 G-09）：显式 major=0
+//   （当前实验 Wire Protocol 0.1）合法，字段缺失非法；普通 proto3
+//   uint32 无法区分“显式 0”与“字段不存在”，故必须保留存在性。
+//   正式 1.0 不得因此提前宣布。
 message Envelope {
-  uint32 protocol_major = 1; // 线缆协议主版本（当前实验值 0）
-  uint32 protocol_minor = 2; // 线缆协议次版本（当前实验值 1）
+  optional uint32 protocol_major = 1; // 线缆协议主版本（当前实验值 0，显式 0 合法、缺失非法）
+  optional uint32 protocol_minor = 2; // 线缆协议次版本（当前实验值 1，缺失非法）
   MessageType message_type = 3;
   bytes request_id = 4; // 128-bit 请求 ID；请求/响应类消息同时充当幂等 nonce
   bytes session_id = 5; // 128-bit 会话标识；代次变更时不变、generation 递增
@@ -101,8 +103,10 @@ message Handshake {
   bytes account_id = 2; // 账号主体标识（字符串 UTF-8 字节）
   bytes challenge = 3; // 本次握手挑战（服务端签发的一次性 nonce）
   bytes challenge_response = 4; // 挑战应答签名（设备私钥签名结果）
-  uint32 protocol_major = 5; // 本端声明的线缆主版本
-  uint32 protocol_minor = 6; // 本端声明的线缆次版本
+  // 版本字段为 proto3 optional 标量（ADR-010 G-09）：显式 major=0
+  // 合法、缺失非法；与 Envelope 同规则。
+  optional uint32 protocol_major = 5; // 本端声明的线缆主版本
+  optional uint32 protocol_minor = 6; // 本端声明的线缆次版本
   repeated Capability requested_capabilities = 7; // 请求的能力（只来自 Capability 枚举）
   uint64 generation = 8; // 本次握手所属会话代次
   bool accepted = 9; // 响应侧：握手是否接受

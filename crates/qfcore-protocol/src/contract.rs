@@ -57,11 +57,99 @@ pub const IDLE_TIMEOUT_SECS: u64 = 120;
 /// * major mismatch -> `Err("INCOMPATIBLE_VERSION")`, no downgrade, no retry.
 /// * same major, peer minor newer -> negotiate down to our minor.
 /// * same major, peer minor older-or-equal -> use the peer minor.
+///
+/// This takes already-present values. Callers that receive a raw
+/// `Envelope` / `Handshake` must first run [`validate_wire_version`]
+/// (ADR-010 G-09): a missing version field is itself incompatible, and
+/// a plain `u16` cannot express "field absent".
 pub fn negotiate_version(peer_major: u16, peer_minor: u16) -> Result<(u16, u16), &'static str> {
     if peer_major != WIRE_MAJOR {
         return Err("INCOMPATIBLE_VERSION");
     }
     Ok((WIRE_MAJOR, peer_minor.min(WIRE_MINOR)))
+}
+
+// ---------------------------------------------------------------------------
+// §3 — Version field presence (ADR-010 G-09).
+// ---------------------------------------------------------------------------
+
+/// Wire version as carried on an `Envelope` / `Handshake`.
+///
+/// ADR-010 G-09: the proto3 `optional` scalar preserves field presence,
+/// so an explicitly-sent major 0 is distinguishable from a missing
+/// field. This struct models that presence in the Rust layer: `None`
+/// means the field was absent on the wire.
+///
+/// This is a MODEL-ONLY presence struct, not a protobuf codec.
+/// `proto/qfcore/v1/core.proto` is currently documentation-only and is
+/// NOT compiled into Rust (no `build.rs`, no prost/protobuf dependency
+/// anywhere in the workspace); the presence semantics live here until
+/// real code generation lands. Nothing here claims the wire codec exists.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct WireVersion {
+    /// `protocol_major` if present on the wire, else `None`.
+    pub major: Option<u32>,
+    /// `protocol_minor` if present on the wire, else `None`.
+    pub minor: Option<u32>,
+}
+
+impl WireVersion {
+    /// Build from explicitly present fields (both carried on the wire).
+    pub const fn present(major: u32, minor: u32) -> Self {
+        Self {
+            major: Some(major),
+            minor: Some(minor),
+        }
+    }
+
+    /// Build with the major field absent (the G-09 rejection case).
+    pub const fn missing_major(minor: u32) -> Self {
+        Self {
+            major: None,
+            minor: Some(minor),
+        }
+    }
+
+    /// Build with the minor field absent (the G-09 rejection case).
+    pub const fn missing_minor(major: u32) -> Self {
+        Self {
+            major: Some(major),
+            minor: None,
+        }
+    }
+
+    /// Build with both version fields absent.
+    pub const fn missing_both() -> Self {
+        Self {
+            major: None,
+            minor: None,
+        }
+    }
+}
+
+/// Validate a peer's declared wire version, presence included.
+///
+/// * either field missing -> `Err("INCOMPATIBLE_VERSION")`;
+/// * major != experimental 0 -> `Err("INCOMPATIBLE_VERSION")` — the Wire
+///   Protocol must NOT be announced as formal 1.0 yet;
+/// * same major 0, peer minor newer -> negotiate down to our minor;
+/// * same major 0, peer minor older-or-equal -> use the peer minor.
+///
+/// Explicit major 0 is legal (the current experimental Wire Protocol
+/// is 0.1); a missing major field is not.
+pub fn validate_wire_version(version: WireVersion) -> Result<(u16, u16), &'static str> {
+    let major = version.major.ok_or("INCOMPATIBLE_VERSION")?;
+    let minor = version.minor.ok_or("INCOMPATIBLE_VERSION")?;
+    if major != u32::from(WIRE_MAJOR) {
+        return Err("INCOMPATIBLE_VERSION");
+    }
+    let negotiated_minor = if minor > u32::from(WIRE_MINOR) {
+        WIRE_MINOR
+    } else {
+        // `minor <= WIRE_MINOR <= u16::MAX` here, so the cast is exact.
+        minor as u16
+    };
+    Ok((WIRE_MAJOR, negotiated_minor))
 }
 
 // ---------------------------------------------------------------------------

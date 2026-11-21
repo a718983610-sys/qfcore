@@ -46,6 +46,69 @@ fn version_major_mismatch_rejected_for_any_other_major() {
     assert_eq!(negotiate_version(u16::MAX, 0), Err("INCOMPATIBLE_VERSION"));
 }
 
+// --- G-09 (ADR-010 §二 A): version field presence -------------------------
+//
+// Experimental major 0 is legal; a missing version field is illegal.
+// The Wire Protocol must NOT be announced as formal 1.0 yet.
+
+#[test]
+fn g09_explicit_major_zero_is_accepted() {
+    // Current experimental Wire Protocol 0.1: explicit 0 / 1.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, 1)),
+        Ok((0, 1))
+    );
+    // Explicit major 0 with an older minor is also accepted.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, 0)),
+        Ok((0, 0))
+    );
+}
+
+#[test]
+fn g09_missing_version_field_is_rejected() {
+    // A missing major field must be rejected even though its "value"
+    // would default to 0 in plain proto3: absence is not explicit 0.
+    assert_eq!(
+        validate_wire_version(WireVersion::missing_major(1)),
+        Err("INCOMPATIBLE_VERSION")
+    );
+    assert_eq!(
+        validate_wire_version(WireVersion::missing_minor(0)),
+        Err("INCOMPATIBLE_VERSION")
+    );
+    assert_eq!(
+        validate_wire_version(WireVersion::missing_both()),
+        Err("INCOMPATIBLE_VERSION")
+    );
+}
+
+#[test]
+fn g09_formal_major_one_is_not_announced() {
+    // No formal Wire Protocol 1.0 yet: major 1 is incompatible even when
+    // both fields are explicitly present.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(1, 0)),
+        Err("INCOMPATIBLE_VERSION")
+    );
+    assert_eq!(WIRE_MAJOR, 0, "experimental major must stay 0");
+}
+
+#[test]
+fn g09_newer_minor_negotiates_down_with_presence() {
+    // Presence-checked path keeps the negotiate-down rule: peer 0.9
+    // negotiates down to local 0.1 instead of being rejected.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, 9)),
+        Ok((0, 1))
+    );
+    // A huge minor value must not truncate through a u16 cast.
+    assert_eq!(
+        validate_wire_version(WireVersion::present(0, u32::MAX)),
+        Ok((0, 1))
+    );
+}
+
 #[test]
 fn frame_length_zero_declared_is_rejected() {
     // ADR-009 §三 (U-09): zero length is MALFORMED_FRAME, not POLICY_DENIED.
