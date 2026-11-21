@@ -12,8 +12,8 @@
 
 use qfcore_protocol::contract::*;
 use qfcore_protocol::{
-    Action, AuthorizationSnapshot, Capability, FrameError, InputRejection, Session, SessionEvent,
-    SessionState,
+    Action, AuthorizationSnapshot, Capability, FrameError, InputKind, InputRejection,
+    InputSequencer, SequencerError, Session, SessionEvent, SessionState,
 };
 
 fn full_authorization(session_id: [u8; 16], generation: u64) -> AuthorizationSnapshot {
@@ -429,4 +429,102 @@ fn transport_lost_triggerable_contract_and_session_agree() {
             assert_eq!(session.state(), state);
         }
     }
+}
+
+// --- G-11 (ADR-010 §二 D): reliable control input sequencing ------------
+//
+// Sender-side `InputSequencer` and receiver-side `Session::accept_input`
+// must agree: pre-numbering merges produce no gap, and a post-numbering
+// drop is detected as a SEQUENCE_VIOLATION by both the contract and the
+// Session — never silently skipped.
+
+#[test]
+fn merge_contract_and_sequencer_agree() {
+    // Same raw moves through the pure contract function and through the
+    // sequencer's pending delta: identical merged result.
+    let moves = [(10, 0), (0, 5), (-3, 2), (100, -100)];
+    let contract = merge_pointer_moves(&moves);
+    let mut sequencer = InputSequencer::new();
+    for (dx, dy) in moves {
+        sequencer.queue_pointer_move(dx, dy);
+    }
+    assert_eq!(sequencer.pending_move(), Some(contract));
+    assert_eq!(contract, (107, -93));
+}
+
+#[test]
+fn input_sequencer_and_session_agree_on_sequence() {
+    // Merged move + key + click from the sequencer, fed into the real
+    // Session with fresh nonces: contract and Session accept the same
+    // strictly consecutive sequence, step by step.
+    let mut sequencer = InputSequencer::new();
+    sequencer.queue_pointer_move(10, 0);
+    sequencer.queue_pointer_move(0, 5);
+    sequencer.queue_pointer_move(-3, 2);
+    let moved = sequencer.flush_pending_move().unwrap().unwrap();
+    assert_eq!(moved.move_delta, (7, 7));
+    let key = sequencer.submit(InputKind::Key).unwrap();
+    let click = sequencer.submit(InputKind::PointerClick).unwrap();
+
+    let mut session = reach_input_ready();
+    let generation = session.generation();
+    let mut last: u64 = 0;
+    for (index, event) in [moved, key, click].into_iter().enumerate() {
+        let nonce = index as u128 + 1;
+        let contract = check_input_seq(last, event.input_seq);
+        let action = match event.kind {
+            InputKind::PointerMove | InputKind::PointerClick => Action::InputPointer,
+            InputKind::Key | InputKind::Text => Action::InputKeyboard,
+        };
+        let outcome = session.accept_input(action, generation, nonce, event.input_seq);
+        assert_eq!(contract, Ok(event.input_seq));
+        assert!(outcome.is_ok(), "seq {} must be accepted", event.input_seq);
+        last = event.input_seq;
+    }
+    assert_eq!(session.last_input_seq(), 3);
+}
+
+#[test]
+fn post_numbering_drop_is_detected_not_skipped() {
+    // The sender numbers 1, 2, 3. Event 2 is "dropped" after numbering:
+    // the sequencer refuses the silent drop, and the receiver detects
+    // the gap when 3 arrives — the contract and the Session agree it is
+    // a SEQUENCE_VIOLATION, and the missing number is never skipped.
+    let mut sequencer = InputSequencer::new();
+    let first = sequencer.submit(InputKind::Key).unwrap();
+    let second = sequencer.submit(InputKind::Key).unwrap();
+    let third = sequencer.submit(InputKind::Key).unwrap();
+    assert_eq!(
+        [first.input_seq, second.input_seq, third.input_seq],
+        [1, 2, 3]
+    );
+
+    // The silent drop is refused at the sender.
+    assert_eq!(
+        sequencer.drop_numbered(second.input_seq),
+        Err(SequencerError::NumberedInputDropRefused)
+    );
+    assert_eq!(sequencer.refused_drops(), 1);
+
+    let mut session = reach_input_ready();
+    let generation = session.generation();
+    assert!(session
+        .accept_input(Action::InputKeyboard, generation, 1, first.input_seq)
+        .is_ok());
+    // Event 3 arrives while 2 is missing: gap, detected by both sides.
+    assert_eq!(
+        check_input_seq(1, third.input_seq),
+        Err("SEQUENCE_VIOLATION")
+    );
+    assert_eq!(
+        session.accept_input(Action::InputKeyboard, generation, 3, third.input_seq),
+        Err(InputRejection::SequenceViolation)
+    );
+    assert_eq!(session.last_input_seq(), 1);
+    // Delivering the missing event 2 afterwards still works: the gap
+    // is closed by delivery, never by skipping.
+    assert!(session
+        .accept_input(Action::InputKeyboard, generation, 2, second.input_seq)
+        .is_ok());
+    assert_eq!(session.last_input_seq(), 2);
 }

@@ -216,6 +216,20 @@ pub fn check_input_seq(last_seen: u64, incoming: u64) -> Result<u64, &'static st
     }
 }
 
+/// Merge unsent pointer-move deltas into one delta (ADR-010 G-11).
+///
+/// Coalescing is only legal BEFORE an `input_seq` is assigned: the
+/// merged delta is submitted as a single numbered input event, so no
+/// sequence number is ever skipped. Saturating addition keeps an
+/// extreme delta from wrapping. This is the single definition shared
+/// with [`crate::InputSequencer`]; the consistency tests compare both.
+/// An empty list merges to the zero delta.
+pub fn merge_pointer_moves(moves: &[(i32, i32)]) -> (i32, i32) {
+    moves.iter().fold((0i32, 0i32), |(dx, dy), &(mx, my)| {
+        (dx.saturating_add(mx), dy.saturating_add(my))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // §9 — Nonce window: nonce + seq + generation triple check (nonce part).
 // ---------------------------------------------------------------------------

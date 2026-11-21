@@ -68,6 +68,13 @@
 //!   last_input_seq + 1`. A rejected input has no side effects. Unconfirmed
 //!   inputs are NEVER replayed after a drop: they are discarded on entering
 //!   `TransportLost` and only counted in `dropped_unconfirmed_total`.
+//! - Reliable control input (ADR-010 G-11): v1 sends ALL mouse / keyboard
+//!   input over the reliable, ordered control channel — there is no
+//!   unreliable input channel. The sender-side [`InputSequencer`]
+//!   merges unsent pointer moves BEFORE assigning `input_seq` (no gap
+//!   possible) and refuses to silently drop a numbered event
+//!   (`SequencerError::NumberedInputDropRefused`); the receiver detects
+//!   any post-numbering drop as a `SEQUENCE_VIOLATION` gap.
 //! - Initial design values: lease max 30 s (`LEASE_MAX_MS`), renewal rhythm
 //!   every 10 s (`LEASE_RENEW_INTERVAL_MS`, caller rhythm; the model only
 //!   offers `AuthorizationRenewed`), online revocation target P99 <= 10 s
@@ -78,11 +85,13 @@ pub mod authorization;
 pub mod contract;
 pub mod credential;
 pub mod frame;
+pub mod input;
 pub mod signature;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};
 pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
+pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;

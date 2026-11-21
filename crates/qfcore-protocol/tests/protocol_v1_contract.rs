@@ -575,3 +575,22 @@ fn input_seq_overflow_does_not_wrap() {
         "no successor exists for u64::MAX; it must not wrap to 0"
     );
 }
+
+// --- G-11 (ADR-010 §二 D): pre-numbering pointer-move merge (pure) --------
+
+#[test]
+fn g11_pointer_moves_merge_into_one_delta() {
+    // Merging is pure addition of unsent deltas: three raw moves become
+    // one delta, submitted as a single numbered event.
+    assert_eq!(merge_pointer_moves(&[(10, 0), (0, 5), (-3, 2)]), (7, 7));
+    assert_eq!(merge_pointer_moves(&[]), (0, 0));
+    assert_eq!(merge_pointer_moves(&[(5, -5)]), (5, -5));
+}
+
+#[test]
+fn g11_pointer_move_merge_saturates_instead_of_wrapping() {
+    assert_eq!(
+        merge_pointer_moves(&[(i32::MAX, i32::MIN), (1, -1)]),
+        (i32::MAX, i32::MIN)
+    );
+}
