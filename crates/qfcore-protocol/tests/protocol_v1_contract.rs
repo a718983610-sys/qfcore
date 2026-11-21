@@ -163,26 +163,50 @@ fn g10_transient_failure_goes_back_to_transport_lost() {
 #[test]
 fn g10_permanent_rejection_and_abort_close_the_session() {
     use qfcore_protocol::SessionState;
-    for event in [
-        RecoveryFailureEvent::PermanentRejection,
-        RecoveryFailureEvent::Aborted,
+    // QFCORE-ADR-013 (G-13-REAUTH-SOURCE): this test keeps its scenario
+    // and name, but the expectations are corrected per event.
+    // PermanentRejection closes ONLY from Recovering: a rejection answers
+    // an in-progress re-authentication, so from TransportLost (or any
+    // other state) it is not a valid transition. RecoveryAborted still
+    // closes from both loss states (abandonment needs no in-progress
+    // re-authentication).
+    for (event, closes_from, invalid_from) in [
+        (
+            RecoveryFailureEvent::PermanentRejection,
+            &[SessionState::Recovering][..],
+            &[
+                SessionState::Created,
+                SessionState::Authorized,
+                SessionState::Connecting,
+                SessionState::TransportReady,
+                SessionState::FirstFrame,
+                SessionState::InputReady,
+                SessionState::TransportLost,
+                SessionState::Closed,
+            ][..],
+        ),
+        (
+            RecoveryFailureEvent::Aborted,
+            &[SessionState::TransportLost, SessionState::Recovering][..],
+            &[
+                SessionState::Created,
+                SessionState::Authorized,
+                SessionState::Connecting,
+                SessionState::TransportReady,
+                SessionState::FirstFrame,
+                SessionState::InputReady,
+                SessionState::Closed,
+            ][..],
+        ),
     ] {
-        for state in [SessionState::TransportLost, SessionState::Recovering] {
+        for &state in closes_from {
             assert_eq!(
                 recovery_transfer(state, event, 0),
                 Some(SessionState::Closed),
                 "{event:?} from {state:?} must close"
             );
         }
-        for state in [
-            SessionState::Created,
-            SessionState::Authorized,
-            SessionState::Connecting,
-            SessionState::TransportReady,
-            SessionState::FirstFrame,
-            SessionState::InputReady,
-            SessionState::Closed,
-        ] {
+        for &state in invalid_from {
             assert_eq!(
                 recovery_transfer(state, event, 0),
                 None,

@@ -2,6 +2,7 @@
 
 - 依据：GPT 裁决 QFCORE-ADR-002 之裁决 3（2026-11-20）。
 - **QFCORE-ADR-009 修订（2026-11-21）**：本文件按 ADR-009 §二 F-01～F-06 与 §三、§八 U-14 完整版修订：恢复落点固定、失败终态分类、3 次重试与 1s/2s/4s 退避、六计时器统一定义、`frame_seq`／`input_seq` 拆分、nonce 300 秒精确边界、Closed 下 `SESSION_EXPIRED` 映射（含 `accept_input()` 检查顺序与 `apply()` 入口）。审查状态继续为 **OPEN**，未改 verdict；模型实现与测试证据由第二阶段提交（`e769bd0` 截止，见阶段二报告）。
+- **QFCORE-ADR-013 修订（2026-11-22）**：本文件 §2 事件表、§4 恢复失败终态与 §8 按裁决修正——`ReauthenticationRejected` 仅可从 `Recovering` 发起，`TransportLost` 下出现该事件属非法转移、状态不变；`RECOVERY_DENIED` 拆分为临时失败与永久失败两类原因（见 §8.1）；新增 G-13-REAUTH-SOURCE 回归测试（§8 行 18–21）。审查状态仍为 **OPEN**，待 11 月 24 日针对性再审。
 - 范围：Sprint 01 —— **设计契约＋内存态模型测试**。Sprint 02 才做真实网络实现
   （真实定时器、验签、持久去重、断网/重连/进程重启测试）。
 - 明确声明：**这是内存态模型测试，不是真实网络实现。模拟器测试通过不能证明
@@ -43,7 +44,7 @@
 | `ReauthenticationStarted` | `TransportLost` → `Recovering` | 开始重新鉴别 |
 | `ReauthenticationSucceeded` | `Recovering` → `Authorized` | 重新鉴别成功：**代次 +1**（初始代次为 1），签发新租约，清空 nonce 窗口与序号基线，回到连接流程。**须先重新验证设备身份、账号授权与新短期凭据**，三者全部通过后才进 `Authorized`；`Authorized` 不许直接输入，须重做 `ConnectRequested` 与新握手（F-02） |
 | `ReauthenticationFailed` | `Recovering` → `TransportLost`（仅暂时失败） | 本次鉴别失败：暂时网络不可用／瞬时握手传输失败回 `TransportLost`，消耗一次恢复次数（F-03；QFCORE-ADR-010 §二 C 事件拆分） |
-| `ReauthenticationRejected` | `Recovering` → `Closed`（永久拒绝） | 身份／授权永久拒绝：账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户主动取消恢复，一律进 `Closed`（F-03；QFCORE-ADR-010 §二 C 新增事件，与 `ReauthenticationFailed` 不得混同） |
+| `ReauthenticationRejected` | `Recovering` → `Closed`（永久拒绝；仅此一源状态） | 身份／授权永久拒绝：账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户主动取消恢复，一律进 `Closed`（F-03；QFCORE-ADR-010 §二 C 新增事件，与 `ReauthenticationFailed` 不得混同）。**QFCORE-ADR-013：该事件仅可从 `Recovering` 发起；`TransportLost` 下出现该事件属非法转移（`Err(InvalidTransition)`），状态保持 `TransportLost`——该状态下并无进行中的重新鉴别可供拒绝；断线期间的撤权走已有的 `AuthorizationRevoked`（→ `Closed`）** |
 | `AuthorizationRenewed` | `Authorized` / `Connecting` / `TransportReady` / `FirstFrame` / `InputReady` → 状态不变 | 续期：租约到期点延至 `now + 30 秒`。`Created` / `TransportLost` / `Recovering` / `Closed` 下拒绝。**续期由被控端 Agent 每 10 秒向协调服务申请**；新租约只有验签通过后才生效 |
 | `LeaseExpired` | 任意非 `Closed` 状态 → `Closed` | 租约定时器到期（`now >= lease_deadline` 即过期）；**无论联网与否一律进 `Closed`**（F-01） |
 | `NonceReplayDetected` | 任意非 `Closed` 状态 → 状态不变（累计 3 次关闭会话，见 §6） | 检测到重放：计数 +1；`Closed` 下拒绝 |
@@ -62,6 +63,11 @@ FirstFrame → InputReady`；`ClosedByUser` / `AuthorizationRevoked` 从任意�
   `InputReady` 是非法恢复**，必须先有 `ReauthenticationSucceeded`。
 - `TransportLost` 下直接发 `ReauthenticationSucceeded`（跳过
   `ReauthenticationStarted`）拒绝；必须先进入 `Recovering`。
+- **QFCORE-ADR-013：`TransportLost` 下的 `ReauthenticationRejected`
+  一律拒绝**——返回 `Err(InvalidTransition)`，状态保持 `TransportLost`，
+  不得关闭会话、不得消耗恢复次数；断线期间如需终止恢复，改用已有的
+  `AuthorizationRevoked`（撤权）或 `RecoveryAborted`（放弃恢复），二者
+  均从 `TransportLost` 进 `Closed`。
 
 ## 3. Session 新增字段
 
@@ -107,7 +113,7 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 - 新代次建立后：`last_frame_seq` 清空（新代次首帧须为 frame_seq=0，之后严格连续）、`last_input_seq` 重置为 0（新代次首条输入 input_seq=1），nonce 窗口清空，`lease_deadline` 重新签发
   （`now + 30 秒`，新租约须设备端接受有效租约后才生效），逻辑按键保持释放、未确认输入保持丢弃。
 - 恢复次数与退避（F-04）：每次传输中断最多 3 次恢复尝试，延迟分别为 1 秒、2 秒、4 秒；第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝，直接停止重试；不自动重放旧鼠标点击、键盘输入或其他非幂等操作。
-- 恢复失败终态（F-03；QFCORE-ADR-010 §二 C）：`ReauthenticationFailed`（暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可）→ `Closed` 立即终止；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。
+- 恢复失败终态（F-03；QFCORE-ADR-010 §二 C；QFCORE-ADR-013）：`ReauthenticationFailed`（暂时网络不可用／瞬时握手传输失败）→ 回 `TransportLost`（消耗一次恢复次数）；`ReauthenticationRejected`（账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可）**仅从 `Recovering`** → `Closed` 立即终止、不再重试；`TransportLost` 下的 `ReauthenticationRejected` 属非法转移、状态不变；`RecoveryAborted`（用户主动取消恢复，或三次恢复尝试均失败）→ `Closed`；恢复过程中租约到期（`LeaseExpired`）→ `Closed`。`RECOVERY_DENIED` 的临时／永久拆分见 §8.1。
 - 恢复后旧会话凭据失效：任何携带旧 `generation` 的输入提交一律拒绝
   （`InputRejection::GenerationMismatch`），与 nonce/序号是否新鲜无关。
 - 会话标识（U-12，QFCORE-ADR-010 §四）：可恢复的传输中断沿用同一 `session_id`，`ReauthenticationSucceeded` 后 `generation +1`；会话进入 `Closed` 后原 ID 永久终止，重新授权须生成全新 128-bit 随机 `session_id`、`generation` 从 1 开始；进程重启不继承旧授权，账号／设备主体变化必须全新会话。有效会话身份至少绑定 (`session_id`, `generation`, `device_id`, `account_principal`)。生产 `session_id` 须由操作系统安全随机源生成；Rust 模型计数器只作测试。
@@ -139,7 +145,7 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 
 计时器相互关系：各计时器独立运行，连接超时与首帧超时不可互相重置；租约一旦生效，其本地单调时钟不会因为断网、重试或画面暂停而停止；多个截止条件同时成立时，优先执行撤销、租约到期和显式终止等安全关闭条件；续签（每 10 秒）不延长 120 秒空闲期限；120 秒空闲限制只属于 QFCore v1 会话。
 
-**“有效用户操作”定义**：必须是经过认证授权、实际接受的人工交互或明确授权的业务操作。心跳、视频帧、自动续签、后台轮询、任务状态查询都不刷新空闲计时。只看屏幕的用户可通过明确的“保持会话”交互续活，但自动播放画面不能无限续活。
+**“有效用户操作”定义**：必须是经过鉴别授权、实际接受的人工交互或明确授权的业务操作。心跳、视频帧、自动续签、后台轮询、任务状态查询都不刷新空闲计时。只看屏幕的用户可通过明确的“保持会话”交互续活，但自动播放画面不能无限续活。
 
 执行规则（fail-closed）：
 
@@ -225,7 +231,11 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 | 10 | 恢复成功路径（支撑） | `successful_recovery_uses_new_generation_and_reconnects` | 完整恢复链回到 `InputReady`，代次 +1，新租约签发 |
 | 11 | 续期（支撑） | `renewal_extends_lease` | 活跃态续期延长租约；`TransportLost` 下续期拒绝 |
 | 12 | 恢复次数与退避（F-04，第二阶段已实现） | `recovery_three_attempts_then_closed` | 每次传输中断最多 3 次恢复尝试，延迟 1s/2s/4s；第三次失败立即 `RecoveryAborted → Closed`；同一故障不重开三次计数 |
-| 13 | 恢复失败分类（F-03，第二阶段已实现） | `recovery_failure_destinations` | 暂时网络失败回 `TransportLost`（耗一次）；撤权／解绑／伪造／过期／取消／恢复中租约到期一律进 `Closed` |
+| 13 | 恢复失败分类（F-03，第二阶段已实现；QFCORE-ADR-013 修正） | `recovery_failure_destinations` | 暂时网络失败回 `TransportLost`（耗一次）；`Recovering` 下永久拒绝、恢复中租约到期一律进 `Closed`；`TransportLost` 下永久拒绝属非法转移、状态不变（见行 19）；断线期间撤权走 `AuthorizationRevoked` 进 `Closed` |
+| 18 | 永久拒绝仅自 Recovering（ADR-013，G-13） | `g13_reauth_source_permanent_rejection_from_recovering_closes_and_never_retries` | `Recovering` 下永久拒绝进 `Closed`，不消耗恢复次数，之后恢复／续期事件一律拒绝，不再重试 |
+| 19 | 断线态拒绝属非法转移（ADR-013，G-13） | `g13_reauth_source_rejected_from_transport_lost_is_invalid_transition` | `TransportLost` 下 `ReauthenticationRejected` 返回 `Err(InvalidTransition)`（映射 `INVALID_TRANSITION`），状态保持 `TransportLost`，之后仍可正常恢复 |
+| 20 | 暂时失败耗一次尝试（ADR-013，G-13） | `g13_reauth_source_transient_failure_from_recovering_consumes_one_attempt` | `Recovering` 下暂时失败回 `TransportLost`，恰好消耗一次尝试，代次不变，可继续重试 |
+| 21 | 断线态撤权直达 Closed（ADR-013，G-13） | `g13_reauth_source_revocation_from_transport_lost_closes_session` | `TransportLost` 下 `AuthorizationRevoked` 进 `Closed`，之后恢复事件一律拒绝；`TransportLost` 下 `RecoveryAborted` 同样进 `Closed`（见 `g10_recovery_aborted_closes_from_loss_states_only`） |
 | 14 | Closed 错误码（U-14，第二阶段已实现） | `closed_input_returns_session_expired` | Closed 下 `accept_input` 返回 `SessionExpired`（先判 Closed）；`apply()` 事件入口错误可明确映射为 `SESSION_EXPIRED`；租约到期瞬间 `LeaseExpired`、之后 `SESSION_EXPIRED` |
 | 15 | 序号严格连续（U-13，第二阶段已实现） | `input_sequence_gap_is_rejected` | `input_seq == last_input_seq + 1`：1 → 5、2 → 2、2 → 1 均拒绝；新代次从 1 重开；`frame_seq` 首帧 0、之后严格连续 |
 | 16 | 计时器边界（F-06，第二阶段已实现） | `timer_boundaries` | 截止判断“当前时间 >= 截止时间”：连接 30s、首帧 15s、空闲 120s、凭据 120s、挑战 60s、nonce 保留恰好 300s 仍不得复用 |
@@ -235,6 +245,23 @@ InputReady ──TransportLostDetected──▶ TransportLost ──Reauthentica
 `cannot_skip_authorization`、`cannot_enable_input_before_first_frame`、
 `revoke_is_terminal`、`closing_twice_is_idempotent`）**全部保持通过，不得删改
 其预期**。
+
+### 8.1 RECOVERY_DENIED 拆分（QFCORE-ADR-013）
+
+`RECOVERY_DENIED`（PROTOCOL-v1 §8，不可重试）不得再笼统表示一切恢复失败，
+必须按失败性质拆分为两个原因字段，二者互斥、不得混同：
+
+| 字段 | 含义 | 后果 |
+|---|---|---|
+| `temporary_rejection_reason`（临时失败） | 暂时网络不可用／瞬时握手传输失败，即 `ReauthenticationFailed` | 可重试：回 `TransportLost`，消耗一次恢复尝试（F-04，最多 3 次，延迟 1s/2s/4s）；第三次失败立即 `RecoveryAborted → Closed` |
+| `permanent_rejection_reason`（永久失败） | 身份／授权永久拒绝，即 `ReauthenticationRejected`：账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户主动取消恢复 | 立即关闭会话：仅从 `Recovering` 进 `Closed`，**不再重试**；`TransportLost` 下出现永久拒绝不是关闭理由，而是非法转移（状态不变，见 §2.1） |
+
+配套规则：
+
+- 撤权用已有的 `AuthorizationRevoked`，从任意状态立即进 `Closed`（断线期间亦然）；不得凭空捏造一次 `ReauthenticationRejected` 来代替撤权。
+- 恢复失败（尝试耗尽或主动放弃）用已有的 `RecoveryAborted`，从 `TransportLost` / `Recovering` 进 `Closed`。
+- 永久拒绝与暂时失败是两个不同事件（`ReauthenticationRejected` vs `ReauthenticationFailed`），不得合在同一条恢复路径里：永久拒绝不消耗恢复次数、不进入退避等待、不允许重开恢复循环。
+- 转移表（裁决 §三.1，全量六行）：`Recovering` + `ReauthenticationRejected`（永久拒绝）→ `Closed`；`TransportLost` + `ReauthenticationRejected` → `InvalidTransition`，保持 `TransportLost`；`TransportLost` + `AuthorizationRevoked` → `Closed`；`TransportLost` + `RecoveryAborted` → `Closed`；`Recovering` + `ReauthenticationFailed`（暂时失败）→ `TransportLost`，消耗一次尝试；`Recovering` + `ReauthenticationRejected`（永久拒绝）→ `Closed`，不再重试。
 
 ## 9. 非目标（Sprint 02 才做）
 

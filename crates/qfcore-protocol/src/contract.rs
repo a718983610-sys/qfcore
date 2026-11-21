@@ -329,14 +329,19 @@ pub enum RecoveryFailureEvent {
     LeaseExpired,
 }
 
-/// Pure transfer table for recovery failures (ADR-010 §二 C).
+/// Pure transfer table for recovery failures (ADR-010 §二 C;
+/// QFCORE-ADR-013: permanent rejection is valid ONLY from `Recovering`).
 ///
 /// Returns the destination state, or `None` when the event is not a
 /// valid transition from `from`:
 /// * transient failure: `Recovering` -> `TransportLost`, except that
 ///   the third consecutive failure (F-04, `attempts_before + 1 >= 3`)
 ///   closes the session instead;
-/// * permanent rejection: `TransportLost` / `Recovering` -> `Closed`;
+/// * permanent rejection: `Recovering` -> `Closed` ONLY. From
+///   `TransportLost` there is no re-authentication in progress, so the
+///   event is not a valid transition (`None`) and the state is unchanged;
+///   revocation during loss uses the global `AuthorizationRevoked` event,
+///   not a stray re-authentication rejection;
 /// * aborted: `TransportLost` / `Recovering` -> `Closed`;
 /// * lease expiry: any state -> `Closed` (on an already-`Closed`
 ///   session the event is idempotent).
@@ -362,7 +367,15 @@ pub fn recovery_transfer(
                 Some(SessionState::TransportLost)
             }
         }
-        RecoveryFailureEvent::PermanentRejection | RecoveryFailureEvent::Aborted => match from {
+        RecoveryFailureEvent::PermanentRejection => match from {
+            // QFCORE-ADR-013: only Recovering may reject — a rejection
+            // answers an in-progress re-authentication. From
+            // TransportLost (or any other state) it is not a valid
+            // transition; the caller must keep the state unchanged.
+            SessionState::Recovering => Some(SessionState::Closed),
+            _ => None,
+        },
+        RecoveryFailureEvent::Aborted => match from {
             SessionState::TransportLost | SessionState::Recovering => Some(SessionState::Closed),
             _ => None,
         },

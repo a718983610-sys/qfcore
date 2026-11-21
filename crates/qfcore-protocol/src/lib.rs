@@ -54,7 +54,9 @@
 //!   allows at most 3 recovery attempts, backoff 1 s / 2 s / 4 s
 //!   (`next_recovery_delay_ms`); the third transient failure closes the
 //!   session. Permanent rejections (`ReauthenticationRejected`: revoked,
-//!   unbound, forged, expired, user-cancelled) close it at once. A new
+//!   unbound, forged, expired, user-cancelled) close it at once, but ONLY
+//!   from `Recovering` (QFCORE-ADR-013): from `TransportLost` the event is
+//!   an invalid transition and the state is unchanged. A new
 //!   interruption resets the count; the same fault never restarts it.
 //!   Recovery never replays unconfirmed non-idempotent operations.
 //! - Timers (ADR-009 §二 F-06): connect 30 s, first frame 15 s, idle
@@ -167,7 +169,10 @@ pub enum SessionEvent {
     /// Re-authentication permanently rejected: the account authorization
     /// was revoked, the device was unbound, the identity was forged, a
     /// credential expired, or the user cancelled recovery (F-03).
-    /// Terminal: `TransportLost` / `Recovering` -> `Closed` at once.
+    /// Terminal, but ONLY from `Recovering`: `Recovering` -> `Closed` at
+    /// once, no retry. From `TransportLost` it is an invalid transition
+    /// (QFCORE-ADR-013) — no re-authentication is in progress there;
+    /// revocation during loss uses `AuthorizationRevoked` instead.
     ReauthenticationRejected,
     /// Renew the active lease to `now + LEASE_MAX_MS`. State unchanged.
     AuthorizationRenewed,
@@ -709,9 +714,12 @@ impl Session {
                 }
             }
             (Recovering, ReauthenticationSucceeded) => Authorized,
-            (TransportLost, ReauthenticationRejected) | (Recovering, ReauthenticationRejected) => {
-                Closed
-            }
+            // QFCORE-ADR-013: a permanent rejection is only valid while
+            // re-authentication is actually in progress. From
+            // `TransportLost` there is no re-authentication to reject, so
+            // the event is an invalid transition there (state unchanged);
+            // revocation during loss uses `AuthorizationRevoked` instead.
+            (Recovering, ReauthenticationRejected) => Closed,
             (TransportLost, RecoveryAborted) | (Recovering, RecoveryAborted) => Closed,
             // Renewal keeps the state, extends the lease (expiry already
             // checked above, so an expired session can never be renewed).
@@ -2037,6 +2045,8 @@ mod tests {
         assert_eq!(session.recovery_attempts(), 1);
         // Permanent rejection -> Closed at once (covers revocation,
         // unbinding, forgery, expiry, and user-cancelled recovery).
+        // QFCORE-ADR-013: only from Recovering — a rejection must be the
+        // answer to an in-progress re-authentication.
         let mut session = reach_transport_lost();
         session
             .apply(SessionEvent::ReauthenticationStarted)
@@ -2045,10 +2055,17 @@ mod tests {
             session.apply(SessionEvent::ReauthenticationRejected),
             Ok(SessionState::Closed)
         );
-        // A permanent rejection can also arrive before re-auth starts.
+        // The same event from TransportLost is NOT a close: no
+        // re-authentication is in progress there, so it is an invalid
+        // transition and the state stays TransportLost. Revocation
+        // during loss goes through AuthorizationRevoked instead.
         let mut session = reach_transport_lost();
+        assert!(session
+            .apply(SessionEvent::ReauthenticationRejected)
+            .is_err());
+        assert_eq!(session.state(), SessionState::TransportLost);
         assert_eq!(
-            session.apply(SessionEvent::ReauthenticationRejected),
+            session.apply(SessionEvent::AuthorizationRevoked),
             Ok(SessionState::Closed)
         );
         // Lease expiry during recovery -> Closed.
@@ -2299,13 +2316,16 @@ mod tests {
 
     #[test]
     fn g10_permanent_rejection_closes_from_transport_lost_and_recovering() {
-        // ReauthenticationRejected (permanent identity / authorization
-        // refusal) closes at once from both loss states.
+        // QFCORE-ADR-013 (G-13-REAUTH-SOURCE): this test keeps its
+        // scenario and name, but the TransportLost expectation is
+        // corrected. ReauthenticationRejected (permanent identity /
+        // authorization refusal) closes at once, but ONLY from Recovering.
+        // From TransportLost it is an invalid transition: no
+        // re-authentication is in progress there, so there is nothing to
+        // reject, and the state stays TransportLost.
         let mut lost = reach_transport_lost();
-        assert_eq!(
-            lost.apply(SessionEvent::ReauthenticationRejected),
-            Ok(SessionState::Closed)
-        );
+        assert!(lost.apply(SessionEvent::ReauthenticationRejected).is_err());
+        assert_eq!(lost.state(), SessionState::TransportLost);
         let mut recovering = reach_transport_lost();
         recovering
             .apply(SessionEvent::ReauthenticationStarted)
@@ -2318,6 +2338,140 @@ mod tests {
         let mut live = reach_input_ready();
         assert!(live.apply(SessionEvent::ReauthenticationRejected).is_err());
         assert_eq!(live.state(), SessionState::InputReady);
+    }
+
+    // --- QFCORE-ADR-013 regression tests (G-13-REAUTH-SOURCE) ---
+
+    #[test]
+    fn g13_reauth_source_permanent_rejection_from_recovering_closes_and_never_retries() {
+        // Ruling §三.1: Recovering + ReauthenticationRejected (permanent)
+        // -> Closed, no retry. The session is terminal: no further
+        // recovery event is accepted, and no recovery attempt is consumed
+        // (a permanent refusal is not a transient failure).
+        let mut session = reach_transport_lost();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationRejected),
+            Ok(SessionState::Closed)
+        );
+        assert_eq!(session.recovery_attempts(), 0);
+        // No retry is possible: every further recovery event is rejected
+        // (the loop below), which is what "never retries" means here —
+        // `next_recovery_delay_ms` is attempt-count based and is not
+        // consulted once the session is Closed.
+        for event in [
+            SessionEvent::ReauthenticationStarted,
+            SessionEvent::ReauthenticationSucceeded,
+            SessionEvent::ReauthenticationFailed,
+            SessionEvent::ReauthenticationRejected,
+            SessionEvent::RecoveryAborted,
+            SessionEvent::AuthorizationRenewed,
+        ] {
+            assert!(
+                session.apply(event).is_err(),
+                "{event:?} must be rejected after a permanent rejection closed the session"
+            );
+        }
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[test]
+    fn g13_reauth_source_rejected_from_transport_lost_is_invalid_transition() {
+        // Ruling §三.1: TransportLost + ReauthenticationRejected ->
+        // InvalidTransition, state stays TransportLost. A rejection with
+        // no re-authentication in progress must not close the session,
+        // and the session must still be able to recover afterwards.
+        let mut session = reach_transport_lost();
+        let result = session.apply(SessionEvent::ReauthenticationRejected);
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().error_code(),
+            "INVALID_TRANSITION",
+            "rejection from TransportLost must map to INVALID_TRANSITION, not SESSION_EXPIRED"
+        );
+        assert_eq!(session.state(), SessionState::TransportLost);
+        // Recovery is still possible: the invalid event changed nothing.
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationStarted),
+            Ok(SessionState::Recovering)
+        );
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationSucceeded),
+            Ok(SessionState::Authorized)
+        );
+    }
+
+    #[test]
+    fn g13_reauth_source_transient_failure_from_recovering_consumes_one_attempt() {
+        // Ruling §三.1: Recovering + ReauthenticationFailed (temporary)
+        // -> TransportLost, consuming exactly one attempt; the generation
+        // is unchanged (no successful re-authentication happened) and the
+        // session may retry with the next backoff delay.
+        let mut session = reach_transport_lost();
+        let generation = session.generation();
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationFailed),
+            Ok(SessionState::TransportLost)
+        );
+        assert_eq!(session.recovery_attempts(), 1);
+        assert_eq!(session.generation(), generation);
+        assert_eq!(
+            session.next_recovery_delay_ms(),
+            Some(RECOVERY_BACKOFF_MS[1])
+        );
+        // A second transient failure consumes a second attempt.
+        session
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            session.apply(SessionEvent::ReauthenticationFailed),
+            Ok(SessionState::TransportLost)
+        );
+        assert_eq!(session.recovery_attempts(), 2);
+    }
+
+    #[test]
+    fn g13_reauth_source_revocation_from_transport_lost_closes_session() {
+        // Ruling §三.1: TransportLost + AuthorizationRevoked -> Closed.
+        // A real revocation during loss closes the session directly —
+        // this is the legitimate path, not a stray ReauthenticationRejected
+        // (see g13_reauth_source_rejected_from_transport_lost_is_invalid_transition).
+        // RecoveryAborted from TransportLost is covered by
+        // g10_recovery_aborted_closes_from_loss_states_only.
+        let mut revoked = reach_transport_lost();
+        assert_eq!(
+            revoked.apply(SessionEvent::AuthorizationRevoked),
+            Ok(SessionState::Closed)
+        );
+        // And the same event still closes from Recovering.
+        let mut revoked = reach_transport_lost();
+        revoked
+            .apply(SessionEvent::ReauthenticationStarted)
+            .unwrap();
+        assert_eq!(
+            revoked.apply(SessionEvent::AuthorizationRevoked),
+            Ok(SessionState::Closed)
+        );
+        // After revocation the session is terminal: no recovery event
+        // is accepted afterwards.
+        for event in [
+            SessionEvent::ReauthenticationStarted,
+            SessionEvent::ReauthenticationSucceeded,
+            SessionEvent::ReauthenticationFailed,
+            SessionEvent::ReauthenticationRejected,
+            SessionEvent::RecoveryAborted,
+        ] {
+            assert!(
+                revoked.apply(event).is_err(),
+                "{event:?} must be rejected after revocation during loss"
+            );
+        }
+        assert_eq!(revoked.state(), SessionState::Closed);
     }
 
     #[test]

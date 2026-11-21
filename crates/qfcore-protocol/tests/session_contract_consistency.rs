@@ -353,16 +353,23 @@ fn recovery_transfer_contract_and_session_agree() {
         assert_eq!(session.state(), SessionState::TransportLost);
     }
 
-    // Permanent rejection and abort close from both loss states.
-    for event in [
-        SessionEvent::ReauthenticationRejected,
-        SessionEvent::RecoveryAborted,
+    // Permanent rejection closes ONLY from Recovering (QFCORE-ADR-013):
+    // from TransportLost there is no re-authentication in progress, so
+    // the event is an invalid transition and the state is unchanged.
+    // RecoveryAborted still closes from both loss states.
+    for (event, failure, closes_from) in [
+        (
+            SessionEvent::ReauthenticationRejected,
+            RecoveryFailureEvent::PermanentRejection,
+            &[SessionState::Recovering][..],
+        ),
+        (
+            SessionEvent::RecoveryAborted,
+            RecoveryFailureEvent::Aborted,
+            &[SessionState::TransportLost, SessionState::Recovering][..],
+        ),
     ] {
-        let failure = match event {
-            SessionEvent::ReauthenticationRejected => RecoveryFailureEvent::PermanentRejection,
-            _ => RecoveryFailureEvent::Aborted,
-        };
-        for from in [SessionState::TransportLost, SessionState::Recovering] {
+        for &from in closes_from {
             let mut session = drive_to(from);
             assert_eq!(
                 recovery_transfer(from, failure, 0),
@@ -379,6 +386,19 @@ fn recovery_transfer_contract_and_session_agree() {
         assert!(live.apply(event).is_err());
         assert_eq!(live.state(), SessionState::InputReady);
     }
+    // TransportLost + ReauthenticationRejected specifically: the pure
+    // table says invalid, and the Session agrees — the state is kept.
+    let mut lost = drive_to(SessionState::TransportLost);
+    assert_eq!(
+        recovery_transfer(
+            SessionState::TransportLost,
+            RecoveryFailureEvent::PermanentRejection,
+            0
+        ),
+        None
+    );
+    assert!(lost.apply(SessionEvent::ReauthenticationRejected).is_err());
+    assert_eq!(lost.state(), SessionState::TransportLost);
 
     // Lease expiry closes from a live state, and is idempotent on Closed.
     let mut live = reach_input_ready();
