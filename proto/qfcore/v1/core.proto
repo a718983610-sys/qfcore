@@ -36,6 +36,16 @@
 // - Q-11-4 APPROVED：字段 12 保持普通 int32，缺失得 0，所有非 -7 一律
 //   POLICY_DENIED，不要求 optional，见字段 12 注释。
 // - 本修订只改 Handshake 消息与文件头注释；字段编号唯一、稳定、永不复用。
+//
+// QFCORE-ADR-013 修订（2026-11-22，B 线：协议与序列化；依据为完整核验版 v2）：
+// - v2 §三.4 确认：字段 12 device_signature_alg 已在 1501d0f 落地一致，
+//   不重议、不改 optional、不改字段编号与类型。唯一允许值 -7；缺失、0、
+//   -19 及其他非法算法均拒绝，须与 COSE protected header 的 alg=-7 一致。
+// - v2 §三.5 确认：external_aad = h'' 保持不变；不得把字节级设计已冻结
+//   写成 Windows ↔ Rust 签名互通已通过（真实互通留 Sprint 02 G2）。
+// - v2 §三.6：解析安全契约见 docs/adr/003-serialization.md §2.10，
+//   未知安全字段一律拒绝（POLICY_DENIED），不得忽略、不得按默认值放行。
+// - 本修订只改文件头注释与字段 12 注释；字段编号、类型、语义均不动。
 syntax = "proto3";
 
 package qfcore.v1;
@@ -121,7 +131,7 @@ message Envelope {
 }
 
 // ---------------------------------------------------------------------------
-// Handshake：双向身份认证与协议协商
+// Handshake：双向身份鉴别与协议协商
 // ---------------------------------------------------------------------------
 message Handshake {
   bytes device_id = 1; // 被控设备标识（字符串 UTF-8 字节）
@@ -154,6 +164,10 @@ message Handshake {
   //（POLICY_DENIED），不要求 optional；与 G-09 版本字段不同——版本 0
   // 合法故需 optional 区分，签名算法 0 始终非法。本字段不得与 COSE
   // 保护头内的 alg 不一致，不一致即拒绝。
+  // QFCORE-ADR-013 v2 §三.4 确认（2026-11-22，不重议、不改动）：本字段已在
+  // 1501d0f 落地一致——仍为 proto3 普通 int32，不改 optional，不改编号；
+  // 唯一允许值 -7；缺失、0、-19 及其他非法算法均拒绝；与 PROTOCOL-v1 §13.4
+  // 及 ADR-004 B.4 三处一致，已核对。
   int32 device_signature_alg = 12;
   // 设备密钥标识 kid：设备密钥指纹，即 SHA-256（65 字节未压缩点
   // 0x04‖X‖Y）的 32 字节原始摘要（已冻结，QFCORE-ADR-012 Q-11-3，
