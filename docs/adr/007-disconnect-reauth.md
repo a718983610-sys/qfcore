@@ -145,9 +145,9 @@ Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 
 ### 2.9 `RECOVERY_DENIED` 拆分：临时失败与永久失败（QFCORE-ADR-013 v2 §三.2）
 
-`RECOVERY_DENIED` 不得再作为“恢复失败”的单一笼统错误码。按 ADR-013（v2）§三.2，仅永久拒绝或不可恢复的安全策略拒绝才使用 `RECOVERY_DENIED`；**临时失败绝不使用永久拒绝码**。恢复拒绝须拆分为两个字段，临时失败可重试、永久失败立即关闭且不再重试：
+`RECOVERY_DENIED` 不得再作为“恢复失败”的单一笼统错误码。按 ADR-013（v2）§三.2，仅永久拒绝或不可恢复的安全策略拒绝才使用 `RECOVERY_DENIED`；**临时失败绝不使用永久拒绝码**。恢复拒绝须按内部失败原因拆分为两类，临时失败可重试、永久失败立即关闭且不再重试。`temporary_rejection_reason`／`permanent_rejection_reason` 是内部失败原因分类，不是 `.proto` 线缆新增字段（`proto/qfcore/v1/core.proto` 未新增字段）；如未来需在线缆 `Error` 中新增字段，须走独立字段兼容性审查，不得暗中扩展。
 
-| 字段 | 含义 | 触发情形 | 去向 |
+| 内部原因分类 | 含义 | 触发情形 | 去向 |
 |---|---|---|---|
 | `temporary_rejection_reason`（临时失败） | 本次恢复因暂时性原因失败，会话本身未被否定 | 暂时网络不可用／瞬时握手传输失败（即 `ReauthenticationFailed` 的情形） | 回 `TransportLost`，消耗一次恢复尝试（§2.7.1 第 5 行）；不得用 `RECOVERY_DENIED` 报告临时失败 |
 | `permanent_rejection_reason`（永久失败） | 恢复因身份／授权原因被永久拒绝，会话不得再恢复 | 账号授权已撤销／设备已解绑／身份伪造／有效期过期／用户拒绝许可（即 `ReauthenticationRejected` 的情形） | `RECOVERY_DENIED` → `Closed`，不再重试（§2.7.1 第 1／6 行） |
@@ -160,7 +160,7 @@ Closed --任何旧消息/旧凭据--> 拒绝（须从头重新授权）
 - 对于更具体的设备撤销场景可以保留 `DEVICE_REVOKED`，但状态一律 `Closed`（v2 §三.2）。
 - 撤权应使用已经存在的 `AuthorizationRevoked` 事件，立即关闭；恢复失败应使用已经存在的 `RecoveryAborted` 事件，不得为这两类情形新造错误码或新造事件。
 - 恢复中设备证明验签发生永久策略拒绝时，`POLICY_DENIED → ReauthenticationRejected → Closed`；若发生在 `TransportLost`，使用相应全局撤销事件，不凭空发起重鉴别拒绝（ADR-013 §四.4／v2 §四“10 错误映射”）。
-- 与 A 线的待修项（本文件只登记，不擅自改动）：PROTOCOL-v1 §8 现仍为单行 `RECOVERY_DENIED`（“恢复时重新鉴别失败、无有效授权、或设备须即时用户许可而未获得……恢复失败进 `Closed`”），未区分临时与永久；STATE-MACHINE-CONTRACT §8 测试矩阵亦未单列临时／永久拆分用例；Rust 模型 `lib.rs:712` 与 `contract.rs` 的 `recovery_transfer()` 仍接受 `TransportLost` 与 `Recovering` 两种源状态，测试还认定该路径合法（v2 §二（10）／§三.1）。三处均须由 A 线按本节定义同步修正并补回归测试（v2 §三.1／§三.2；PROTOCOL-v1 §8 的 `RECOVERY_DENIED` 行及 §11 的错误码说明须同步修改，明确“临时失败绝不使用永久拒绝码”，期限 11/23）。见 §六第 7 项。
+- 同步状态（QFCORE-ADR-014 §八，已由 G-13 修复，真实网络待 G2）：PROTOCOL-v1 §8 已把 `RECOVERY_DENIED` 限定为永久拒绝，§11 错误码说明同步明确“临时失败绝不使用永久拒绝码”；STATE-MACHINE-CONTRACT §8.1 已单列临时／永久拆分，并新增 G-13-REAUTH-SOURCE 回归测试；Rust 模型 `contract.rs` 的 `recovery_transfer()` 仅接受 `Recovering` 作为 `PermanentRejection` 的源状态，`TransportLost` 下出现该事件返回非法转移。真实网络恢复鉴别、授权验签、超时、撤销、重试与进程重启测试留待 G2（12 月 3 日检查）。
 
 ## 三、被否决的备选方案及否决理由
 
