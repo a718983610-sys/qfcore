@@ -1,12 +1,13 @@
 # ADR-004：设备密钥生命周期
 
-- **状态：DRAFT**（待 11 月 24 日设计审查；未通过审查前不得作为实现依据；ADR-004 仍 **OPEN**，11 月 24 日再审通过前不得改判 APPROVED）
+- **状态：APPROVED (DESIGN)**（QFCORE-ADR-016，2026-11-22；基线 19ac28d；裁决全文 SHA-256 前 8 位 38f60919；设计批准，不是已实施；真实 ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，12 月 3 日检查）
 - **QFCORE-ADR-010 修订（2026-11-21）**：本文件按 ADR-010 §二 B 与 §四 Q3 修订：设备长期密钥算法的 Ed25519 冻结改为**有条件冻结**（须先通过目标 KSP 实际支持的非导出算法判定，见新增 §2.8）；轮换交接窗口冻结为最长 24 小时、定期轮换最长 12 个月（§3）。审查状态继续为 **OPEN**，未改 verdict；真机证明登记为 Sprint 02 G2 前置 P0，尚未验证。服务端短期授权签发仍用已验证的 COSE_Sign1／Ed25519／alg=-19，不动。
 - **QFCORE-ADR-011 修订（2026-11-21，裁决取回 22:56）**：按 ADR-011 四项裁决（Q-KSP-1～Q-KSP-4）修订：设备长期身份密钥算法**已决为 ECDSA P-256 + SHA-256**，Ed25519 只保留给服务端短期授权签发；§2.8 由“预检计划”改写为“预检结果 + 已决结论”（四次真机实测、保留／废止证据清单、QFC-KSP-TOOL-001 与 QFC-KSP-TPM-001 登记）；L1/L2/L3 分级按新口径改写（L2 为 v1 基础方案，L1 待 TPM 真机验证后启用，L3 不纳入 v1 正式设备身份支持）。**状态继续 DRAFT / OPEN，ADR-004 仍 OPEN，11 月 24 日再审通过前不得改判 APPROVED。**
 - **QFCORE-ADR-012 修订（2026-11-22，裁决日期 2026-11-22；Q-11-1～Q-11-9 结论：7 APPROVED、Q-11-6 OPEN、Q-11-9 OPEN）**：按 ADR-012 裁决（Q-11-1～Q-11-9）修订：§1 COSE 封装改为强制，kid 与 65 字节公钥冻结；§2 新增机器密钥 ACL／Broker 设计小节（Q-11-6，OPEN，本次交付设计，真实 ACL 配置与真机验证属 G2）；§2.8 B.4 同步字节级契约（DeviceProofPayloadV1、COSE Sig_structure、EccPublicBlob→SEC1 转换）；§2.8 之后新增 L1 TPM 专项验收小节（TPM-01～TPM-10）；“待验证项”新增独立 device_identity_ecdsa_p256 Rust 测试分组（Q-11-7）。**状态继续 DRAFT / OPEN，ADR-004 仍 OPEN，11 月 24 日再审通过前不得改判 APPROVED。**
 - **QFCORE-ADR-013 修订（2026-11-22，提前复核裁决，思考 4m 9s；03 ADR-004 OPEN，Q-11-9 仍 OPEN；裁决依据为完整核验版 v2，以 v2 §三.7 为准，首版存档不作依据）**：按 ADR-013 v2 §三.7 修订：§2.7 新增运行级隔离方案（Broker 独立服务安全主体＋专用 SID、密钥 DACL 只许该身份取得必要签名使用权、其他服务／USH／普通用户进程不共享 Broker 服务身份、每次启动验证隔离配置、不满足拒绝启动）；新增独立设计文件 `docs/Broker-isolation-design.md`（11 月 26 日 G1 检查交付物之一）；Q-11-9 六项门禁逐项判定写入 §2.7（①②③④⑥ PASS (DESIGN)，⑤ 安全威胁边界 OPEN）；缺口 A（ACL 不能按进程名区分同一安全主体）与缺口 B（首次注册独立授权路径）均已落地，见 §2.7。**状态继续 DRAFT / OPEN，ADR-004 仍 OPEN；11 月 23 日提交修订及对应负向测试计划，11 月 24 日快速设计再审；缺口修好且无新矛盾后才具备改判 APPROVED (DESIGN) 的条件。不要求提前完成 Windows↔Rust 真机互通、TPM-01～TPM-10 或最终产品级 KSP 测试。**
 - **QFCORE-ADR-014 修订（2026-11-22，03 ADR-004 继续 OPEN，Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN）**：按 ADR-014 §五关闭条件修订 §2.7 与 `docs/Broker-isolation-design.md` §3、§4、§6：V-4 的“无其他进程持有同一 KSP 密钥句柄”全局证明要求改为句柄不扩散控制；密钥 DACL 改为经审查的允许清单，取消“必须显式拒绝所有非 Broker 主体”要求；越权测试预期拆两层（Broker IPC→`POLICY_DENIED`＋审计；绕过 Broker 直接访问 KSP→Windows 原生拒绝＋原生错误证据）。**状态继续 DRAFT / OPEN，11 月 24 日再审通过前不得改判 APPROVED；不要求提前完成 T-ISO-1～T-ISO-15 真机测试（属 G2），测试设计本身必须能够实施。**
 - **QFCORE-ADR-015 修订（2026-11-22，针对性再审第二轮；03 ADR-004 继续 OPEN，Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN，不由本次修订自行改判）**：按 ADR-015 §四关闭条件修订 §2.7：运行级隔离方案第 4 条改成 PRECHECK → VERIFYING → ACTIVE 分阶段 fail-closed 启动模型，删除旧句“全部验证项通过后方可打开 KSP 密钥句柄”（与 `NCryptGetProperty` 须用对象句柄读属性矛盾）；V-2／V-3 注明以仅用于检查阶段的句柄读取属性，V-4 补证据分层指向 `docs/Broker-isolation-design.md` §4.1；`docs/Broker-isolation-design.md` §4／§6 与 `docs/adr/006-lea-ush-mapping.md` §2.7.1 同步。**状态继续 DRAFT / OPEN，11 月 24 日再审通过前不得改判 APPROVED；不要求提前完成真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 真机互通（继续列 G2）。**
+- **QFCORE-ADR-016 修订（2026-11-22，第三轮针对性再审，基线 19ac28d；裁决全文 SHA-256 38f609196c9bb8c05bc1e9b065607a2f3d6eba6cfead446aa03b46a3c02317a4）**：按 ADR-016 §三改判：Q-11-9 六项全部 PASS (DESIGN)（⑤ 安全威胁边界本次改判），03 ADR-004 改判 **APPROVED (DESIGN)**；§2.7 六项门禁表 ⑤ 改为 PASS (DESIGN)；QFC-KSP-ACL-001 记 DESIGN_CLOSED / G2_NOT_VERIFIED（风险台账登记，不删除条目）；真实 ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，12 月 3 日检查。不要求第四轮审 03。
 - **初始设计取值是 Sprint 01 设计和测试基线，不是已验证的生产参数。** 本文档只做设计，不含真实密码学实现；Sprint 02 才实现。
 - **裁决来源**：QFCORE-ADR-002 裁决 4（密钥轮换）与裁决 5、裁决 6（Day 8 产物：密钥生命周期 ADR）。
 - **放行路径**：ADR-004 → 威胁审查 → 安全复核。未通过威胁审查与安全复核，相关实现不得开始。
@@ -121,7 +122,7 @@ QFCore 的设备身份由长期设备密钥锚定，短期授权凭据（见 `SE
 - G2 实现关闭（12 月 3 日检查）：在非生产 Windows 环境按最终设计创建机器密钥和服务身份，真正运行授权与未授权调用测试，证明失败路径不会签出有效设备身份证明。
 - 改判路径（QFCORE-ADR-013 v2 §三.7）：11 月 23 日提交修订及对应负向测试计划，11 月 24 日快速设计再审；缺口 A／B 修好且无新矛盾后，ADR-004 具备改判 APPROVED (DESIGN) 的条件。REUSE_APPROVED／REUSE_WITH_REWORK／REJECT_REUSE 结论格式只适用于 LEA／USH 复用评估（见 ADR-006 §2.9），不适用于 Q-11-9。
 
-#### 运行级隔离方案（QFCORE-ADR-013 v2 §三.7，2026-11-22；Q-11-9 OPEN）
+#### 运行级隔离方案（QFCORE-ADR-013 v2 §三.7，2026-11-22；Q-11-9 已由 QFCORE-ADR-016 改判全部 PASS (DESIGN)）
 
 本小节为 Q-11-9 的运行级隔离补齐：把 §2.7 已有的 ACL／Broker 设计提升为可执行的运行级隔离，与裁决 v2 §三.7 对齐。以下四条为冻结要求，缺一不可；隔离测试仍 OPEN，见 `docs/Broker-isolation-design.md`。
 
@@ -156,7 +157,7 @@ QFCore 的设备身份由长期设备密钥锚定，短期授权凭据（见 `SE
 - Broker 必须能够可信地验证挑战确实来自协调服务或其可验证记录，而不是盲信 IPC 调用方自己填入的 `challenge_record_ref`：验证方式为核对协调服务签发的挑战记录（签发方、nonce、用途、设备、有效期、已消耗状态）与本次请求上下文是否一致，不一致即拒绝；IPC 调用方自填的引用只作查找提示，不作信任依据。
 - 重复、过期、错误用途、未经授权的注册请求一律拒绝（`POLICY_DENIED`）并记审计。注册挑战与建连挑战不得互相解释、不得跨用途复用（见 `DEVICE-REGISTRATION-AUTH-v1.md`“挑战上下文隔离”）。
 
-**Q-11-9 六项门禁逐项判定（QFCORE-ADR-013 v2 §三.7）**：
+**Q-11-9 六项门禁逐项判定（QFCORE-ADR-013 v2 §三.7；⑤ 已由 QFCORE-ADR-016 于 2026-11-22 改判 PASS (DESIGN)，六项全部 PASS (DESIGN)）**：
 
 | ADR-012 六项门禁 | 本次判定 |
 |---|---|
@@ -164,16 +165,16 @@ QFCore 的设备身份由长期设备密钥锚定，短期授权凭据（见 `SE
 | ② L1／L2／L3 分级 | PASS (DESIGN) |
 | ③ 设备签名契约 | PASS (DESIGN) |
 | ④ 密钥生命周期 | PASS (DESIGN) |
-| ⑤ 安全威胁边界 | OPEN |
+| ⑤ 安全威胁边界 | PASS (DESIGN) |
 | ⑥ 原始证据引用 | PASS (DESIGN) |
 
-⑤ 仍 OPEN 的原因就是缺口 A 与缺口 B：缺口 A 是“同一服务身份、只有 Broker 进程能签名”没有可证明的 OS 隔离机制（已按上文订正为独立服务主体＋专用 SID＋可审核 DACL＋Broker 入口控制＋剩余风险登记）；缺口 B 是首次注册的 Broker 授权路径需澄清（已按上文分开两种授权路径）。QFCORE-ADR-014 §五（2026-11-22）要求再消除三个问题——V-4 全局句柄证明、显式拒绝规则、越权测试预期分层——本次已按 §五修订本文与 `docs/Broker-isolation-design.md` §3、§4、§6；QFCORE-ADR-015 §四（2026-11-22）要求再消除启动顺序矛盾——“未开句柄却已验 DACL”不可执行——本次已按 §四把运行级隔离方案第 4 条与 `docs/Broker-isolation-design.md` §4 改成分阶段 fail-closed 启动模型（PRECHECK → VERIFYING → ACTIVE）、删除旧句“全部验证项通过后方可打开 KSP 密钥句柄”、把 T-ISO-4 拆成 T-ISO-4a／T-ISO-4b／T-ISO-4c；**Q-11-9 ⑤ 与 QFC-KSP-ACL-001 在 11 月 24 日针对性再审改判前继续 OPEN**，不由本次修订自行关闭。**期限：11 月 23 日提交修订及对应负向测试计划；11 月 24 日快速设计再审。缺口修好且无新矛盾后，ADR-004 才具备改判 APPROVED (DESIGN) 的条件。不要求提前完成 Windows↔Rust 真机互通、TPM-01～TPM-10 或最终产品级 KSP 测试。** 追踪编号：QFC-KSP-ACL-001（Broker 服务身份、机器密钥 ACL 与首次设备注册授权边界尚未设计闭合），修复复核完成前保持 OPEN（风险台账登记，不代表已经向 GitHub 写入登记）。
+⑤ 当时仍 OPEN 的原因就是缺口 A 与缺口 B：缺口 A 是“同一服务身份、只有 Broker 进程能签名”没有可证明的 OS 隔离机制（已按上文订正为独立服务主体＋专用 SID＋可审核 DACL＋Broker 入口控制＋剩余风险登记）；缺口 B 是首次注册的 Broker 授权路径需澄清（已按上文分开两种授权路径）。QFCORE-ADR-014 §五（2026-11-22）要求再消除三个问题——V-4 全局句柄证明、显式拒绝规则、越权测试预期分层——本次已按 §五修订本文与 `docs/Broker-isolation-design.md` §3、§4、§6；QFCORE-ADR-015 §四（2026-11-22）要求再消除启动顺序矛盾——“未开句柄却已验 DACL”不可执行——本次已按 §四把运行级隔离方案第 4 条与 `docs/Broker-isolation-design.md` §4 改成分阶段 fail-closed 启动模型（PRECHECK → VERIFYING → ACTIVE）、删除旧句“全部验证项通过后方可打开 KSP 密钥句柄”、把 T-ISO-4 拆成 T-ISO-4a／T-ISO-4b／T-ISO-4c；**Q-11-9 ⑤ 已由 QFCORE-ADR-016（2026-11-22，第三轮针对性再审，基线 19ac28d）改判 PASS (DESIGN)，六项门禁全部 PASS (DESIGN)；ADR-004 同日改判 APPROVED (DESIGN)。QFC-KSP-ACL-001 相应记为 DESIGN_CLOSED / G2_NOT_VERIFIED（见风险台账），不删除该风险条目。不要求提前完成 Windows↔Rust 真机互通、TPM-01～TPM-10 或最终产品级 KSP 测试；真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2（12 月 3 日检查）。**
 
 **与裁决 v2 §三.7 运行级检查的对应关系**：服务身份独立、专用 SID、密钥 DACL 仅允许 Broker 身份、其他服务不共享 Broker 服务身份、Broker 启动时验证隔离配置——以上五项设计均已写入本小节与 `docs/Broker-isolation-design.md`；**隔离测试仍 OPEN**，属 G2 真机验证（2026-12-03 检查），本次只交付设计与测试设计，不声称已实测通过。
 
 ### 2.8 Windows KSP 算法兼容性预检结果与已决结论（QFCORE-ADR-010 §二 B；QFCORE-ADR-011 裁决，2026-11-21；11 月 24 日再审）
 
-**结论先行（QFCORE-ADR-011 已决）**：Ed25519 在本测试环境软件 KSP 下不受支持，设备长期身份密钥算法已决为 **ECDSA P-256 + SHA-256**，软件 KSP（L2）为 v1 基础方案，TPM（L1）为待独立真机验证的硬件增强。本节 B.1–B.3 是已执行的核查与判定流程记录，B.4 第二优先内容已由“条件分支”提升为“已决”，B.5 登记四次真机实测的保留与废止证据。ADR-004 仍 OPEN，11 月 24 日设计审查通过后方可改判。
+**结论先行（QFCORE-ADR-011 已决）**：Ed25519 在本测试环境软件 KSP 下不受支持，设备长期身份密钥算法已决为 **ECDSA P-256 + SHA-256**，软件 KSP（L2）为 v1 基础方案，TPM（L1）为待独立真机验证的硬件增强。本节 B.1–B.3 是已执行的核查与判定流程记录，B.4 第二优先内容已由“条件分支”提升为“已决”，B.5 登记四次真机实测的保留与废止证据。ADR-004 已由 QFCORE-ADR-016（2026-11-22）改判 APPROVED (DESIGN)。
 
 #### B.1 微软官方文档核查结论（2026-11-21 实查）
 
@@ -364,7 +365,7 @@ L1 强制验收项目（TPM-01～TPM-10，逐项写入，须逐项通过方可�
 
 ## 待验证项
 
-- 设备身份算法已决：ECDSA P-256 + SHA-256（QFCORE-ADR-011，见 §1 与 §2.8 B.4/B.5）；P-256 软件 KSP 路线已由四次真机实测证明；ADR-004 仍 OPEN，11 月 24 日设计审查通过后方可改判；真实设备签名、私钥保护与跨平台验证仍由 Sprint 02 G2 验收，不得冒充设计批准已覆盖。
+- 设备身份算法已决：ECDSA P-256 + SHA-256（QFCORE-ADR-011，见 §1 与 §2.8 B.4/B.5）；P-256 软件 KSP 路线已由四次真机实测证明；ADR-004 已由 QFCORE-ADR-016（2026-11-22）改判 APPROVED (DESIGN)；真实设备签名、私钥保护与跨平台验证仍由 Sprint 02 G2 验收，不得以设计批准冒充已实现。
 - 服务端短期授权签发密钥仍用 COSE_Sign1／Ed25519／alg=-19（已通过 Rust 向量测试）；签名封装 Ed25519 alg=-19 的 COSE 库支持须实现前核验（见 ADR-003 §2.6）。
 - 正常轮换交接窗口时长、定期轮换周期已按 QFCORE-ADR-010 §四 Q3 冻结（交接窗口最长 24 小时、定期轮换最长 12 个月，见第 3 节）。
 - TPM 未证明（QFC-KSP-TPM-001，OPEN / NOT_TESTED，2026-12-10 复查；无可用非生产 TPM 机器时继续 OPEN，不阻塞 L2，不得花钱购买测试资源）；.NET 私钥导出拒绝未记底层 HRESULT，本阶段不补测（Q-KSP-4 已批准）；原生探针导出 bug 根因未定位（QFC-KSP-TOOL-001，修复前不得复用其导出测试作验收依据）。
@@ -381,3 +382,4 @@ L1 强制验收项目（TPM-01～TPM-10，逐项写入，须逐项通过方可�
 | DRAFT（ADR-011 修订） | 2026-11-21 | 按 QFCORE-ADR-011（Q-KSP-1～Q-KSP-4）：设备长期身份算法定为 ECDSA P-256 + SHA-256，Ed25519 只保留给服务端短期授权签发；§1 有条件冻结改为已决；§2 分级改写（L2 为 v1 基础方案，L1 待 TPM 真机验证后启用，L3 不纳入 v1 正式设备身份支持；“软件 KSP 非导出 ≠ 硬件级不可提取”写入正文）；§2.8 改写为预检结果＋已决结论（四次真机实测一览、保留／废止证据清单、QFC-KSP-TOOL-001 与 QFC-KSP-TPM-001 登记；B.4 第二优先提升为已决，COSE_Sign1 + ES256 alg=-7 为 v1 设计决定、当时尚未冻结；公钥 65 字节未压缩点与 kid = SHA-256（65 字节未压缩点）当时尚未冻结）；“验证方法”改以 .NET CngKey.Export 路径为准、0x80090027 说法废止；“待验证项”同步更新；状态继续 DRAFT / OPEN，11 月 24 日再审 |
 | DRAFT（ADR-012 修订） | 2026-11-22 | 按 QFCORE-ADR-012（Q-11-1～Q-11-9：7 APPROVED、Q-11-6 OPEN、Q-11-9 OPEN）：§1 COSE 封装改为强制（Q-11-1），kid = SHA-256（65 字节未压缩点）与 65 字节公钥冻结（Q-11-3），删除已决项上的待确认标注；§2 新增 §2.7 机器密钥 ACL／Broker 设计（Q-11-6 OPEN：威胁边界、六条冻结规则、ACL 允许／拒绝矩阵、Broker 职责与接口、越权拒绝测试设计、G1/G2 两级关闭条件；真实 ACL 配置与真机验证属 G2）；§2.8 B.4 同步字节级契约（DeviceProofPayloadV1、COSE Sig_structure、EccPublicBlob→SEC1 转换，Q-11-2/Q-11-8/Q-11-9；真实提取与 Rust 互通留 G2）；新增 §2.9 L1 TPM 专项验收（TPM-01～TPM-10，Q-11-5；QFC-KSP-TPM-001 保持 OPEN / NOT_TESTED，2026-12-10 首次复查）；“待验证项”新增独立 device_identity_ecdsa_p256 Rust 测试分组（Q-11-7，Sprint 02 实施，本次只确认分组与归属）；状态继续 DRAFT / OPEN，11 月 24 日再审 |
 | DRAFT（ADR-015 修订） | 2026-11-22 | 按 QFCORE-ADR-015 §四（03 ADR-004 关闭条件）：§2.7 运行级隔离方案第 4 条改成 PRECHECK → VERIFYING → ACTIVE 分阶段 fail-closed 启动模型，删除旧句“全部验证项通过后方可打开 KSP 密钥句柄”；V-2／V-3 注明以仅用于检查阶段的句柄读取属性，V-4 补证据分层（见 `docs/Broker-isolation-design.md` §4.1）；`docs/Broker-isolation-design.md` §4／§6 与 `docs/adr/006-lea-ush-mapping.md` §2.7.1 同步；Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN，不改判、不关风险台账；此前已满足的五项门禁（算法分域、保护分级、设备签名契约、生命周期、原始证据引用）继续 PASS，不重新审查；真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，不做真机测试；状态继续 DRAFT / OPEN，11 月 24 日再审 |
+| APPROVED (DESIGN)（ADR-016 修订） | 2026-11-22 | 按 QFCORE-ADR-016 §三（03 ADR-004 关闭条件全部满足，基线 19ac28d，裁决全文 SHA-256 前 8 位 38f60919）：Q-11-9 六项全部 PASS (DESIGN)，⑤ 由 OPEN 改判 PASS (DESIGN)；ADR-004 由 DRAFT / OPEN 改判 APPROVED (DESIGN)；QFC-KSP-ACL-001 记 DESIGN_CLOSED / G2_NOT_VERIFIED（风险台账登记，不删除条目）；真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2（12 月 3 日检查），不做真机测试；不需要第四轮审 03 |
