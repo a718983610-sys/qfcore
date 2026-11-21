@@ -24,7 +24,8 @@
 # 费用控制：每 job timeout-minutes 15 分钟；concurrency 取消同分支旧运行；
 # 仓库零外部依赖（Cargo.lock 仅含两个本地包），单次运行约数分钟 Linux 分钟。
 # GitHub Free 私有库每月含 $12 计量额度（约 2,000 Linux 分钟）＋ 500 MB 制品
-# 存储；无有效付款方式时超额自动停跑、不产生费用（见 a06-actions-setup 报告）。
+# 存储；超额时的停跑与计费行为以 GitHub 当时的账单口径为准，本注释不作
+# “不产生费用”的保证（ADR-008 §四谨慎口径；超额停止预算须在 GitHub 网页核对）。
 #
 # 门禁口径（A06 §五 / A07）：Actions 全绿只是研发期实际检查，不是正式集成
 # 门禁；GitHub Free 私有库无服务器端强制分支保护，QFC-BRANCH-001 仍在；
