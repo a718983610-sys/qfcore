@@ -5,6 +5,7 @@
 | 状态 | **DRAFT**（设计草案，待 GPT 架构与安全复核；未通过前不得据此开始实现） |
 | QFCORE-ADR-009 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**（12 项全部 OPEN，0 项 APPROVED）。本次修订按 ADR-009 §四、§五写入最小 `.proto` 初稿、规范化签名规则与 COSE_Sign1 选型；未改 verdict。 |
 | QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 A：实验主版本 0 合法、缺失版本字段非法，`Envelope`／`Handshake` 的版本字段改用 proto3 `optional` 标量（§2.4，字段编号不变，模型线同步实现）；Wire Protocol 不得提前宣布正式 1.0。 |
+| QFCORE-ADR-013 | 2026-11-22 正式裁决（完整核验版 v2，B 线：协议与序列化）：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-013 v2 §三.6 补解析安全契约（§2.10）、§四.10 补错误映射（§2.11）、§三.4 核对字段 12 一致性（§2.8 注释）。01 号期限 11/23、02 号 11/24 设计再审、12/03 G2 检查；真实解析器与恶意字节测试列入 G2。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／协议负责人 |
@@ -41,6 +42,7 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 - **一般控制信令**：解析时忽略未知字段；本端作为中继/转发方转发消息时，须原样保留未知字段（round-trip），不得丢弃后转发，避免上游语义丢失。
 - **承载授权、签名验证或权限决策的消息**（如授权凭据、能力授予、撤销通知）：出现任何未知字段即**拒绝整条消息**（错误码 `POLICY_DENIED` 或专用错误码，由 PROTOCOL-v1 定），不得忽略后继续执行。理由：安全决策消息的语义必须完全已知，忽略未知字段等于接受了未理解的授权含义。
 - 未知枚举值一律按“未知”处理：非安全消息可忽略该字段；安全决策消息拒绝。
+- **硬性规则（QFCORE-ADR-013 01，见 PROTOCOL-v1 §2.4，完整契约见本文件 §2.10）**：未知**安全**字段一律拒绝整条消息（`POLICY_DENIED`），不得忽略、不得按默认值放行、不得执行其中任何部分授权；应唯一的安全字段重复出现即拒绝；安全字段检查在解析时执行、在验签与授权决策之前。所谓“安全字段”，凡参与身份、授权、签名验证、能力、撤销、会话代次或版本判断者皆是；不确定是否安全时一律按安全字段处理。
 
 ### 2.3 字段编号永久保留
 
@@ -93,6 +95,7 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 - 初稿可以先只实现 Rust 编解码，**不得宣称 Windows、Flutter 和 Web 已经兼容**；跨语言验证另列未完成。
 - 字段编号必须唯一、稳定；变更字段语义需保留旧编号（`reserved`），未知授权字段必须拒绝，而不是静默忽略。
+- **字段 12 一致性核对（QFCORE-ADR-013 v2 §三.4，不重议、不改动）**：`Handshake` 字段 12 `device_signature_alg` 仍为 proto3 普通 `int32`（缺失得默认值 0，唯一允许值 ES256 的 -7；缺失、0、-19 及其他非法算法均拒绝，须与 COSE protected header 的 alg=-7 一致），PROTOCOL-v1 §13.4、core.proto 字段 12 注释与 ADR-004 B.4 三处一致，已核对无改动；不要求改 `optional`，不改变字段编号。
 - 能力名称只来自 `Capability` 枚举；`automation.execute` 不属于 v1 有效能力，编号 8 预留给未来独立自动化授权域（ADR-009 F-05），在 v1 中出现即拒绝。
 
 ### 2.9 规范化签名规则初稿（QFCORE-ADR-009 §五第二阶段）
@@ -121,6 +124,82 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 - UUID 等固定长度标识统一原始字节表示；无符号整数采用固定宽度大端编码；可变长字段采用固定规则的长度前缀（4 字节大端无符号长度＋字节内容）；字符串一律 UTF-8，无 map 迭代顺序依赖。
 - **禁止直接使用普通 Protobuf 序列化结果作为签名规范化输入**。签名输入应由明确的业务规范化规则生成，且必须有可比对的字节测试向量（见 2.7 与 PROTOCOL-v1 §13.3）：固定输入得到固定规范化 payload 字节；相同授权对象重复编码字节完全一致；修改设备 ID、账号、能力、有效期或代次任一字段均验签失败；未知安全字段、重复能力、错误算法、错误密钥标识均拒绝；修改 detached payload 或签名结构任一受保护部分，均验证失败。
 - COSE_Sign1 封装按 §2.6 与 PROTOCOL-v1 §13.1：protected header、`kid`、detached payload、`external_aad`、RFC 9052 `Sig_structure` 构造规则固定；Ed25519 alg=-19，实现前须核验所选 COSE 库实际支持该标识。
+
+### 2.10 解析安全契约（QFCORE-ADR-013 §三.6，可实施，2026-11-22）
+
+本节是 11 月 24 日设计再审要交的解析安全契约。**不把接入 prost 定为 11 月 24 日审批的绝对前置**，但契约本身必须先交；真实解析器（由 `.proto` 编译生成的解析器）与恶意字节测试列入 G2，12 月 3 日检查。现有模型测试（`signature.rs` 中人为设置未知安全字段标志会触发拒绝）是 Sprint 01 的有效部分证据，**不等于真实 Protobuf 安全解析已经完成**，不得以此宣称线缆解析安全已证明。
+
+#### 2.10.1 未知字段如何发现
+
+- 解析过程中必须保留或检查**原始字段编号**：解析器在读到每条字段时即记录其字段编号与线缆类型，并在解码完成前完成未知字段判定。
+- **不能依赖已丢弃未知字段的对象做二次判断**：若解码后对象已丢失未知字段信息，事后无法凭空恢复——必须在丢弃发生前检查（见 §2.10.7 运行时选型约束）。
+- 判定在单条消息解码完成、任何业务语义使用之前执行；判定失败即整条消息拒绝，不得先用已知字段做授权决策、再补查未知字段。
+- 未知字段的判定依据是 `proto/qfcore/v1/core.proto` 中该消息的已知字段编号表（见 §2.10.2）；编号不在表内即未知，与其线缆类型、取值无关。
+
+#### 2.10.2 检查层次（逐层检查，不得跳层）
+
+| 层次 | 消息 | 已知字段编号 | 未知字段处理 |
+|---|---|---|---|
+| 信封层 | `Envelope` | 1–9 | 任一未知编号即拒绝（`POLICY_DENIED`）；信封承载版本／会话／代次，属安全消息 |
+| 握手层 | `Handshake` | 1–13 | 任一未知编号即拒绝（`POLICY_DENIED`）；承载身份、挑战、算法与 kid |
+| 授权层 | `Authorization` | 1–12 | 任一未知编号即拒绝（`POLICY_DENIED`）；承载能力、有效期与签名 |
+| 控制层 | `Control` | 1–5 | 任一未知编号即拒绝（`POLICY_DENIED`）；承载输入事件与授权上下文引用 |
+| 错误层 | `Error` | 1–5 | 任一未知编号即拒绝（`POLICY_DENIED`）；错误码驱动关闭／重试决策，须按安全消息处理 |
+| 嵌套 | —— | —— | 本模式**无嵌套消息字段**：`Envelope.payload`、`Control.parameters`、`Authorization.signature` 均为不透明字节串，**不得当作 Protobuf 再解析**；`challenge_response` 内的 COSE 结构由 COSE 层按其自身严格规则解析（deterministic CBOR、重复 header label 拒绝），不适用本节的 Protobuf 字段表 |
+
+检查顺序：外层信封先查、内层消息后查；任一层拒绝即整条消息拒绝，不继续解析内层。
+
+#### 2.10.3 未知枚举值
+
+- 安全决策字段出现未知枚举值即拒绝整条消息（`POLICY_DENIED`），不得按默认值、不得按最接近值、不得忽略该字段后继续。
+- 适用字段：`Envelope.message_type`、`Handshake.requested_capabilities`／`Authorization.capabilities` 中的能力枚举、`Control.input_type`、`Handshake.error_code`／`Error.error_code`。
+- 非安全消息中的未知枚举值可忽略该字段（见 §2.2），但本模式五类消息均已按 §2.10.2 列为安全消息，实践中一律拒绝。
+
+#### 2.10.4 重复字段与冲突
+
+- 对身份、授权及签名相关的**应唯一字段**，同一消息内重复出现即拒绝整条消息（`POLICY_DENIED`），**不论两次值是否相同**——proto3 默认取最后一个值，不同解析器可能取不同值，不得把“取哪个”留给实现方自行决定。
+- 应唯一字段清单：`protocol_major`／`protocol_minor`、`device_id`、`account_id`、`challenge`、`challenge_response`、`device_signature_alg`、`device_key_id`、`generation`、`session_id`、`issuer`、`key_id`、`credential_id`、`issued_at_unix_ms`／`not_before_unix_ms`／`expires_at_unix_ms`、`signature`、`input_seq`（`Control` 内）、`error_code`。
+- `repeated` 字段（`requested_capabilities`、`capabilities`）的重复条目不是“字段重复”，按 §2.9 的能力集合规则处理（固定顺序、重复能力拒绝）。
+
+#### 2.10.5 长度与深度限制
+
+- **先验证最大长度，再受限解析**：帧长度前缀先验（PROTOCOL-v1 §2.2：单帧 > 1 MiB → `FRAME_TOO_LARGE`，立即拒绝并关闭会话；控制帧载荷 > 64 KiB 同码）；长度声明值 ≤ 0、或与实际到达字节数不符 → `MALFORMED_FRAME`；长度校验通过前不得分配载荷缓冲、不得开始解析。
+- **嵌套深度**：本模式无嵌套消息字段，解析深度上限为 1（信封 → 内层消息）；任何声称更深嵌套的结构一律拒绝。
+- **资源消耗**：单条消息解析须在长度上限内完成；长度前缀声明的内层长度超过剩余字节即 `MALFORMED_FRAME`，不得按声明长度分配缓冲；`repeated` 字段条目数受消息总长度约束，不得另设无界分配。
+
+#### 2.10.6 实现层测试与非法字节测试向量清单
+
+- 后续使用真实 `.proto` 编译后的解析器，对人工构造的非法线缆字节**直接测试**（G2，12/03 检查）；测试须在解析器层面构造非法字节、喂给真实解析器、断言拒绝码与“未执行任何授权”的结果，不得只测模型层的布尔标志。
+- 向量清单（均为**设计向量**，待 G2 在真实解析器上执行；执行前不得记为已通过）：
+
+  | 向量 | 构造（十六进制，`‖` 为拼接） | 预期结果 |
+  |---|---|---|
+  | V-01 | 最小合法 `Envelope` ‖ 未知字段 99（varint）：`98 06 01`（字段 99 标签 `(99<<3)|0=792`，值 1） | `POLICY_DENIED`，整条拒绝 |
+  | V-02 | 最小合法 `Handshake` ‖ `98 06 01` | `POLICY_DENIED`，整条拒绝 |
+  | V-03 | 最小合法 `Authorization` ‖ `98 06 01` | `POLICY_DENIED`，整条拒绝 |
+  | V-04 | 最小合法 `Control` ‖ `98 06 01` | `POLICY_DENIED`，整条拒绝 |
+  | V-05 | `Authorization` 的 `capabilities`（字段 7，packed）含未知枚举 99：`3A 01 63` | `POLICY_DENIED`，整条拒绝 |
+  | V-06 | `Handshake` 的 `device_signature_alg`（字段 12，标签 `60`）重复两次且值冲突：`60 F9 FF FF FF FF FF FF FF FF 01`（-7 的 10 字节 varint）‖ `60 00`（0） | `POLICY_DENIED`（重复的应唯一字段） |
+  | V-07 | `Handshake` 的 `device_key_id`（字段 13，标签 `6A`）重复两次：`6A 20` ‖ 32 字节 A ‖ `6A 20` ‖ 32 字节 B（A ≠ B） | `POLICY_DENIED`（重复的应唯一字段） |
+  | V-08 | `Envelope` 的 `protocol_major`（字段 1，标签 `08`）重复两次：`08 00 08 00` | `POLICY_DENIED`（重复的应唯一字段；在版本判定前拒绝） |
+  | V-09 | 帧长度前缀声明 1,048,577 字节（> 1 MiB 上限），实际字节不足 | `FRAME_TOO_LARGE`，立即拒绝并关闭会话 |
+  | V-10 | 未知 LEN 字段声明长度超出剩余字节：`9A 06 FF FF 0F`（字段 99，声明长度极大）后只跟 2 字节 | `MALFORMED_FRAME`，拒绝且不按声明长度分配缓冲 |
+  | V-11 | `Handshake` 的 `device_signature_alg` = -19：`60 ED FF FF FF FF FF FF FF FF 01`（-19 的 10 字节 varint） | `POLICY_DENIED`（唯一允许值 -7；-19 为服务端授权算法，不得用于设备签名） |
+  | V-12 | `Envelope` 缺失 `protocol_major` 字段 | `INCOMPATIBLE_VERSION`（模型层 G-09 已有测试；G2 在真实解析器上重执行） |
+
+- 每条向量须同时断言：拒绝码正确、会话未执行任何授权操作、拒绝不泄露未知字段内容；通过标准为 12 条全部通过。
+
+#### 2.10.7 运行时选型约束
+
+- **普通 Protobuf 解码库未必提供足够的未知字段发现能力**：若最终选用的运行时在解码后丢弃未知字段，该运行时**不得直接用于安全边界**。
+- 安全边界必须使用能够保留／审查字段信息的解析方式，例如：保留未知字段的解析器配置、解码时检查原始字段编号的流式解析、或在业务解码前先做线缆级字段扫描；**不能在解码后凭空恢复已经丢失的信息**。
+- 运行时选型（prost 或其他）在 G2（12/03）前确定；选型须书面证明其未知字段发现能力满足 §2.10.1，否则须在安全边界外加一层字段审查，不得以“库默认行为”放行。
+
+### 2.11 错误映射（QFCORE-ADR-013 §四.10）
+
+- 恢复中设备证明验签发生永久策略拒绝时，`POLICY_DENIED` → `ReauthenticationRejected` → `Closed`（仅当处于 `Recovering` 时；见 PROTOCOL-v1 §8、§11）。
+- 若永久策略拒绝发生在 `TransportLost`（尚未开始重鉴别），不得凭空发起 `ReauthenticationRejected`，改用已有的全局撤销事件（`AuthorizationRevoked` 或 `RecoveryAborted`）→ `Closed`。
+- `RECOVERY_DENIED` 仅用于永久拒绝或不可恢复的安全策略拒绝；暂时网络故障、短时握手传输错误不发 `RECOVERY_DENIED`，按 `ReauthenticationFailed` → `TransportLost` 及对应传输错误处理；三次尝试耗尽走 `RecoveryAborted` → `Closed`，原因记内部标识 `RECOVERY_EXHAUSTED`，不新增线缆 `ErrorCode`（见 PROTOCOL-v1 §11）。
 
 ## 三、被否决的备选方案及否决理由
 
