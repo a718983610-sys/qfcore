@@ -1,0 +1,29 @@
+[package]
+name = "qfcore-transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# QUIC first implementation (QFCORE-G2-001 §三 / SPRINT-02-MODULE-ADMISSION):
+# quinn 0.11.12, exact version. Designated fallback s2n-quic 1.91.0 is NOT
+# a dependency of this crate; a fallback switch is confined to this
+# adapter and requires its own review.
+quinn = "=0.11.12"
+# Async runtime (quinn's runtime-tokio backend).
+tokio = { version = "1", features = ["full"] }
+# TLS 1.3 for the QUIC handshake (quinn 0.11 uses rustls 0.23; this direct
+# dependency must stay on the same 0.23 line so the config types match).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# TEST-ONLY self-signed certificate generation for the isolated loopback
+# experiment. Never a production certificate (see src/tls.rs).
+rcgen = "0.14"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+# Raw quinn for the 0-RTT control test only (proves the probe detects
+# 0-RTT when early data is enabled); the adapter itself never enables it.
+quinn = "=0.11.12"
+
+[lints.rust]
+warnings = "deny"
