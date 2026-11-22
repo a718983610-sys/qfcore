@@ -2,7 +2,7 @@
 
 > **本文件为 ADR-008 §八必交管理文件之一；11/24 正式复核与 11/26 G1 门禁后定稿。**
 >
-> - 底稿：`~/workspace/goals/qfremote-meshcentral/hidden_files/risk-register-draft-20261121.md`（2026-11-21 起草）；本次定稿版按 QFCORE-ADR-012（2026-11-22）更新，新增 §5（ADR-012 跟踪项）与 §6（11/24 审查残余风险 S-01～S-12，见 `hidden_files/REVIEW-2026-11-24.md` §五、§六.7）。
+> - 底稿：`~/workspace/goals/qfremote-meshcentral/hidden_files/risk-register-draft-20261121.md`（2026-11-21 起草）；本次定稿版按 QFCORE-ADR-012（2026-11-22）更新，新增 §5（ADR-012 跟踪项）与 §6（11/24 审查残余风险 S-01～S-12，见 `hidden_files/REVIEW-2026-11-24.md` §五、§六.7）；§9 按 QFCORE-ADR-017（2026-11-22）新增 QFC-USH-SELFBIND-001。
 > - 依据：QFCORE-ADR-008（2026-11-21）§四、§七；QFCORE-ADR-009（2026-11-21）§一、§六、§七、§八；QFCORE-ADR-010（2026-11-21）§三；QFCORE-ADR-012（2026-11-22）§八、§十二、§十三；QFCORE-ADR-013（2026-11-22 提前正式复核，完整核验版 v2 为准，见本文件 §8）；11/24 设计审查准备汇总 `hidden_files/review-prep-report-20261121.md`；ADR-009 修复汇总 `hidden_files/adr009-fix-report-20261122.md`；审查包定稿 `hidden_files/REVIEW-2026-11-24.md`。
 > - 状态词：OPEN（未解决）、FIXED_PENDING_REVIEW（已修复、待 11/24 正式复核）、CLOSED（已关闭，有证据）、CLOSED_SUPERSEDED（原事项被后续裁决取代，残余风险另有登记项承接）。
 > - TH-01～TH-21 威胁登记在 `docs/THREAT-MODEL.md` 内，本文件不重复登记，只在相关风险项中引用编号。
@@ -467,6 +467,23 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 | 更新后的 12 项 verdict | D 线已交：本文件 §8.1 总表（5 APPROVED／7 OPEN／0 REJECTED，与 v2 §二一致） |
 | M-01～M-12 和撤销测试矩阵 | M-01～M-12 属模型线；撤销测试矩阵 D 线已更新：新增 AUTH-REV-T-18（DESIGN／NOT_IMPLEMENTED），T-01～T-17 统计 12/5/0 不变 |
 | 风险台账实际更新结果 | D 线已交：本文件 §8（7 项 OPEN 逐项登记、5 项 APPROVED 状态更新、QFC-KSP 三项保持跟踪、新增 QFC-STATE-001／QFC-KSP-ACL-001 均为 OPEN） |
+
+## 9. QFCORE-ADR-017 新增跟踪项（2026-11-22）
+
+### QFC-USH-SELFBIND-001 — USH 自助绑定密钥与 QFCore 设备身份密钥边界未定（证据不足）
+
+- **描述：** 现役 USH 新版副本（`work-recovery241/windows/ush/`）新增自助绑定 C1：CNG 用户密钥库设备 P-256 持久密钥 `"QFR-LEA-DeviceKey"`，签名规范串、WinHTTP 直连服务端 complete／renew、DPAPI 存凭据，不进会话门。是否构成 ADR-004 意义上的第二把设备长期身份密钥，目前无法证明：服务端到底把该公钥登记为什么身份、允许它签署哪些请求、是否能借它取得设备级远控授权，均未核实。QFCORE-ADR-017（2026-11-22）选择（c）证据不足，身份归类 OPEN；QFCore v1 不复用该密钥，不引入现役 USH 自助绑定 C1 能力。
+- **严重度：** 高（身份信任根边界未定；复用即可能引入第二条远控身份通道）。
+- **状态：** OPEN／REUSE_BLOCKED（禁止复用，直至证据补齐并经二次判定）。
+- **登记事实（未核实项，不得写成已确认）：**
+  - 两份源码副本：`~/workspace/qfremote/app-src/ush/`（无自助绑定）与 `~/workspace/qfremote/work-recovery241/windows/ush/`（新增 `ush_selfbind.*`）；`ush_selfbind.h` 已读，`ush_selfbind.c` 未逐行审读（E-SB-01）。
+  - 服务端身份映射未验：`ush_selfbind.c` 与服务端实际验签、权限映射尚未完整审查（E-SB-02／E-SB-03 为最关键证据）。
+  - 生产来源不明：正式发布包随附哪份 USH 副本未核对（E-SB-06）；不得凭工作区副本推定生产二进制。
+  - 真机缺测：E-1～E-5 全部 NOT_EVIDENCED；自助绑定负向测试（实际建钥、重复绑定、解绑后拒绝、换用户、锁屏、错误服务端、被撤销凭据重用）未执行（E-SB-07）。
+- **证据计划：** E-SB-01～E-SB-07 见 `docs/USH-AUDIT-001.md` §八.4；11/26 证据初查，12/10 与 USH 复用审计一起作正式检查。二次判定规则：服务端只接受该密钥证明旧系统绑定操作→可归类为（b）独立绑定凭据，但复用仍须单独安全审查；服务端把它作为另一把 QFCore 设备身份根、或它能绕过 Broker 建连→判为（a）冲突，禁止直接复用，需身份迁移专项设计；证据仍不足→继续（c），维持不复用。期限到达而关键证据仍缺失时，继续禁用，不得因时间到了默认选择（b）。
+- **关联：** `docs/USH-AUDIT-001.md` EV-014／§三 U-04／§七／§八.4／§八.6；`docs/adr/006-lea-ush-mapping.md` §2.5／§2.6／§2.7.1 自助绑定边界；`docs/adr/004-key-lifecycle.md` §1 身份域适用范围；`docs/THREAT-MODEL.md` TH-14／TH-15／TH-16（ADR-017 补充场景）。ADR-004 维持 APPROVED (DESIGN)，ADR-006 继续 OPEN；11/26 G1 维持 PARTIAL DESIGN GO / FULL G1 NO-GO（04／05 仍未关闭时）。
+- **关闭条件：** E-SB-01～E-SB-07 证据补齐并经二次判定为（a）或（b），且复用（如有）经单独安全审查批准；证据不足时本项继续 OPEN／REUSE_BLOCKED，不得关闭。
+- **Owner：** Muse／Windows 安全负责人，服务端身份负责人共同复核。
 
 ---
 *本文件以 2026-11-21 草稿为底稿，按 QFCORE-ADR-012（2026-11-22）定稿修订，并按 QFCORE-ADR-013（2026-11-22 提前正式复核，完整核验版 v2 为准，§8）刷新 12 项 verdict、期限与两项新增跟踪；11/24 针对性再审与 11/26 G1 门禁后定稿。*
