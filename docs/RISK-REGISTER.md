@@ -498,5 +498,31 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
   - **ADR-017**：QFC-USH-SELFBIND-001 仍 OPEN／REUSE_BLOCKED，见 §9；E-SB-01 逐行核查已完成，E-SB-02／E-SB-03 仅服务端快照副本部分核实、生产仍 NOT_EVIDENCED，E-SB-04／05／07 仍未完成，E-SB-06 生产来源仍未核实。补充 A（间接授权链审查：`issueSelfBindTicket → completeSelfBind → grantMuse/generateKey → admit`）与补充 B（解绑与撤销后凭据失效）直接归入 E-SB-02／E-SB-03／E-SB-04／E-SB-07，不另建编号；两项为快照中的待核实授权风险，不是已证明生产提权漏洞。
 - **Sprint 02 准入**：S-01～S-07、S-08A 可启动；S-08B 暂缓；准入资格不等于 Day 0 前置 P-1～P-4 已签署 PASS，执行前逐项核对。
 
+## 11. QFCORE-G2-001 §六路线 B 新增跟踪项（2026-11-22，Sprint 03 L7 线）
+
+### QFC-ADR006-ROUTEB-001 — 路线 B 选择自研的理由与遗留组件不复用
+
+- **描述：** QFCORE-G2-001 §六批准路线 B（独立自研）不等待现役 USH E-1～E-5 的真机审计结论；ADR-006 复用结论正式改判 REJECT_REUSE。理由：E-1～E-5 五项源码级结论均为 NOT_EVIDENCED（机制已核对、真机证据缺失）；E-2 缺失业务层短期调用凭据一层、E-3 证伪不完整（QFRLEA.c 未全量审读、历史版本移除证据缺失）、E-4 未逐项对照矩阵且新版自助绑定能力超出矩阵、E-5 无真机日志抽查；按“任何关键项失败或证据不足均不得复用”的复用铁律，结论只能是 REJECT_REUSE。
+- **遗留组件不复用清单：** 旧 USH（用户会话交互实现）、LEA（高权限执行服务与 SYSTEM 执行入口）、自助绑定 C1（`"QFR-LEA-DeviceKey"`，ADR-017 选择（c））、SYSTEM 执行入口、`script.run`／白名单脚本执行。旧 USH 的实现细节不得复制，只引用已核实审计结论作对照（命名管道、SDDL、token、调用方路径校验，见 `docs/USH-AUDIT-001.md`）；新 Agent 的命令集、鉴别与审计按 `docs/QFCORE-USER-SESSION-AGENT-v1.md` 与 `docs/QFCORE-IPC-SECURITY-v1.md` 重新设计。
+- **严重度：** 高（复用即可能引入历史越权路径与第二条远控身份通道）。
+- **状态：** OPEN／DESIGN（设计已交付，待 ADR-006 重新审查 APPROVED (DESIGN)；真实 Windows Agent 实现与 IPC 负向测试仍在实施门禁单独验收）。
+- **关联：** ADR-006 §2.6／§2.9／§2.10；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §8；`docs/QFCORE-IPC-SECURITY-v1.md`；TH-14／TH-22／TH-23；QFC-USH-SELFBIND-001（§9，仍 OPEN／REUSE_BLOCKED）。
+- **关闭条件：** ADR-006 重新审查改判 APPROVED (DESIGN)；新 Agent 真实 Windows 实现与 IPC 负向测试在实施门禁验收通过（另行关闭，不属于本项设计关闭条件）。
+- **Owner：** Muse／Windows 安全负责人。
+
+### QFC-ADR006-ROUTEB-002 — 路线 B 未实现防护与后续验证门禁
+
+- **描述：** 路线 B 本线只交付设计，以下防护与验证均未实现，不得虚报完成：
+  1. 真实 Windows 新 Agent 实现未开始；IPC 负向测试（T-AG-01～T-AG-15）只交付测试设计，真机执行属实施门禁（G2），在非生产 Windows 环境执行。
+  2. IPC 三档限流无模型测试、无实现：现有 `crates/qfcore-protocol/src/ratelimit.rs` 只有 Q-1 注册／登录四桶（窗口 600／900 秒），与 ADR-013 冻结的 IPC 三档定数（60 秒窗口、120／60 秒冷却）不是同一限流对象；`ipc` 字串在 `crates/` 内零命中；TH-19 的 11 项模型测试针对 Q-1，不覆盖 IPC 定数。IPC 限流桶与测试（T-AG-IPC-RL-01～03）须随实现新增，记为待补测试。
+  3. QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限尚未单独建档，须在实现前补齐（不得与 Broker、LEA／USH 身份重叠），否则 Agent 启动机制（`CreateProcessAsUser`＋`WTSQueryUserToken`）不可执行。
+  4. Agent 退出时的逻辑按键释放与危险操作不重放，真实层未单独实测（TH-10 残余风险）；模型层已覆盖，真实桌面输入通道待实施门禁验证。
+  5. USH 复用安全审计 QFC-USH-AUDIT-001 继续走到 2026-12-10 交付正式结论作证据收口（E-1～E-5、E-SB-02～E-SB-07），结论不改变 REJECT_REUSE 改判、不阻塞路线 B；但 12/10 前不得以审计未完成为名拖延路线 B 设计审查。
+- **严重度：** 高（任一未实现防护被虚报为已实现，即等于 P0 安全缺口未交代）。
+- **状态：** OPEN。
+- **关联：** ADR-006 §六第 2／7 项；`docs/QFCORE-IPC-SECURITY-v1.md` 附录（T-AG-IPC-RL-01～03 记 TO-BE-ADDED）；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §9；TH-22／TH-23（NOT_IMPLEMENTED）。
+- **关闭条件：** 上述 5 项逐项在实施门禁验收通过并留证据；任一项未通过即本项继续 OPEN，不得关闭。
+- **Owner：** Muse／Windows 安全负责人。
+
 ---
 *本文件以 2026-11-21 草稿为底稿，按 QFCORE-ADR-012（2026-11-22）定稿修订，并按 QFCORE-ADR-013（2026-11-22 提前正式复核，完整核验版 v2 为准，§8）刷新 12 项 verdict、期限与两项新增跟踪；11/24 针对性再审与 11/26 G1 门禁后定稿。*
