@@ -39,19 +39,21 @@ fn test_signing_key() -> SigningKey {
 /// (magic LE + cbKey 32 LE) + X 32 + Y 32, exactly as
 /// `NCryptExportKey(BCRYPT_ECCPUBLIC_BLOB)` returns on Windows.
 fn test_public_blob() -> [u8; ECC_PUBLIC_BLOB_LEN] {
-    let point = test_signing_key().verifying_key().to_encoded_point(false);
+    // p256 0.14: `VerifyingKey::to_encoded_point` is gone; `to_sec1_bytes`
+    // returns the same 65-byte uncompressed SEC1 encoding (0x04 || X || Y).
+    let sec1 = test_signing_key().verifying_key().to_sec1_bytes();
     let mut blob = [0u8; ECC_PUBLIC_BLOB_LEN];
     blob[0..4].copy_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
     blob[4..8].copy_from_slice(&32u32.to_le_bytes());
-    blob[8..40].copy_from_slice(point.x().expect("x coordinate"));
-    blob[40..72].copy_from_slice(point.y().expect("y coordinate"));
+    blob[8..40].copy_from_slice(&sec1[1..33]);
+    blob[40..72].copy_from_slice(&sec1[33..65]);
     blob
 }
 
 fn test_sec1() -> [u8; SEC1_UNCOMPRESSED_LEN] {
-    let point = test_signing_key().verifying_key().to_encoded_point(false);
+    let sec1_bytes = test_signing_key().verifying_key().to_sec1_bytes();
     let mut sec1 = [0u8; SEC1_UNCOMPRESSED_LEN];
-    sec1.copy_from_slice(point.as_bytes());
+    sec1.copy_from_slice(&sec1_bytes);
     sec1
 }
 
@@ -115,9 +117,9 @@ fn s08a_kid_is_sha256_of_sec1() {
     assert_eq!(kid.len(), KID_LEN);
     // A different key gives a different kid.
     let other = SigningKey::from_slice(&[0x24u8; 32]).expect("second test scalar");
-    let other_point = other.verifying_key().to_encoded_point(false);
+    let other_sec1_bytes = other.verifying_key().to_sec1_bytes();
     let mut other_sec1 = [0u8; SEC1_UNCOMPRESSED_LEN];
-    other_sec1.copy_from_slice(other_point.as_bytes());
+    other_sec1.copy_from_slice(&other_sec1_bytes);
     assert_ne!(device_kid(&other_sec1), kid);
 }
 
