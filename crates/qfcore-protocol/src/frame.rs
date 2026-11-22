@@ -1,9 +1,14 @@
 //! Frame length / structure validation (QFCORE-ADR-009 §三, G-05).
 //!
 //! Frozen error-code split (PROTOCOL-v1 §2.2):
-//! - single frame total length exceeding 1 MiB, or a control-frame
-//!   payload exceeding 64 KiB → `FRAME_TOO_LARGE`, reject immediately
-//!   and close the session;
+//! - single frame total length exceeding 1 MiB, or an inner Control
+//!   message (`message_type=CONTROL`) whose encoded Protobuf length
+//!   exceeds 65,536 bytes → `FRAME_TOO_LARGE`, reject immediately
+//!   and close the session. The 64 KiB sub-limit applies ONLY to
+//!   the inner Control message, not to the whole `Envelope` and not
+//!   to Handshake / Authorization / Error (QFCORE-G2-001 §四,
+//!   reading B); those remain bounded by the outer 1 MiB frame
+//!   limit and their own field rules.
 //! - zero length, illegal prefix, or declared length != actual bytes
 //!   arrived → `MALFORMED_FRAME`, reject and close the session;
 //! - a structurally valid frame the session is not authorized for →
@@ -17,7 +22,14 @@
 
 /// Single frame total length limit, header included (PROTOCOL-v1 §2.2).
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
-/// Tighter payload limit for control / handshake / authorization frames.
+/// Sub-limit for the inner Control Protobuf message ONLY
+/// (QFCORE-G2-001 §四, reading B; ADR-003 §2.5): a
+/// `message_type=CONTROL` inner message whose encoded length exceeds
+/// 65,536 bytes is `FRAME_TOO_LARGE`. Handshake / Authorization /
+/// Error are NOT subject to this sub-limit; they remain bounded by
+/// the outer 1 MiB frame limit and their own field rules. The value
+/// is the full encoded length of the inner message (field tags,
+/// length varints and all Control fields), not just `parameters`.
 pub const CONTROL_PAYLOAD_MAX_BYTES: usize = 65_536;
 
 /// Why a frame was rejected.
@@ -58,8 +70,13 @@ impl FrameError {
 
 /// Validate a frame length prefix BEFORE allocating a payload buffer.
 ///
-/// `declared_len` is the length prefix value; `actual_len` is the number
-/// of bytes that actually arrived.
+/// `declared_len` / `actual_len` are TOTAL wire-frame lengths
+/// (4-byte length prefix + `Envelope` bytes): `declared_len` is the
+/// length-prefix value plus 4, `actual_len` is the number of bytes
+/// that actually arrived including the prefix. The envelope-only
+/// bound (`L <= 1_048_572`) lives in [`check_frame_prefix`] /
+/// [`MAX_ENVELOPE_BYTES`]; this function checks the total
+/// (`4 + L <= 1_048_576`).
 pub const fn check_frame_length(declared_len: usize, actual_len: usize) -> Result<(), FrameError> {
     if declared_len == 0 {
         return Err(FrameError::MalformedFrame);
@@ -73,7 +90,10 @@ pub const fn check_frame_length(declared_len: usize, actual_len: usize) -> Resul
     Ok(())
 }
 
-/// Tighter payload limit for control / handshake / authorization frames.
+/// Sub-limit for the inner Control Protobuf message ONLY
+/// (QFCORE-G2-001 §四, reading B): `payload_len` is the full encoded
+/// length of a `message_type=CONTROL` inner message. Handshake /
+/// Authorization / Error must NOT be passed here.
 pub const fn check_control_payload_len(payload_len: usize) -> Result<(), FrameError> {
     if payload_len > CONTROL_PAYLOAD_MAX_BYTES {
         return Err(FrameError::FrameTooLarge);
@@ -680,8 +700,11 @@ pub fn check_frame_prefix(prefix: &[u8; LENGTH_PREFIX_BYTES]) -> Result<usize, F
 /// Runs the whole receive chain (§2.10.2a): 1. length-prefix check,
 /// 2. envelope scan, 3. inner-type selection, 4. inner scan. The
 /// declared length must equal the bytes actually supplied; a
-/// truncated frame is `MALFORMED_FRAME`. A control inner message
-/// longer than 64 KiB is `FRAME_TOO_LARGE` (§2.5).
+/// truncated frame is `MALFORMED_FRAME`. An inner Control message
+/// (`message_type=CONTROL`) whose encoded length exceeds 65,536
+/// bytes is `FRAME_TOO_LARGE` (§2.5, QFCORE-G2-001 §四 reading B);
+/// Handshake / Authorization / Error are not subject to that
+/// sub-limit.
 pub fn parse_frame_bytes(bytes: &[u8]) -> Result<ParsedFrame, FrameRejection> {
     if bytes.len() < LENGTH_PREFIX_BYTES {
         return Err(FrameRejection::new(
@@ -896,7 +919,12 @@ impl Default for FrameParser {
 /// calls the existing [`crate::Session::accept_frame`] with the
 /// frame's own sequence and lengths, so frame-sequence continuity
 /// and capability authorization are enforced by the session, not
-/// re-implemented here. A rejected frame must never reach this
+/// re-implemented here. `accept_frame` takes TOTAL wire-frame
+/// lengths (prefix + envelope), so the envelope-only
+/// `frame.envelope_len` is passed as `envelope_len + 4`; passing
+/// the bare envelope length would let a 1,048,573–1,048,576-byte
+/// envelope through the session check even though its wire total
+/// exceeds 1 MiB. A rejected frame must never reach this
 /// function — the caller only calls it with `Ok` parse results —
 /// which is exactly the "no authorization executed" property the
 /// V-01～V-13 tests assert.
@@ -913,8 +941,8 @@ pub fn deliver_to_session(
     session.accept_frame(
         required,
         frame.frame_seq,
-        frame.envelope_len,
-        frame.envelope_len,
+        frame.envelope_len + LENGTH_PREFIX_BYTES,
+        frame.envelope_len + LENGTH_PREFIX_BYTES,
         control_payload_len,
     )
 }

@@ -9,6 +9,7 @@
 | QFCORE-ADR-014 | 2026-11-22 针对性再审裁决（基线 f9d02fa）：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-014 §四修正 §2.10.2 内层解析自相矛盾（`Envelope.payload` 不是不透明字节串，按裁定六步流程解析，见 §2.10.2a）与 §2.10.6 黄金字节向量（V-01～V-12 补齐完整输入 bytes、预期错误码、拒绝层次、“未执行授权”断言，状态 GOLDEN／DESIGN／NOT_EXECUTED）；同步 PROTOCOL-v1 §2.4（新增 R8）。02 号 11/24 再审、12/03 G2 在真实解析器上执行向量。 |
 | QFCORE-ADR-015 | 2026-11-22 针对性再审第二轮裁决（基线 b4580ef）：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-015 §三冻结 QFCore Control Framing v1（§2.10.5／§2.10.6、PROTOCOL-v1 §2.2 同文）、V-09 说明外层前缀预检查、V-10 更正 `FF FF 0F` 为 262,143 字节、V-01～V-12 标明 test_entrypoint、补 V-13 完整接收链负向向量；PROTOCOL-v1 首页同步 01 已 APPROVED (DESIGN)、02／03 仍 OPEN。真实生成代码与恶意字节测试继续列 G2，12 月 3 日检查。 |
 | QFCORE-ADR-016 | 2026-11-22 第三轮针对性再审正式裁决（基线 19ac28d；裁决全文 SHA-256 前 8 位 38f60919）：本 ADR 由 OPEN 改判 **APPROVED (DESIGN)**；02 项关闭条件全部满足（Framing 契约跨文档一致、V-09／V-10 复核通过、V-13 独立字节检查通过、FULL_CHAIN 命名批准；Q-11-9 不适用）。真实生成代码与恶意字节测试继续列 G2，12 月 3 日检查；不需要第四轮审 02。 |
+| QFCORE-G2-001 | 2026-11-22 G2 正式裁决 §四（Sprint 03 Q3，读法 B）：§2.5 的 64 KiB 上限按读法 B 定稿——只约束 `message_type=CONTROL` 对应的内层 Protobuf Control 消息编码后长度（≤ 65,536 字节），不约束整个 Envelope，不约束 Handshake／Authorization／Error；本次修订只改 §2.5 与 §2.10.5 的表述以写清该边界，不改 verdict（仍 APPROVED (DESIGN)）、不改数值、不放宽任何已实现限制。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／协议负责人 |
@@ -65,7 +66,9 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 ### 2.5 最大消息长度
 
-- 信封级硬上限：单条控制消息（含信封头）**默认不超过 64 KiB**。超过上限的对端帧在解析前即拒绝并断开该会话（错误码由 PROTOCOL-v1 定），不得截断后继续解析。
+- **内层 Control 消息硬上限（QFCORE-G2-001 §四，读法 B，已定稿）**：`message_type=CONTROL` 对应的内层 Protobuf Control 消息编码后长度不得超过 65,536 字节；Envelope 及其 4 字节网络帧前缀受 QFCore Control Framing v1 的 1 MiB 限制约束。上述 65,536 字节是内层 Control 消息的完整 Protobuf 编码长度（含字段 tag、长度 varint 与其他 Control 字段，不只是 `parameters`），不是整个 Envelope 的长度，也不是文件和视频数据块的长度。
+- **不自动套用的消息类型**：Handshake／Authorization／Error 不自动套用 64 KiB 子上限，仍受外层 1 MiB（总线缆帧 `4 + L ≤ 1,048,576`）及各自字段限制约束；任何一类消息的限制都不得仅凭本节表述默示放宽或收紧。
+- 超过上限的对端帧在解析前即拒绝并断开该会话（错误码 `FRAME_TOO_LARGE`，见 PROTOCOL-v1 §2.2／§8），不得截断后继续解析。
 - 64 KiB 为 Sprint 01 设计取值，不是已验证的生产参数；PROTOCOL-v1 审查时可根据实测调整，但调整须重新送审，不得由实现方自行放宽。
 - 文件传输、屏幕帧等大数据一律走分片数据通道，禁止把大块数据塞进单条控制消息来绕过上限。
 
@@ -202,7 +205,7 @@ LengthPrefix：uint32，大端
 
 - **适用范围**：此规则只冻结本版流式控制信令 framing，不直接规定 QUIC DATAGRAM、视频帧、文件数据块必须采用同一格式；其他通道仍按 ADR-005 专项定义。
 - **与 §13.4 LP4 的关系**：§13.4 的 `LP4`（`4 字节大端长度＋原始字节`）是签名载荷内部的长度编码约定，不能仅因二者都用 4 字节大端就视为网络 framing 自动定稿。本节的帧长度前缀是独立的网络 framing 规则，以上规则块为准。
-- **先验证最大长度，再受限解析**：长度校验通过前不得分配载荷缓冲、不得开始解析；控制帧载荷 > 64 KiB 同样 `FRAME_TOO_LARGE`（见 §2.5／PROTOCOL-v1 §2.2）。
+- **先验证最大长度，再受限解析**：长度校验通过前不得分配载荷缓冲、不得开始解析；`message_type=CONTROL` 对应的内层 Control 消息编码后长度 > 65,536 字节同样 `FRAME_TOO_LARGE`（见 §2.5／PROTOCOL-v1 §2.2；该子上限只约束内层 Control 消息，不约束整个 Envelope，也不自动套用于 Handshake／Authorization／Error）。
 - **嵌套深度**：本模式无嵌套消息字段，解析深度上限为 1（信封 → 内层消息）；任何声称更深嵌套的结构一律拒绝。
 - **资源消耗**：单条消息解析须在长度上限内完成；长度前缀声明的内层长度超过剩余字节即 `MALFORMED_FRAME`，不得按声明长度分配缓冲；`repeated` 字段条目数受消息总长度约束，不得另设无界分配。
 

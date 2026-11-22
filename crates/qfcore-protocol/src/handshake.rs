@@ -13,8 +13,13 @@
 //!   the COSE signatures themselves (device proof + authorization
 //!   credential), not transport encryption.
 //! - Frames are `u32` big-endian length + body, body at most
-//!   `CONTROL_PAYLOAD_MAX_BYTES` (64 KiB, the control-frame limit).
-//!   The body encoding below is an experiment-only TLV-ish layout; the
+//!   [`EXPERIMENT_FRAME_MAX_BYTES`] (65,536 bytes). This is an
+//!   independent safety bound of this experiment-only TCP channel,
+//!   NOT the QFCore Control Framing v1 inner-Control sub-limit
+//!   (`CONTROL_PAYLOAD_MAX_BYTES`, QFCORE-G2-001 §四 reading B):
+//!   the two bounds only happen to share the numeric value, and
+//!   changing one must never change the other. The body encoding
+//!   below is an experiment-only TLV-ish layout; the
 //!   frozen `proto/qfcore/v1/core.proto` wire format is documentation
 //!   only in this workspace (no prost dependency) and is NOT what is
 //!   encoded here. Nothing in this file claims proto interop.
@@ -92,9 +97,25 @@ use crate::signature::{
     sign_device_proof, verify_device_proof, DeviceProofPayloadV1, DeviceProofPurpose,
     COSE_ALG_ES256,
 };
-use crate::{Session, SessionEvent, SessionState, CONTROL_PAYLOAD_MAX_BYTES};
+use crate::{Session, SessionEvent, SessionState};
 use ed25519_dalek::VerifyingKey as Ed25519VerifyingKey;
 use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
+
+/// Maximum body bytes of one experiment-channel frame, and maximum
+/// bytes of one length-prefixed field inside such a body.
+///
+/// Independent safety bound of this experiment-only loopback TCP
+/// channel (Sprint 02 S-01): it caps the hello / credential /
+/// accept bodies and every `LP` field decoded by [`Cursor::lp`],
+/// so a malicious or faulty peer cannot make the experiment reader
+/// allocate an unbounded buffer. It is numerically equal to the
+/// QFCore Control Framing v1 inner-Control sub-limit
+/// (`CONTROL_PAYLOAD_MAX_BYTES`, 65,536 bytes) but is a DIFFERENT
+/// rule: it does not implement ADR-003 §2.5, it does not apply to
+/// Protobuf `Envelope` / inner messages, and changing the Control
+/// sub-limit must not change this bound (nor vice versa). The value
+/// is unchanged by the Sprint 03 Q3 split — no limit was relaxed.
+pub const EXPERIMENT_FRAME_MAX_BYTES: usize = 65_536;
 
 /// Connect timeout (F-06): hello → `TransportReady` must complete.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -353,10 +374,10 @@ impl<'a> Cursor<'a> {
 
     fn lp(&mut self) -> Result<&'a [u8], HandshakeError> {
         let len = self.u32()? as usize;
-        if len > CONTROL_PAYLOAD_MAX_BYTES {
+        if len > EXPERIMENT_FRAME_MAX_BYTES {
             return Err(HandshakeError::new(
                 "FRAME_TOO_LARGE",
-                "length-prefixed field exceeds the control-frame limit",
+                "length-prefixed field exceeds the experiment-frame limit",
             ));
         }
         self.take(len)
@@ -419,10 +440,10 @@ impl<'a> Cursor<'a> {
 
 /// Write one length-prefixed frame. Length is checked before sending.
 fn write_frame(stream: &mut TcpStream, body: &[u8]) -> Result<(), HandshakeError> {
-    if body.is_empty() || body.len() > CONTROL_PAYLOAD_MAX_BYTES {
+    if body.is_empty() || body.len() > EXPERIMENT_FRAME_MAX_BYTES {
         return Err(HandshakeError::new(
             "FRAME_TOO_LARGE",
-            "frame body exceeds the control-frame limit",
+            "frame body exceeds the experiment-frame limit",
         ));
     }
     let mut frame = Vec::with_capacity(body.len() + 4);
@@ -458,10 +479,10 @@ fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Hand
             "frame length prefix is zero",
         ));
     }
-    if len > CONTROL_PAYLOAD_MAX_BYTES {
+    if len > EXPERIMENT_FRAME_MAX_BYTES {
         return Err(HandshakeError::new(
             "FRAME_TOO_LARGE",
-            "frame length exceeds the control-frame limit",
+            "frame length exceeds the experiment-frame limit",
         ));
     }
     let mut body = vec![0u8; len];
