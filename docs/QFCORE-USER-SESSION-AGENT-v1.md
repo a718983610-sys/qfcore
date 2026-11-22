@@ -33,20 +33,38 @@
 |---|---|
 | R-ID-1 以登录用户身份运行 | 新 Agent 以**当前登录用户的普通用户权限**运行（受限级别，相当于旧 USH 的 `-RunLevel Limited` 运行级别，但不是复用其启动脚本——启动机制见 §3）。不得以 SYSTEM、管理员或任何服务身份运行；不得持有提权令牌 |
 | R-ID-2 每会话一个实例 | 每个交互式用户会话至多一个 Agent 实例；实例与（会话 ID、用户 SID、登录 ID）三元组绑定。同一用户开两个会话即两个实例，互不共享状态、互不代行操作 |
-| R-ID-3 独立于 Broker 与 LEA | 新 Agent 的进程身份与设备身份签名 Broker 的专用服务身份不同，与 QFCore 服务身份不同，与现役 LEA／USH 的任何服务身份均不重叠；不得借用、冒用任一其他身份的 SID |
+| R-ID-3 独立于 Broker 与 LEA | 新 Agent 的进程身份与设备身份签名 Broker 的专用服务身份不同，与 QFCore 启动服务的专用服务身份不同，与现役 LEA／USH 的任何服务身份均不重叠；不得借用、冒用任一其他身份的 SID。**新 Agent 不宣称拥有独立 Service SID**：它是目标用户会话的受限用户令牌（见 R-ID-1），不是服务；Windows Service SID 是关联服务的安全标识，不是普通用户会话进程天然拥有的进程专用身份（QFCORE-ADR-019 B-01；交叉引用：IPC 安全文件 §2 R-AUTH-5、ADR-006 §2.9.1）
 | R-ID-4 无设备身份 | 新 Agent 自身**不是**设备身份主体：它不持有设备身份密钥、不持有 KSP 句柄、不签发设备证明。设备身份签名一律经 Broker IPC（见 §6 与 `docs/Broker-isolation-design.md`） |
-| R-ID-5 身份可核验 | Agent 启动时须能向 IPC 对端证明自身身份：进程访问令牌（用户 SID＋登录 ID＋会话 ID）由操作系统签发，不可自报；调用方校验见 `docs/QFCORE-IPC-SECURITY-v1.md` §2。进程名、文件路径、可伪造 PID 均不得作为身份的唯一依据（路径比对只作纵深一层，见 §8） |
+| R-ID-5 身份可核验 | Agent 启动时须能向 IPC 对端证明自身身份：进程访问令牌（用户 SID＋登录 ID＋会话 ID）由操作系统签发，不可自报；调用方校验见 `docs/QFCORE-IPC-SECURITY-v1.md` §2。进程名、文件路径、可伪造 PID 均不得作为身份的唯一依据（路径比对只作纵深一层，见 §8）。**用户 SID／登录 ID／会话 ID 不能单独证明“这就是 QFCore 启动的那个 Agent 实例”**：同一用户、同一登录会话内的其他进程可能具有相同的相关 SID，仅凭三者无法区分唯一 Agent 实例；须加单实例绑定（见 §3 R-ST-7：绑定实际 Agent 实例＋登录会话＋启动代次＋随机挑战），普通同会话进程不能仅凭相同 SID 冒充（QFCORE-ADR-019 B-01；交叉引用：IPC 安全文件 §2 R-AUTH-6、附录 T-AG-16） |
 
 ## 3. 启动机制
 
 | 规则 | 内容 |
 |---|---|
-| R-ST-1 启动方 | 新 Agent 由 **QFCore 服务**（专用服务身份，与 Broker 不同，见 ADR-006 §2.9.1 服务身份分离）以 `CreateProcessAsUser` 方式拉起，令牌取自目标交互会话（`WTSQueryUserToken`）。启动方只负责拉起与存活监督，不向 Agent 注入代码、不共享令牌、不传递私钥句柄 |
-| R-ST-2 启动前提 | 拉起前须确认：目标会话处于活动状态（`WTSConnectState == WTSActive`）；目标用户已通过 QFCore 注册／授权流程建立有效会话授权上下文；Broker 处于 ACTIVE 阶段（PRECHECK／VERIFYING 阶段不拉起、不接受签名请求，见 `docs/Broker-isolation-design.md` §4） |
-| R-ST-3 每启动新 token | 每次启动生成新的 32 字节随机 IPC token（操作系统密码学随机源），写入仅 Agent 与 QFCore 服务可读的位置；token 用于 IPC 传输层鉴别的第二因子（与 SDDL、令牌校验并列，缺一不可）；token 丢失、过期或不匹配即 fail-closed，不裸发请求（对照：旧 USH 的每启动随机 token 机制，`docs/USH-AUDIT-001.md` §八.2——只作对照，不复制实现） |
+| R-ST-1 启动方 | 新 Agent 由 **QFCore 启动服务**（专用服务身份，与 Broker 不同，见 ADR-006 §2.9.1 服务身份分离）以 `CreateProcessAsUser` 方式拉起，令牌取自目标交互会话（`WTSQueryUserToken`）。**启动服务权限前提（冻结，见 §3A）**：启动服务运行账户为 LocalSystem，持有 `SeTcbPrivilege`（`WTSQueryUserToken` 要求）＋`SeIncreaseQuotaPrivilege`／`SeAssignPrimaryTokenPrivilege`（`CreateProcessAsUser` 要求）；不满足该前提即不得宣称可直接调用 `WTSQueryUserToken` 拉起 Agent。启动方只负责拉起与存活监督，不向 Agent 注入代码、不共享令牌、不传递私钥句柄 |
+| R-ST-2 启动前提 | 拉起前须确认：目标会话处于活动状态（`WTSConnectState == WTSActive`）；目标用户已通过 QFCore 注册／授权流程建立有效会话授权上下文；Broker 处于 ACTIVE 阶段（PRECHECK／VERIFYING 阶段不拉起、不接受签名请求，见 `docs/Broker-isolation-design.md` §4）。**首次注册启动路径（避免循环依赖）**：首次注册尚无远控会话时，不要求已建立的远控会话授权上下文；本地注册同意由**预先授权的安装／注册策略执行组件**负责——即安装时登记的受信任协调服务注册挑战＋本地注册同意（见 `docs/QFCORE-IPC-SECURITY-v1.md` §3 R-CAP-5 与 ADR-006 §2.7.1 缺口 B），不依赖远控会话授权拉起 Agent；已注册建连仍按本条正常前提（已登记设备身份＋有效建连挑战＋账号／会话授权） |
+| R-ST-3 每启动新 token | 每次启动生成新的 32 字节随机 IPC token（操作系统密码学随机源），**token 安全交付／保存／失效机制（冻结）**：交付——token 由 QFCore 启动服务在拉起时经受控通道交付给该 Agent 实例（随启动参数经服务到进程的受控交接，不经 Agent 可读的普通用户文件、不写入日志、不经 IPC 明文广播）；保存——token 不存入普通用户可读文件，保存于仅启动服务与该 Agent 实例可读的位置，具体机制为启动服务以 Agent 进程令牌创建的受限对象（以该 Agent 实例的进程访问令牌为安全主体创建的命名内核对象／受限内存区，其安全描述符只允许启动服务 SID 与该 Agent 进程令牌访问；同一用户上下文的其他进程即使持有相同用户 SID，也无该进程令牌，不得读取）；失效——实例退出、会话注销、代次递增、超时（token 有效期与启动代次绑定，超时即失效）任一条件成立即失效，失效后 fail-closed（旧 token 的 IPC 请求一律拒绝，不得用旧 token 重建连接，见 IPC 安全文件附录 T-AG-17）；token 用于 IPC 传输层鉴别的第二因子（与 SDDL、令牌校验并列，缺一不可）；token 丢失、过期或不匹配即 fail-closed，不裸发请求（对照：旧 USH 的每启动随机 token 机制，`docs/USH-AUDIT-001.md` §八.2——只作对照，不复制实现；交叉引用：IPC 安全文件 §2 R-AUTH-4／R-AUTH-6） |
+| R-ST-7 单实例绑定 | 每次启动建立**单实例绑定**：绑定（实际 Agent 实例、登录会话、启动代次、随机挑战）四元组——实际 Agent 实例以启动时操作系统签发的进程访问令牌＋进程创建标识为准（不是自报 PID／进程名），登录会话以会话 ID＋登录 ID 为准，启动代次为本次拉起的单调递增代次（重拉即＋1，旧代次全部失效），随机挑战为 R-ST-3 的 32 字节 token；IPC 对端（QFCore 启动服务／Broker）在连接建立与每次调用时核验四元组一致，任一不符即拒绝（`POLICY_DENIED`）并记审计。普通同会话进程不能仅凭相同用户 SID／登录 ID／会话 ID 冒充该 Agent 实例：它没有该实例的进程令牌、没有本次代次的 token、无法通过服务端命名管道客户端模拟取得的调用方令牌检查（见 IPC 安全文件 §2 R-AUTH-6）。绑定随实例退出／会话注销／代次递增而失效，不得继承、不得跨实例复用 |
 | R-ST-4 监督与重拉 | QFCore 服务通过 IPC 心跳（探活命令）监督 Agent 存活。Agent 异常退出时，服务仅在**同一会话仍活动、同一用户仍登录、授权仍有效**三条件同时满足时方可重拉；任一条件不满足即不重拉。重拉须重新生成 token、重新核验会话归属（§4），不得继承旧实例的 token、nonce 集合或授权快照 |
 | R-ST-5 不跨越登录边界重拉 | 注销／切换用户后旧实例即终止（见 §5）；新登录产生新会话时按 R-ST-1～R-ST-3 全新拉起，不得复活旧实例、不得继承旧会话授权 |
 | R-ST-6 启动失败 fail-closed | 启动前提任一项失败（会话非活动、授权无效、Broker 未 ACTIVE、token 生成失败），即不拉起 Agent、不接受任何输入／截屏请求、不签发任何设备证明，并记审计 |
+
+## 3A. QFCore 启动服务权限模型（冻结，QFCORE-ADR-019 B-02）
+
+本节冻结 QFCore 启动服务（拉起新 Agent 的服务组件，即 §3 R-ST-1 的启动方）的安全主体与权限；实现方不得自行另选主体或权限。本节只定设计，不声称已做 Windows 真机验证。
+
+| 项目 | 冻结内容 |
+|---|---|
+| 运行账户 | **LocalSystem**。直接调用 `WTSQueryUserToken` 的进程须运行于 LocalSystem 上下文（该 API 的调用方前提），不用 LocalSystem 即不得宣称可直接调用 `WTSQueryUserToken` 拉起 Agent；如改用其他启动路径，须另立设计说明其文档支持的替代路径，不得继续沿用本节的直接调用口径 |
+| 专用 Service SID | 启动服务拥有独立的专用 Service SID，**与 Broker 的专用 Service SID 不同**，与 LEA／USH 的任何服务身份均不重叠；不得借用、冒用 Broker 或 LEA 的 SID（交叉引用：ADR-006 §2.9.1、IPC 安全文件 §2 R-AUTH-5） |
+| 所需特权 | `SeTcbPrivilege`（`WTSQueryUserToken` 要求，必须）；`SeIncreaseQuotaPrivilege`（`CreateProcessAsUser` 要求，必须）；`SeAssignPrimaryTokenPrivilege`（`CreateProcessAsUser` 可能要求，按需列明：仅在目标令牌为主令牌创建路径需要时启用，否则不得授予）。除上述三项外不得默认授予其他 Se 特权；任一新增特权须另行登记并说明必要性 |
+| 最小化方案——为什么必须给该级别权限 | 只有 LocalSystem＋`SeTcbPrivilege` 才能从目标交互会话取出用户令牌（`WTSQueryUserToken`），只有 `SeIncreaseQuotaPrivilege`／`SeAssignPrimaryTokenPrivilege` 才能以该令牌在目标会话创建用户进程（`CreateProcessAsUser`）；没有更低权限的等效路径可在同一调用链内完成“取会话令牌＋在该会话拉起用户进程”。该权限只授予启动服务这一个组件，不授予 Agent（Agent 始终为受限用户令牌，见 §2 R-ID-1／R-ID-3）、不授予 Broker、不授予远控会话 |
+| 最小化方案——如何阻断远控 IPC 变成通用提权入口 | 启动组件**只接受已鉴别的管理面／安装面指令**（服务控制管理器下发的服务启停指令、安装时登记的受信任注册／安装策略指令），**不接受远控 IPC 的任意启动请求**：远控会话、Agent、任意 IPC 客户端均不得经 IPC-A／IPC-B 向启动服务提交“拉起任意进程／任意命令”请求；启动服务不设 IPC 启动入口、不解析远控侧发来的可执行路径或命令行；每次拉起的可执行文件、目标会话、启动参数均由启动服务按冻结配置决定，不由 IPC 请求方指定 |
+| 主令牌限制处理 | `WTSQueryUserToken` 取回的主令牌只用于本次 `CreateProcessAsUser` 拉起目标 Agent，不得复制、不得缓存、不得经 IPC 传递、不得交由 Agent 或远控侧持有；拉起完成后立即释放令牌句柄；令牌句柄不得写入日志、不得落盘 |
+| 完整性级别 | 拉起的 Agent 进程完整性级别不得高于目标用户的受限用户级别（中完整性及以下，按目标会话用户令牌的实际级别）；启动服务不得以高完整性级别向 Agent 注入代码、不得提升 Agent 的令牌权限 |
+| 目标会话 | 只拉起目标交互会话（`WTSConnectState == WTSActive` 的会话，见 R-ST-2）；不得拉起其他会话、不得跨会话拉起、不得将会话 0 或非交互会话作为目标 |
+| 可执行文件完整性校验 | 拉起前校验 Agent 可执行文件的完整性（签名／哈希按安装时登记的受信任基线核对，不符即不拉起并记审计）；不拉起未登记、未签名或路径被篡改的可执行文件；路径比对只作纵深一层，不单独作为身份依据 |
+| 安全退出处理 | 启动失败、拉起后 Agent 异常退出、会话注销／切换用户时，启动服务按 R-ST-4～R-ST-6 处理：不满足重拉三条件即不重拉；退出即释放主令牌句柄、作废本次 token 与单实例绑定（见 R-ST-3／R-ST-7）；失败与退出均记审计，不得静默重试拉起任意进程 |
 
 ## 4. 会话归属
 
@@ -85,6 +103,7 @@
 
 - 新 Agent **不得直接持有设备身份私钥句柄**：不得调用 `NCryptOpenKey` 打开设备身份机器密钥，不得持有、继承、复制可签名句柄，不得经 IPC 接收／传递私钥句柄。
 - 需要设备身份签名时（注册／建连证明），新 Agent 只可经 Broker 受限 IPC 提交签名请求：请求须附经挑战生命周期校验的注册／建连挑战记录引用（用途、账号、设备、`session_id`、generation、有效期、已消耗状态）；Broker 核验挑战记录后才签名（见 ADR-004 §2.7 与 `docs/Broker-isolation-design.md` §5）。
+- **路线选择（QFCORE-ADR-019 B-01，已选定）**：保留经严格实例鉴别的 Agent→Broker IPC-B（不改为 Agent→QFCore 服务→Broker 的受控代理路径），与 `docs/Broker-isolation-design.md` §5／T-AG-03 两层设计一致、改动最小；权限边界为 Agent 只可提交受限签名请求、不得直接持有私钥句柄、不得绕过 Broker，单实例鉴别见 §3 R-ST-7 与 IPC 安全文件 §2 R-AUTH-6。
 - 首次注册与已注册建连的授权前提分开（缺口 B）：首次注册凭受信任协调服务签发的注册挑战＋本地注册同意／预先授权安装策略；已注册建连凭已登记设备身份＋有效建连挑战＋账号／会话授权。新 Agent 不得因“没有租约”就绕过 Broker，不得以自填的 `challenge_record_ref` 冒充挑战来源。
 - 自助绑定禁止：新 Agent 不引入现役 USH 自助绑定 C1（`"QFR-LEA-DeviceKey"`），不使用其私钥、公钥或 kid 建立 QFCore 远控身份，不经自助绑定绕过 Broker、注册、授权、租约、撤销或审计（ADR-017 选择（c），身份归类 OPEN）。
 
@@ -111,7 +130,7 @@
 
 1. 真实 Windows Agent 实现未开始；IPC 负向测试（匿名 IPC、冒用身份、跨会话访问、锁屏、注销、越权输入、撤权后输入、审计、`automation.execute` 拒绝）只交付了测试设计（见 `docs/QFCORE-IPC-SECURITY-v1.md` 附录），真机执行属实施门禁，不得冒充通过。
 2. IPC 三档限流的模型测试已交付：模型层三档限流桶与测试（T-AG-IPC-RL-01～03）已于 Sprint 04 L6 交付并通过（`crates/qfcore-protocol/src/ratelimit.rs` 的 `IpcRateLimitStore`；ADR-013 冻结定数 60 秒窗口、120／60 秒冷却）；Q-1 注册／登录四桶（窗口 600／900 秒）不是同一限流对象，不得复用冒充。真实 Windows IPC 实现与负向测试仍在实施门禁单独验收（见 IPC 安全文件附录）。
-3. QFCore 服务（启动方）的服务身份、专用 SID 与启动权限尚未单独建档：须在实现前补齐服务身份登记（不得与 Broker、LEA／USH 身份重叠），否则 R-ST-1 不可执行。
+3. QFCore 启动服务（启动方）的服务身份、专用 SID 与启动权限**已建档**：见本文件 §3A 冻结模型（运行账户 LocalSystem、专用 Service SID 与 Broker 不同、所需特权 `SeTcbPrivilege`＋`SeIncreaseQuotaPrivilege`／`SeAssignPrimaryTokenPrivilege`、最小化方案与提权入口阻断）；本项原“尚未单独建档”的表述已废止。建档不等于真机验证：`WTSQueryUserToken`／`CreateProcessAsUser` 真机启动及会话切换验证仍在实施门禁单独验收。
 4. Agent 退出时的逻辑按键释放与危险操作不重放，真实层未单独实测（TH-10 残余风险）；模型层已覆盖，真实桌面输入通道待实施门禁验证。
 5. 本文件通过 ADR-006 重新审查（APPROVED (DESIGN)）后方可作为实现依据；审查前任何实现方不得按本文件写生产代码。
 
@@ -121,3 +140,4 @@
 |---|---|---|
 | DRAFT | 2026-11-22 | Sprint 03 L7 线新建：QFCORE-G2-001 §六 ADR-006 路线 B 交付物；旧 USH 实现不复制，只引用已核实审计结论作对照 |
 | DRAFT | 2026-11-22 | Sprint 04 L6 线：§9 第 2 项更新——IPC 三档限流模型测试已交付并通过（T-AG-IPC-RL-01～03，MODEL-COVERED，模型层）；真实 Windows IPC 实现与负向测试仍在实施门禁单独验收 |
+| DRAFT | — | QFCORE-ADR-019 L1 线（B-01＋B-02）：§2 R-ID-3／R-ID-5 订正 Agent 非 Service SID＋单实例绑定说明；§3 R-ST-1／R-ST-2／R-ST-3 补启动权限前提、首次注册启动路径、token 交付／保存／失效机制，新增 R-ST-7 单实例绑定；新增 §3A 启动服务权限模型（冻结）；§6.1 选定保留经严格实例鉴别的 Agent→Broker IPC-B；§9 第 3 项更新为已建档（§3A）。只改文档，不改代码、不声称真机验证 |
