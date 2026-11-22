@@ -314,7 +314,19 @@ fn start_quic_device(
                 // send (CI 45002241150: 10/15 failed with "closed by
                 // peer: 0", the other 5 won the race).
                 threads.push(std::thread::spawn(move || {
-                    let report = server.serve_connection(QuicChannel::new(send, recv, handle));
+                    let report =
+                        server.serve_connection(QuicChannel::new(send, recv, handle.clone()));
+                    // Do NOT drop the connection yet: dropping a
+                    // quinn Connection sends CONNECTION_CLOSE at once
+                    // and can discard the error/hello frames still
+                    // queued behind it. Wait for the peer to close
+                    // first (it does so after reading its reply),
+                    // bounded so a peer that never closes cannot hang
+                    // the suite (CI 45002947178: 9/15 TRANSPORT_LOST
+                    // after the accept-loop drop was fixed).
+                    let _ = handle.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(10), conn.closed()).await
+                    });
                     drop(conn);
                     report
                 }));
