@@ -917,11 +917,30 @@ mod tests {
 
         // IPC-A and IPC-B are accounted separately: cooling the
         // caller on the control channel does not cool the same
-        // caller on the signature channel.
+        // caller on the signature channel — and the same A-tier
+        // trigger applies on IPC-B on its own count.
         assert_eq!(
             store.check_ipc_request(IpcChannel::Signature, &caller, now_ms),
             RateLimitDecision::Allowed { alert: false }
         );
+        for failure in 1..=5u32 {
+            let decision = store.record_ipc_failure(
+                IpcChannel::Signature,
+                &caller,
+                now_ms + u64::from(failure),
+            );
+            if failure < 5 {
+                assert!(decision.is_allowed());
+            } else {
+                assert_eq!(
+                    decision,
+                    RateLimitDecision::Cooling {
+                        retry_after_ms: 120_000
+                    },
+                    "5th failure on IPC-B triggers its own 120 s refusal"
+                );
+            }
+        }
 
         // Window boundary: failures older than 60 s no longer count.
         let mut fresh = IpcRateLimitStore::new();

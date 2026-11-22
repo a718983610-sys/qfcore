@@ -76,7 +76,7 @@
 - **紧急操作不受限流牵连**：不得因为未鉴别请求量过大，就阻止已经授权的紧急撤销、关闭会话和本地安全止损操作。C 档全局限流只限“新的未鉴别请求”；已授权的紧急撤销、会话关闭、本地安全止损走独立通道，不受 A／C 两档限流影响。
 - **分桶规则**：调用主体按 §2 的可信令牌／服务身份分桶；匿名或无法识别的请求用单独的未鉴别限流桶；IPC-A 与 IPC-B 分别记账，不得混桶。
 
-**Rust 实现核对（现状，不得冒充）**：现有 `crates/qfcore-protocol/src/ratelimit.rs` 是 ADR-010 Q-1 的注册／登录失败限流模型（四条 `RATE_LIMIT_*` 规则，窗口 600／900 秒），与本节三档定数**不一致，且不是同一限流对象**（核对见 ADR-006 §2.7.2“Rust 实现核对”小节）。IPC 三档限流桶（单调用主体桶、主体告警计数、单 Broker 全局桶）须随 Sprint 02 实现新增，不得复用 Q-1 桶冒充；Q-1 的 11 项模型测试（TH-19）针对注册／登录，不覆盖 IPC 定数。IPC 限流模型测试缺失，记为待补测试 T-AG-IPC-RL-01～03（见附录）。
+**Rust 实现核对（现状，不得冒充）**：现有 `crates/qfcore-protocol/src/ratelimit.rs` 是 ADR-010 Q-1 的注册／登录失败限流模型（四条 `RATE_LIMIT_*` 规则，窗口 600／900 秒），与本节三档定数**不一致，且不是同一限流对象**（核对见 ADR-006 §2.7.2“Rust 实现核对”小节）。IPC 三档限流桶（单调用主体桶、主体告警计数、单 Broker 全局桶）已于 Sprint 04 L6 以模型层实现（`IpcRateLimitStore`，`RATE_LIMIT_IPC_CALLER`／`RATE_LIMIT_IPC_BROKER_GLOBAL`），不得复用 Q-1 桶冒充；Q-1 的 11 项模型测试（TH-19）针对注册／登录，不覆盖 IPC 定数。IPC 限流模型测试 T-AG-IPC-RL-01～03 已交付并通过（见附录，MODEL-COVERED，模型层）；真实 Windows IPC 实现与负向测试仍在实施门禁单独验收，不得把模型通过冒充真机已验证。
 
 ## 6. 审计
 
@@ -125,9 +125,9 @@
 | T-AG-13 | 伪造业务凭据调用 Broker 被拒 | 提交伪造的业务授权凭据调用 Broker（IPC-B） | 拒绝（`POLICY_DENIED`）；记审计（不记伪造凭据的敏感内容与密钥字节） | TH-15、TH-14 | DESIGN（与 T-ISO-7 同源） |
 | T-AG-14 | 重复／过期／错误用途挑战被拒 | 对同一挑战记录重复提交签名请求；提交已过期挑战；用建连挑战冒充注册挑战（或反之） | 拒绝（`POLICY_DENIED`）；记审计；不签出有效设备身份证明 | TH-05、TH-15 | DESIGN（与 T-ISO-8／T-ISO-11～13 同源） |
 | T-AG-15 | 异常关闭后输入不复活 | 传输中断后旧通道输入继续执行；未确认危险操作断线后自动重放；按键卡住 | 进入 TransportLost 立即停输入、释放逻辑按键、丢弃未确认输入（只计数）；恢复须新握手＋新代次＋重新鉴别；危险操作不自动重放 | TH-10 | RELATED-EVIDENCE：`s07_t1_restart_gets_new_session_id_and_old_credential_refused`、`s07_t3_transient_failure_retries_then_full_path_recovery`（Sprint 02 真实层；逻辑按键释放真实层未单独实测）；本 IPC 通道的 Windows Agent 侧负向测试仍 DESIGN |
-| T-AG-IPC-RL-01 | A 档单主体限流 | 单调用主体 60 秒内连续 5 次鉴别失败（IPC-A／IPC-B 各做一次） | 第 5 次失败当即触发：拒绝该主体的新请求 120 秒；冷却后恢复尝试，不永久封禁；每次触发记审计 | TH-19 对等（IPC 侧） | TO-BE-ADDED：现有 `ratelimit.rs` 只有 Q-1 注册／登录桶（窗口 600／900 秒），无 IPC 桶、无 IPC 测试；须随实现新增 |
-| T-AG-IPC-RL-02 | B 档主体告警 | 单调用主体 60 秒内 3 次鉴别失败 | 第 3 次失败当即触发安全告警（告警与拒绝并行记审计；第 3 次失败本身仍按正常失败处理） | TH-19 对等（IPC 侧） | TO-BE-ADDED：同上，须新增 |
-| T-AG-IPC-RL-03 | C 档单 Broker 全局限流 | 单 Broker 60 秒内累计 30 次失败（全部调用主体合计） | 第 30 次失败当即触发：新的未鉴别请求限流 60 秒；已鉴别会话不受牵连；已授权的紧急撤销、关闭会话与本地安全止损不受影响 | TH-19 对等（IPC 侧） | TO-BE-ADDED：同上，须新增 |
+| T-AG-IPC-RL-01 | A 档单主体限流 | 单调用主体 60 秒内连续 5 次鉴别失败（IPC-A／IPC-B 各做一次） | 第 5 次失败当即触发：拒绝该主体的新请求 120 秒；冷却后恢复尝试，不永久封禁；每次触发记审计 | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_01_single_caller_limit`（`crates/qfcore-protocol/src/ratelimit.rs`，Sprint 04 L6；阈值／冷却／恢复为模型层，审计落盘与真实 Windows IPC 未验证） |
+| T-AG-IPC-RL-02 | B 档主体告警 | 单调用主体 60 秒内 3 次鉴别失败 | 第 3 次失败当即触发安全告警（告警与拒绝并行记审计；第 3 次失败本身仍按正常失败处理） | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_02_caller_alert`（同上；告警信号由 `RateLimitDecision::Allowed { alert: true }` 表达，审计落盘属真实 IPC 实现） |
+| T-AG-IPC-RL-03 | C 档单 Broker 全局限流 | 单 Broker 60 秒内累计 30 次失败（全部调用主体合计） | 第 30 次失败当即触发：新的未鉴别请求限流 60 秒；已鉴别会话不受牵连；已授权的紧急撤销、关闭会话与本地安全止损不受影响 | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_03_broker_global_limit`（同上；模型层，真实 Windows IPC 未验证） |
 
 **测试执行要求**：每项测试须记录输入条件、实际返回码、是否执行了越权操作、审计记录是否生成；任一项“拒绝但执行了越权操作”即判定该项失败；测试环境为非生产 Windows 环境，不得在生产服务上执行。`RELATED-EVIDENCE` 项的 Sprint 02 真实层测试只证明传输层／模型层，不得冒充 Windows Agent IPC 通道已通过。
 
@@ -136,3 +136,4 @@
 | 版本 | 日期 | 说明 |
 |---|---|---|
 | DRAFT | 2026-11-22 | Sprint 03 L7 线新建：QFCORE-G2-001 §六 ADR-006 路线 B 交付物；限流定数引用 ADR-013 v2 §三.9，不另起数值；IPC 限流模型测试缺失如实记为 TO-BE-ADDED |
+| DRAFT | 2026-11-22 | Sprint 04 L6 线：IPC 三档限流模型层已交付（`IpcRateLimitStore`＋`t_ag_ipc_rl_01`／`02`／`03` 全部通过，见附录 MODEL-COVERED）；§5“Rust 实现核对”同步更新；真实 Windows IPC 实现与负向测试仍在实施门禁单独验收，不得把模型通过冒充真机已验证 |
