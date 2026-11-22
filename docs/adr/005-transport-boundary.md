@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **DRAFT**（设计草案，待 GPT 架构与安全复核；未通过前不得据此开始实现） |
+| 状态 | **APPROVED (DESIGN)**（QFCORE-ADR-026，2026-11-23：五项设计阻塞全部关闭，设计已批准；不是已实现、不批准生产部署，真实中继安全验收与 S-08B 仍未放行） |
 | QFCORE-ADR-009 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**（12 项全部 OPEN，0 项 APPROVED）。本次修订按 ADR-009 §一（对象 04）补 §2.6 互通契约初稿（通道映射表、分片上限设计值、乱序/丢包行为表、失败与中继策略）；未改 verdict。分片上限实测值与中继最终选型仍待 Sprint 02/03，见 §六。 |
 | QFCORE-ADR-010 | 2026-11-21 正式裁决：本 ADR 继续 **OPEN**，未改 verdict。本次修订按 ADR-010 §二 D：v1 全部鼠标／键盘输入统一走可靠、有序控制通道（§2.2、§2.3、§2.6），允许预编号合并、禁止编号后无声丢弃；按 §七 Q6-1：中继方向定稿见 §2.7。 |
 | QFCORE-ADR-013 | 2026-11-22 提前正式复核裁决（完整核验版 v2 为准）：本 ADR 继续 **OPEN**（12 项中 5 项 APPROVED、7 项 OPEN、0 项 REJECTED）。缺口：传输层重传、排序与超时逻辑与应用层职责未严格分离；具体 QUIC 中继选型与安全隔离、部署拓扑仍未闭合。本次修订按 ADR-013（v2）§二（04）／Canvas §五新增 §2.8（职责严格分离表、接口边界、越界示例与拒绝／告警规则），并按 v2 §三.8 新建 `docs/TRANSPORT-RELAY-SELECTION-v1.md`（11/23 候选调研、11/26 初稿、12/03 选型门禁）；未改 verdict。04 号期限：11/26 初稿、12/03 选型门禁。 |
@@ -14,7 +14,7 @@
 | 关联文档 | `docs/PROTOCOL-v1.md`（起草中）、`docs/ARCHITECTURE.md`（Data Plane）、ADR-003（序列化）、ADR-007（断开重授权） |
 | 检查点 | 2026-11-24 设计审查；2026-11-26 Sprint 01 安全门禁复核 |
 
-> **状态说明**：本 ADR 为设计草案，不是已实施、不是已批准。审查结论若为不通过，本 ADR 标记为 **REJECTED** 或 **OPEN**，相关实现**不得默认开始**，须按审查意见修改后重新送审。
+> **状态说明**：本 ADR 已由 QFCORE-ADR-026（2026-11-23）改判 **APPROVED (DESIGN)**，五项设计阻塞全部关闭；设计已批准，不是已实现、不批准生产部署，真实中继安全验收与 S-08B 仍未放行。相关实现须按已批准契约与独立实施／安全验收门禁逐项取得证据，不得把 DESIGN PASS 写成 IMPLEMENTATION PASS。
 
 > **代码托管平台待定**：代码托管平台待 GPT 重新裁决（ADR-001/ADR-002 平台决定变更中），裁决未回前不迁移。本 ADR 涉及 CI、代码仓库、放行路径的表述均保持平台中立，只写免费路线，不预设平台，不含任何平台专属配置。零花钱硬线：不走任何付费路线；分支保护缺口待 GPT 裁决免费替代路线，不走付费升级。
 
@@ -157,16 +157,17 @@ Sprint 01 不实现真实网络传输（真实 QUIC/WebRTC 实现在 Sprint 02�
 
 ### 2.9 透明中继安全契约（G2 QFCORE-G2-001 §六，Sprint 03 L6，2026-11-22）
 
-本节为索引，不复写规则。G2 QFCORE-G2-001 §六要求 ADR-005 保持 OPEN，直至提交可直接实施的透明中继安全契约并由安全架构负责人审核；契约全文见 **`docs/TRANSPORT-RELAY-CONTRACT-v1.md`**（TRANSPORT-RELAY-CONTRACT-v1），规则以该文件为准。
+本节为索引，不复写规则。G2 QFCORE-G2-001 §六要求 ADR-005 保持 OPEN，直至提交可直接实施的透明中继安全契约并由安全架构负责人审核；该要求已由 QFCORE-ADR-026（2026-11-23）满足，本 ADR 已改判 APPROVED (DESIGN)。契约全文见 **`docs/TRANSPORT-RELAY-CONTRACT-v1.md`**（TRANSPORT-RELAY-CONTRACT-v1），规则以该文件为准。
 
 契约覆盖的六条触发条件：(1) 透明数据报转发、CID 路由、端点迁移、生命周期及垃圾回收（契约 §一）；(2) 防止无鉴别 UDP 放大、反射、资源耗尽、伪造地址与连接标识滥用的控制（契约 §二）；(3) 中继传输身份与 QFCore 设备身份分离，端点间鉴别仍必须有效（契约 §三）；(4) QUIC TLS 证书、ALPN、0-RTT 禁令及密钥更新与会话状态的对应关系（契约 §四）；(5) 中继失效、重连、切换、超时、过载和拒绝路径（契约 §五）；(6) 资源上限、零新增费用、非生产实验拓扑和 E1～E8 验收矩阵（契约 §六、§七）。
 
-模型边界重申（与 §2.7、选型文件 §十二一致）：契约只覆盖**透明数据报中继**——中继不终止端点间 QUIC 加密连接、不承担远控授权、不解密、不解释业务内容；终止式中继不进入第一实现、不进入本契约。**契约交付 ≠ 本 ADR 改判**：本 ADR 仍 OPEN；正式 APPROVED (DESIGN) 前，不放行真实中继安全验收和 S-08B。剩余缺口见契约 §八.2。
+模型边界重申（与 §2.7、选型文件 §十二一致）：契约只覆盖**透明数据报中继**——中继不终止端点间 QUIC 加密连接、不承担远控授权、不解密、不解释业务内容；终止式中继不进入第一实现、不进入本契约。**本 ADR 已 APPROVED (DESIGN)（QFCORE-ADR-026，2026-11-23）**：设计批准不等于真实中继安全验收与 S-08B 放行，二者仍 BLOCKED，须独立实验审批。剩余实施／实验前置见契约 §八.2。
 
 **QFCORE-ADR-018 状态更新（2026-11-22，针对性审查）**：本 ADR 仍 **OPEN（DESIGN_REWORK_REQUIRED，QFCORE-ADR-018，2026-11-22）**，不批准 APPROVED (DESIGN)。B-01～B-05 差异修订已做，待针对性复核；不放行真实中继安全验收与 S-08B。ALPN `qfcore/1` 已冻结（契约 §八.2 项 1，同步 PROTOCOL-v1 §0.1）；选型文件 §十六.2 TURN 分配 TTL 已同步为 ≤600 秒、可刷新续期（契约 §八.2 项 11）。
 **QFCORE-ADR-020 状态更新（2026-11-22，第二轮针对性复核，基线 feat/s04-adr005-fix · 9ff582c）**：本 ADR 仍 **OPEN（DESIGN_REWORK_REQUIRED，QFCORE-ADR-020，2026-11-22）**，不批准 APPROVED (DESIGN)。五项 1 CLOSED（B-01 CID 路由与降级）／4 OPEN（B-02 A-05 IPv6 邻居发现、B-03 D-07 公式与 TURN Refresh 路径、B-04 Broker 签名可信上下文与 ADR-004 接口、B-05 X-12 心跳载体与 R-06 RSS 语义）／0 REJECTED；B-02～B-05 差异修订已做（契约 A-05／D-07／D-09／T-07／K-06／X-12／R-06、N9／N10／N13～N18、§八.2 项 4／5／6／9／10，新建 docs/Broker-tls-cert-verify-interface.md），待第二轮针对性复核；不放行真实中继安全验收与 S-08B。
 **QFCORE-ADR-022 状态更新（2026-11-23，第三轮针对性复核，基线 feat/s04-adr005-fix2 · d89b14e）**：本 ADR 仍 **OPEN（QFCORE-ADR-022，2026-11-23）**，不批准 APPROVED (DESIGN)。B-01 继续沿用 CLOSED (DESIGN)，不重开；B-02～B-05 四处小范围差异修订已做（A-05 按 RFC 4861 修正 ND 合法来源与 Hop Limit／Code 校验、T-01／T-07 加 TURN Allocate 撤销闸门、Broker 接口 §2.4／§2.5 冻结握手记录登记权限、R-06／L-05 统一 DRAINING 资源记账，同步 N9／N10／N13／N14／N16／N17／N18 与 §八.2 项 4／5／9），待第三轮针对性复核；X-12 单向活性检测设计已 CLOSED (DESIGN)；不放行真实中继安全验收与 S-08B。
 **QFCORE-ADR-024 状态更新（2026-11-23，第三轮针对性复核，基线 feat/s04-adr005-fix3 · 02996594a3187b787d221ef511f16b939afcf88d）**：本 ADR 仍 **OPEN（QFCORE-ADR-024，2026-11-23）**，不批准 APPROVED (DESIGN)。B-02／B-03／B-05 已 CLOSED (DESIGN)，B-04 为唯一剩余阻塞，仍 OPEN；K-06 已补待签数据 transcript 哈希逐字节相等规则（`TranscriptHash(to_be_signed_data)＝record.transcript_hash_ref`，不相等即使令牌、身份、ALPN 与其他请求字段全部正确仍须返回 `POLICY_DENIED`、不得调用设备密钥签名），N14 已补待签 transcript 哈希被替换的负向情形（情形 i），N14 为 PARTIAL、待补两处修订（transcript 哈希逐字节相等规则已补入 K-06／N14，签名通道身份允许清单订正见接口文档）；契约 §八.2 项 5 已改为 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED，项 9 B-03 已 DESIGN_CLOSED、R-08 仍实施前置，项 4 仍为 SETTLED＋接口待复核；待第四轮针对性复核，只审 B-04；不放行真实中继安全验收与 S-08B。
+**QFCORE-ADR-026 状态更新（2026-11-23，第四轮针对性复核，基线 feat/s04-adr005-fix4 · e5c2cd8851e62d8dc0a3e4f0f17fb7525887c6ce）**：本 ADR 改判 **APPROVED (DESIGN)（QFCORE-ADR-026，2026-11-23）**。B-04-A 与 B-04-B 均 CLOSED (DESIGN)；结合 ADR-020 与 ADR-024 已关闭的四项，五项设计阻塞全部关闭（B-01 ADR-020、B-02／B-03／B-05 ADR-024、B-04 ADR-026），0 项剩余设计阻塞；N12～N18 设计测试全部 PASS（实际执行仍 NOT_TESTED）；契约 §八.2 项 4 已改为 SETTLED＋B-04 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED，项 5、项 9 沿用现有定性。批准范围严格限定为透明中继的架构与安全契约设计：不批准真实中继安全验收、S-08B、生产部署或发布；后续须按独立实施与安全验收门禁逐项取得证据，不得把 DESIGN PASS 写成 IMPLEMENTATION PASS。针对性设计审查正式结束，不需要第五轮设计复核。
 
 **拒绝／告警规则**：
 
