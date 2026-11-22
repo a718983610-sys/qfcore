@@ -102,6 +102,7 @@ pub mod handshake;
 pub mod input;
 pub mod ksp_verify;
 pub mod nonce;
+pub mod proto;
 pub mod ratelimit;
 pub mod recovery;
 pub mod revocation;
