@@ -165,6 +165,7 @@ Sprint 01 不实现真实网络传输（真实 QUIC/WebRTC 实现在 Sprint 02�
 
 **QFCORE-ADR-018 状态更新（2026-11-22，针对性审查）**：本 ADR 仍 **OPEN（DESIGN_REWORK_REQUIRED，QFCORE-ADR-018，2026-11-22）**，不批准 APPROVED (DESIGN)。B-01～B-05 差异修订已做，待针对性复核；不放行真实中继安全验收与 S-08B。ALPN `qfcore/1` 已冻结（契约 §八.2 项 1，同步 PROTOCOL-v1 §0.1）；选型文件 §十六.2 TURN 分配 TTL 已同步为 ≤600 秒、可刷新续期（契约 §八.2 项 11）。
 **QFCORE-ADR-020 状态更新（2026-11-22，第二轮针对性复核，基线 feat/s04-adr005-fix · 9ff582c）**：本 ADR 仍 **OPEN（DESIGN_REWORK_REQUIRED，QFCORE-ADR-020，2026-11-22）**，不批准 APPROVED (DESIGN)。五项 1 CLOSED（B-01 CID 路由与降级）／4 OPEN（B-02 A-05 IPv6 邻居发现、B-03 D-07 公式与 TURN Refresh 路径、B-04 Broker 签名可信上下文与 ADR-004 接口、B-05 X-12 心跳载体与 R-06 RSS 语义）／0 REJECTED；B-02～B-05 差异修订已做（契约 A-05／D-07／D-09／T-07／K-06／X-12／R-06、N9／N10／N13～N18、§八.2 项 4／5／6／9／10，新建 docs/Broker-tls-cert-verify-interface.md），待第二轮针对性复核；不放行真实中继安全验收与 S-08B。
+**QFCORE-ADR-022 状态更新（2026-11-23，第三轮针对性复核，基线 feat/s04-adr005-fix2 · d89b14e）**：本 ADR 仍 **OPEN（QFCORE-ADR-022，2026-11-23）**，不批准 APPROVED (DESIGN)。B-01 继续沿用 CLOSED (DESIGN)，不重开；B-02～B-05 四处小范围差异修订已做（A-05 按 RFC 4861 修正 ND 合法来源与 Hop Limit／Code 校验、T-01／T-07 加 TURN Allocate 撤销闸门、Broker 接口 §2.4／§2.5 冻结握手记录登记权限、R-06／L-05 统一 DRAINING 资源记账，同步 N9／N10／N13／N14／N16／N17／N18 与 §八.2 项 4／5／9），待第三轮针对性复核；X-12 单向活性检测设计已 CLOSED (DESIGN)；不放行真实中继安全验收与 S-08B。
 
 **拒绝／告警规则**：
 
