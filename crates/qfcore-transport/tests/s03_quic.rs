@@ -26,11 +26,18 @@
 //! 5. `zero_rtt_not_offered_after_prior_session` — R-0 negative (plus a
 //!    control proving the probe can detect 0-RTT when it is enabled).
 //! 6. `unknown_server_cert_rejected` — wrong self-signed cert fails fast.
-//! 7. `frame_too_large_send_rejected` — >1 MiB send refused, channel alive.
+//! 7. `frame_too_large_send_rejected` — >1,048,572 B send refused,
+//!    channel alive (Sprint 04 boundary: payload cap is
+//!    `MAX_ENVELOPE_BYTES`, wire total exactly 1 MiB).
 //! 8. `frame_roundtrip_64kib_binary` — 64 KiB binary payload echo.
-//! 9. `oversized_length_prefix_rejected_on_recv` — >1 MiB prefix refused
-//!    without allocating.
+//! 9. `oversized_length_prefix_rejected_on_recv` — >1,048,572 B prefix
+//!    refused without allocating.
 //! 10. `empty_frame_rejected` — zero-length frame refused on both sides.
+//! 11. `frame_boundary_max_envelope_accepted` (Sprint 04 L1 修订 2) —
+//!     exactly 1,048,572 B payload echoes whole (send + recv accept).
+//! 12. `frame_single_lp4_bare_envelope_echoes_unchanged` (Sprint 04 L1
+//!     修订 3) — a bare Envelope sent via `send_frame` comes back byte
+//!     identical: the transport added exactly one length prefix.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -40,7 +47,7 @@ use std::{
 
 use qfcore_transport::{
     QuicConnection, QuicEndpoint, TestTls, TransportError, ZeroRttOutcome,
-    DEFAULT_HANDSHAKE_TIMEOUT, MAX_FRAME_BYTES,
+    DEFAULT_HANDSHAKE_TIMEOUT, MAX_ENVELOPE_BYTES, MAX_WIRE_FRAME_BYTES,
 };
 use tokio::task::JoinHandle;
 
@@ -440,13 +447,13 @@ async fn frame_too_large_send_rejected() {
     let conn = connect_client(&client, addr).await.expect("handshake");
     let (mut send, mut recv) = conn.open_bi().await.expect("open bidi");
 
-    let oversized = vec![0u8; MAX_FRAME_BYTES + 1];
+    let oversized = vec![0u8; MAX_ENVELOPE_BYTES + 1];
     match send
         .send_frame(&oversized)
         .await
         .expect_err("oversized send must fail")
     {
-        TransportError::FrameTooLarge { size } => assert_eq!(size, MAX_FRAME_BYTES + 1),
+        TransportError::FrameTooLarge { size } => assert_eq!(size, MAX_ENVELOPE_BYTES + 1),
         other => panic!("expected FrameTooLarge, got {other:?}"),
     }
     // The refusal happened before anything was written: the stream and
@@ -493,8 +500,8 @@ async fn oversized_length_prefix_rejected_on_recv() {
     let conn = connect_client(&client, addr).await.expect("handshake");
     let (mut send, _recv) = conn.open_bi().await.expect("open bidi");
     // Illegal prefix only; the payload never arrives. The receiver must
-    // refuse without allocating a >1 MiB buffer for it.
-    send.write_raw(&(MAX_FRAME_BYTES as u32 + 1).to_be_bytes())
+    // refuse without allocating a >1,048,572 B buffer for it.
+    send.write_raw(&(MAX_ENVELOPE_BYTES as u32 + 1).to_be_bytes())
         .await
         .expect("write illegal prefix");
     send.finish().await.expect("finish stream");
@@ -505,7 +512,7 @@ async fn oversized_length_prefix_rejected_on_recv() {
         .expect("server report");
     match result.expect_err("oversized prefix must fail") {
         TransportError::FrameTooLarge { size } => {
-            assert_eq!(size, MAX_FRAME_BYTES + 1);
+            assert_eq!(size, MAX_ENVELOPE_BYTES + 1);
         }
         other => panic!("expected FrameTooLarge, got {other:?}"),
     }
@@ -554,4 +561,74 @@ async fn empty_frame_rejected() {
         other => panic!("expected MalformedFrame, got {other:?}"),
     }
     server_task.abort();
+}
+
+// ===========================================================================
+// Sprint 04 L1 修订 2 / 修订 3 — 边界与单次 LP4（QFCORE-G2-002 §二）。
+// ===========================================================================
+
+/// Sprint 04 L1 修订 2：恰好 `MAX_ENVELOPE_BYTES`（1,048,572）的载荷
+/// 必须被收发两端接受——线缆总长恰好 `MAX_WIRE_FRAME_BYTES`（1 MiB）。
+/// 旧常量也会接受这个尺寸，所以判别性在 +1 拒绝侧（测试 7 与 9）；
+/// 本测试把“接受侧边界”钉死。
+#[tokio::test]
+async fn frame_boundary_max_envelope_accepted() {
+    require_udp!();
+    let (server, addr, client) = pair(None);
+    let echo = start_echo_server(server);
+    let conn = connect_client(&client, addr).await.expect("handshake");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bidi");
+
+    let payload: Vec<u8> = (0..MAX_ENVELOPE_BYTES)
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    assert_eq!(
+        payload.len() + 4,
+        MAX_WIRE_FRAME_BYTES,
+        "payload at cap + prefix is exactly the 1 MiB wire total"
+    );
+    send.send_frame(&payload).await.expect("send max envelope");
+    let echoed = recv.recv_frame().await.expect("recv max envelope echo");
+    assert_eq!(echoed, payload);
+    echo.abort();
+}
+
+/// Minimal legal bare `Envelope` (101 B), ADR-003 §2.10.6 — the same
+/// golden vector as the protocol crate's `s03_prost.rs`. Opaque bytes
+/// here: the transport never parses them.
+const BASE_ENVELOPE_HEX: &str = "08001001180122100102030405060708090a0b0c0d0e0f102a101112131415161718191a1b1c1d1e1f203001380040004a3328003001400160f9ffffffffffffffff016a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+
+fn hex_to_bytes(hex: &str) -> Vec<u8> {
+    let hex = hex.as_bytes();
+    assert_eq!(hex.len() % 2, 0, "odd-length hex literal");
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16).unwrap();
+        let lo = (pair[1] as char).to_digit(16).unwrap();
+        out.push(((hi << 4) | lo) as u8);
+    }
+    out
+}
+
+/// Sprint 04 L1 修订 3：裸 Envelope 经 `send_frame` 发出、经回显原样
+/// 返回——传输层恰好加了一个长度前缀。`recv_frame` 剥掉的也恰好是
+/// 这一个前缀：返回字节与发出的裸 Envelope 逐字节相等，无多余前缀。
+#[tokio::test]
+async fn frame_single_lp4_bare_envelope_echoes_unchanged() {
+    require_udp!();
+    let (server, addr, client) = pair(None);
+    let echo = start_echo_server(server);
+    let conn = connect_client(&client, addr).await.expect("handshake");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bidi");
+
+    let bare_envelope = hex_to_bytes(BASE_ENVELOPE_HEX);
+    send.send_frame(&bare_envelope)
+        .await
+        .expect("send bare envelope");
+    let echoed = recv.recv_frame().await.expect("recv echo");
+    assert_eq!(
+        echoed, bare_envelope,
+        "transport must add exactly one length prefix and strip exactly one"
+    );
+    echo.abort();
 }

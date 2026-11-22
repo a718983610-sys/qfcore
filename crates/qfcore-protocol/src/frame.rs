@@ -109,6 +109,15 @@ pub const MAX_ENVELOPE_BYTES: usize = MAX_MESSAGE_BYTES - 4;
 /// Length of the big-endian frame length prefix.
 pub const LENGTH_PREFIX_BYTES: usize = 4;
 
+/// Known field numbers of the `Envelope` message itself
+/// (`proto/qfcore/v1/core.proto`, fields 1–9). Kept as a named
+/// constant (rather than an inline literal in [`parse_envelope`]) so
+/// the Sprint 04 proto-field audit
+/// (`tests/s04_proto_field_audit.rs`) can compare it against the
+/// `.proto` source of truth field-for-field: any `.proto` field
+/// added without updating this table fails CI.
+pub const ENVELOPE_KNOWN_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9];
+
 /// Message kind carried by an `Envelope` (`message_type`, proto
 /// `qfcore/v1/core.proto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -496,8 +505,7 @@ fn validate_capabilities(values: &[u64]) -> Result<(), FrameRejection> {
 /// 4. inner message field scan. Any failure rejects the whole
 /// message before any authorization is executed.
 pub fn parse_envelope(bytes: &[u8]) -> Result<ParsedFrame, FrameRejection> {
-    const ENVELOPE_KNOWN: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let fields = validate_fields(bytes, ENVELOPE_KNOWN, &[], RejectLayer::EnvelopeScan)?;
+    let fields = validate_fields(bytes, ENVELOPE_KNOWN_FIELDS, &[], RejectLayer::EnvelopeScan)?;
     // Version presence + value (§2.4 / ADR-010 G-09): both fields
     // must be present; explicit major 0 is legal, a missing field
     // or a major != 0 is INCOMPATIBLE_VERSION (V-12).

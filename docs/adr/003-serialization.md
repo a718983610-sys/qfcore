@@ -66,7 +66,7 @@ PROTOCOL-v0 只定义了 Rust 会话状态模型（`PROTOCOL_MAJOR=0`、`PROTOCO
 
 ### 2.5 最大消息长度
 
-- **内层 Control 消息硬上限（QFCORE-G2-001 §四，读法 B，已定稿）**：`message_type=CONTROL` 对应的内层 Protobuf Control 消息编码后长度不得超过 65,536 字节；Envelope 及其 4 字节网络帧前缀受 QFCore Control Framing v1 的 1 MiB 限制约束。上述 65,536 字节是内层 Control 消息的完整 Protobuf 编码长度（含字段 tag、长度 varint 与其他 Control 字段，不只是 `parameters`），不是整个 Envelope 的长度，也不是文件和视频数据块的长度。
+- **内层 Control 消息硬上限（QFCORE-G2-001 §四，读法 B，已定稿）**：`message_type=CONTROL` 对应的内层 Protobuf Control 消息编码后长度不得超过 65,536 字节；Envelope 及其 4 字节网络帧前缀受 QFCore Control Framing v1 的 1 MiB 总上限约束。两种限制独立检查，任何一种超限均返回 FRAME_TOO_LARGE。上述 65,536 字节是内层 Control 消息的完整 Protobuf 编码长度（含字段 tag、长度 varint 与其他 Control 字段，不只是 `parameters`），不是整个 Envelope 的长度，也不是文件和视频数据块的长度。
 - **不自动套用的消息类型**：Handshake／Authorization／Error 不自动套用 64 KiB 子上限，仍受外层 1 MiB（总线缆帧 `4 + L ≤ 1,048,576`）及各自字段限制约束；任何一类消息的限制都不得仅凭本节表述默示放宽或收紧。
 - 超过上限的对端帧在解析前即拒绝并断开该会话（错误码 `FRAME_TOO_LARGE`，见 PROTOCOL-v1 §2.2／§8），不得截断后继续解析。
 - 64 KiB 为 Sprint 01 设计取值，不是已验证的生产参数；PROTOCOL-v1 审查时可根据实测调整，但调整须重新送审，不得由实现方自行放宽。

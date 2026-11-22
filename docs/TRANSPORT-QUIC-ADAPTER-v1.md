@@ -37,20 +37,40 @@ GPT），不得据此声称仓库已冻结该硬线。
 - TLS：实验用自签证书，现签现用，CN 为 `QFCORE-TEST-ONLY`，SAN 为
   `localhost` / `127.0.0.1`；客户端只信任该一张证书（无系统根、无
   `dangerous()` 绕过）；ALPN 为实验值 `qfcore-test-v1`。
-- 帧格式：4 字节大端长度前缀＋载荷；空帧拒绝、超过 1 MiB 拒绝，
-  长度前缀先校验再分配载荷缓冲。上限与 PROTOCOL-v1 §2.2 的
-  `MAX_MESSAGE_BYTES`（1 MiB）一致，但在本 crate 内独立声明
-  （`MAX_FRAME_BYTES`），以便与 Sprint 02 握手／帧解析层解耦。
+- 帧格式：4 字节大端长度前缀＋载荷（裸 Envelope）；空帧拒绝，载荷
+  超过 `MAX_ENVELOPE_BYTES`（1,048,572）拒绝，长度前缀先校验再分配
+  载荷缓冲。冻结规则是 `4 + L <= 1_048_576`（PROTOCOL-v1 §2.2）：
+  线缆总帧上限 `MAX_WIRE_FRAME_BYTES`（1,048,576，含前缀）与裸
+  Envelope 上限 `MAX_ENVELOPE_BYTES`（1,048,572）是两个名字、两个
+  值，不得混用（Sprint 04 L1 修订 2：旧单常量 `MAX_FRAME_BYTES` 已
+  删，它曾把 1,048,576 当载荷上限、实际放行 1,048,580 线缆字节）。
+  两常量与协议层的 `MAX_MESSAGE_BYTES`／`MAX_ENVELOPE_BYTES` 同值，
+  在本 crate 内独立声明，以便与 Sprint 02 握手／帧解析层解耦。
 - 超时：握手超时由适配器层强制（`connect` 的 `handshake_timeout`
   参数）；空闲超时由 quinn `TransportConfig::max_idle_timeout` 执行。
 
-## 与 prost 线的接口
+## 与 prost 线的接口（单次 LP4，冻结）
 
-适配器只搬运不透明字节。prost 线的 Protobuf 帧（schema 在
-`proto/qfcore/v1/`）编码成字节后经 `QuicSendStream::send_frame`
-发送、对端经 `QuicRecvStream::recv_frame` 原样取出；传输层不解析
-载荷。一次一帧用一个双向流；并发帧用并发流（quinn 在同一连接上
-多路复用）。Schema 变化不碰本 crate，传输变化不碰 schema。
+适配器只搬运不透明字节。冻结的连接方式只有一条（Sprint 04 L1
+修订 3，QFCORE-G2-002 §二）：
+
+```text
+Envelope::encode_to_vec()            // 裸 Envelope，无前缀
+  → QuicSendStream::send_frame()     // 传输层加唯一一次 LP4
+  → QUIC 网络
+  → QuicRecvStream::recv_frame()     // 剥掉唯一一次 LP4
+  → proto::decode_trusted_envelope() // 裸 Envelope 安全解码入口
+```
+
+`proto::encode_frame` 的完整输出（LP4 + Envelope）绝不能交给
+`send_frame`——它已带前缀，再经传输层会造成双重前缀。双重前缀
+在接收端被拒绝（`decode_trusted_frame` 报 `MALFORMED_FRAME`；
+裸入口 `decode_trusted_envelope` 收到带前缀字节同样拒绝；冻结
+选择是接收端拒绝，传输层不嗅探载荷）。裸解码入口执行与完整帧
+入口相同的大小检查：外层 `MAX_ENVELOPE_BYTES`（1,048,572）与内
+层 Control 64 KiB 子限值（`CONTROL_PAYLOAD_MAX_BYTES`）。一次一帧
+用一个双向流；并发帧用并发流（quinn 在同一连接上多路复用）。
+Schema 变化不碰本 crate，传输变化不碰 schema。
 
 ## 环境门
 
