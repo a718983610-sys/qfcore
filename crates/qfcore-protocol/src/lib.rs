@@ -955,8 +955,14 @@ impl Session {
     /// `last_frame_seq + 1`; a violation counts toward the cumulative
     /// U-06 close threshold).
     ///
-    /// `control_payload_len` is `Some` for control / handshake /
-    /// authorization frames and `None` for other frame kinds. A policy
+    /// `control_payload_len` is `Some` ONLY for frames carrying a
+    /// `message_type=CONTROL` inner message, and `None` for every
+    /// other frame kind (QFCORE-G2-001 §四, reading B): the 64 KiB
+    /// sub-limit constrains the inner Control message's encoded
+    /// length only, never a Handshake / Authorization / Error inner
+    /// message. `declared_len` / `actual_len` are TOTAL wire-frame
+    /// lengths (4-byte prefix + envelope); see
+    /// [`crate::frame::check_frame_length`]. A policy
     /// denial (`POLICY_DENIED`) does NOT close the session.
     pub fn accept_frame(
         &mut self,

@@ -26,7 +26,11 @@
 
 /// Single frame total length limit, header included (PROTOCOL-v1 §2.2).
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
-/// Tighter payload limit for control / handshake / authorization frames.
+/// Sub-limit for the inner Control Protobuf message ONLY
+/// (QFCORE-G2-001 §四, reading B; ADR-003 §2.5): a
+/// `message_type=CONTROL` inner message whose encoded length exceeds
+/// 65,536 bytes is `FRAME_TOO_LARGE`. Handshake / Authorization /
+/// Error are NOT subject to this sub-limit.
 pub const CONTROL_PAYLOAD_MAX_BYTES: usize = 65_536;
 /// Current experimental wire version (NOT a released Wire Protocol 1.0).
 pub const WIRE_MAJOR: u16 = 0;
@@ -158,8 +162,9 @@ pub fn validate_wire_version(version: WireVersion) -> Result<(u16, u16), &'stati
 
 /// Validate a frame length prefix BEFORE allocating a payload buffer.
 ///
-/// `declared_len` is the length prefix value; `actual_len` is the number of
-/// bytes that actually arrived.
+/// `declared_len` / `actual_len` are TOTAL wire-frame lengths
+/// (4-byte prefix + `Envelope` bytes); the envelope-only bound
+/// (`L <= 1_048_572`) lives in the frame-prefix check.
 pub fn check_frame_length(declared_len: usize, actual_len: usize) -> Result<(), &'static str> {
     // Single implementation: crate::frame (ADR-009 §三 frozen split).
     // Zero length / declared != actual -> MALFORMED_FRAME (not
@@ -167,10 +172,13 @@ pub fn check_frame_length(declared_len: usize, actual_len: usize) -> Result<(), 
     crate::frame::check_frame_length(declared_len, actual_len).map_err(|err| err.error_code())
 }
 
-/// Tighter payload limit for control / handshake / authorization frames.
+/// Sub-limit for the inner Control Protobuf message ONLY
+/// (QFCORE-G2-001 §四, reading B). `payload_len` is the full encoded
+/// length of a `message_type=CONTROL` inner message; Handshake /
+/// Authorization / Error must NOT be passed here.
 pub fn check_control_payload_len(payload_len: usize) -> Result<(), &'static str> {
-    // Single implementation: crate::frame. Over 64 KiB -> FRAME_TOO_LARGE
-    // (ADR-009 §三), not POLICY_DENIED.
+    // Single implementation: crate::frame. Inner Control message
+    // over 64 KiB -> FRAME_TOO_LARGE (ADR-009 §三), not POLICY_DENIED.
     crate::frame::check_control_payload_len(payload_len).map_err(|err| err.error_code())
 }
 
