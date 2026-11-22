@@ -97,6 +97,12 @@ impl QuicEndpoint {
     /// `127.0.0.1:0`); this adapter never picks a migration address
     /// on its own. Test-only use in this crate: production callers
     /// migrate only on an explicit interface-change event.
+    ///
+    /// Must be called from within a tokio runtime context (e.g.
+    /// inside `Handle::block_on`): quinn wraps the new socket in a
+    /// tokio UDP socket and panics ("no reactor running") without
+    /// one — same lesson as endpoint construction (Sprint 04 L3,
+    /// CI 45001712772); first hit on this method in CI 45006793243.
     pub fn rebind(&self, socket: std::net::UdpSocket) -> Result<(), TransportError> {
         Ok(self.inner.rebind(socket)?)
     }

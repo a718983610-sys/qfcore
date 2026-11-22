@@ -287,11 +287,17 @@ impl EchoServer {
     /// port): the true-migration path (W12). Existing connections
     /// keep working — their next packet from the new address is a
     /// QUIC migration, not a reconnect.
+    ///
+    /// Must be called from within a tokio runtime context (e.g.
+    /// inside `Handle::block_on`): quinn wraps the new socket in a
+    /// tokio UDP socket and panics ("no reactor running") without
+    /// one — same lesson as endpoint construction (Sprint 04 L3,
+    /// CI 45001712772); first hit here in CI 45006793243.
     fn rebind_client(&self) -> SocketAddr {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("migration socket bind");
         let new_addr = socket.local_addr().expect("migration socket addr");
-        self.client_ep
-            .rebind(socket)
+        self.handle
+            .block_on(async { self.client_ep.rebind(socket) })
             .expect("client endpoint rebind");
         new_addr
     }
