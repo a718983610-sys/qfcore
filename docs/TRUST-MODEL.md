@@ -5,6 +5,7 @@
 - **QFCORE-ADR-011 修订（2026-11-21）**：本文件按 ADR-011 修订“失窃设备攻击者”应对：L2（软件 KSP＋P-256 非导出密钥）为 v1 基础方案，L1（TPM）为待真机验证的硬件增强；软件 KSP 非导出不等于硬件级不可提取、不防御已取得管理员／SYSTEM 控制权的攻击者。审查状态继续为 **OPEN**，未改 verdict。
 - **QFCORE-ADR-013 修订（2026-11-22，完整核验版 v2 为准）**：本文件裁决 **APPROVED (DESIGN)**（v2 §二（09）：Q-2 共享权限已写入，M-04 已有模型能力校验；T-04 保留 MODEL-PARTIAL 正确，且未声称设备解绑／轮换已有实现）。11/23 清理引用：T-04 保留 MODEL-PARTIAL，见“共享权限（Q-2）”一节测试对应。
 - **QFCORE-G2-001 §六修订（2026-11-22，Sprint 03 L7 线；路线 B 独立自研）**：本文件按 G2 §六同步——新增“新用户会话 Agent（路线 B）”信任域与边界规则；撤销“旧 USH 可评估复用”的信任假设（复用结论已改判 REJECT_REUSE，见 ADR-006 §2.6／§2.9）；其余结论不动。本次修订本身待复核，底稿审查状态不变。
+- **QFCORE-ADR-025 修订（2026-11-23，路线 B 限制性同步；不重审、不改判）**：按 QFCORE-ADR-025 §三（冲突表第 3 行）与 §四最小关闭动作第 2 项修订——特权签名信任边界正式登记为“Agent → QFCore 服务 → Broker”（见“信任边界”一节路线 B 补充边界）；IPC-B 改为受信任 QFCore 服务 ↔ Broker 的特权签名通道，Agent 直接提交的特权签名请求一律拒绝（POLICY_DENIED）；IPC-A／IPC-B 各自的安全边界描述不动，只改调用主体。本次修订只做限制性适用说明，不改本文件其余结论；审查状态继续为 **APPROVED (DESIGN)**，未改 verdict。
 - **初始设计取值是 Sprint 01 设计和测试基线，不是已验证的生产参数。** 本文档只做设计，不含真实密码学实现；Sprint 02 才实现。
 - **裁决来源**：QFCORE-ADR-002 裁决 6（Day 8 产物：最小信任模型）。
 - **关联文档**：`docs/THREAT-MODEL.md`、`docs/adr/004-key-lifecycle.md`、`docs/DEVICE-REGISTRATION-AUTH-v1.md`、`docs/SESSION-AUTHORIZATION-v1.md`、`docs/ARCHITECTURE.md`。
@@ -23,7 +24,7 @@
 | 中继／传输域 | QUIC／WebRTC 适配、中继路由、数据通道 | 只做传输，不做许可决策；不信任传输层身份代替端点身份 |
 | 操作系统域 | Windows 会话、UAC、高权限执行（LEA／USH） | 默认不在远控信任范围内；高权限能力须独立权限范围与审计（见 ADR-006）。**路线 B 补充：旧 USH／LEA 不复用（REJECT_REUSE），操作系统域内的旧 USH／LEA 能力不在任何信任域内；新 Agent 是独立自研进程，不继承旧 USH 的信任假设** |
 
-边界规则（与 `THREAT-MODEL.md` 一致）：控制端 ↔ 控制平面、控制平面 ↔ Agent、Agent ↔ OS 会话、设备 ↔ 中继、业务账号 ↔ 设备授权，各为独立的鉴别／授权边界。跨边界的消息必须携带可验证的身份与授权证明；边界内状态（如内存中的会话标志）不得作为跨边界的信任依据。**路线 B 补充边界**：新 Agent ↔ Broker（IPC-B 签名通道）为独立鉴别／授权边界——新 Agent 只可经受限 IPC 提交挑战校验后的注册／建连签名请求，不得直接持有设备身份私钥句柄；QFCore 服务 ↔ 新 Agent（IPC-A 控制通道）为独立鉴别／授权边界——调用主体按可信 Windows 访问令牌／服务身份识别，不得依赖自报 PID／SID／进程名（见 `docs/QFCORE-IPC-SECURITY-v1.md`）。
+边界规则（与 `THREAT-MODEL.md` 一致）：控制端 ↔ 控制平面、控制平面 ↔ Agent、Agent ↔ OS 会话、设备 ↔ 中继、业务账号 ↔ 设备授权，各为独立的鉴别／授权边界。跨边界的消息必须携带可验证的身份与授权证明；边界内状态（如内存中的会话标志）不得作为跨边界的信任依据。**路线 B 补充边界（QFCORE-ADR-025，2026-11-23；限制性同步，不改其余结论）**：特权签名信任边界正式登记为“Agent → QFCore 服务 → Broker”——Agent 只向受信任 QFCore 服务提交有限注册／建连意向（经 IPC-A），由该服务核对授权后按 R-AUTH-9 向 Broker 传递授权结果并由 Broker 独立校验；Agent 不得直接向 Broker 提交特权签名请求。IPC-B 为受信任 QFCore 服务 ↔ Broker 的特权签名通道（独立鉴别／授权边界）；Agent 与 Broker 之间保留的 IPC-B 连接只用于非特权的注册／建连意向传递（若保留），不具签名准入权，不得冒用服务授权通道；Agent 直接提交的特权签名请求一律拒绝（`POLICY_DENIED`）。QFCore 服务 ↔ 新 Agent（IPC-A 控制通道）为独立鉴别／授权边界——调用主体按可信 Windows 访问令牌／服务身份识别，不得依赖自报 PID／SID／进程名（见 `docs/QFCORE-IPC-SECURITY-v1.md`）。IPC-B 的 SDDL／服务 SID 核验等边界表述不动，只改调用主体。
 
 ## 攻击者能力
 
@@ -66,10 +67,10 @@
 矩阵说明：
 
 - “控制端操作者”一行以其账号身份为准：所有者操作时按所有者列的授权执行，被共享人操作时按被共享人列执行；表中该行按“须逐项授权”列出，不因操作者身份自动放宽。**但“自动化执行”列除外：`automation.execute` 对所有普通远控主体（所有者、被共享人、控制端操作者）一律为“拒绝”，不存在“显式授权后即可使用”**（QFCORE-ADR-009 §二 F-05；ADR-006 安全边界最高优先）。此前矩阵中所有者／控制端操作者行对该能力写“须授权”与正文自相矛盾，已按裁决统一为“拒绝”。
-- Agent 不直接拥有任何远控能力：它只执行协调服务签发、且在凭据能力范围内的输入与操作；Agent 发起注册与轮换请求时，仍须经协调服务验证签名后才生效。
+- Agent 不直接拥有任何远控能力：它只执行协调服务签发、且在凭据能力范围内的输入与操作；Agent 发起注册与轮换请求时，仍须经协调服务验证签名后才生效。（QFCORE-ADR-025，2026-11-23：Agent 发起的注册／轮换请求只经 IPC-A 向受信任 QFCore 服务提交意向，特权签名一律由该服务按 R-AUTH-9 向 Broker 发起并由 Broker 独立校验；Agent 不直接向 Broker 提交特权签名请求，直接提交一律拒绝（`POLICY_DENIED`）。）
 - 协调服务不查看屏幕、不注入输入、不读写用户文件：它只做注册、绑定、签发、撤销与审计。
 - 管理员的强制解绑与紧急撤销必须留审计记录，且不得用于查看用户屏幕或执行用户操作。
-- 自动化执行（`automation.execute`）与高权限执行（LEA／USH）彻底分离：第一版远控不授予高权限自动化能力，相关映射见 ADR-006，待审查。**路线 B 补充（QFCORE-G2-001 §六）**：旧 USH／LEA 复用结论已改判 REJECT_REUSE；新 Agent 不含 `automation.execute`、不含 SYSTEM 执行入口、不持有设备身份私钥句柄（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` §6）；QFCore 服务 ↔ 新 Agent、新 Agent ↔ Broker 的 IPC 边界见 `docs/QFCORE-IPC-SECURITY-v1.md`。
+- 自动化执行（`automation.execute`）与高权限执行（LEA／USH）彻底分离：第一版远控不授予高权限自动化能力，相关映射见 ADR-006，待审查。**路线 B 补充（QFCORE-G2-001 §六；QFCORE-ADR-025，2026-11-23）**：旧 USH／LEA 复用结论已改判 REJECT_REUSE；新 Agent 不含 `automation.execute`、不含 SYSTEM 执行入口、不持有设备身份私钥句柄（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` §6）；QFCore 服务 ↔ 新 Agent（IPC-A 控制通道）与受信任 QFCore 服务 ↔ Broker（IPC-B 特权签名通道）的边界见 `docs/QFCORE-IPC-SECURITY-v1.md`；Agent 与 Broker 之间无特权签名通道，Agent 直接提交的特权签名请求一律拒绝（`POLICY_DENIED`）。
 
 **权限拒绝测试对应关系**（ADR-009 §一对象 09 要求；QFCORE-ADR-010 §二 D 更新）：能力缺失拒绝对应 M-04（**MODEL-COVERED，模型层**：能力校验已由第二阶段模型线实现，`authorize_action` 统一校验，G-01 已落地；**真实设备端未验证**）与 AUTH-REV-T-03；AUTH-REV-T-04 另见下文（MODEL-PARTIAL，见“共享权限（Q-2）”一节）；`automation.execute` 凭据越权拒绝对应 M-04/G-01（即便凭据错误携带该能力，设备端也必须拒绝）；被共享人越权对应 T-04；断线期间撤权组合对应 T-11；进程重启后旧凭据失效对应 T-14。仍标注 NOT_IMPLEMENTED 的测试表示该测试尚不存在，不得冒充通过；标注 MODEL-COVERED 的测试只证明模型层，不得冒充真实设备端通过。
 
