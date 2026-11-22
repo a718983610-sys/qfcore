@@ -6,7 +6,7 @@
 - **Owner**：Muse（代码与验证）／Windows 安全负责人（SID 配置与检查）。
 - **QFCORE-ADR-015 修订（2026-11-22，针对性再审第二轮；03 ADR-004 继续 OPEN，Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN，不由本次修订自行改判）**：按 ADR-015 §四关闭条件修订：§4 改成 PRECHECK → VERIFYING → ACTIVE 分阶段 fail-closed 启动模型，删除旧句“全部验证项通过后方可打开 KSP 密钥句柄”（与 `NCryptGetProperty` 须用对象句柄读属性矛盾）；§4.1 新增 V-4 证据分层（启动检查／静态安全审查／G2 真实负向测试）；§6 T-ISO-4 拆成 T-ISO-4a（预检查失败）／T-ISO-4b（密钥属性核验失败）／T-ISO-4c（ACTIVE 前无签名行为）三类负向场景。真正的安全门禁是“完成全部验证前禁止签名”，不是“完成验证前禁止获取用于读取属性的密钥句柄”。真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，不做真机测试。
 - **QFCORE-ADR-016 修订（2026-11-22，第三轮针对性再审，基线 19ac28d；裁决全文 SHA-256 前 8 位 38f60919）**：按 ADR-016 §三非阻塞文字勘误修订：§4 V-2／V-3 写准 `NCryptOpenKey` 与 `NCryptGetProperty` 调用顺序；审计通道本身不可用时的表述在 V-7 行、§6 T-ISO-4a 预期结果、§7 审计要求 bullet、§4 FAIL-CLOSED 行四处同步（记录安全停止状态并采用可用的本地故障诊断方式，不得假定已故障的审计通道还能成功写入该次审计；审计不可用本身仍拒绝启动）。Q-11-9 六项门禁全部 PASS (DESIGN)，03 ADR-004 改判 APPROVED (DESIGN)。真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，不做真机测试。
-- **术语**：本文件统一用“鉴别”，不用“认证”；统一用“断线”，不用“离线”。
+- **QFCORE-G2-001 §六修订（2026-11-22，Sprint 03 L7 线；路线 B 独立自研）**：新增 §10 路线 B 边界——新用户会话 Agent 不得直接持有设备身份私钥句柄，不得经 IPC 接收／传递句柄，不得以 Broker 服务身份运行；本文件其余结论不动，ADR-004 维持 APPROVED (DESIGN)。
 
 ## 1. 目标与非目标
 
@@ -169,6 +169,18 @@ Broker 每次启动（含重启动、服务恢复后启动）都必须按 **PREC
 | G2 真机验证 | 2026-12-03 检查 | 非生产 Windows 环境真实 ACL 配置、服务身份创建、授权与未授权调用真机执行，证明失败路径不会签出有效设备身份证明 |
 | Q-11-9 六项门禁 | 2026-11-22 已判定 | ①②③④⑤⑥ 全部 PASS (DESIGN)；⑤ 安全威胁边界已由 QFCORE-ADR-016（2026-11-22，基线 19ac28d）改判 PASS (DESIGN)；REUSE 结论格式不适用于 Q-11-9 |
 
+## 10. 路线 B 边界：新用户会话 Agent 与 Broker 的隔离（QFCORE-G2-001 §六，2026-11-22）
+
+路线 B（独立自研）下，旧 USH 不复用，改由新用户会话 Agent（设计见 `docs/QFCORE-USER-SESSION-AGENT-v1.md`）承担用户会话内交互能力。新 Agent 与 Broker 的隔离边界如下；本节只补边界，不改变 §2～§9 的 Broker 隔离结论。
+
+| 规则 | 内容 |
+|---|---|
+| R-B-1 身份分离 | 新 Agent 以登录用户权限运行，与 Broker 的专用服务身份不同，与 QFCore 服务身份不同；不得以 Broker 服务身份运行，不得借用、冒用 Broker 的服务 SID |
+| R-B-2 不得直接持有私钥句柄 | 新 Agent **不得直接持有设备身份私钥句柄**：不得调用 `NCryptOpenKey` 打开设备身份机器密钥，不得持有、继承、复制可签名句柄；Broker 不经 IPC 返回／传递私钥句柄（§4 V-4 句柄不扩散控制同样约束新 Agent 方向） |
+| R-B-3 只经受限 IPC 签名 | 需要设备身份签名时，新 Agent 只可经 Broker 受限 IPC（IPC-B）提交签名请求：请求须附经挑战生命周期校验的注册／建连挑战记录引用；Broker 核验挑战记录（用途、账号、设备、`session_id`、generation、有效期、已消耗状态）后才签名；重复、过期、错误用途、未经授权的请求一律拒绝（`POLICY_DENIED`）并记审计 |
+| R-B-4 不得绕过 Broker | 新 Agent 不得经自助绑定、旧 USH／LEA 通道或其他路径绕过 Broker 取得设备身份签名；自助绑定 C1（`"QFR-LEA-DeviceKey"`）不在 v1 复用范围（ADR-017 选择（c）） |
+| R-B-5 越权测试 | 新 Agent 越权调用 Broker 的测试见 `docs/QFCORE-IPC-SECURITY-v1.md` 附录 T-AG-03（错误服务身份）、T-AG-13（伪造业务凭据）、T-AG-14（重复／过期／错误用途挑战），与本文件 §6 T-ISO-1／T-ISO-7／T-ISO-8 同源，按两层预期执行（调 Broker IPC→`POLICY_DENIED`＋审计；绕过 Broker 直接访问 KSP→Windows 原生拒绝＋原生错误证据） |
+
 ## 修订记录
 
 | 版本 | 日期 | 说明 |
@@ -177,3 +189,4 @@ Broker 每次启动（含重启动、服务恢复后启动）都必须按 **PREC
 | DRAFT | 2026-11-22 | QFCORE-ADR-014 B 线修订（03 ADR-004 关闭条件）：§3 R-DACL-6 改为经审查的允许清单（取消“显式拒绝所有非 Broker 主体”要求）；§4 V-2 去掉“无显式拒绝缺失”通过条件，V-4 改为句柄不扩散控制（取消全局句柄唯一性证明要求）；§6 越权测试预期拆两层（Broker IPC→`POLICY_DENIED`＋审计；绕过 Broker 直接访问 KSP→Windows 原生拒绝＋原生错误证据），T-ISO-1／T-ISO-3／T-ISO-9 同理；Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN，不关风险台账，不做真机测试 |
 | DRAFT | 2026-11-22 | QFCORE-ADR-015 B 线修订（03 ADR-004 关闭条件）：§4 改成 PRECHECK → VERIFYING → ACTIVE 分阶段 fail-closed 启动模型，删除旧句“全部验证项通过后方可打开 KSP 密钥句柄”及一切与“先验证后开句柄”矛盾的旧表述；新增 §4.1 V-4 证据分层（启动检查／静态安全审查／G2 真实负向测试，不把静态代码审查说成 Windows 新的进程级强制隔离功能，不声称启动时能全局证明句柄唯一）；§6 T-ISO-4 拆成 T-ISO-4a／T-ISO-4b／T-ISO-4c 三类负向场景；Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN，不改判、不关风险台账；此前已满足的五项门禁（算法分域、保护分级、设备签名契约、生命周期、原始证据引用）继续 PASS，不重新审查；真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，不做真机测试 |
 | DRAFT | 2026-11-22 | QFCORE-ADR-016 A 线修订（03 ADR-004 改判 APPROVED (DESIGN)，基线 19ac28d，裁决全文 SHA-256 前 8 位 38f60919）：非阻塞文字勘误两处——§4 V-2／V-3 写准调用顺序（先调 `NCryptOpenKey` 打开已登记的持久密钥取得仅用于检查阶段的句柄，再以该句柄调 `NCryptGetProperty` 读属性；V-3 用 VERIFYING 阶段取得的同一检查句柄）；审计通道本身不可用时的表述四处同步（V-7 行、§6 T-ISO-4a 预期结果、§7 审计要求 bullet、§4 FAIL-CLOSED 行）：记录安全停止状态并采用可用的本地故障诊断方式（如本地事件日志／本地诊断文件），不得假定已故障的审计通道还能成功写入该次审计；审计不可用本身仍拒绝启动。§9 Q-11-9 六项门禁更新为全部 PASS (DESIGN)。真实 Windows ACL 配置、未授权密钥使用拒绝、Windows↔Rust 互通继续列 G2，不做真机测试 |
+| DRAFT | 2026-11-22 | QFCORE-G2-001 §六路线 B（Sprint 03 L7 线）：新增 §10 路线 B 边界——新用户会话 Agent 不得直接持有设备身份私钥句柄，不得经 IPC 接收／传递句柄，不得以 Broker 服务身份运行；其余结论不动，ADR-004 维持 APPROVED (DESIGN) |
