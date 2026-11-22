@@ -48,7 +48,7 @@
 - **通过标准**：无借 USH 之名调 LEA 的遗留路径；无经由 USH 间接获得高权限的调用链（ADR-006 §2.6）。
 - **审计方法**：逐段代码审查：列出 USH 全部调用入口与下游调用，确认无 LEA 调用链；有疑点即不复用。
 - **须取得的证据**：USH 全部调用入口清单（§三）与逐项下游调用追踪；LEA 调用点清单与隔离证明；历史版本中经 USH 调 LEA 的路径（如有）已移除的证据。
-- **当前状态（2026-11-22，源码已审、历史证据缺失）**：`ush.c` 全文已读：USH 只服务自身命名管道，不调用 LEA（无 LEA 管道客户端、无 LEA 执行调用）；唯一方向为 LEA→USH（`QFRLEA.c ush_token_read`＋`USH_PIPE_NAME_W`＋`lea_protocol.h LEA_EXEC_USH`／`lea_json_insert_string_field`）；但 `QFRLEA.c` 仅审读约 920／2586 行、历史版本移除证据缺失、新版副本自助绑定（USH→服务端直连，见 §八）未逐行审读。**结论（源码级）：NOT_EVIDENCED**——审查代码中未发现 USH→LEA 调用链，但证伪不完整，不得判 PASS。
+- **当前状态（2026-11-22，源码已审、历史证据缺失）**：`ush.c` 全文已读：USH 只服务自身命名管道，不调用 LEA（无 LEA 管道客户端、无 LEA 执行调用）；唯一方向为 LEA→USH（`QFRLEA.c ush_token_read`＋`USH_PIPE_NAME_W`＋`lea_protocol.h LEA_EXEC_USH`／`lea_json_insert_string_field`）；但 `QFRLEA.c` 仅审读约 920／2586 行、历史版本移除证据缺失；新版副本自助绑定 `ush_selfbind.c` 逐行核查已完成（E-SB-01，见 §八）。**结论（源码级）：NOT_EVIDENCED**——审查代码中未发现 USH→LEA 调用链，但证伪不完整，不得判 PASS。
 - **失败即否决**：发现任一经由 USH 间接获得高权限的调用链，或无法完整列出调用链，即 E-3 失败，不得复用。
 
 ### E-4 — 最小权限
@@ -69,7 +69,7 @@
 
 ## 三、调用入口清单（初稿，文档层面）
 
-本清单源自 ADR-006 设计文档（§2.5 矩阵、§2.7、§2.7.1），是 11/23 审计启动时的文档层面初稿；2026-11-22 已取得现役 USH 源码只读访问并完成部分源码锚定（U-01 已锚定；U-02／U-03 已纠正为 QFCore 规划接口，不是现役 USH 调用点），但清单仍为**初稿**：真机验证零项执行、生产包来源未核对、新版副本自助绑定未逐行审读、QFRLEA.c 未全量审读——在这些补齐前**不得声称清单完整**，不得据此判 REUSE_APPROVED。
+本清单源自 ADR-006 设计文档（§2.5 矩阵、§2.7、§2.7.1），是 11/23 审计启动时的文档层面初稿；2026-11-22 已取得现役 USH 源码只读访问并完成部分源码锚定（U-01 已锚定；U-02／U-03 已纠正为 QFCore 规划接口，不是现役 USH 调用点），但清单仍为**初稿**：真机验证零项执行、生产包来源未核对、新版副本自助绑定 `ush_selfbind.c` 逐行核查已完成（E-SB-01，见 `docs/USH-SELFBIND-EVIDENCE-20261122.md`；私钥导出策略与多用户／重装行为仍未核实）、QFRLEA.c 未全量审读——在这些补齐前**不得声称清单完整**，不得据此判 REUSE_APPROVED。
 
 | # | 调用入口（设计层面） | 调用方 | 鉴权要求 | 审计要求 | 状态 |
 |---|---|---|---|---|---|
@@ -99,7 +99,7 @@
 | EV-011 | 操作审计日志字段（源码级） | `ush_log.c ush_log_command`／`ush_log_event`；`ush_log.h` | 每请求一行 JSONL，含调用方／操作／时间／结果等 20 项字段（见 §八）；params 只记 SHA-256；日志目录 ACL 由安装线配置，本文件只建目录不设 ACL | 源码级（机制已核对；无真机日志抽查样本） |
 | EV-012 | LEA→USH 调用链与 USH→LEA 证伪（部分） | `QFRLEA.c`（头注释＋第 1–920 行已读）：`USH_PIPE_NAME_W`、`ush_token_read`、`USH_TOKENS_SDDL_W`；`lea_protocol.h`（`LEA_EXEC_USH`、`lea_json_insert_string_field`、`LEA_ERR_USH_UNAVAILABLE`）；`lea/README.md` §三-8 | 方向唯一为 LEA→USH（LEA 读 token、重建信封行、连 USH 管道转发 `ui.*`，USH 不可用报 `QFR_LEA_USH_UNAVAILABLE`）；`ush.c` 全文无 LEA 调用；但 `QFRLEA.c` 余下约 1666 行未审读，历史版本移除证据缺失 | 源码级（部分）；E-3 仍 NOT_EVIDENCED |
 | EV-013 | ADR-004 §2.7 只读复核完成（一致性确认，不重审结论） | `docs/adr/004-key-lifecycle.md` §2.7 全文（威胁边界、六条冻结规则、ACL 矩阵、Broker 职责、越权拒绝测试设计、运行级隔离 V-1～V-5、缺口 A／B、Q-11-9 六项 PASS (DESIGN)）对照 ADR-006 §2.7／§2.7.1 | 六条规则、ACL 矩阵 USH 行、V-1～V-5、缺口 A／B 订正与 ADR-006 §2.7.1 一致，无技术矛盾；一处措辞滞后：ADR-006 §2.7.1 仍写“Q-11-6 当前 OPEN／ADR-004 获得 APPROVED (DESIGN) 前……”而 ADR-004 已由 ADR-016（2026-11-22）改判 APPROVED (DESIGN)，须由 ADR-006 责任线同步措辞，结论不动 | 文档级（只读复核） |
-| EV-014 | 自助绑定增量（新版副本）与 ADR-004 单密钥模型的潜在冲突（ADR-017 已选择（c）） | `work-recovery241/windows/ush/ush_selfbind.h`（全文已读；`ush_selfbind.c` 未逐行审读） | 新版 USH 持 CNG 用户密钥库设备 P-256 密钥（常驻 `"QFR-LEA-DeviceKey"`），签名规范串、WinHTTP 直连服务端 complete／renew、DPAPI 存凭据；不进会话门；与 ADR-004 §1“每个设备 exactly 一对长期身份密钥”是否存在第二把设备长期密钥，**QFCORE-ADR-017（2026-11-22）已选择（c）证据不足：身份归类 OPEN，自助绑定禁止纳入复用**；证据计划 E-SB-01～E-SB-07 见 §八.4 | 文档级＋头文件级（`.c` 未审） |
+| EV-014 | 自助绑定增量（新版副本）与 ADR-004 单密钥模型的潜在冲突（ADR-017 已选择（c）） | `work-recovery241/windows/ush/ush_selfbind.h`（全文已读）与 `ush_selfbind.c`（E-SB-01 逐行核查已完成，930 行，见 `docs/USH-SELFBIND-EVIDENCE-20261122.md` §E-SB-01） | 新版 USH 持 CNG 用户密钥库设备 P-256 密钥（常驻 `"QFR-LEA-DeviceKey"`），签名规范串、WinHTTP 直连服务端 complete／renew、DPAPI 存凭据；不进会话门；与 ADR-004 §1“每个设备 exactly 一对长期身份密钥”是否存在第二把设备长期密钥，**QFCORE-ADR-017（2026-11-22）已选择（c）证据不足：身份归类 OPEN，自助绑定禁止纳入复用**；证据计划 E-SB-01～E-SB-07 见 §八.4 | 源码级（E-SB-01 逐行核查已完成；私钥导出策略与多用户／重装行为仍未核实，生产服务端仍 NOT_EVIDENCED） |
 
 ## 五、IPC 限流定数（引用裁决，不另起数值）
 
@@ -132,13 +132,13 @@
 
 ## 七、未闭合项
 
-1. 源码级调用入口清单仍不完整（§三保持“初稿”）：USH 源码已取得（§八），但生产包来源未核对、真机验证零项执行、新版自助绑定未逐行审读、QFRLEA.c 未全量审读；在这些补齐前不得声称清单完整，不得据此判 REUSE_APPROVED。
+1. 源码级调用入口清单仍不完整（§三保持“初稿”）：USH 源码已取得（§八），但生产包来源未核对、真机验证零项执行、新版自助绑定 `ush_selfbind.c` 逐行核查已完成（E-SB-01，不再列为未开展项；私钥导出策略与多用户／重装行为仍未核实）、QFRLEA.c 未全量审读；在这些补齐前不得声称清单完整，不得据此判 REUSE_APPROVED。
 2. ADR-004 §2.7 只读复核已完成（2026-11-22，EV-013）：与 ADR-006 §2.7／§2.7.1 无技术矛盾；ADR-006 §2.7.1 一处措辞滞后（仍写 Q-11-6 OPEN）须由 ADR-006 责任线同步，结论不动。ADR-004 §2 其余小节复核仍待 11/26 前完成。
 3. E-1～E-5 五项源码级结论均为 NOT_EVIDENCED（机制已核对、真机证据缺失，见 §二／§八.3）；任一关键项失败或证据不足即结论为 REJECT_REUSE（或 REUSE_WITH_REWORK，视缺口性质）。
 4. 真实限流与误伤测试留 G2；IPC 限流数值冻结不代表 USH 复用审计已经通过，ADR-006 继续 OPEN。
 5. 本审计不修改现役 USH／LEA 生产服务；审计中发现的生产问题只登记、不擅自修复，修复须另立工单并经授权。
 6. 生产包来源未核对：工作区两份 USH 副本已审，但正式发布包随附哪份副本（哈希比对）未做；须打包线提供发布包证据后核对，不得凭工作区副本推定生产二进制。
-7. 自助绑定（C1）ADR-017 已选择（c）（2026-11-22）：新版副本新增设备密钥签名＋服务端直连能力，与 ADR-004 §1 单密钥模型是否构成第二把设备长期身份密钥，身份归类 OPEN；自助绑定禁止纳入复用（QFCore v1 不复用 `"QFR-LEA-DeviceKey"`，不引入现役 USH 自助绑定 C1 能力）；证据计划 E-SB-01～E-SB-07 见 §八.4，`ush_selfbind.c` 未逐行审读（E-SB-01）。
+7. 自助绑定（C1）ADR-017 已选择（c）（2026-11-22）：新版副本新增设备密钥签名＋服务端直连能力，与 ADR-004 §1 单密钥模型是否构成第二把设备长期身份密钥，身份归类 OPEN；自助绑定禁止纳入复用（QFCore v1 不复用 `"QFR-LEA-DeviceKey"`，不引入现役 USH 自助绑定 C1 能力）；证据计划 E-SB-01～E-SB-07 见 §八.4；E-SB-01（`ush_selfbind.c` 逐行核查）已完成，E-SB-02／E-SB-03 仅服务端快照副本部分核实、生产仍 NOT_EVIDENCED。
 8. QFRLEA.c 未全量审读：约 920／2586 行已读（头注释、目录／ACL、token 读取、内部命令鉴别、脚本白名单前段），执行分发与 USH 转发调用点未逐行核对；E-3 证伪因此不完整。
 9. E-1～E-5 五项源码级结论均为 NOT_EVIDENCED（机制已核对、真机证据缺失）；12/10 结论三选一，证据缺失不能判 REUSE_APPROVED；缺口补齐路径与自研等效路线见 §八。
 
@@ -165,7 +165,7 @@
 | USH 命名管道（`ush.c pipe_loop`） | 唯一合法调用方：安装目录下的 `QFRLEA.exe`（SYSTEM 服务）；自探活例外：`QFUserHelper.exe` 自身仅 `ui.ping` | 三层：① 管道 SDDL `D:(A;;GA;;;SY)(A;;GA;;;BA)`＋`PIPE_REJECT_REMOTE_CLIENTS`；② 调用方镜像全路径比对（`ush_caller_kind`：`GetNamedPipeClientProcessId`＋`QueryFullProcessImageNameW`，与自身 exe 同目录的 `QFRLEA.exe`／`QFUserHelper.exe` 比对，其余一律拒绝并回 `QFR_USH_CALLER_NOT_ALLOWED`）；③ 每启动随机 token（`ush_token_init`：`BCryptGenRandom` 32 字节 → 64 位 hex，写 `%ProgramData%\QFR\LEA\ush-tokens\<控制台会话 id>.txt`；`ush_token_matches` 定长比对，缺失／不匹配回 `QFR_USH_UNAUTHORIZED`） | `handle_request` → `ush_parse_request`（`ush_json.c`）→ 会话门（除 `ui.ping`）→ `ush_ui_click`／`ush_ui_input`／`ush_ui_snapshot`／`ush_ui_tree`（`ush_uia.c`／`ush_snapshot.c`，UIA／GDI＋WIC）；每请求记审计日志（`ush_log.c`） |
 | LEA→USH 转发（LEA 侧） | QFRLEA 服务（SYSTEM）收到服务端已验签信封后，对 `ui.*` 命令重建信封行转发 | LEA 侧准入（信封 Ed25519 验签占位 fail-closed、绑定态、epoch、scope、吊销表，`QFRLEA.c` 头注释＋`lea_protocol.h`）；转发前读 USH token（`QFRLEA.c ush_token_read`：控制台会话 id 同源，64 位小写 hex 校验，读不到即 fail-closed、不裸发；`lea_json_insert_string_field` 插 `ush_token` 字段）；USH 不可用报 `QFR_LEA_USH_UNAVAILABLE`（`lea_protocol.h`） | MeshCentral `runcommands` → `qf-lea-client.exe` → LEA 管道 `\\.\pipe\QFR\LEA\v1` → QFRLEA 准入／队列 → USH 管道 → USH 执行 → 响应透传回 LEA |
 | USH→LEA 调用 | 无 | `ush.c` 全文已读：无 LEA 管道客户端、无 LEA 执行调用、无 `CreateProcess` 拉起 LEA；USH 只服务自身管道 | 无此调用链（审查代码范围内）。历史版本是否曾有此链、是否已移除：无版本历史证据，证伪不完整（E-3 仍 NOT_EVIDENCED） |
-| USH→服务端直连（仅新版副本，自助绑定 C1） | USH 自身（`ush_selfbind.c`，work-recovery241 副本新增） | 须先过 H03 token 门（`ush.c` 分发）；不做 UI、不进会话门（锁屏也能链接／吊销／续期）；服务端地址只认 `https://`（默认 `app.qfremote.top`）；证书校验失败即拒绝；密钥明文不出 USH 内存／DPAPI | CNG 用户密钥库设备 P-256 密钥（常驻 `"QFR-LEA-DeviceKey"`）→ 规范串签名（SHA-256＋ECDSA P-256，`NCryptSignHash`）→ WinHTTP 调服务端 `complete`／`renew` → 凭据 DPAPI 存取。`ush_selfbind.c` 未逐行审读，细节以头文件声明为准；不在本次复用范围 |
+| USH→服务端直连（仅新版副本，自助绑定 C1） | USH 自身（`ush_selfbind.c`，work-recovery241 副本新增） | 须先过 H03 token 门（`ush.c` 分发）；不做 UI、不进会话门（锁屏也能链接／吊销／续期）；服务端地址只认 `https://`（默认 `app.qfremote.top`）；证书校验失败即拒绝；密钥明文不出 USH 内存／DPAPI | CNG 用户密钥库设备 P-256 密钥（常驻 `"QFR-LEA-DeviceKey"`）→ 规范串签名（SHA-256＋ECDSA P-256，`NCryptSignHash`）→ WinHTTP 调服务端 `complete`／`renew` → 凭据 DPAPI 存取。E-SB-01 已完成 `ush_selfbind.c` 逐行核查（930 行，SHA-256 `62c58d0f…ab714`），细节以逐行核查为准（见 `docs/USH-SELFBIND-EVIDENCE-20261122.md` §E-SB-01；私钥导出策略与多用户／重装行为仍未核实）；生产服务端仍 NOT_EVIDENCED；不在本次复用范围 |
 
 **与 ADR-006 §2.7 的对照（诚实注记）**：现役 USH 的鉴别是“管道 SDDL＋调用方镜像全路径＋每启动随机 token”三层；ADR-006 §2.7 要求的“传输层身份（进程令牌／安全描述符）＋业务层授权（短期调用凭据）”双重鉴权中，业务层短期调用凭据一层现役 USH **没有**（USH 明确“不做准入、不验签名”，只信 LEA 已校验的信封）。复用时业务层授权须由 QFCore 侧补齐，不得把现役 USH 的三层鉴别直接说成已满足 §2.7 双重鉴权。另：镜像全路径比对本身属于 ADR-006 §2.7 禁止“仅凭”的依据（进程名／路径可伪造），此处不单独成立——成立的是 token 这一不可伪造因子＋SDDL；路径比对只是纵深一层。
 
@@ -175,7 +175,7 @@
 |---|---|---|
 | E-1 会话边界 | 会话门实现已核对（`ush_uia.c ush_session_interactive`，见 §二 E-1）；但跨会话拒绝／锁屏拒绝真机测试零项执行；自助绑定命令按设计 bypass 会话门（非 UI 命令） | NOT_EVIDENCED |
 | E-2 调用方身份校验 | 三层鉴别实现已核对（见 §二 E-2）；但匿名／任意本地进程负面测试零项执行；业务层短期调用凭据一层现役 USH 没有，复用方须补齐 | NOT_EVIDENCED |
-| E-3 无历史越权链 | 审查代码中未发现 USH→LEA 调用链，方向唯一为 LEA→USH；但 QFRLEA.c 未全量审读、历史版本移除证据缺失、自助绑定 `.c` 未审读 | NOT_EVIDENCED |
+| E-3 无历史越权链 | 审查代码中未发现 USH→LEA 调用链，方向唯一为 LEA→USH；但 QFRLEA.c 未全量审读、历史版本移除证据缺失（自助绑定 `ush_selfbind.c` 逐行核查已完成，见 E-SB-01，不再列为 E-3 缺口） | NOT_EVIDENCED |
 | E-4 最小权限 | 用户权限运行、仅 5 命令、不执行脚本／不注入已核对；但未逐项对照 §2.5 矩阵 16 项；新版自助绑定能力超出矩阵，须单独评估 | NOT_EVIDENCED |
 | E-5 操作审计 | 审计日志 19 项字段与四路记日志已核对；但无真机日志样本抽查；日志目录 ACL 由安装线配置，本文件不设 ACL，未核对安装线实现 | NOT_EVIDENCED |
 
@@ -197,21 +197,23 @@
 | 缺口 A（ACL 不能按进程名区分同一安全主体） | 已订正：DACL 管“哪个身份”，Broker 入口管“经什么路径”；剩余风险 QFC-KSP-ADMIN-001 已登记 | ADR-006 §2.7.1 未单列缺口 A 订正，但其规则 3（不接受仅凭进程名／路径／可伪造 PID）与 ADR-004 订正方向一致 | 一致（表述详略不同，实质无冲突） |
 | 缺口 B（首次注册独立授权路径） | 两种 Broker 请求用途授权前提分开（注册挑战 vs 建连挑战） | 同文（ADR-006 §2.7.1“缺口 B”段） | 一致，无冲突 |
 | Q-11-6／ADR-004 状态措辞 | Q-11-9 六项全部 PASS (DESIGN)，ADR-004 APPROVED (DESIGN)（ADR-016，2026-11-22） | §2.7.1 仍写“Q-11-6 当前 OPEN”“ADR-004 获得 APPROVED (DESIGN) 前必须先明确……” | **措辞滞后，非技术冲突**：ADR-006 §2.7.1 的条件句所指的前提已满足，须由 ADR-006 责任线在 11/24 再审前同步措辞；结论与 verdict 不动，本审计不改 ADR-006 |
-| 自助绑定 vs 单密钥模型 | ADR-004 §1：每个设备 exactly 一对长期身份密钥（适用范围见 ADR-004 §1“身份域适用范围”，QFCORE-ADR-017 边界澄清） | 新版 USH 自助绑定另持 CNG 用户密钥库设备 P-256 密钥（`"QFR-LEA-DeviceKey"`），是否构成第二把设备长期密钥未定 | **QFCORE-ADR-017 已选择（c）证据不足（2026-11-22）**：身份归类 OPEN；头文件级证据，`ush_selfbind.c` 未审读（E-SB-01）；自助绑定禁止纳入复用（见 §三 U-04）；证据计划 E-SB-01～E-SB-07 见下表 |
+| 自助绑定 vs 单密钥模型 | ADR-004 §1：每个设备 exactly 一对长期身份密钥（适用范围见 ADR-004 §1“身份域适用范围”，QFCORE-ADR-017 边界澄清） | 新版 USH 自助绑定另持 CNG 用户密钥库设备 P-256 密钥（`"QFR-LEA-DeviceKey"`），是否构成第二把设备长期密钥未定 | **QFCORE-ADR-017 已选择（c）证据不足（2026-11-22）**：身份归类 OPEN；E-SB-01 逐行核查已完成（源码级），E-SB-02／E-SB-03 仅服务端快照副本部分核实、生产仍 NOT_EVIDENCED；自助绑定禁止纳入复用（见 §三 U-04）；证据计划 E-SB-01～E-SB-07 见下表 |
 
 **QFCORE-ADR-017 证据计划 E-SB-01～E-SB-07（2026-11-22；Owner：Muse／Windows 安全负责人，服务端身份负责人共同复核）**：
 
 | 证据 | 必须核对什么 | 截止检查点 |
 |---|---|---|
-| E-SB-01 ush_selfbind.c | 逐行核对建钥、重开、签名、导出策略、用户／机器密钥标志、持久化与删除路径 | 11/26 |
-| E-SB-02 服务端 complete／renew | 公钥在哪里登记、怎样验签、如何识别设备与账号、返回什么权限 | 11/26 初查 |
-| E-SB-03 信任域边界 | 自助绑定公钥是否可被用作 QFCore 设备身份或远控授权凭据；是否存在跨用途验签 | 11/26 初查 |
+| E-SB-01 ush_selfbind.c | 逐行核对建钥、重开、签名、导出策略、用户／机器密钥标志、持久化与删除路径 | 11/26 初查；**已核实（2026-11-22）**，见 `docs/USH-SELFBIND-EVIDENCE-20261122.md` §E-SB-01；私钥导出策略与多用户／重装行为仍未核实 |
+| E-SB-02 服务端 complete／renew | 公钥在哪里登记、怎样验签、如何识别设备与账号、返回什么权限 | 11/26 初查；**部分核实——仅服务端快照副本；生产服务端 NOT_EVIDENCED** |
+| E-SB-03 信任域边界 | 自助绑定公钥是否可被用作 QFCore 设备身份或远控授权凭据；是否存在跨用途验签 | 11/26 初查；**部分核实——快照副本内未发现跨用途验签；生产服务端 NOT_EVIDENCED，不关闭** |
 | E-SB-04 生命周期 | 换用户、重装、解绑、续期、撤销、密钥遗失后，新旧密钥与凭据如何变化 | 12/10 |
 | E-SB-05 调用安全 | H03 token 获取范围、锁屏时操作授权、请求重放防护、服务端地址限制、HTTP 重定向和实际 TLS 校验 | 12/10 |
 | E-SB-06 生产来源 | 正式发布包究竟使用哪份 USH 副本，提供可核对的构建来源、版本和二进制哈希 | 11/26 初查；12/10 收口 |
 | E-SB-07 非生产验证 | 实际建钥、重复绑定、解绑后拒绝、换用户、锁屏、错误服务端、被撤销凭据重用等负向测试 | 独立 G2／复用验收 |
 
 其中最关键的是 E-SB-02 与 E-SB-03：能否代表设备身份由客户端签名用途与服务端信任策略共同决定，只看 `ush_selfbind.c` 不够。二次判定规则：服务端只接受该密钥证明旧系统绑定操作、不能赋予 QFCore 设备身份或远控授权→可归类为（b）独立绑定凭据，但复用仍须单独安全审查；服务端把它作为另一把能代表 QFCore 设备身份的根密钥、或它能绕过 QFCore Broker 建连→判为（a）冲突，禁止直接复用，需身份迁移专项设计；无法取得服务端验证逻辑、完整源码或可核对的发布来源→继续（c）证据不足，维持不复用。**期限到达而关键证据仍缺失时，继续禁用该复用能力；不能因为测试时间到了便默认选择（b）。**
+
+**补充检查（QFCORE-G1-001，2026-11-22）**：补充 A 间接授权链审查——服务端快照的 `completeSelfBind` 在指定条件下可能自动建立 `muse.execute` 授权，并发放作用范围为 `muse.execute`、有效期 90 天的 LEA Key；须继续追踪 `issueSelfBindTicket → completeSelfBind → grantMuse/generateKey → admit`，核查票据签发者、设备绑定归属、自动授权范围、权限边界和旧凭据能否间接获得高权限。补充 B 解绑与撤销后凭据失效——快照材料提到注销设备后某些 Key 记录可能保留；须核查绑定撤销、设备注销、账号冻结、Key 吊销、90 天凭据续期之间的实际联动，负向测试须证明解除绑定或撤销权限后旧 Key 不能继续通过远控准入、不能再续期、旧设备密钥签名也不能重新铸造有效授权。补充 A 与补充 B 直接归入 E-SB-02、E-SB-03、E-SB-04、E-SB-07，不另建编号。两项属于旧 QFRemote 快照中的待核实授权风险，不是已经证明生产服务存在提权漏洞。
 
 ### 8.5 自研等效用户会话能力路线要点（复用证据不足时的 fallback，12/10 前可用）
 
@@ -229,7 +231,7 @@
 **12/10 前可完成**（不碰生产、不须真机授权）：
 
 - QFRLEA.c 剩余约 1666 行逐行审读（执行分发、USH 转发调用点、队列 worker），补齐 E-3 证伪的 LEA 侧部分。
-- `ush_selfbind.c` 逐行审读（E-SB-01，11/26）＋与 ADR-004 §1 单密钥模型的冲突判定：QFCORE-ADR-017（2026-11-22）已选择（c）证据不足，身份归类 OPEN，自助绑定禁止纳入复用；完整证据计划 E-SB-01～E-SB-07 见 §八.4。
+- E-SB-01 `ush_selfbind.c` 逐行审读已完成（2026-11-22，见 `docs/USH-SELFBIND-EVIDENCE-20261122.md` §E-SB-01；私钥导出策略与多用户／重装行为仍未核实），不再列为待办；与 ADR-004 §1 单密钥模型的冲突判定仍为 QFCORE-ADR-017（2026-11-22）已选择（c）证据不足，身份归类 OPEN，自助绑定禁止纳入复用；完整证据计划 E-SB-01～E-SB-07 见 §八.4。
 - 权限清单逐项对照 §2.5 矩阵 16 项（文档＋源码对照，不含真机）。
 - E-1～E-5 负面测试设计成稿（跨会话拒绝、匿名调用拒绝、锁屏拒绝、日志抽查用例与预期结果），执行本身列 G2。
 - 生产包来源核对——**前提是打包线提供发布包**（包内 `QFUserHelper.exe` 哈希与两份工作区副本比对）；若 12/10 前拿不到发布包证据，该项仍记未完成，不得推定。

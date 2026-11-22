@@ -476,7 +476,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **严重度：** 高（身份信任根边界未定；复用即可能引入第二条远控身份通道）。
 - **状态：** OPEN／REUSE_BLOCKED（禁止复用，直至证据补齐并经二次判定）。
 - **登记事实（未核实项，不得写成已确认）：**
-  - 两份源码副本：`~/workspace/qfremote/app-src/ush/`（无自助绑定）与 `~/workspace/qfremote/work-recovery241/windows/ush/`（新增 `ush_selfbind.*`）；`ush_selfbind.h` 已读，`ush_selfbind.c` 未逐行审读（E-SB-01）。
+  - 两份源码副本：`~/workspace/qfremote/app-src/ush/`（无自助绑定）与 `~/workspace/qfremote/work-recovery241/windows/ush/`（新增 `ush_selfbind.*`）；`ush_selfbind.h` 已读，`ush_selfbind.c` 逐行核查已完成（E-SB-01，2026-11-22，见 `docs/USH-SELFBIND-EVIDENCE-20261122.md`；私钥导出策略与多用户／重装行为仍未核实）。
   - 服务端身份映射未验：`ush_selfbind.c` 与服务端实际验签、权限映射尚未完整审查（E-SB-02／E-SB-03 为最关键证据）。
   - 生产来源不明：正式发布包随附哪份 USH 副本未核对（E-SB-06）；不得凭工作区副本推定生产二进制。
   - 真机缺测：E-1～E-5 全部 NOT_EVIDENCED；自助绑定负向测试（实际建钥、重复绑定、解绑后拒绝、换用户、锁屏、错误服务端、被撤销凭据重用）未执行（E-SB-07）。
@@ -484,6 +484,19 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **关联：** `docs/USH-AUDIT-001.md` EV-014／§三 U-04／§七／§八.4／§八.6；`docs/adr/006-lea-ush-mapping.md` §2.5／§2.6／§2.7.1 自助绑定边界；`docs/adr/004-key-lifecycle.md` §1 身份域适用范围；`docs/THREAT-MODEL.md` TH-14／TH-15／TH-16（ADR-017 补充场景）。ADR-004 维持 APPROVED (DESIGN)，ADR-006 继续 OPEN；11/26 G1 维持 PARTIAL DESIGN GO / FULL G1 NO-GO（04／05 仍未关闭时）。
 - **关闭条件：** E-SB-01～E-SB-07 证据补齐并经二次判定为（a）或（b），且复用（如有）经单独安全审查批准；证据不足时本项继续 OPEN／REUSE_BLOCKED，不得关闭。
 - **Owner：** Muse／Windows 安全负责人，服务端身份负责人共同复核。
+
+## 10. QFCORE-G1-001 正式裁决登记（2026-11-22）
+
+- **裁决**：QFCORE-G1-001，**PARTIAL DESIGN GO / FULL G1 NO-GO**。12 项设计审查 **10 APPROVED (DESIGN)／2 OPEN／0 REJECTED**（04 ADR-005、05 ADR-006 仍 OPEN）；Sprint 01 整体不得宣布全面 GO，不得进入正式集成或生产发布。
+- **HEAD 与证据口径**：最终 HEAD `2230e6e11c7bfa13e8263601b091fd9ecd7bf6ae`；测试 HEAD `1c212433defdcd11f6c8ecf456e04aa6580a9aba`；证据口径 **CI-PASS @ 1c21243 + DOC-ONLY-DIFF-VERIFIED → G1 CODE-EQUIVALENT EVIDENCE ACCEPTED**（`1c21243`→`2230e6e` 仅 2 个线性文档提交，只改 `docs/SPRINT-01-GATE-2026-11-26.md`；绝不写成“Actions 已在 2230e6e 运行通过”）。
+- **继续追踪（分别登记，不因测试全绿自动关闭）**：
+  - **04 ADR-005**：仍 OPEN，见 §8.2 ADR013-04；S-08B 假中继／MITM 测试 BLOCKED，待 ADR-005 批准后方可进行；s2n-quic 1.91.0 存在性已由 GPT 独立核实（2026-10-14 发布），正式接入仍须核对包校验和与锁定依赖，选型与实现仍 OPEN。
+  - **05 ADR-006**：仍 OPEN，见 §8.2 ADR013-05；USH／LEA 复用任务继续暂缓；两条关闭路线（A 有限复用／B 独立自研）均有效，第三条路线（未完成审计直接复制权限敏感实现或复用 LEA SYSTEM 执行入口）不批准。
+  - **分支保护 QFC-BRANCH-001**：仍 OPEN（见 §1）；研发测试全绿不等于平台强制保护通过，正式发布／集成门仍 NO-GO。
+  - **费用控制 R-S02-06**：仍 OPEN；GitHub 超额停止预算未核实（须账号所有者本人在网页设置），不得因测试全绿自动消失；额度用完则门禁标 CI-UNAVAILABLE。
+  - **真实网络安全**：真实网络层仍 0/12、撤销传播仍 0/17（见 §6 S-01／S-02）；S-01～S-12 仍 OPEN，不得把模型成绩读成真实网络已验证。
+  - **ADR-017**：QFC-USH-SELFBIND-001 仍 OPEN／REUSE_BLOCKED，见 §9；E-SB-01 逐行核查已完成，E-SB-02／E-SB-03 仅服务端快照副本部分核实、生产仍 NOT_EVIDENCED，E-SB-04／05／07 仍未完成，E-SB-06 生产来源仍未核实。补充 A（间接授权链审查：`issueSelfBindTicket → completeSelfBind → grantMuse/generateKey → admit`）与补充 B（解绑与撤销后凭据失效）直接归入 E-SB-02／E-SB-03／E-SB-04／E-SB-07，不另建编号；两项为快照中的待核实授权风险，不是已证明生产提权漏洞。
+- **Sprint 02 准入**：S-01～S-07、S-08A 可启动；S-08B 暂缓；准入资格不等于 Day 0 前置 P-1～P-4 已签署 PASS，执行前逐项核对。
 
 ---
 *本文件以 2026-11-21 草稿为底稿，按 QFCORE-ADR-012（2026-11-22）定稿修订，并按 QFCORE-ADR-013（2026-11-22 提前正式复核，完整核验版 v2 为准，§8）刷新 12 项 verdict、期限与两项新增跟踪；11/24 针对性再审与 11/26 G1 门禁后定稿。*
