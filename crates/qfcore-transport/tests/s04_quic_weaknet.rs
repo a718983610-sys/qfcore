@@ -207,20 +207,15 @@ impl EchoServer {
                         let Ok((mut send, mut recv)) = conn.accept_bi().await else {
                             break;
                         };
-                        loop {
-                            match recv.recv_frame().await {
-                                Ok(frame) => {
-                                    {
-                                        let mut rep = report3.lock().unwrap();
-                                        rep.observed_remotes.push(conn.remote_address());
-                                    }
-                                    if send.send_frame(&frame).await.is_err() {
-                                        break;
-                                    }
-                                    report3.lock().unwrap().frames_echoed += 1;
-                                }
-                                Err(_) => break,
+                        while let Ok(frame) = recv.recv_frame().await {
+                            {
+                                let mut rep = report3.lock().unwrap();
+                                rep.observed_remotes.push(conn.remote_address());
                             }
+                            if send.send_frame(&frame).await.is_err() {
+                                break;
+                            }
+                            report3.lock().unwrap().frames_echoed += 1;
                         }
                     }
                     let reason = conn
