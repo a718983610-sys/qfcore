@@ -1,7 +1,10 @@
-//! Real two-process handshake over a loopback TCP experiment channel
-//! (Sprint 02 S-01; PROTOCOL-v1 §3/§4, ADR-009 F-02/F-06).
+//! Real two-process handshake over a loopback TCP channel (Sprint 02
+//! S-01; PROTOCOL-v1 §3/§4, ADR-009 F-02/F-06), carrying real
+//! Protobuf `Envelope` / `Handshake` / `Authorization` / `Control` /
+//! `Error` messages (Sprint 03 L3: `proto/qfcore/v1/core.proto`,
+//! prost 0.14.6 generated types).
 //!
-//! Experiment shape (NOT the production wire format):
+//! Channel shape:
 //! - Two processes — a controller and a controlled device — talk over a
 //!   real `TcpStream` on 127.0.0.1. In-memory single-process calls are
 //!   Sprint 01 model evidence and do NOT count as Sprint 02 evidence;
@@ -12,12 +15,61 @@
 //!   1.91.0 fallback) and it carries no TLS: authentication here is
 //!   the COSE signatures themselves (device proof + authorization
 //!   credential), not transport encryption.
-//! - Frames are `u32` big-endian length + body, body at most
-//!   `CONTROL_PAYLOAD_MAX_BYTES` (64 KiB, the control-frame limit).
-//!   The body encoding below is an experiment-only TLV-ish layout; the
-//!   frozen `proto/qfcore/v1/core.proto` wire format is documentation
-//!   only in this workspace (no prost dependency) and is NOT what is
-//!   encoded here. Nothing in this file claims proto interop.
+//! - Every frame is a QFCore Control Framing v1 frame: `u32`
+//!   big-endian length + `Envelope` bytes (ADR-003 §2.10.5), the
+//!   envelope body at most `CONTROL_PAYLOAD_MAX_BYTES` (64 KiB, the
+//!   control-frame limit). Each frame is decoded through the trusted
+//!   receive path (`proto::decode_trusted_envelope`: length pre-check
+//!   → strict wire scanner → prost decode), never from raw TLV. The
+//!   pre-Sprint-03 experiment-only TLV layout is gone: nothing in this
+//!   file builds or parses it.
+//! - `frame_seq` is per direction, first frame 0 (controller:
+//!   hello 0, credential 1, version-confirm 2, post frames 3…;
+//!   device: server-hello 0, accept 1, replies 2…). The handshake
+//!   experiment carries the values for the record; strict
+//!   `frame_seq` continuity enforcement is the S-04 line's
+//!   (`frame::deliver_to_session`), not this module's.
+//!
+//! Message mapping (experiment flow → v1 Protobuf; see each
+//! `encode_*` for the exact field mapping):
+//! - HELLO (controller → device): `Envelope{message_type=HANDSHAKE}`
+//!   carrying `Handshake{device_id, account_id, challenge,
+//!   protocol_major=0, protocol_minor=1, requested_capabilities,
+//!   generation=1, device_signature_alg=-7}` (no proof yet — the
+//!   device has not proven itself; `challenge_response` and
+//!   `device_key_id` are empty here).
+//! - SERVER_HELLO (device → controller): `Envelope{HANDSHAKE}` +
+//!   `Handshake{challenge=<echo>, challenge_response=<COSE_Sign1
+//!   proof>, device_signature_alg=-7, device_key_id=<kid>}`.
+//! - CREDENTIAL (controller → device): `Envelope{AUTHORIZATION}` +
+//!   `Authorization{<all 12 fields from the issued credential>}`.
+//! - ACCEPT (device → controller): `Envelope{HANDSHAKE}` +
+//!   `Handshake{accepted=true, device_key_id=<kid>}`.
+//! - VERSION_CONFIRM (controller → device): `Envelope{HANDSHAKE}` +
+//!   `Handshake{accepted=true, protocol_major=0, protocol_minor=1}`.
+//! - Post-handshake frames: `Envelope{CONTROL}` +
+//!   `Control{input_type=POINTER_MOVE (marker) | KEY (input attempt),
+//!   input_seq=<frame_seq>, parameters=<empty>,
+//!   authorization_context_ref=<session_id>, generation}`.
+//! - FRAME_ACK (device → controller): `Envelope{ERROR}` +
+//!   `Error{error_code=UNSPECIFIED, detail="ACK TransportReady" |
+//!   "ACK FirstFrame"}`. The v1 `Error` message has no dedicated ack
+//!   type, so the experiment encodes the ack as an `UNSPECIFIED`-code
+//!   error with a state token in `detail`; this mapping is
+//!   experiment-local and must not be read as protocol semantics.
+//! - CLOSE (controller → device): `Envelope{ERROR}` +
+//!   `Error{error_code=UNSPECIFIED, detail="CLOSE <reason>"}`.
+//!   Direction + phase disambiguate the two `UNSPECIFIED` uses.
+//! - ERROR (device → controller): `Envelope{ERROR}` +
+//!   `Error{error_code=<PROTOCOL-v1 §8 code>, detail}`.
+//!   `INTERNAL_ERROR` has no v1 enum value and is never sent as a
+//!   bare code: it travels as `error_code=UNSPECIFIED` with detail
+//!   `"INTERNAL_ERROR: <detail>"`.
+//! - 0-RTT: the v1 `.proto` has no 0-RTT field and no early-data
+//!   field, so a 0-RTT attempt is by construction extra wire data:
+//!   the probe appends unknown field 99 to the hello envelope, and
+//!   the receiver's strict scanner refuses it `POLICY_DENIED` before
+//!   any proof or credential processing (R-0).
 //!
 //! Handshake order (both proofs are mandatory):
 //! 1. Version negotiation — only the registered experiment version
@@ -88,6 +140,12 @@ use crate::credential::{
     verify_issued_authorization, CredentialVerificationError, IssuedAuthorization,
     SingleUseRegistry,
 };
+use crate::proto::{
+    capabilities_to_proto, decode_trusted_envelope, encode_frame, error_code_str_to_proto,
+    proto_capability_to_capability, proto_error_code_to_str, Authorization as ProtoAuthorization,
+    Control as ProtoControl, Envelope as ProtoEnvelope, Error as ProtoError,
+    Handshake as ProtoHandshake, TrustedFrame, TrustedInner,
+};
 use crate::signature::{
     sign_device_proof, verify_device_proof, DeviceProofPayloadV1, DeviceProofPurpose,
     COSE_ALG_ES256,
@@ -95,6 +153,7 @@ use crate::signature::{
 use crate::{Session, SessionEvent, SessionState, CONTROL_PAYLOAD_MAX_BYTES};
 use ed25519_dalek::VerifyingKey as Ed25519VerifyingKey;
 use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
+use prost::Message;
 
 /// Connect timeout (F-06): hello → `TransportReady` must complete.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,21 +166,6 @@ pub const LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const NEGOTIATED_MAJOR: u16 = 0;
 /// The only wire version accepted: the registered experiment version.
 pub const NEGOTIATED_MINOR: u16 = 1;
-
-/// Message kinds on the experiment channel (first body byte).
-const KIND_HELLO: u8 = 0x01;
-const KIND_SERVER_HELLO: u8 = 0x02;
-const KIND_CREDENTIAL: u8 = 0x03;
-const KIND_ACCEPT: u8 = 0x04;
-const KIND_VERSION_CONFIRM: u8 = 0x05;
-const KIND_POST_FRAME: u8 = 0x06;
-const KIND_FRAME_ACK: u8 = 0x07;
-const KIND_CLOSE: u8 = 0x08;
-const KIND_ERROR: u8 = 0x09;
-
-/// Post-handshake frame kinds (`KIND_POST_FRAME` body).
-const POST_FIRST_FRAME_MARKER: u8 = 0;
-const POST_INPUT_ATTEMPT: u8 = 1;
 
 /// Handshake failure.
 ///
@@ -265,178 +309,58 @@ pub fn random_challenge() -> [u8; 16] {
 }
 
 // ---------------------------------------------------------------------------
-// Experiment wire encoding (private; NOT the proto wire format).
+// Protobuf wire framing (private helpers).
+//
+// Every frame on this channel is a QFCore Control Framing v1 frame:
+// 4-byte big-endian length prefix + `Envelope` bytes, decoded
+// through the trusted receive path. There is no TLV anywhere here.
 // ---------------------------------------------------------------------------
 
-fn put_u8(out: &mut Vec<u8>, value: u8) {
-    out.push(value);
-}
+/// Post-handshake `Control.input_type` values (proto
+/// `qfcore/v1/core.proto` `InputType`): a first-frame marker carries
+/// no input, so it uses POINTER_MOVE with empty parameters; an input
+/// attempt uses KEY.
+const POST_FIRST_FRAME_MARKER: i32 = 1; // INPUT_TYPE_POINTER_MOVE
+const POST_INPUT_ATTEMPT: i32 = 3; // INPUT_TYPE_KEY
 
-fn put_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
+/// Unknown-field bytes used ONLY by the 0-RTT probe: field 99,
+/// varint, value 1 (`98 06 01`). Appending them to a hello envelope
+/// makes the receiver's strict scanner refuse the hello
+/// `POLICY_DENIED` — the v1 `.proto` has no 0-RTT field, so any
+/// 0-RTT attempt is extra wire data by construction (R-0).
+const ZERO_RTT_PROBE_SUFFIX: &[u8] = &[0x98, 0x06, 0x01];
 
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_i32(out: &mut Vec<u8>, value: i32) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_i64(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_lp(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u32(out, bytes.len() as u32);
-    out.extend_from_slice(bytes);
-}
-
-fn put_capabilities(out: &mut Vec<u8>, capabilities: &[Capability]) {
-    put_u32(out, capabilities.len() as u32);
-    for capability in capabilities {
-        put_u16(out, capability.proto_number());
+/// Write one complete wire frame (length prefix + envelope bytes).
+/// The envelope body is checked against the 64 KiB control-frame
+/// limit before sending.
+fn write_frame(stream: &mut TcpStream, wire: &[u8]) -> Result<(), HandshakeError> {
+    if wire.len() <= 4 {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "cannot send an empty frame",
+        ));
     }
-}
-
-/// Byte cursor for decoding one experiment frame body.
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, count: usize) -> Result<&'a [u8], HandshakeError> {
-        if self.bytes.len() - self.pos < count {
-            return Err(HandshakeError::new(
-                "MALFORMED_FRAME",
-                "frame body is truncated",
-            ));
-        }
-        let slice = &self.bytes[self.pos..self.pos + count];
-        self.pos += count;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8, HandshakeError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, HandshakeError> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
-    fn u32(&mut self) -> Result<u32, HandshakeError> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn u64(&mut self) -> Result<u64, HandshakeError> {
-        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn i32(&mut self) -> Result<i32, HandshakeError> {
-        Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn i64(&mut self) -> Result<i64, HandshakeError> {
-        Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn lp(&mut self) -> Result<&'a [u8], HandshakeError> {
-        let len = self.u32()? as usize;
-        if len > CONTROL_PAYLOAD_MAX_BYTES {
-            return Err(HandshakeError::new(
-                "FRAME_TOO_LARGE",
-                "length-prefixed field exceeds the control-frame limit",
-            ));
-        }
-        self.take(len)
-    }
-
-    fn lp_string(&mut self) -> Result<String, HandshakeError> {
-        let bytes = self.lp()?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| HandshakeError::new("MALFORMED_FRAME", "field is not valid UTF-8"))
-    }
-
-    fn bytes16(&mut self) -> Result<[u8; 16], HandshakeError> {
-        Ok(self.take(16)?.try_into().unwrap())
-    }
-
-    fn capabilities(&mut self) -> Result<Vec<Capability>, HandshakeError> {
-        let count = self.u32()? as usize;
-        if count > 16 {
-            return Err(HandshakeError::new(
-                "POLICY_DENIED",
-                "capability list is implausibly long",
-            ));
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let number = self.u16()?;
-            let capability = match number {
-                1 => Capability::ViewDesktop,
-                2 => Capability::InputKeyboard,
-                3 => Capability::InputPointer,
-                4 => Capability::ClipboardRead,
-                5 => Capability::ClipboardWrite,
-                6 => Capability::FileRead,
-                7 => Capability::FileWrite,
-                // 8 is automation.execute (reserved, v1 forbidden) and
-                // any other number is unknown: both are refused, never
-                // silently dropped or defaulted.
-                _ => {
-                    return Err(HandshakeError::new(
-                        "POLICY_DENIED",
-                        format!("unknown or forbidden capability number {number}"),
-                    ));
-                }
-            };
-            out.push(capability);
-        }
-        Ok(out)
-    }
-
-    fn expect_end(&self) -> Result<(), HandshakeError> {
-        if self.pos != self.bytes.len() {
-            return Err(HandshakeError::new(
-                "MALFORMED_FRAME",
-                "trailing bytes after the last field",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Write one length-prefixed frame. Length is checked before sending.
-fn write_frame(stream: &mut TcpStream, body: &[u8]) -> Result<(), HandshakeError> {
-    if body.is_empty() || body.len() > CONTROL_PAYLOAD_MAX_BYTES {
+    if wire.len() - 4 > CONTROL_PAYLOAD_MAX_BYTES {
         return Err(HandshakeError::new(
             "FRAME_TOO_LARGE",
             "frame body exceeds the control-frame limit",
         ));
     }
-    let mut frame = Vec::with_capacity(body.len() + 4);
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    frame.extend_from_slice(body);
-    stream.write_all(&frame)?;
+    stream.write_all(wire)?;
     stream.flush()?;
     Ok(())
+}
+
+/// Write one envelope as a wire frame.
+fn write_envelope(stream: &mut TcpStream, envelope: &ProtoEnvelope) -> Result<(), HandshakeError> {
+    write_frame(stream, &encode_frame(envelope))
 }
 
 /// Read one length-prefixed frame, enforcing the size limit before
 /// allocating the payload buffer. `deadline` bounds the whole read;
 /// a `WouldBlock` expiry surfaces as `FRAME_TIMEOUT` for the caller
-/// to classify (connect vs. first-frame) by context.
+/// to classify (connect vs. first-frame) by context. Returns the
+/// envelope bytes (without the prefix).
 fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, HandshakeError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     stream.set_read_timeout(Some(remaining))?;
@@ -451,13 +375,12 @@ fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Hand
         }
         Err(error) => return Err(HandshakeError::from(error)),
     }
-    let len = u32::from_be_bytes(prefix) as usize;
-    if len == 0 {
-        return Err(HandshakeError::new(
-            "MALFORMED_FRAME",
-            "frame length prefix is zero",
-        ));
-    }
+    let len = crate::frame::check_frame_prefix(&prefix).map_err(|rejection| {
+        HandshakeError::new(
+            rejection.error_code(),
+            format!("frame length prefix rejected at {:?}", rejection.layer),
+        )
+    })?;
     if len > CONTROL_PAYLOAD_MAX_BYTES {
         return Err(HandshakeError::new(
             "FRAME_TOO_LARGE",
@@ -475,58 +398,104 @@ fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Hand
     Ok(body)
 }
 
+/// Read one frame and run it through the trusted receive path
+/// (length pre-check → strict scanner → prost decode). A scanner
+/// rejection becomes a `HandshakeError` carrying the wire error code
+/// and the rejection layer, so the caller can send it back as an
+/// `Error` frame where the flow requires one.
+fn read_trusted_frame(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<TrustedFrame, HandshakeError> {
+    let body = read_frame(stream, deadline)?;
+    decode_trusted_envelope(&body).map_err(|rejection| {
+        HandshakeError::new(
+            rejection.error_code(),
+            format!(
+                "trusted receive path rejected the frame at {:?}",
+                rejection.layer
+            ),
+        )
+    })
+}
+
 /// Send an `ERROR` frame (best effort; failures are ignored: the peer
 /// may already be gone) and return the error for the caller.
+///
+/// The error travels as a real Protobuf `Envelope{message_type=ERROR}` plus
+/// `Error{error_code, detail}`. `INTERNAL_ERROR` has no v1 enum
+/// value, so it is sent as `error_code=UNSPECIFIED` with detail
+/// `"INTERNAL_ERROR: <detail>"` (see `parse_error_frame`). The
+/// envelope's `frame_seq` is 0: the experiment does not sequence
+/// error frames — they are terminal notifications, and the receiver
+/// never checks their sequence.
 fn send_error(stream: &mut TcpStream, error: &HandshakeError) -> HandshakeError {
-    let mut body = vec![KIND_ERROR];
-    put_lp(&mut body, error.code.as_bytes());
-    put_lp(&mut body, error.detail.as_bytes());
-    let _ = write_frame(stream, &body);
+    let (code, detail) = if error.code == "INTERNAL_ERROR" {
+        (0, format!("INTERNAL_ERROR: {}", error.detail))
+    } else {
+        match error_code_str_to_proto(error.code) {
+            Some(code) => (code, error.detail.clone()),
+            None => (
+                7, // POLICY_DENIED: contain an unknown local code.
+                format!("unknown local error code {}: {}", error.code, error.detail),
+            ),
+        }
+    };
+    let envelope = ProtoEnvelope {
+        protocol_major: Some(u32::from(NEGOTIATED_MAJOR)),
+        protocol_minor: Some(u32::from(NEGOTIATED_MINOR)),
+        message_type: 4,
+        request_id: Vec::new(),
+        session_id: Vec::new(),
+        generation: 0,
+        frame_seq: 0,
+        input_seq: 0,
+        payload: ProtoError {
+            error_code: code,
+            trace_id: Vec::new(),
+            session_id: Vec::new(),
+            retryable: false,
+            detail,
+        }
+        .encode_to_vec(),
+    };
+    let _ = write_envelope(stream, &envelope);
     error.clone()
 }
 
-/// Parse an `ERROR` frame body into a [`HandshakeError`].
-fn parse_error_body(body: &[u8]) -> Result<HandshakeError, HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_ERROR {
+/// Parse a trusted `ERROR` frame into a [`HandshakeError`].
+///
+/// The error code arrives as a proto enum (0–14, enforced by the
+/// scanner); only frozen PROTOCOL-v1 §8 codes are accepted verbatim.
+/// `error_code = UNSPECIFIED` (0) is the experiment's carrier for
+/// acks (`"ACK <state>"`), closes (`"CLOSE <reason>"`) and
+/// `INTERNAL_ERROR` (`"INTERNAL_ERROR: <detail>"`) — the ack/close
+/// paths handle those prefixes before calling this. A bare 0 with any
+/// other detail is contained as `POLICY_DENIED`, never trusted as a
+/// code.
+fn parse_error_frame(frame: &TrustedFrame) -> Result<HandshakeError, HandshakeError> {
+    let TrustedInner::Error(error) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
             "expected an ERROR frame",
         ));
-    }
-    let code = cursor.lp_string()?;
-    let detail = cursor.lp_string()?;
-    cursor.expect_end()?;
-    // The code comes from the peer; only frozen PROTOCOL-v1 §8 codes
-    // (and the two experiment-local codes) are accepted verbatim.
-    // Anything else is still an error, reported under POLICY_DENIED
-    // with the received code preserved in the detail.
-    match static_error_code(&code) {
-        Some(static_code) => Ok(HandshakeError::new(static_code, detail)),
-        None => Ok(HandshakeError::new(
+    };
+    if error.error_code == 0 {
+        if let Some(detail) = error.detail.strip_prefix("INTERNAL_ERROR: ") {
+            return Ok(HandshakeError::new("INTERNAL_ERROR", detail.to_string()));
+        }
+        return Ok(HandshakeError::new(
             "POLICY_DENIED",
-            format!("peer sent unknown error code {code}: {detail}"),
-        )),
+            format!(
+                "peer sent unspecified error code with detail: {}",
+                error.detail
+            ),
+        ));
     }
-}
-
-/// Map a received error-code string to its `&'static str` form, if it
-/// is one of the known PROTOCOL-v1 §8 / experiment-local codes.
-fn static_error_code(code: &str) -> Option<&'static str> {
-    match code {
-        "INCOMPATIBLE_VERSION" => Some("INCOMPATIBLE_VERSION"),
-        "POLICY_DENIED" => Some("POLICY_DENIED"),
-        "SESSION_EXPIRED" => Some("SESSION_EXPIRED"),
-        "LEASE_EXPIRED" => Some("LEASE_EXPIRED"),
-        "NONCE_REPLAY" => Some("NONCE_REPLAY"),
-        "INPUT_NOT_READY" => Some("INPUT_NOT_READY"),
-        "FRAME_TIMEOUT" => Some("FRAME_TIMEOUT"),
-        "MALFORMED_FRAME" => Some("MALFORMED_FRAME"),
-        "FRAME_TOO_LARGE" => Some("FRAME_TOO_LARGE"),
-        "TRANSPORT_LOST" => Some("TRANSPORT_LOST"),
-        "INTERNAL_ERROR" => Some("INTERNAL_ERROR"),
-        _ => None,
-    }
+    Ok(HandshakeError::new(
+        proto_error_code_to_str(error.error_code),
+        error.detail.clone(),
+    ))
 }
 
 /// Strict version negotiation for the experiment channel.
@@ -556,8 +525,59 @@ fn negotiate_strict(version: WireVersion) -> Result<(u16, u16), HandshakeError> 
 }
 
 // ---------------------------------------------------------------------------
-// Decoded messages.
+// Decoded messages (real Protobuf; see the module docs for the mapping).
+//
+// Every `encode_*` returns a complete wire frame (4-byte big-endian
+// length prefix + `Envelope` bytes). Every `decode_*` takes a
+// `TrustedFrame` — i.e. bytes that already passed the trusted receive
+// path — and only then interprets the generated types.
 // ---------------------------------------------------------------------------
+
+/// Build one `Envelope` for a handshake-flow frame.
+fn envelope_for(
+    message_type: i32,
+    request_id: Vec<u8>,
+    session_id: [u8; 16],
+    generation: u64,
+    frame_seq: u64,
+    input_seq: u64,
+    payload: Vec<u8>,
+) -> ProtoEnvelope {
+    ProtoEnvelope {
+        protocol_major: Some(u32::from(NEGOTIATED_MAJOR)),
+        protocol_minor: Some(u32::from(NEGOTIATED_MINOR)),
+        message_type,
+        request_id,
+        session_id: session_id.to_vec(),
+        generation,
+        frame_seq,
+        input_seq,
+        payload,
+    }
+}
+
+/// Read a 16-byte field or fail `MALFORMED_FRAME`.
+fn bytes16(field: &[u8], name: &str) -> Result<[u8; 16], HandshakeError> {
+    field.try_into().map_err(|_| {
+        HandshakeError::new(
+            "MALFORMED_FRAME",
+            format!("{name} must be exactly 16 bytes"),
+        )
+    })
+}
+
+/// Read a UTF-8 `bytes` field or fail `MALFORMED_FRAME`.
+fn utf8_field(field: &[u8], name: &str) -> Result<String, HandshakeError> {
+    String::from_utf8(field.to_vec())
+        .map_err(|_| HandshakeError::new("MALFORMED_FRAME", format!("{name} is not valid UTF-8")))
+}
+
+/// Read a 32-byte `device_key_id` or fail `MALFORMED_FRAME`.
+fn kid32(field: &[u8]) -> Result<[u8; 32], HandshakeError> {
+    field
+        .try_into()
+        .map_err(|_| HandshakeError::new("MALFORMED_FRAME", "device kid must be exactly 32 bytes"))
+}
 
 /// A decoded `HELLO` (controller → device).
 #[derive(Debug, Clone)]
@@ -572,8 +592,6 @@ struct Hello {
     generation: u64,
     requested_capabilities: Vec<Capability>,
     challenge: [u8; 16],
-    zero_rtt: bool,
-    has_early_data: bool,
 }
 
 /// The parameters intentionally mirror the frozen HELLO field set;
@@ -594,62 +612,86 @@ fn encode_hello(
     zero_rtt: bool,
     early_data: &[u8],
 ) -> Vec<u8> {
-    let mut body = vec![KIND_HELLO];
-    put_u8(&mut body, u8::from(major_present));
-    put_u16(&mut body, major);
-    put_u8(&mut body, u8::from(minor_present));
-    put_u16(&mut body, minor);
-    body.extend_from_slice(&session_id);
-    put_lp(&mut body, account_id.as_bytes());
-    put_lp(&mut body, device_id.as_bytes());
-    put_u64(&mut body, generation);
-    put_capabilities(&mut body, requested_capabilities);
-    put_lp(&mut body, &challenge);
-    put_u8(&mut body, u8::from(zero_rtt));
-    put_lp(&mut body, early_data);
-    body
+    let inner = ProtoHandshake {
+        device_id: device_id.as_bytes().to_vec(),
+        account_id: account_id.as_bytes().to_vec(),
+        challenge: challenge.to_vec(),
+        challenge_response: Vec::new(),
+        protocol_major: major_present.then_some(u32::from(major)),
+        protocol_minor: minor_present.then_some(u32::from(minor)),
+        requested_capabilities: capabilities_to_proto(requested_capabilities),
+        generation,
+        accepted: false,
+        error_code: 0,
+        error_detail: String::new(),
+        device_signature_alg: COSE_ALG_ES256 as i32,
+        device_key_id: Vec::new(),
+    };
+    let envelope = envelope_for(
+        1,
+        challenge.to_vec(),
+        session_id,
+        generation,
+        0,
+        0,
+        inner.encode_to_vec(),
+    );
+    let mut body = envelope.encode_to_vec();
+    // 0-RTT probe: the v1 `.proto` has no 0-RTT field, so the attempt
+    // is expressed as extra wire data (unknown field 99). The
+    // receiver's strict scanner refuses it `POLICY_DENIED` before any
+    // proof or credential processing (R-0).
+    if zero_rtt || !early_data.is_empty() {
+        body.extend_from_slice(ZERO_RTT_PROBE_SUFFIX);
+    }
+    let mut wire = (body.len() as u32).to_be_bytes().to_vec();
+    wire.extend_from_slice(&body);
+    wire
 }
 
-fn decode_hello(body: &[u8]) -> Result<Hello, HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_HELLO {
+fn decode_hello(frame: &TrustedFrame) -> Result<Hello, HandshakeError> {
+    let TrustedInner::Handshake(inner) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
-            "expected a HELLO frame",
+            "expected a HANDSHAKE frame",
+        ));
+    };
+    if inner.generation != frame.envelope.generation {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "handshake generation does not match the envelope generation",
         ));
     }
-    // Wire order (see encode_hello): version presence + values,
-    // session id, account, device, generation, capabilities,
-    // challenge, 0-RTT flag, early data.
-    let major_present = cursor.u8()? != 0;
-    let major = cursor.u16()?;
-    let minor_present = cursor.u8()? != 0;
-    let minor = cursor.u16()?;
-    let session_id = cursor.bytes16()?;
-    let account_id = cursor.lp_string()?;
-    let device_id = cursor.lp_string()?;
-    let generation = cursor.u64()?;
-    let requested_capabilities = cursor.capabilities()?;
-    let challenge_bytes = cursor.lp()?;
-    let challenge: [u8; 16] = challenge_bytes.try_into().map_err(|_| {
-        HandshakeError::new("MALFORMED_FRAME", "challenge must be exactly 16 bytes")
-    })?;
-    let zero_rtt = cursor.u8()? != 0;
-    let has_early_data = !cursor.lp()?.is_empty();
-    cursor.expect_end()?;
+    // Versions are u16 in this experiment; a value above u16::MAX
+    // cannot be a version at all and is incompatible, not truncated.
+    let major = inner.protocol_major.unwrap_or(0);
+    let minor = inner.protocol_minor.unwrap_or(0);
+    if major > u32::from(u16::MAX) || minor > u32::from(u16::MAX) {
+        return Err(HandshakeError::new(
+            "INCOMPATIBLE_VERSION",
+            "wire version exceeds the u16 experiment range",
+        ));
+    }
+    let mut requested_capabilities = Vec::with_capacity(inner.requested_capabilities.len());
+    for value in &inner.requested_capabilities {
+        requested_capabilities.push(proto_capability_to_capability(*value).map_err(|_| {
+            HandshakeError::new(
+                "POLICY_DENIED",
+                format!("unknown or forbidden capability number {value}"),
+            )
+        })?);
+    }
     Ok(Hello {
-        major_present,
-        major,
-        minor_present,
-        minor,
-        session_id,
-        account_id,
-        device_id,
-        generation,
+        major_present: inner.protocol_major.is_some(),
+        major: major as u16,
+        minor_present: inner.protocol_minor.is_some(),
+        minor: minor as u16,
+        session_id: bytes16(&frame.envelope.session_id, "session_id")?,
+        account_id: utf8_field(&inner.account_id, "account_id")?,
+        device_id: utf8_field(&inner.device_id, "device_id")?,
+        generation: inner.generation,
         requested_capabilities,
-        challenge,
-        zero_rtt,
-        has_early_data,
+        challenge: bytes16(&inner.challenge, "challenge")?,
     })
 }
 
@@ -663,39 +705,62 @@ struct ServerHello {
     alg: i32,
 }
 
-fn encode_server_hello(proof: &[u8], kid: &[u8; 32]) -> Vec<u8> {
-    let mut body = vec![KIND_SERVER_HELLO];
-    put_u16(&mut body, NEGOTIATED_MAJOR);
-    put_u16(&mut body, NEGOTIATED_MINOR);
-    put_lp(&mut body, proof);
-    put_lp(&mut body, kid);
-    put_i32(&mut body, COSE_ALG_ES256 as i32);
-    body
+#[allow(clippy::too_many_arguments)]
+fn encode_server_hello(
+    session_id: [u8; 16],
+    device_id: &str,
+    account_id: &str,
+    challenge: [u8; 16],
+    generation: u64,
+    proof: &[u8],
+    kid: &[u8; 32],
+) -> Vec<u8> {
+    let inner = ProtoHandshake {
+        device_id: device_id.as_bytes().to_vec(),
+        account_id: account_id.as_bytes().to_vec(),
+        challenge: challenge.to_vec(),
+        challenge_response: proof.to_vec(),
+        protocol_major: Some(u32::from(NEGOTIATED_MAJOR)),
+        protocol_minor: Some(u32::from(NEGOTIATED_MINOR)),
+        requested_capabilities: Vec::new(),
+        generation,
+        accepted: false,
+        error_code: 0,
+        error_detail: String::new(),
+        device_signature_alg: COSE_ALG_ES256 as i32,
+        device_key_id: kid.to_vec(),
+    };
+    let envelope = envelope_for(
+        1,
+        challenge.to_vec(),
+        session_id,
+        generation,
+        0,
+        0,
+        inner.encode_to_vec(),
+    );
+    encode_frame(&envelope)
 }
 
-fn decode_server_hello(body: &[u8]) -> Result<ServerHello, HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_SERVER_HELLO {
+fn decode_server_hello(frame: &TrustedFrame) -> Result<ServerHello, HandshakeError> {
+    let TrustedInner::Handshake(inner) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
-            "expected a SERVER_HELLO frame",
+            "expected a HANDSHAKE frame",
         ));
-    }
-    let major = cursor.u16()?;
-    let minor = cursor.u16()?;
-    let proof = cursor.lp()?.to_vec();
-    let kid_bytes = cursor.lp()?;
-    let kid: [u8; 32] = kid_bytes.try_into().map_err(|_| {
-        HandshakeError::new("MALFORMED_FRAME", "device kid must be exactly 32 bytes")
-    })?;
-    let alg = cursor.i32()?;
-    cursor.expect_end()?;
+    };
+    let (Some(major), Some(minor)) = (inner.protocol_major, inner.protocol_minor) else {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "server hello is missing its version fields",
+        ));
+    };
     Ok(ServerHello {
-        major,
-        minor,
-        proof,
-        kid,
-        alg,
+        major: major as u16,
+        minor: minor as u16,
+        proof: inner.challenge_response.clone(),
+        kid: kid32(&inner.device_key_id)?,
+        alg: inner.device_signature_alg,
     })
 }
 
@@ -707,49 +772,79 @@ struct CredentialMessage {
 
 fn encode_credential(issued: &IssuedAuthorization) -> Vec<u8> {
     let payload = issued.payload();
-    let mut body = vec![KIND_CREDENTIAL];
-    put_lp(&mut body, payload.issuer.as_bytes());
-    put_lp(&mut body, payload.kid.as_bytes());
-    put_lp(&mut body, payload.account_id.as_bytes());
-    put_lp(&mut body, payload.device_id.as_bytes());
-    body.extend_from_slice(&payload.session_id);
-    put_u64(&mut body, payload.generation);
-    put_capabilities(&mut body, &payload.capabilities);
-    put_i64(&mut body, payload.issued_at_ms as i64);
-    put_i64(&mut body, payload.not_before_ms as i64);
-    put_i64(&mut body, payload.expires_at_ms as i64);
-    body.extend_from_slice(&payload.credential_id);
-    put_lp(&mut body, issued.sign1_bytes());
-    body
+    let inner = ProtoAuthorization {
+        issuer: payload.issuer.as_bytes().to_vec(),
+        key_id: payload.kid.as_bytes().to_vec(),
+        account_id: payload.account_id.as_bytes().to_vec(),
+        device_id: payload.device_id.as_bytes().to_vec(),
+        session_id: payload.session_id.to_vec(),
+        generation: payload.generation,
+        capabilities: capabilities_to_proto(&payload.capabilities),
+        issued_at_unix_ms: payload.issued_at_ms as i64,
+        not_before_unix_ms: payload.not_before_ms as i64,
+        expires_at_unix_ms: payload.expires_at_ms as i64,
+        credential_id: payload.credential_id.to_vec(),
+        signature: issued.sign1_bytes().to_vec(),
+    };
+    let envelope = envelope_for(
+        2,
+        payload.credential_id.to_vec(),
+        payload.session_id,
+        payload.generation,
+        1,
+        0,
+        inner.encode_to_vec(),
+    );
+    encode_frame(&envelope)
 }
 
-fn decode_credential(body: &[u8]) -> Result<CredentialMessage, HandshakeError> {
+fn decode_credential(frame: &TrustedFrame) -> Result<CredentialMessage, HandshakeError> {
     use crate::signature::AuthorizationPayloadV1;
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_CREDENTIAL {
+    let TrustedInner::Authorization(inner) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
-            "expected a CREDENTIAL frame",
+            "expected an AUTHORIZATION frame",
+        ));
+    };
+    if inner.session_id != frame.envelope.session_id
+        || inner.generation != frame.envelope.generation
+    {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "authorization session or generation does not match the envelope",
         ));
     }
+    let mut capabilities = Vec::with_capacity(inner.capabilities.len());
+    for value in &inner.capabilities {
+        capabilities.push(proto_capability_to_capability(*value).map_err(|_| {
+            HandshakeError::new(
+                "POLICY_DENIED",
+                format!("unknown or forbidden capability number {value}"),
+            )
+        })?);
+    }
     let payload = AuthorizationPayloadV1 {
-        issuer: cursor.lp_string()?,
-        kid: cursor.lp_string()?,
-        account_id: cursor.lp_string()?,
-        device_id: cursor.lp_string()?,
-        session_id: cursor.bytes16()?,
-        generation: cursor.u64()?,
-        capabilities: cursor.capabilities()?,
-        issued_at_ms: cursor.i64()? as u64,
-        not_before_ms: cursor.i64()? as u64,
-        expires_at_ms: cursor.i64()? as u64,
-        credential_id: cursor.bytes16()?,
+        issuer: utf8_field(&inner.issuer, "issuer")?,
+        kid: utf8_field(&inner.key_id, "key_id")?,
+        account_id: utf8_field(&inner.account_id, "account_id")?,
+        device_id: utf8_field(&inner.device_id, "device_id")?,
+        session_id: bytes16(&inner.session_id, "session_id")?,
+        generation: inner.generation,
+        capabilities,
+        issued_at_ms: u64::try_from(inner.issued_at_unix_ms).map_err(|_| {
+            HandshakeError::new("MALFORMED_FRAME", "issued_at_unix_ms must not be negative")
+        })?,
+        not_before_ms: u64::try_from(inner.not_before_unix_ms).map_err(|_| {
+            HandshakeError::new("MALFORMED_FRAME", "not_before_unix_ms must not be negative")
+        })?,
+        expires_at_ms: u64::try_from(inner.expires_at_unix_ms).map_err(|_| {
+            HandshakeError::new("MALFORMED_FRAME", "expires_at_unix_ms must not be negative")
+        })?,
+        credential_id: bytes16(&inner.credential_id, "credential_id")?,
         has_unknown_security_field: false,
     };
-    let sign1 = cursor.lp()?.to_vec();
-    cursor.expect_end()?;
     Ok(CredentialMessage {
-        issued: IssuedAuthorization::from_signed_parts(payload, sign1),
+        issued: IssuedAuthorization::from_signed_parts(payload, inner.signature.clone()),
     })
 }
 
@@ -762,82 +857,176 @@ struct Accept {
     generation: u64,
 }
 
-fn encode_accept(session_id: [u8; 16], generation: u64) -> Vec<u8> {
-    let mut body = vec![KIND_ACCEPT];
-    put_u16(&mut body, NEGOTIATED_MAJOR);
-    put_u16(&mut body, NEGOTIATED_MINOR);
-    body.extend_from_slice(&session_id);
-    put_u64(&mut body, generation);
-    body
-}
-
-fn decode_accept(body: &[u8]) -> Result<Accept, HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_ACCEPT {
-        return Err(HandshakeError::new(
-            "MALFORMED_FRAME",
-            "expected an ACCEPT frame",
-        ));
-    }
-    let accept = Accept {
-        major: cursor.u16()?,
-        minor: cursor.u16()?,
-        session_id: cursor.bytes16()?,
-        generation: cursor.u64()?,
+fn encode_accept(
+    session_id: [u8; 16],
+    device_id: &str,
+    account_id: &str,
+    generation: u64,
+    kid: &[u8; 32],
+) -> Vec<u8> {
+    let inner = ProtoHandshake {
+        device_id: device_id.as_bytes().to_vec(),
+        account_id: account_id.as_bytes().to_vec(),
+        challenge: Vec::new(),
+        challenge_response: Vec::new(),
+        protocol_major: Some(u32::from(NEGOTIATED_MAJOR)),
+        protocol_minor: Some(u32::from(NEGOTIATED_MINOR)),
+        requested_capabilities: Vec::new(),
+        generation,
+        accepted: true,
+        error_code: 0,
+        error_detail: String::new(),
+        device_signature_alg: COSE_ALG_ES256 as i32,
+        device_key_id: kid.to_vec(),
     };
-    cursor.expect_end()?;
-    Ok(accept)
+    let envelope = envelope_for(
+        1,
+        session_id.to_vec(),
+        session_id,
+        generation,
+        1,
+        0,
+        inner.encode_to_vec(),
+    );
+    encode_frame(&envelope)
 }
 
-fn encode_version_confirm() -> Vec<u8> {
-    let mut body = vec![KIND_VERSION_CONFIRM];
-    put_u16(&mut body, NEGOTIATED_MAJOR);
-    put_u16(&mut body, NEGOTIATED_MINOR);
-    body
-}
-
-fn decode_version_confirm(body: &[u8]) -> Result<(u16, u16), HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_VERSION_CONFIRM {
+fn decode_accept(frame: &TrustedFrame) -> Result<Accept, HandshakeError> {
+    let TrustedInner::Handshake(inner) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
-            "expected a VERSION_CONFIRM frame",
+            "expected a HANDSHAKE frame",
+        ));
+    };
+    if !inner.accepted {
+        return Err(HandshakeError::new(
+            "POLICY_DENIED",
+            "device did not accept the handshake",
         ));
     }
-    let major = cursor.u16()?;
-    let minor = cursor.u16()?;
-    cursor.expect_end()?;
-    Ok((major, minor))
+    let (Some(major), Some(minor)) = (inner.protocol_major, inner.protocol_minor) else {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "accept is missing its version fields",
+        ));
+    };
+    Ok(Accept {
+        major: major as u16,
+        minor: minor as u16,
+        session_id: bytes16(&frame.envelope.session_id, "session_id")?,
+        generation: frame.envelope.generation,
+    })
+}
+
+fn encode_version_confirm(
+    session_id: [u8; 16],
+    device_id: &str,
+    account_id: &str,
+    generation: u64,
+    kid: &[u8; 32],
+) -> Vec<u8> {
+    let inner = ProtoHandshake {
+        device_id: device_id.as_bytes().to_vec(),
+        account_id: account_id.as_bytes().to_vec(),
+        challenge: Vec::new(),
+        challenge_response: Vec::new(),
+        protocol_major: Some(u32::from(NEGOTIATED_MAJOR)),
+        protocol_minor: Some(u32::from(NEGOTIATED_MINOR)),
+        requested_capabilities: Vec::new(),
+        generation,
+        accepted: true,
+        error_code: 0,
+        error_detail: String::new(),
+        device_signature_alg: COSE_ALG_ES256 as i32,
+        device_key_id: kid.to_vec(),
+    };
+    let envelope = envelope_for(
+        1,
+        session_id.to_vec(),
+        session_id,
+        generation,
+        2,
+        0,
+        inner.encode_to_vec(),
+    );
+    encode_frame(&envelope)
+}
+
+fn decode_version_confirm(frame: &TrustedFrame) -> Result<(u16, u16), HandshakeError> {
+    let TrustedInner::Handshake(inner) = &frame.inner else {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "expected a HANDSHAKE frame",
+        ));
+    };
+    if !inner.accepted {
+        return Err(HandshakeError::new(
+            "POLICY_DENIED",
+            "version confirm was not accepted",
+        ));
+    }
+    let (Some(major), Some(minor)) = (inner.protocol_major, inner.protocol_minor) else {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "version confirm is missing its version fields",
+        ));
+    };
+    Ok((major as u16, minor as u16))
 }
 
 /// A decoded post-handshake frame (controller → device).
 #[derive(Debug, Clone, Copy)]
 struct PostFrame {
     frame_seq: u64,
-    kind: u8,
+    kind: i32,
 }
 
-fn encode_post_frame(frame_seq: u64, kind: u8) -> Vec<u8> {
-    let mut body = vec![KIND_POST_FRAME];
-    put_u64(&mut body, frame_seq);
-    put_u8(&mut body, kind);
-    body
+fn encode_post_frame(frame_seq: u64, kind: i32, session_id: [u8; 16], generation: u64) -> Vec<u8> {
+    let inner = ProtoControl {
+        input_type: kind,
+        input_seq: frame_seq,
+        parameters: Vec::new(),
+        authorization_context_ref: session_id.to_vec(),
+        generation,
+    };
+    let envelope = envelope_for(
+        3,
+        session_id.to_vec(),
+        session_id,
+        generation,
+        frame_seq,
+        frame_seq,
+        inner.encode_to_vec(),
+    );
+    encode_frame(&envelope)
 }
 
-fn decode_post_frame(body: &[u8]) -> Result<PostFrame, HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_POST_FRAME {
+fn decode_post_frame(frame: &TrustedFrame) -> Result<PostFrame, HandshakeError> {
+    let TrustedInner::Control(inner) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
-            "expected a post-handshake frame",
+            "expected a CONTROL frame",
+        ));
+    };
+    if inner.input_seq != frame.envelope.input_seq
+        || inner.generation != frame.envelope.generation
+        || !inner.parameters.is_empty()
+    {
+        return Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "post-handshake frame fields do not agree",
         ));
     }
-    let frame = PostFrame {
-        frame_seq: cursor.u64()?,
-        kind: cursor.u8()?,
-    };
-    cursor.expect_end()?;
-    Ok(frame)
+    match inner.input_type {
+        POST_FIRST_FRAME_MARKER | POST_INPUT_ATTEMPT => Ok(PostFrame {
+            frame_seq: frame.envelope.frame_seq,
+            kind: inner.input_type,
+        }),
+        _ => Err(HandshakeError::new(
+            "MALFORMED_FRAME",
+            "unknown post-handshake frame kind",
+        )),
+    }
 }
 
 /// Reply to a post-handshake frame.
@@ -850,45 +1039,80 @@ pub enum FrameReply {
     Error(HandshakeError),
 }
 
-fn encode_frame_ack(state: SessionState) -> Vec<u8> {
-    let mut body = vec![KIND_FRAME_ACK];
-    put_u8(
-        &mut body,
-        match state {
-            SessionState::TransportReady => 0,
-            SessionState::FirstFrame => 1,
-            _ => 2,
-        },
+fn encode_frame_ack(
+    state: SessionState,
+    session_id: [u8; 16],
+    generation: u64,
+    frame_seq: u64,
+) -> Vec<u8> {
+    let detail = match state {
+        SessionState::TransportReady => "ACK TransportReady",
+        SessionState::FirstFrame => "ACK FirstFrame",
+        // Any other state is not a state the handshake can ack; the
+        // peer's decoder rejects it as malformed (as before).
+        _ => "ACK Unknown",
+    };
+    let inner = ProtoError {
+        error_code: 0,
+        trace_id: Vec::new(),
+        session_id: session_id.to_vec(),
+        retryable: false,
+        detail: detail.to_string(),
+    };
+    let envelope = envelope_for(
+        4,
+        session_id.to_vec(),
+        session_id,
+        generation,
+        frame_seq,
+        0,
+        inner.encode_to_vec(),
     );
-    body
+    encode_frame(&envelope)
 }
 
-fn decode_frame_ack(body: &[u8]) -> Result<FrameReply, HandshakeError> {
-    let mut cursor = Cursor::new(body);
-    if cursor.u8()? != KIND_FRAME_ACK {
+fn decode_frame_ack(frame: &TrustedFrame) -> Result<FrameReply, HandshakeError> {
+    let TrustedInner::Error(error) = &frame.inner else {
         return Err(HandshakeError::new(
             "MALFORMED_FRAME",
-            "expected a FRAME_ACK frame",
+            "expected an ERROR frame",
         ));
-    }
-    let state = match cursor.u8()? {
-        0 => SessionState::TransportReady,
-        1 => SessionState::FirstFrame,
-        _ => {
-            return Err(HandshakeError::new(
+    };
+    if error.error_code == 0 {
+        return match error.detail.as_str() {
+            "ACK TransportReady" => Ok(FrameReply::Ack {
+                state: SessionState::TransportReady,
+            }),
+            "ACK FirstFrame" => Ok(FrameReply::Ack {
+                state: SessionState::FirstFrame,
+            }),
+            _ => Err(HandshakeError::new(
                 "MALFORMED_FRAME",
                 "unknown acknowledged state",
-            ));
-        }
-    };
-    cursor.expect_end()?;
-    Ok(FrameReply::Ack { state })
+            )),
+        };
+    }
+    Err(parse_error_frame(frame)?)
 }
 
-fn encode_close(reason: &str) -> Vec<u8> {
-    let mut body = vec![KIND_CLOSE];
-    put_lp(&mut body, reason.as_bytes());
-    body
+fn encode_close(reason: &str, session_id: [u8; 16], generation: u64, frame_seq: u64) -> Vec<u8> {
+    let inner = ProtoError {
+        error_code: 0,
+        trace_id: Vec::new(),
+        session_id: session_id.to_vec(),
+        retryable: false,
+        detail: format!("CLOSE {reason}"),
+    };
+    let envelope = envelope_for(
+        4,
+        session_id.to_vec(),
+        session_id,
+        generation,
+        frame_seq,
+        0,
+        inner.encode_to_vec(),
+    );
+    encode_frame(&envelope)
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,7 +1269,7 @@ impl DeviceServer {
             error: None,
         };
         match self.run_handshake(&mut stream, &mut session, &mut report, connect_deadline) {
-            Ok((lease_deadline, first_frame_deadline)) => {
+            Ok((lease_deadline, first_frame_deadline, next_frame_seq)) => {
                 report.completed_handshake = true;
                 match self.run_post_handshake(
                     &mut stream,
@@ -1053,6 +1277,7 @@ impl DeviceServer {
                     &mut report,
                     lease_deadline,
                     Some(first_frame_deadline),
+                    next_frame_seq,
                 ) {
                     Some(error) => {
                         report.error = Some(send_error(&mut stream, &error));
@@ -1105,23 +1330,33 @@ impl DeviceServer {
 
     /// Run the handshake half: hello → device proof → credential →
     /// accept → version confirm. On success returns the lease and
-    /// first-frame deadlines (monotonic `Instant`s).
+    /// first-frame deadlines (monotonic `Instant`s) plus the device
+    /// direction's next `frame_seq` (server-hello 0, accept 1, so
+    /// replies start at 2).
     fn run_handshake(
         &self,
         stream: &mut TcpStream,
         session: &mut Session,
         report: &mut DeviceConnectionReport,
         connect_deadline: Instant,
-    ) -> Result<(Instant, Instant), HandshakeError> {
+    ) -> Result<(Instant, Instant, u64), HandshakeError> {
         // 1. HELLO (connect timeout applies from connection start).
-        let hello_body = read_frame(stream, connect_deadline).map_err(|error| {
-            if error.code == "FRAME_TIMEOUT" {
-                HandshakeError::new("FRAME_TIMEOUT", "connect timeout waiting for HELLO")
-            } else {
-                error
+        // A scanner rejection (unknown field, duplicate, bad version,
+        // 0-RTT probe bytes, …) is sent back as an `Error` frame;
+        // a transport failure just propagates.
+        let hello_frame = match read_trusted_frame(stream, connect_deadline) {
+            Ok(frame) => frame,
+            Err(error) => {
+                if error.code == "FRAME_TIMEOUT" {
+                    return Err(HandshakeError::new(
+                        "FRAME_TIMEOUT",
+                        "connect timeout waiting for HELLO",
+                    ));
+                }
+                return Err(send_or_propagate(stream, error));
             }
-        })?;
-        let hello = match decode_hello(&hello_body) {
+        };
+        let hello = match decode_hello(&hello_frame) {
             Ok(hello) => hello,
             Err(error) => return Err(send_error(stream, &error)),
         };
@@ -1142,14 +1377,11 @@ impl DeviceServer {
         if let Err(error) = negotiate_strict(version) {
             return Err(send_error(stream, &error));
         }
-        // 3. 0-RTT is disabled (R-0): refuse, never execute early data.
-        if hello.zero_rtt || hello.has_early_data {
-            let error = HandshakeError::new(
-                "POLICY_DENIED",
-                "0-RTT is disabled on the v1 control channel (R-0)",
-            );
-            return Err(send_error(stream, &error));
-        }
+        // 3. 0-RTT is disabled (R-0). There is no explicit check here
+        // any more: the v1 `.proto` has no 0-RTT field, so a 0-RTT
+        // attempt arrives as extra wire data (unknown field 99) and
+        // the strict scanner already refused it `POLICY_DENIED` in
+        // step 1, before any proof or credential processing.
         if hello.generation != 1 {
             let error =
                 HandshakeError::new("POLICY_DENIED", "a new session must start at generation 1");
@@ -1176,16 +1408,32 @@ impl DeviceServer {
                 format!("device signing failed: {}", error.reason()),
             )
         })?;
-        write_frame(stream, &encode_server_hello(&proof, &self.kid))?;
+        write_frame(
+            stream,
+            &encode_server_hello(
+                hello.session_id,
+                &self.device_id,
+                &hello.account_id,
+                hello.challenge,
+                hello.generation,
+                &proof,
+                &self.kid,
+            ),
+        )?;
         // 5. Session authorization credential (Ed25519, alg -19).
-        let credential_body = read_frame(stream, connect_deadline).map_err(|error| {
-            if error.code == "FRAME_TIMEOUT" {
-                HandshakeError::new("FRAME_TIMEOUT", "connect timeout waiting for CREDENTIAL")
-            } else {
-                error
+        let credential_frame = match read_trusted_frame(stream, connect_deadline) {
+            Ok(frame) => frame,
+            Err(error) => {
+                if error.code == "FRAME_TIMEOUT" {
+                    return Err(HandshakeError::new(
+                        "FRAME_TIMEOUT",
+                        "connect timeout waiting for CREDENTIAL",
+                    ));
+                }
+                return Err(send_or_propagate(stream, error));
             }
-        })?;
-        let credential = match decode_credential(&credential_body) {
+        };
+        let credential = match decode_credential(&credential_frame) {
             Ok(credential) => credential,
             Err(error) => return Err(send_error(stream, &error)),
         };
@@ -1248,20 +1496,31 @@ impl DeviceServer {
         apply_model(session, SessionEvent::ConnectRequested)?;
         apply_model(session, SessionEvent::TransportEstablished)?;
         report.reached_transport_ready = true;
-        write_frame(stream, &encode_accept(hello.session_id, hello.generation))?;
+        write_frame(
+            stream,
+            &encode_accept(
+                hello.session_id,
+                &hello.device_id,
+                &hello.account_id,
+                hello.generation,
+                &self.kid,
+            ),
+        )?;
         // 7. Both sides confirm the negotiated version before the
         //    session is usable.
-        let confirm_body = read_frame(stream, connect_deadline).map_err(|error| {
-            if error.code == "FRAME_TIMEOUT" {
-                HandshakeError::new(
-                    "FRAME_TIMEOUT",
-                    "connect timeout waiting for VERSION_CONFIRM",
-                )
-            } else {
-                error
+        let confirm_frame = match read_trusted_frame(stream, connect_deadline) {
+            Ok(frame) => frame,
+            Err(error) => {
+                if error.code == "FRAME_TIMEOUT" {
+                    return Err(HandshakeError::new(
+                        "FRAME_TIMEOUT",
+                        "connect timeout waiting for VERSION_CONFIRM",
+                    ));
+                }
+                return Err(send_or_propagate(stream, error));
             }
-        })?;
-        let (major, minor) = match decode_version_confirm(&confirm_body) {
+        };
+        let (major, minor) = match decode_version_confirm(&confirm_frame) {
             Ok(version) => version,
             Err(error) => return Err(send_error(stream, &error)),
         };
@@ -1276,6 +1535,7 @@ impl DeviceServer {
         Ok((
             authorized_at + self.config.lease_timeout,
             authorized_at + self.config.first_frame_timeout,
+            2,
         ))
     }
 
@@ -1289,6 +1549,7 @@ impl DeviceServer {
         report: &mut DeviceConnectionReport,
         lease_deadline: Instant,
         mut first_frame_deadline: Option<Instant>,
+        mut next_frame_seq: u64,
     ) -> Option<HandshakeError> {
         loop {
             // Lease expiry is checked first: at the exact deadline the
@@ -1306,77 +1567,80 @@ impl DeviceServer {
             if let Some(first_frame) = first_frame_deadline {
                 deadline = deadline.min(first_frame);
             }
-            match read_frame(stream, deadline) {
-                Ok(body) => {
-                    if body.is_empty() {
-                        return Some(HandshakeError::new(
-                            "MALFORMED_FRAME",
-                            "empty frame after handshake",
-                        ));
-                    }
-                    match body[0] {
-                        KIND_POST_FRAME => {
-                            let frame = match decode_post_frame(&body) {
-                                Ok(frame) => frame,
-                                Err(error) => {
-                                    let _ = send_error(stream, &error);
-                                    return Some(error);
-                                }
-                            };
-                            // Frame-sequence enforcement is the S-04
-                            // line's; the handshake only notes the
-                            // value. (Reading it here keeps the field
-                            // live without claiming sequence checks.)
-                            let _ = frame.frame_seq;
-                            match frame.kind {
-                                POST_INPUT_ATTEMPT => {
-                                    report.input_attempts_rejected += 1;
-                                    let error = HandshakeError::new(
-                                        "INPUT_NOT_READY",
-                                        "input is only accepted in InputReady; the handshake never enters InputReady",
-                                    );
-                                    let _ = send_error(stream, &error);
-                                }
-                                POST_FIRST_FRAME_MARKER => {
-                                    if session.state() == SessionState::TransportReady {
-                                        if let Err(error) =
-                                            apply_model(session, SessionEvent::FrameDecoded)
-                                        {
-                                            return Some(error);
-                                        }
-                                        first_frame_deadline = None;
+            match read_trusted_frame(stream, deadline) {
+                Ok(frame) => match &frame.inner {
+                    TrustedInner::Control(_) => {
+                        let post = match decode_post_frame(&frame) {
+                            Ok(post) => post,
+                            Err(error) => {
+                                let _ = send_error(stream, &error);
+                                return Some(error);
+                            }
+                        };
+                        // Frame-sequence enforcement is the S-04
+                        // line's; the handshake only notes the
+                        // value. (Reading it here keeps the field
+                        // live without claiming sequence checks.)
+                        let _ = post.frame_seq;
+                        match post.kind {
+                            POST_INPUT_ATTEMPT => {
+                                report.input_attempts_rejected += 1;
+                                let error = HandshakeError::new(
+                                    "INPUT_NOT_READY",
+                                    "input is only accepted in InputReady; the handshake never enters InputReady",
+                                );
+                                let _ = send_error(stream, &error);
+                            }
+                            POST_FIRST_FRAME_MARKER => {
+                                if session.state() == SessionState::TransportReady {
+                                    if let Err(error) =
+                                        apply_model(session, SessionEvent::FrameDecoded)
+                                    {
+                                        return Some(error);
                                     }
-                                    let _ = write_frame(stream, &encode_frame_ack(session.state()));
+                                    first_frame_deadline = None;
                                 }
-                                _ => {
-                                    let error = HandshakeError::new(
-                                        "MALFORMED_FRAME",
-                                        "unknown post-handshake frame kind",
-                                    );
-                                    let _ = send_error(stream, &error);
-                                    return Some(error);
-                                }
+                                let _ = write_frame(
+                                    stream,
+                                    &encode_frame_ack(
+                                        session.state(),
+                                        report.session_id,
+                                        session.generation(),
+                                        next_frame_seq,
+                                    ),
+                                );
+                                next_frame_seq += 1;
+                            }
+                            _ => {
+                                let error = HandshakeError::new(
+                                    "MALFORMED_FRAME",
+                                    "unknown post-handshake frame kind",
+                                );
+                                let _ = send_error(stream, &error);
+                                return Some(error);
                             }
                         }
-                        KIND_CLOSE => {
-                            let _ = session.apply(SessionEvent::ClosedByUser);
-                            self.mark_closed(report.session_id);
-                            return None;
-                        }
-                        KIND_ERROR => {
-                            let _ = session.apply(SessionEvent::ClosedByUser);
-                            return None;
-                        }
-                        _ => {
-                            let error = HandshakeError::new(
-                                "MALFORMED_FRAME",
-                                "unexpected frame kind after handshake",
-                            );
-                            let _ = send_error(stream, &error);
-                            return Some(error);
-                        }
                     }
-                }
+                    TrustedInner::Error(error) => {
+                        // The controller's graceful close arrives as
+                        // an UNSPECIFIED-code error with a "CLOSE "
+                        // detail; any other peer error also ends the
+                        // session (the peer is reporting failure).
+                        let _ = session.apply(SessionEvent::ClosedByUser);
+                        if error.error_code == 0 && error.detail.starts_with("CLOSE ") {
+                            self.mark_closed(report.session_id);
+                        }
+                        return None;
+                    }
+                    _ => {
+                        let error = HandshakeError::new(
+                            "MALFORMED_FRAME",
+                            "unexpected frame kind after handshake",
+                        );
+                        let _ = send_error(stream, &error);
+                        return Some(error);
+                    }
+                },
                 Err(error) => {
                     if error.code == "FRAME_TIMEOUT" {
                         let now = Instant::now();
@@ -1405,10 +1669,23 @@ impl DeviceServer {
                         let _ = session.apply(SessionEvent::ClosedByUser);
                         return None;
                     }
+                    // A scanner rejection of a post-handshake frame
+                    // (unknown field, bad enum, …) is a terminal
+                    // protocol error: the caller sends it back.
                     return Some(error);
                 }
             }
         }
+    }
+}
+
+/// A read failure that is a protocol rejection gets sent back as an
+/// `Error` frame; a transport failure (timeout / peer gone) just
+/// propagates — there is nobody to send to, or nothing to send.
+fn send_or_propagate(stream: &mut TcpStream, error: HandshakeError) -> HandshakeError {
+    match error.code {
+        "FRAME_TIMEOUT" | "TRANSPORT_LOST" => error,
+        _ => send_error(stream, &error),
     }
 }
 
@@ -1452,10 +1729,12 @@ pub struct ControllerParams {
     pub device_kid: [u8; 32],
     /// The issued session authorization credential to present.
     pub issued: IssuedAuthorization,
-    /// Test-only 0-RTT probe: when true the hello carries the 0-RTT
-    /// flag and the device must refuse. Always false on the real path.
+    /// Test-only 0-RTT probe: when true the hello carries extra wire
+    /// data (unknown field 99) and the device must refuse it — the
+    /// v1 `.proto` has no 0-RTT field. Always false on the real path.
     pub attempt_zero_rtt: bool,
-    /// Test-only early data attached to the hello (0-RTT probe).
+    /// Test-only early data attached to the hello (0-RTT probe): any
+    /// non-empty value appends the same unknown-field probe.
     pub early_data: Vec<u8>,
 }
 
@@ -1492,40 +1771,47 @@ impl ControllerSession {
         self.send_post_frame(POST_INPUT_ATTEMPT)
     }
 
-    fn send_post_frame(&mut self, kind: u8) -> Result<FrameReply, HandshakeError> {
+    fn send_post_frame(&mut self, kind: i32) -> Result<FrameReply, HandshakeError> {
         let frame_seq = self.next_frame_seq;
         self.next_frame_seq += 1;
-        write_frame(&mut self.stream, &encode_post_frame(frame_seq, kind))?;
+        write_frame(
+            &mut self.stream,
+            &encode_post_frame(frame_seq, kind, self.session_id, self.generation),
+        )?;
         self.read_reply(self.config.first_frame_timeout)
     }
 
     /// Gracefully close the session (device records the id as closed).
     pub fn send_close(&mut self) -> Result<(), HandshakeError> {
+        let frame_seq = self.next_frame_seq;
+        self.next_frame_seq += 1;
         write_frame(
             &mut self.stream,
-            &encode_close("controller closing the session"),
+            &encode_close(
+                "controller closing the session",
+                self.session_id,
+                self.generation,
+                frame_seq,
+            ),
         )
     }
 
-    /// Send a raw frame body (test use: frames after close, malformed
-    /// probes). No reply is read.
-    pub fn send_raw_frame(&mut self, body: &[u8]) -> Result<(), HandshakeError> {
-        write_frame(&mut self.stream, body)
+    /// Send a raw wire frame (test use: frames after close, malformed
+    /// probes). `wire` must already carry its 4-byte length prefix.
+    /// No reply is read.
+    pub fn send_raw_frame(&mut self, wire: &[u8]) -> Result<(), HandshakeError> {
+        write_frame(&mut self.stream, wire)
     }
 
     /// Read one reply frame (ack or error), bounded by `timeout`.
     pub fn read_reply(&mut self, timeout: Duration) -> Result<FrameReply, HandshakeError> {
-        let body = read_frame(&mut self.stream, Instant::now() + timeout)?;
-        self.decode_reply(&body)
+        let frame = read_trusted_frame(&mut self.stream, Instant::now() + timeout)?;
+        self.decode_reply(&frame)
     }
 
-    fn decode_reply(&self, body: &[u8]) -> Result<FrameReply, HandshakeError> {
-        if body.is_empty() {
-            return Err(HandshakeError::new("MALFORMED_FRAME", "empty reply frame"));
-        }
-        match body[0] {
-            KIND_FRAME_ACK => decode_frame_ack(body),
-            KIND_ERROR => Err(parse_error_body(body)?),
+    fn decode_reply(&self, frame: &TrustedFrame) -> Result<FrameReply, HandshakeError> {
+        match &frame.inner {
+            TrustedInner::Error(_) => decode_frame_ack(frame),
             _ => Err(HandshakeError::new(
                 "MALFORMED_FRAME",
                 "unexpected reply kind",
@@ -1569,15 +1855,14 @@ pub fn run_controller_handshake(
             &params.early_data,
         ),
     )?;
-    // Device proof.
-    let server_hello_body = read_frame(&mut stream, connect_deadline)?;
-    let server_hello = match decode_server_hello(&server_hello_body) {
-        Ok(hello) => hello,
-        Err(_) if server_hello_body.first() == Some(&KIND_ERROR) => {
-            return Err(parse_error_body(&server_hello_body)?);
-        }
-        Err(error) => return Err(error),
-    };
+    // Device proof. A valid `Error` frame decodes fine through the
+    // trusted path, so a refusal arrives here as an `Error` inner
+    // message — not as a decode failure.
+    let server_hello_frame = read_trusted_frame(&mut stream, connect_deadline)?;
+    if let TrustedInner::Error(_) = &server_hello_frame.inner {
+        return Err(parse_error_frame(&server_hello_frame)?);
+    }
+    let server_hello = decode_server_hello(&server_hello_frame)?;
     if server_hello.major != NEGOTIATED_MAJOR || server_hello.minor != NEGOTIATED_MINOR {
         return Err(HandshakeError::new(
             "INCOMPATIBLE_VERSION",
@@ -1619,14 +1904,11 @@ pub fn run_controller_handshake(
     })?;
     // Session authorization credential.
     write_frame(&mut stream, &encode_credential(&params.issued))?;
-    let accept_body = read_frame(&mut stream, connect_deadline)?;
-    let accept = match decode_accept(&accept_body) {
-        Ok(accept) => accept,
-        Err(_) if accept_body.first() == Some(&KIND_ERROR) => {
-            return Err(parse_error_body(&accept_body)?);
-        }
-        Err(error) => return Err(error),
-    };
+    let accept_frame = read_trusted_frame(&mut stream, connect_deadline)?;
+    if let TrustedInner::Error(_) = &accept_frame.inner {
+        return Err(parse_error_frame(&accept_frame)?);
+    }
+    let accept = decode_accept(&accept_frame)?;
     if accept.major != NEGOTIATED_MAJOR || accept.minor != NEGOTIATED_MINOR {
         return Err(HandshakeError::new(
             "INCOMPATIBLE_VERSION",
@@ -1643,7 +1925,16 @@ pub fn run_controller_handshake(
         ));
     }
     // Both sides confirm the negotiated version before use.
-    write_frame(&mut stream, &encode_version_confirm())?;
+    write_frame(
+        &mut stream,
+        &encode_version_confirm(
+            params.session_id,
+            &params.device_id,
+            &params.account_id,
+            params.generation,
+            &params.device_kid,
+        ),
+    )?;
     Ok(ControllerSession {
         stream,
         config,
@@ -1651,7 +1942,9 @@ pub fn run_controller_handshake(
         generation: params.generation,
         negotiated: (NEGOTIATED_MAJOR, NEGOTIATED_MINOR),
         granted_capabilities: params.issued.payload().capabilities.clone(),
-        next_frame_seq: 0,
+        // Controller direction: hello 0, credential 1, confirm 2 —
+        // post-handshake frames continue at 3.
+        next_frame_seq: 3,
     })
 }
 
@@ -1708,14 +2001,13 @@ pub fn read_error_reply(
     stream: &mut TcpStream,
     timeout: Duration,
 ) -> Result<HandshakeError, HandshakeError> {
-    let body = read_frame(stream, Instant::now() + timeout)?;
-    if body.first() == Some(&KIND_ERROR) {
-        parse_error_body(&body)
-    } else {
-        Err(HandshakeError::new(
+    let frame = read_trusted_frame(stream, Instant::now() + timeout)?;
+    match &frame.inner {
+        TrustedInner::Error(_) => parse_error_frame(&frame),
+        _ => Err(HandshakeError::new(
             "MALFORMED_FRAME",
             "expected an ERROR frame in reply",
-        ))
+        )),
     }
 }
 
@@ -1757,7 +2049,9 @@ mod tests {
 
     #[test]
     fn wire_messages_round_trip() {
-        let hello = encode_hello(
+        // Every message now travels as a real Protobuf `Envelope`
+        // through the trusted receive path — no TLV anywhere.
+        let hello_wire = encode_hello(
             true,
             0,
             true,
@@ -1771,30 +2065,56 @@ mod tests {
             false,
             &[],
         );
-        let decoded = decode_hello(&hello).unwrap();
+        let hello_frame = decode_trusted_envelope(&hello_wire[4..]).unwrap();
+        let decoded = decode_hello(&hello_frame).unwrap();
         assert_eq!(decoded.account_id, "acct-1");
         assert_eq!(decoded.device_id, "dev-1");
         assert_eq!(decoded.generation, 1);
         assert_eq!(decoded.challenge, [0xAA; 16]);
-        assert!(!decoded.zero_rtt);
-        assert!(!decoded.has_early_data);
 
-        let accept = encode_accept([9u8; 16], 1);
-        let decoded = decode_accept(&accept).unwrap();
+        // A 0-RTT probe hello never decodes: the scanner refuses the
+        // extra wire data before any prost object exists.
+        let probe_wire = encode_hello(
+            true,
+            0,
+            true,
+            1,
+            [7u8; 16],
+            "acct-1",
+            "dev-1",
+            1,
+            &[Capability::ViewDesktop],
+            [0xAA; 16],
+            true,
+            b"early",
+        );
+        assert_eq!(
+            decode_trusted_envelope(&probe_wire[4..])
+                .unwrap_err()
+                .error_code(),
+            "POLICY_DENIED"
+        );
+
+        let accept_wire = encode_accept([9u8; 16], "dev-1", "acct-1", 1, &[0u8; 32]);
+        let accept_frame = decode_trusted_envelope(&accept_wire[4..]).unwrap();
+        let decoded = decode_accept(&accept_frame).unwrap();
         assert_eq!(decoded.session_id, [9u8; 16]);
         assert_eq!(decoded.generation, 1);
 
-        let confirm = encode_version_confirm();
-        assert_eq!(decode_version_confirm(&confirm).unwrap(), (0, 1));
+        let confirm_wire = encode_version_confirm([9u8; 16], "dev-1", "acct-1", 1, &[0u8; 32]);
+        let confirm_frame = decode_trusted_envelope(&confirm_wire[4..]).unwrap();
+        assert_eq!(decode_version_confirm(&confirm_frame).unwrap(), (0, 1));
 
-        let frame = encode_post_frame(0, POST_INPUT_ATTEMPT);
-        let decoded = decode_post_frame(&frame).unwrap();
-        assert_eq!(decoded.frame_seq, 0);
+        let frame_wire = encode_post_frame(3, POST_INPUT_ATTEMPT, [9u8; 16], 1);
+        let post_frame = decode_trusted_envelope(&frame_wire[4..]).unwrap();
+        let decoded = decode_post_frame(&post_frame).unwrap();
+        assert_eq!(decoded.frame_seq, 3);
         assert_eq!(decoded.kind, POST_INPUT_ATTEMPT);
 
-        let ack = encode_frame_ack(SessionState::FirstFrame);
+        let ack_wire = encode_frame_ack(SessionState::FirstFrame, [9u8; 16], 1, 2);
+        let ack_frame = decode_trusted_envelope(&ack_wire[4..]).unwrap();
         assert_eq!(
-            decode_frame_ack(&ack).unwrap(),
+            decode_frame_ack(&ack_frame).unwrap(),
             FrameReply::Ack {
                 state: SessionState::FirstFrame
             }
@@ -1802,38 +2122,64 @@ mod tests {
 
         // Unknown capability numbers (including 8 = automation.execute)
         // are refused at decode time, never silently dropped.
-        let mut bad_caps = vec![KIND_HELLO];
-        put_u8(&mut bad_caps, 1);
-        put_u16(&mut bad_caps, 0);
-        put_u8(&mut bad_caps, 1);
-        put_u16(&mut bad_caps, 1);
-        bad_caps.extend_from_slice(&[7u8; 16]);
-        put_lp(&mut bad_caps, b"acct-1");
-        put_lp(&mut bad_caps, b"dev-1");
-        put_u64(&mut bad_caps, 1);
-        put_u32(&mut bad_caps, 1);
-        put_u16(&mut bad_caps, 8);
-        put_lp(&mut bad_caps, &[0xAA; 16]);
-        put_u8(&mut bad_caps, 0);
-        put_lp(&mut bad_caps, &[]);
-        assert_eq!(decode_hello(&bad_caps).unwrap_err().code, "POLICY_DENIED");
+        let bad = ProtoHandshake {
+            protocol_major: Some(0),
+            protocol_minor: Some(1),
+            device_id: b"dev-1".to_vec(),
+            account_id: b"acct-1".to_vec(),
+            challenge: vec![0xAA; 16],
+            requested_capabilities: vec![8],
+            generation: 1,
+            device_signature_alg: -7,
+            device_key_id: vec![0u8; 32],
+            ..Default::default()
+        };
+        let envelope = envelope_for(1, vec![0xAA; 16], [7u8; 16], 1, 0, 0, bad.encode_to_vec());
+        assert_eq!(
+            decode_trusted_envelope(&envelope.encode_to_vec())
+                .unwrap_err()
+                .error_code(),
+            "POLICY_DENIED"
+        );
     }
 
     #[test]
     fn error_frames_round_trip_and_unknown_codes_are_contained() {
-        let mut body = vec![KIND_ERROR];
-        put_lp(&mut body, b"SESSION_EXPIRED");
-        put_lp(&mut body, b"session is closed");
-        let error = parse_error_body(&body).unwrap();
+        use std::net::TcpListener;
+        // `send_error` over a real loopback pair: SESSION_EXPIRED
+        // round-trips through the trusted path.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut sender = TcpStream::connect(addr).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        let sent = HandshakeError::new("SESSION_EXPIRED", "session is closed");
+        assert_eq!(send_error(&mut sender, &sent), sent);
+        let frame =
+            read_trusted_frame(&mut receiver, Instant::now() + Duration::from_secs(2)).unwrap();
+        let error = parse_error_frame(&frame).unwrap();
         assert_eq!(error.code, "SESSION_EXPIRED");
         assert_eq!(error.detail, "session is closed");
 
-        let mut body = vec![KIND_ERROR];
-        put_lp(&mut body, b"SOMETHING_ELSE");
-        put_lp(&mut body, b"mystery");
-        let error = parse_error_body(&body).unwrap();
-        assert_eq!(error.code, "POLICY_DENIED");
-        assert!(error.detail.contains("SOMETHING_ELSE"));
+        // INTERNAL_ERROR has no v1 enum value: it travels as
+        // UNSPECIFIED + detail prefix and comes back as INTERNAL_ERROR.
+        let sent = HandshakeError::new("INTERNAL_ERROR", "boom");
+        assert_eq!(send_error(&mut sender, &sent), sent);
+        let frame =
+            read_trusted_frame(&mut receiver, Instant::now() + Duration::from_secs(2)).unwrap();
+        let error = parse_error_frame(&frame).unwrap();
+        assert_eq!(error.code, "INTERNAL_ERROR");
+        assert_eq!(error.detail, "boom");
+
+        // An unknown error-code enum value (99) is refused by the
+        // scanner before prost runs — contained as POLICY_DENIED.
+        let bad = ProtoError {
+            error_code: 99,
+            detail: "mystery".to_string(),
+            ..Default::default()
+        };
+        let envelope = envelope_for(4, Vec::new(), [0u8; 16], 0, 0, 0, bad.encode_to_vec());
+        let rejection = decode_trusted_envelope(&envelope.encode_to_vec()).unwrap_err();
+        assert_eq!(rejection.error_code(), "POLICY_DENIED");
     }
 
     #[test]

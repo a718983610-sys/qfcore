@@ -22,3 +22,23 @@ p256 = "0.14"
 # SHA-256 for the device key fingerprint (kid) and the COSE Sig_structure
 # digest (S-08A, ADR-004 §2.8 B.4).
 sha2 = "0.10"
+# Protobuf wire types generated from the single source of truth
+# `proto/qfcore/v1/core.proto` (Sprint 03 L3, prost integration).
+# prost 0.14.6 / prost-build 0.14.6 are version-locked (`=`): the
+# generated code shape (enums as i32, `optional` scalars as Option)
+# is part of the compatibility proof in docs/adr/003-serialization.md
+# §2.10.7. Plain prost decoding DISCARDS unknown fields, so generated
+# types must never be used directly on the trusted receive path: the
+# hand-written scanner in `frame.rs` runs first (see `proto.rs`).
+# prost-reflect was evaluated (0.16.5) and NOT adopted: the scanner
+# already owns unknown-field detection, and a second decoder would
+# duplicate that job (ADR-003 §2.10.7).
+prost = "=0.14.6"
+
+[build-dependencies]
+# Build-time .proto -> Rust code generation (prost-build 0.14.6,
+# version-locked with prost). Requires a `protoc` binary >= 3.15
+# (`optional` fields): local builds use ~/.local/bin/protoc 30.2,
+# CI installs protobuf-compiler when missing (see .github/workflows/ci.yml).
+# Generated code goes to OUT_DIR and is never committed.
+prost-build = "=0.14.6"
