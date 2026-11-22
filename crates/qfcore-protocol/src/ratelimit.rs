@@ -496,6 +496,21 @@ impl IpcRateLimitStore {
     /// testable decision instead of an implicit absence of a call.
     /// `now_ms` is accepted for call-site symmetry with the other
     /// checks and is intentionally unused.
+    ///
+    /// This method answers only one question — "is this call refused
+    /// by rate limiting?" — and provides no business authorization
+    /// (B-04-R3). A return of `Allowed` does **not** mean the caller
+    /// has passed identity verification or business authorization:
+    /// bypassing the A / C tiers is not bypassing authentication,
+    /// authorization, scope limits, or audit (B-04-R1). The caller
+    /// must already hold a verified emergency prerequisite — an
+    /// `AuthorizedEmergencyContext`-style context, i.e. either an
+    /// authenticated emergency-management revocation context or a
+    /// legitimate local safety stop-loss context (B-04-R2) — before
+    /// calling this method; anonymous / unauthenticated requests
+    /// must never enter through this entry point. See
+    /// `docs/QFCORE-IPC-SECURITY-v1.md` §5 / §7 and appendix
+    /// T-AG-24～T-AG-26 (QFCORE-ADR-019 B-04).
     pub fn check_emergency_action(&self, _now_ms: u64) -> RateLimitDecision {
         RateLimitDecision::Allowed { alert: false }
     }
