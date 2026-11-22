@@ -5,10 +5,19 @@
 //! there is no real clock, no sleep, and no wall time here. Tests
 //! advance time by passing larger `now_ms` values (fake clock).
 //!
-//! The four bucket rules are the single definition in
+//! The Q-1 bucket rules are the single definition in
 //! [`crate::contract`] (`RATE_LIMIT_*`); this module only applies
 //! them. Registration and login are counted separately; account,
 //! device and source address each get an independent bucket.
+//!
+//! The IPC three-tier limiter ([`IpcRateLimitStore`], ADR-013 v2
+//! §三.9) lives in this file too because it reuses the same
+//! [`FailureBucket`] mechanism — but it is a separate limiter with
+//! its own frozen rules ([`crate::contract::RATE_LIMIT_IPC_CALLER`],
+//! [`crate::contract::RATE_LIMIT_IPC_BROKER_GLOBAL`]) and its own store. Q-1 buckets
+//! must never be reused to stand in for IPC limits: the counted
+//! objects, windows and cooldowns are all different (ADR-006
+//! §2.7.2).
 //!
 //! Anti-lockout rules (frozen by the ruling):
 //! * buckets are keyed per (identity, source): failures from a
@@ -30,7 +39,8 @@
 
 use crate::contract::{
     RateLimitRule, RATE_LIMIT_DEVICE_REGISTRATION_CHALLENGE, RATE_LIMIT_DEVICE_REGISTRATION_IP,
-    RATE_LIMIT_LOGIN_ACCOUNT, RATE_LIMIT_LOGIN_IP,
+    RATE_LIMIT_IPC_BROKER_GLOBAL, RATE_LIMIT_IPC_CALLER, RATE_LIMIT_LOGIN_ACCOUNT,
+    RATE_LIMIT_LOGIN_IP,
 };
 use std::collections::HashMap;
 
@@ -310,6 +320,184 @@ impl RateLimitStore {
         {
             bucket.record_success();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPC rate limiting (ADR-013 v2 §三.9, QFCORE-ADR-013 Q9, frozen;
+// ADR-006 §2.7.2). Model only, same fake-clock discipline as the
+// Q-1 store above: every method takes `now_ms: u64` explicitly —
+// no real clock, no sleep, no wall time.
+// ---------------------------------------------------------------------------
+
+/// Which IPC channel a call arrived on. IPC-A (control) and IPC-B
+/// (signature) are accounted separately: a caller cooling on one
+/// channel is not cooled on the other, and failures on one channel
+/// never fill the other channel's per-caller bucket. The single
+/// per-Broker global bucket, by contrast, counts failures on both
+/// channels: the ruling says "single Broker, 60 seconds, 30
+/// failures (all callers combined)", not "per channel".
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum IpcChannel {
+    /// IPC-A control channel: QFCore service ↔ new user-session Agent.
+    Control,
+    /// IPC-B signature channel: Agent / QFCore service ↔ Broker.
+    Signature,
+}
+
+/// An IPC caller, identified only by what the operating system
+/// vouches for. There is deliberately no constructor that takes a
+/// client-reported PID, SID string or process name: those are
+/// forgeable and must never be used as the limiter's bucket key
+/// (ADR-013 v2 §三.9, "caller identification"; ADR-006 §2.7.2).
+/// The trusted identity is the Windows access token / service
+/// identity captured by the IPC endpoint at connection time; the
+/// model stores it as an opaque string supplied by that trusted
+/// endpoint, never by the caller itself.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub enum IpcCallerId {
+    /// A verified caller: the opaque identity derived from its
+    /// trusted Windows access token / service identity.
+    Authenticated(String),
+    /// Anonymous or unidentifiable requests. All such requests share
+    /// one bucket on purpose: they must never be mixed into a
+    /// verified caller's bucket, and a flood of anonymous failures
+    /// must never cool an authenticated caller.
+    Unauthenticated,
+}
+
+impl IpcCallerId {
+    /// A verified caller from its trusted token / service identity.
+    pub fn authenticated(identity: &str) -> Self {
+        Self::Authenticated(identity.to_string())
+    }
+}
+
+/// IPC three-tier limiter for one Broker (ADR-013 Q9 frozen values,
+/// see [`RATE_LIMIT_IPC_CALLER`] and
+/// [`RATE_LIMIT_IPC_BROKER_GLOBAL`]).
+///
+/// * Per-caller buckets (档位 A + B) are keyed by
+///   ([`IpcChannel`], [`IpcCallerId`]): 5 failures in 60 s refuse
+///   that caller's new requests on that channel for 120 s; 3
+///   failures raise the alert (a signal, not a refusal).
+/// * One global bucket (档位 C) counts every failure at this Broker
+///   across both channels and all callers: 30 failures in 60 s
+///   limit *new unauthenticated* requests for 60 s.
+/// * The global bucket never refuses an already-authenticated
+///   caller's new request and never interrupts an established
+///   authenticated session: this store holds no session state at
+///   all, and `check_ipc_request` consults the global bucket only
+///   for [`IpcCallerId::Unauthenticated`].
+/// * Already-authorized emergency actions (emergency revocation,
+///   session close, local safety stop-loss) bypass the limiter
+///   entirely: they never consult any bucket here. The bypass is
+///   explicit — see [`IpcRateLimitStore::check_emergency_action`] —
+///   so a test can pin it, rather than relying on "no code path
+///   happens to call the limiter".
+#[derive(Debug, Default)]
+pub struct IpcRateLimitStore {
+    /// Per-caller buckets, keyed by (channel, caller).
+    per_caller: HashMap<(IpcChannel, IpcCallerId), FailureBucket>,
+    /// Single per-Broker global bucket (all callers, both channels).
+    global: Option<FailureBucket>,
+}
+
+impl IpcRateLimitStore {
+    /// An empty store (no buckets yet; unknown keys decide
+    /// `Allowed { alert: false }`, exactly like known idle keys).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn per_caller_bucket(
+        &mut self,
+        channel: IpcChannel,
+        caller: &IpcCallerId,
+    ) -> &mut FailureBucket {
+        self.per_caller
+            .entry((channel, caller.clone()))
+            .or_insert_with(|| FailureBucket::new(RATE_LIMIT_IPC_CALLER))
+    }
+
+    fn global_bucket(&mut self) -> &mut FailureBucket {
+        self.global
+            .get_or_insert_with(|| FailureBucket::new(RATE_LIMIT_IPC_BROKER_GLOBAL))
+    }
+
+    /// Record one IPC authentication failure for (`channel`,
+    /// `caller`) at `now_ms`. Both the per-caller bucket and the
+    /// global bucket are charged; the returned decision is the one
+    /// that applies to the *same caller's* next new request: the
+    /// per-caller decision for an authenticated caller (the global
+    /// bucket never refuses them), the stricter of the two for an
+    /// unauthenticated caller.
+    pub fn record_ipc_failure(
+        &mut self,
+        channel: IpcChannel,
+        caller: &IpcCallerId,
+        now_ms: u64,
+    ) -> RateLimitDecision {
+        let caller_decision = self
+            .per_caller_bucket(channel, caller)
+            .record_failure(now_ms);
+        let global_decision = self.global_bucket().record_failure(now_ms);
+        match caller {
+            IpcCallerId::Authenticated(_) => caller_decision,
+            IpcCallerId::Unauthenticated => stricter(caller_decision, global_decision),
+        }
+    }
+
+    /// Check a new IPC request from (`channel`, `caller`) without
+    /// recording it. An authenticated caller is judged by its
+    /// per-caller bucket only; an unauthenticated caller by its
+    /// shared bucket and the global bucket, stricter wins.
+    pub fn check_ipc_request(
+        &self,
+        channel: IpcChannel,
+        caller: &IpcCallerId,
+        now_ms: u64,
+    ) -> RateLimitDecision {
+        let caller_decision = self
+            .per_caller
+            .get(&(channel, caller.clone()))
+            .map(|bucket| bucket.check(now_ms))
+            .unwrap_or(RateLimitDecision::Allowed { alert: false });
+        match caller {
+            IpcCallerId::Authenticated(_) => caller_decision,
+            IpcCallerId::Unauthenticated => {
+                let global_decision = self
+                    .global
+                    .as_ref()
+                    .map(|bucket| bucket.check(now_ms))
+                    .unwrap_or(RateLimitDecision::Allowed { alert: false });
+                stricter(caller_decision, global_decision)
+            }
+        }
+    }
+
+    /// Record a verified IPC authentication for (`channel`,
+    /// `caller`): that caller's per-caller bucket resets. The
+    /// global bucket is shared with all other callers and is NOT
+    /// reset by one success (same rule as the Q-1 per-IP buckets).
+    pub fn record_ipc_success(&mut self, channel: IpcChannel, caller: &IpcCallerId) {
+        if let Some(bucket) = self.per_caller.get_mut(&(channel, caller.clone())) {
+            bucket.record_success();
+        }
+    }
+
+    /// Whether an already-authorized emergency action (emergency
+    /// revocation, session close, local safety stop-loss) may
+    /// proceed at `now_ms`. Always allowed, by design: emergency
+    /// actions travel an independent channel and are never subject
+    /// to the A / C tiers, no matter how many unauthenticated
+    /// failures have piled up. This method consults no bucket and
+    /// records nothing; it exists so the bypass is an explicit,
+    /// testable decision instead of an implicit absence of a call.
+    /// `now_ms` is accepted for call-site symmetry with the other
+    /// checks and is intentionally unused.
+    pub fn check_emergency_action(&self, _now_ms: u64) -> RateLimitDecision {
+        RateLimitDecision::Allowed { alert: false }
     }
 }
 
@@ -653,6 +841,304 @@ mod tests {
         assert_eq!(
             store.check_login("acct-1", "10.0.0.7", 10),
             RateLimitDecision::Allowed { alert: false }
+        );
+    }
+
+    // -- IPC three-tier limits (ADR-013 v2 §三.9, T-AG-IPC-RL-01~03) --
+
+    #[test]
+    fn t_ag_ipc_rl_01_single_caller_limit() {
+        // T-AG-IPC-RL-01 (档位 A): one verified caller, 5
+        // authentication failures in 60 s -> that caller's new
+        // requests refused for 120 s; cooling ends, no permanent ban.
+        assert_eq!(
+            RATE_LIMIT_IPC_CALLER,
+            RateLimitRule {
+                window_ms: 60_000,
+                max_failures: 5,
+                cooldown_ms: 120_000,
+                alert_threshold: 3,
+            }
+        );
+        let mut store = IpcRateLimitStore::new();
+        let caller = IpcCallerId::authenticated("svc-qfcore/token-aaa");
+        let mut now_ms = 0u64;
+        for failure in 1..=5u32 {
+            let decision = store.record_ipc_failure(IpcChannel::Control, &caller, now_ms);
+            match failure {
+                1 | 2 => assert_eq!(decision, RateLimitDecision::Allowed { alert: false }),
+                3 | 4 => assert_eq!(
+                    decision,
+                    RateLimitDecision::Allowed { alert: true },
+                    "3rd failure raises the alert (still allowed, T-AG-IPC-RL-02)"
+                ),
+                5 => assert_eq!(
+                    decision,
+                    RateLimitDecision::Cooling {
+                        retry_after_ms: 120_000
+                    },
+                    "5th failure in 60 s triggers the 120 s refusal at once"
+                ),
+                _ => unreachable!(),
+            }
+            now_ms += 1_000;
+        }
+        // 1 ms into the cooldown: still refused, Retry-After counts down.
+        // (5th failure landed at t=4000, so cooling runs to t=124000;
+        // at t=5000 the remaining refusal is 119000 ms.)
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &caller, now_ms),
+            RateLimitDecision::Cooling {
+                retry_after_ms: 119_000
+            }
+        );
+        // Exactly at the cooldown end the caller is accepted again,
+        // with a fresh count (no permanent ban).
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &caller, now_ms + 119_000),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        assert_eq!(
+            store.record_ipc_failure(IpcChannel::Control, &caller, now_ms + 119_000),
+            RateLimitDecision::Allowed { alert: false }
+        );
+
+        // A different verified caller is untouched by the first
+        // caller's cooling: buckets are keyed by trusted identity,
+        // and there is no PID / SID-string / process-name key to
+        // forge — the store's API takes only the token-derived
+        // identity, so a self-reported PID cannot move a failure
+        // into (or out of) another caller's bucket.
+        let other = IpcCallerId::authenticated("svc-broker/token-bbb");
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &other, now_ms),
+            RateLimitDecision::Allowed { alert: false }
+        );
+
+        // IPC-A and IPC-B are accounted separately: cooling the
+        // caller on the control channel does not cool the same
+        // caller on the signature channel — and the same A-tier
+        // trigger applies on IPC-B on its own count.
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Signature, &caller, now_ms),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        for failure in 1..=5u32 {
+            let decision = store.record_ipc_failure(
+                IpcChannel::Signature,
+                &caller,
+                now_ms + u64::from(failure),
+            );
+            if failure < 5 {
+                assert!(decision.is_allowed());
+            } else {
+                assert_eq!(
+                    decision,
+                    RateLimitDecision::Cooling {
+                        retry_after_ms: 120_000
+                    },
+                    "5th failure on IPC-B triggers its own 120 s refusal"
+                );
+            }
+        }
+
+        // Window boundary: failures older than 60 s no longer count.
+        let mut fresh = IpcRateLimitStore::new();
+        for at_ms in [0u64, 1_000, 2_000, 3_000] {
+            assert!(fresh
+                .record_ipc_failure(IpcChannel::Control, &caller, at_ms)
+                .is_allowed());
+        }
+        // At 64 s all four old failures have aged out of the window
+        // (the newest was at t=3000, i.e. 61000 ms old > 60000 ms),
+        // so this 5th failure counts as the 1st, not the trip.
+        // (Note the window boundary is inclusive, as in the Q-1
+        // buckets: a failure exactly 60000 ms old still counts, so
+        // probing at 61 s would still retain three of the four.)
+        assert_eq!(
+            fresh.record_ipc_failure(IpcChannel::Control, &caller, 64_000),
+            RateLimitDecision::Allowed { alert: false }
+        );
+
+        // Unauthenticated requests share one separate bucket: five
+        // anonymous failures cool anonymous callers, never a
+        // verified caller.
+        let mut anon = IpcRateLimitStore::new();
+        for attempt in 1..=5u32 {
+            let decision = anon.record_ipc_failure(
+                IpcChannel::Signature,
+                &IpcCallerId::Unauthenticated,
+                u64::from(attempt),
+            );
+            if attempt < 5 {
+                assert!(decision.is_allowed());
+            } else {
+                assert_eq!(
+                    decision,
+                    RateLimitDecision::Cooling {
+                        retry_after_ms: 120_000
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            anon.check_ipc_request(IpcChannel::Signature, &caller, 10),
+            RateLimitDecision::Allowed { alert: false },
+            "anonymous flood must never cool a verified caller"
+        );
+    }
+
+    #[test]
+    fn t_ag_ipc_rl_02_caller_alert() {
+        // T-AG-IPC-RL-02 (档位 B): one verified caller, 3 failures
+        // in 60 s -> safety alert at once. The alert is a signal,
+        // not a refusal: the 3rd failure itself is still processed
+        // as a normal failure (Allowed), and the alert is recorded
+        // alongside the refusal bookkeeping.
+        let mut store = IpcRateLimitStore::new();
+        let caller = IpcCallerId::authenticated("svc-qfcore/token-aaa");
+        assert_eq!(
+            store.record_ipc_failure(IpcChannel::Control, &caller, 0),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        assert_eq!(
+            store.record_ipc_failure(IpcChannel::Control, &caller, 1_000),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        assert_eq!(
+            store.record_ipc_failure(IpcChannel::Control, &caller, 2_000),
+            RateLimitDecision::Allowed { alert: true },
+            "3rd failure in 60 s triggers the alert at once"
+        );
+        // The alert persists while the failures stay in the window
+        // (a pure check shows it), and a verified success clears it.
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &caller, 2_500),
+            RateLimitDecision::Allowed { alert: true }
+        );
+        store.record_ipc_success(IpcChannel::Control, &caller);
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &caller, 2_500),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        // A success on one channel does not clear the other
+        // channel's bucket (channels are accounted separately).
+        store.record_ipc_failure(IpcChannel::Control, &caller, 3_000);
+        store.record_ipc_failure(IpcChannel::Control, &caller, 4_000);
+        store.record_ipc_failure(IpcChannel::Control, &caller, 5_000);
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &caller, 5_500),
+            RateLimitDecision::Allowed { alert: true }
+        );
+        store.record_ipc_success(IpcChannel::Signature, &caller);
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &caller, 5_500),
+            RateLimitDecision::Allowed { alert: true },
+            "success on IPC-B must not clear the IPC-A bucket"
+        );
+    }
+
+    #[test]
+    fn t_ag_ipc_rl_03_broker_global_limit() {
+        // T-AG-IPC-RL-03 (档位 C): one Broker, 30 failures in 60 s
+        // across all callers -> new unauthenticated requests limited
+        // for 60 s; authenticated callers and authorized emergency
+        // actions are unaffected; cooling ends, no permanent ban.
+        assert_eq!(
+            RATE_LIMIT_IPC_BROKER_GLOBAL,
+            RateLimitRule {
+                window_ms: 60_000,
+                max_failures: 30,
+                cooldown_ms: 60_000,
+                // The ruling defines no separate alert threshold for
+                // the global tier: alert == max, so the bucket raises
+                // no standalone alert — the 30th failure triggers
+                // the cooldown directly.
+                alert_threshold: 30,
+            }
+        );
+        let mut store = IpcRateLimitStore::new();
+        // Vary the caller per attempt so no single per-caller bucket
+        // trips: only the shared per-Broker global bucket is being
+        // exercised here. Mix both channels: the global bucket counts
+        // all failures at this Broker.
+        for attempt in 1..=30u32 {
+            let caller = IpcCallerId::authenticated(&format!("svc-qfcore/token-{attempt:02}"));
+            let channel = if attempt % 2 == 0 {
+                IpcChannel::Control
+            } else {
+                IpcChannel::Signature
+            };
+            let decision = store.record_ipc_failure(channel, &caller, u64::from(attempt));
+            // Each individual caller failed only once: no per-caller
+            // refusal, and no per-caller alert.
+            assert_eq!(decision, RateLimitDecision::Allowed { alert: false });
+            if attempt < 30 {
+                assert_eq!(
+                    store.check_ipc_request(
+                        IpcChannel::Signature,
+                        &IpcCallerId::Unauthenticated,
+                        u64::from(attempt)
+                    ),
+                    RateLimitDecision::Allowed { alert: false }
+                );
+            }
+        }
+        // The 30th failure triggers the global limit at once: a new
+        // unauthenticated request is refused for 60 s.
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Signature, &IpcCallerId::Unauthenticated, 30),
+            RateLimitDecision::Cooling {
+                retry_after_ms: 60_000
+            }
+        );
+        // An already-authenticated caller with a clean per-caller
+        // bucket is NOT refused by the global tier (tier C limits
+        // only new unauthenticated requests).
+        let clean = IpcCallerId::authenticated("svc-qfcore/token-clean");
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Control, &clean, 30),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        // An already-authorized emergency action (emergency
+        // revocation, session close, local safety stop-loss) is
+        // never blocked by the global tier, even while it is
+        // cooling — and likewise never blocked by a per-caller
+        // cooling (see below).
+        assert_eq!(
+            store.check_emergency_action(30),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        // Cooling ends exactly at now + 60 s: unauthenticated
+        // requests are accepted again, with a fresh count.
+        assert_eq!(
+            store.check_ipc_request(IpcChannel::Signature, &IpcCallerId::Unauthenticated, 60_030),
+            RateLimitDecision::Allowed { alert: false }
+        );
+        assert_eq!(
+            store.record_ipc_failure(IpcChannel::Signature, &IpcCallerId::Unauthenticated, 60_030),
+            RateLimitDecision::Allowed { alert: false }
+        );
+
+        // Emergency actions also bypass a per-caller (tier A)
+        // cooling: drive one caller to 5 failures, then confirm the
+        // emergency path is still open while that caller's normal
+        // new requests are refused.
+        let mut single = IpcRateLimitStore::new();
+        let victim = IpcCallerId::authenticated("svc-qfcore/token-victim");
+        for attempt in 1..=5u32 {
+            single.record_ipc_failure(IpcChannel::Control, &victim, u64::from(attempt));
+        }
+        assert_eq!(
+            single.check_ipc_request(IpcChannel::Control, &victim, 10),
+            RateLimitDecision::Cooling {
+                retry_after_ms: 119_995
+            }
+        );
+        assert_eq!(
+            single.check_emergency_action(10),
+            RateLimitDecision::Allowed { alert: false },
+            "tier A cooling must never block an authorized emergency action"
         );
     }
 }

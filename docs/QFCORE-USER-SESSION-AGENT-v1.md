@@ -110,7 +110,7 @@
 ## 9. 未闭合项
 
 1. 真实 Windows Agent 实现未开始；IPC 负向测试（匿名 IPC、冒用身份、跨会话访问、锁屏、注销、越权输入、撤权后输入、审计、`automation.execute` 拒绝）只交付了测试设计（见 `docs/QFCORE-IPC-SECURITY-v1.md` 附录），真机执行属实施门禁，不得冒充通过。
-2. IPC 三档限流的模型测试缺失：现有 `crates/qfcore-protocol/src/ratelimit.rs` 只有 Q-1 注册／登录四桶（窗口 600／900 秒），与 ADR-013 冻结的 IPC 三档定数（60 秒窗口、120／60 秒冷却）不是同一限流对象；IPC 限流桶与测试须随实现新增，记为待补测试 T-AG-IPC-RL-01～03（见 IPC 安全文件附录）。
+2. IPC 三档限流的模型测试已交付：模型层三档限流桶与测试（T-AG-IPC-RL-01～03）已于 Sprint 04 L6 交付并通过（`crates/qfcore-protocol/src/ratelimit.rs` 的 `IpcRateLimitStore`；ADR-013 冻结定数 60 秒窗口、120／60 秒冷却）；Q-1 注册／登录四桶（窗口 600／900 秒）不是同一限流对象，不得复用冒充。真实 Windows IPC 实现与负向测试仍在实施门禁单独验收（见 IPC 安全文件附录）。
 3. QFCore 服务（启动方）的服务身份、专用 SID 与启动权限尚未单独建档：须在实现前补齐服务身份登记（不得与 Broker、LEA／USH 身份重叠），否则 R-ST-1 不可执行。
 4. Agent 退出时的逻辑按键释放与危险操作不重放，真实层未单独实测（TH-10 残余风险）；模型层已覆盖，真实桌面输入通道待实施门禁验证。
 5. 本文件通过 ADR-006 重新审查（APPROVED (DESIGN)）后方可作为实现依据；审查前任何实现方不得按本文件写生产代码。
@@ -120,3 +120,4 @@
 | 版本 | 日期 | 说明 |
 |---|---|---|
 | DRAFT | 2026-11-22 | Sprint 03 L7 线新建：QFCORE-G2-001 §六 ADR-006 路线 B 交付物；旧 USH 实现不复制，只引用已核实审计结论作对照 |
+| DRAFT | 2026-11-22 | Sprint 04 L6 线：§9 第 2 项更新——IPC 三档限流模型测试已交付并通过（T-AG-IPC-RL-01～03，MODEL-COVERED，模型层）；真实 Windows IPC 实现与负向测试仍在实施门禁单独验收 |

@@ -514,13 +514,13 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 
 - **描述：** 路线 B 本线只交付设计，以下防护与验证均未实现，不得虚报完成：
   1. 真实 Windows 新 Agent 实现未开始；IPC 负向测试（T-AG-01～T-AG-15）只交付测试设计，真机执行属实施门禁（G2），在非生产 Windows 环境执行。
-  2. IPC 三档限流无模型测试、无实现：现有 `crates/qfcore-protocol/src/ratelimit.rs` 只有 Q-1 注册／登录四桶（窗口 600／900 秒），与 ADR-013 冻结的 IPC 三档定数（60 秒窗口、120／60 秒冷却）不是同一限流对象；`ipc` 字串在 `crates/` 内零命中；TH-19 的 11 项模型测试针对 Q-1，不覆盖 IPC 定数。IPC 限流桶与测试（T-AG-IPC-RL-01～03）须随实现新增，记为待补测试。
+  2. IPC 三档限流模型层已交付、真实实现仍缺：模型层三档限流桶与测试（T-AG-IPC-RL-01～03）已于 Sprint 04 L6 交付并通过（`crates/qfcore-protocol/src/ratelimit.rs` 的 `IpcRateLimitStore`，ADR-013 冻结定数 60 秒窗口、120／60 秒冷却；`ipc` 字串在 `crates/` 内不再零命中）；TH-19 的 11 项模型测试针对 Q-1，不覆盖 IPC 定数。真实 Windows IPC 实现与负向测试（T-AG-01～T-AG-15）仍未执行，属实施门禁，不得把模型通过冒充真机已验证。
   3. QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限尚未单独建档，须在实现前补齐（不得与 Broker、LEA／USH 身份重叠），否则 Agent 启动机制（`CreateProcessAsUser`＋`WTSQueryUserToken`）不可执行。
   4. Agent 退出时的逻辑按键释放与危险操作不重放，真实层未单独实测（TH-10 残余风险）；模型层已覆盖，真实桌面输入通道待实施门禁验证。
   5. USH 复用安全审计 QFC-USH-AUDIT-001 继续走到 2026-12-10 交付正式结论作证据收口（E-1～E-5、E-SB-02～E-SB-07），结论不改变 REJECT_REUSE 改判、不阻塞路线 B；但 12/10 前不得以审计未完成为名拖延路线 B 设计审查。
 - **严重度：** 高（任一未实现防护被虚报为已实现，即等于 P0 安全缺口未交代）。
 - **状态：** OPEN。
-- **关联：** ADR-006 §六第 2／7 项；`docs/QFCORE-IPC-SECURITY-v1.md` 附录（T-AG-IPC-RL-01～03 记 TO-BE-ADDED）；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §9；TH-22／TH-23（NOT_IMPLEMENTED）。
+- **关联：** ADR-006 §六第 2／7 项；`docs/QFCORE-IPC-SECURITY-v1.md` 附录（T-AG-IPC-RL-01～03 已于 Sprint 04 L6 改为 MODEL-COVERED，模型层）；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §9；TH-22／TH-23（NOT_IMPLEMENTED）。
 - **关闭条件：** 上述 5 项逐项在实施门禁验收通过并留证据；任一项未通过即本项继续 OPEN，不得关闭。
 - **Owner：** Muse／Windows 安全负责人。
 
