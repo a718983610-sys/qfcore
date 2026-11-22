@@ -100,14 +100,22 @@ pub mod credential;
 pub mod frame;
 pub mod handshake;
 pub mod input;
+pub mod ksp_verify;
+pub mod nonce;
 pub mod ratelimit;
+pub mod recovery;
+pub mod revocation;
 pub mod signature;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};
 pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
+pub use ksp_verify::{KspError, ECC_PUBLIC_BLOB_LEN, SEC1_UNCOMPRESSED_LEN};
+pub use nonce::{Nonce128, PersistentNonceStore, SequenceTracker};
 pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
+pub use recovery::{RecoveryAction, RecoveryCloseReason, RecoveryController};
+pub use revocation::{Coordinator, DeviceEndpoint, Lease, RevocationNotice, RevocationReason};
 
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;

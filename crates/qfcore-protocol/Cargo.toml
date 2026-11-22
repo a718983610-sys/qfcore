@@ -12,5 +12,13 @@ publish.workspace = true
 coset = "0.4"
 # Ed25519 signing / verification primitive (mature implementation).
 ed25519-dalek = "2"
+# ECDSA P-256 (ES256, alg -7) for the device identity proof: S-03 device
+# proof (signature.rs) and S-08A Rust-side verification of the Windows
+# software-KSP signature, SEC1 public-key / kid derivation in `ksp_verify`.
+# Unified on 0.14 (merge resolution 2026-11-22: L4 used 0.14, L5 used 0.13;
+# both use only from_sec1_bytes / from_slice / PrehashVerifier, stable
+# across 0.13->0.14). Pure-Rust NIST P-256.
 p256 = "0.14"
+# SHA-256 for the device key fingerprint (kid) and the COSE Sig_structure
+# digest (S-08A, ADR-004 §2.8 B.4).
 sha2 = "0.10"
