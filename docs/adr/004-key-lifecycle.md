@@ -75,6 +75,7 @@ QFCore 的设备身份由长期设备密钥锚定，短期授权凭据（见 `SE
 ### 2.7 机器密钥 ACL 与签名 Broker 设计（QFCORE-ADR-012，2026-11-22；Q-11-6 OPEN）
 
 本小节为 Q-11-6 的设计交付：补齐机器密钥 ACL、专用服务身份、签名 Broker、IPC 双重鉴权及越权拒绝测试设计。真实 ACL 配置、攻击测试和 Windows 真机验证属 G2（2026-12-03 检查），本次只交付设计，不声称已实测通过。
+> TLS CertificateVerify 签名接口（用途 `TLS_CERT_VERIFY`）见独立接口文档 `docs/Broker-tls-cert-verify-interface.md`（QFCORE-ADR-020 B-04-B，2026-11-22；由 ADR-004 §2.7 与 ADR-005 K-06 两边共同引用；本节已批准正文内容不动）。
 
 #### 威胁边界
 
