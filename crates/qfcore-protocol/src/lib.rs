@@ -97,6 +97,7 @@ pub mod authorization;
 pub mod contract;
 pub mod credential;
 pub mod frame;
+pub mod handshake;
 pub mod input;
 pub mod ratelimit;
 pub mod signature;
