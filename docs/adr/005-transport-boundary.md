@@ -164,6 +164,7 @@ Sprint 01 不实现真实网络传输（真实 QUIC/WebRTC 实现在 Sprint 02�
 模型边界重申（与 §2.7、选型文件 §十二一致）：契约只覆盖**透明数据报中继**——中继不终止端点间 QUIC 加密连接、不承担远控授权、不解密、不解释业务内容；终止式中继不进入第一实现、不进入本契约。**契约交付 ≠ 本 ADR 改判**：本 ADR 仍 OPEN；正式 APPROVED (DESIGN) 前，不放行真实中继安全验收和 S-08B。剩余缺口见契约 §八.2。
 
 **QFCORE-ADR-018 状态更新（2026-11-22，针对性审查）**：本 ADR 仍 **OPEN（DESIGN_REWORK_REQUIRED，QFCORE-ADR-018，2026-11-22）**，不批准 APPROVED (DESIGN)。B-01～B-05 差异修订已做，待针对性复核；不放行真实中继安全验收与 S-08B。ALPN `qfcore/1` 已冻结（契约 §八.2 项 1，同步 PROTOCOL-v1 §0.1）；选型文件 §十六.2 TURN 分配 TTL 已同步为 ≤600 秒、可刷新续期（契约 §八.2 项 11）。
+**QFCORE-ADR-020 状态更新（2026-11-22，第二轮针对性复核，基线 feat/s04-adr005-fix · 9ff582c）**：本 ADR 仍 **OPEN（DESIGN_REWORK_REQUIRED，QFCORE-ADR-020，2026-11-22）**，不批准 APPROVED (DESIGN)。五项 1 CLOSED（B-01 CID 路由与降级）／4 OPEN（B-02 A-05 IPv6 邻居发现、B-03 D-07 公式与 TURN Refresh 路径、B-04 Broker 签名可信上下文与 ADR-004 接口、B-05 X-12 心跳载体与 R-06 RSS 语义）／0 REJECTED；B-02～B-05 差异修订已做（契约 A-05／D-07／D-09／T-07／K-06／X-12／R-06、N9／N10／N13～N18、§八.2 项 4／5／6／9／10，新建 docs/Broker-tls-cert-verify-interface.md），待第二轮针对性复核；不放行真实中继安全验收与 S-08B。
 
 **拒绝／告警规则**：
 
