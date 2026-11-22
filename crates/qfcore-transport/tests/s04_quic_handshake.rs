@@ -270,9 +270,16 @@ fn start_quic_device(
     DeviceServer,
     mpsc::Receiver<Result<Vec<DeviceConnectionReport>, String>>,
 ) {
-    let server_ep = QuicEndpoint::server(loopback(), tls, idle_timeout).expect("server bind");
+    // quinn endpoint construction needs a tokio runtime context
+    // (Handle::current); the plain #[test] thread has none, so
+    // construct both endpoints inside block_on (CI 45001712772:
+    // all 15 tests panicked here with "no async runtime found").
+    let (server_ep, client_ep) = handle.block_on(async {
+        let server = QuicEndpoint::server(loopback(), tls, idle_timeout).expect("server bind");
+        let client = QuicEndpoint::client(loopback(), tls, idle_timeout).expect("client bind");
+        (server, client)
+    });
     let addr = server_ep.local_addr().expect("server addr");
-    let client_ep = QuicEndpoint::client(loopback(), tls, idle_timeout).expect("client bind");
     let device = DeviceServer::new(
         DeviceParams {
             device_id: DEVICE_ID.to_string(),
@@ -1356,9 +1363,14 @@ fn s04_q14_default_idle_timeout_is_15s() {
     require_udp!(rt);
     let tls = TestTls::generate().expect("test cert generation");
     // Default config on both ends (idle_timeout None -> X-12 15 s).
-    let server = QuicEndpoint::server(loopback(), &tls, None).expect("server bind");
+    // Same runtime-context rule as start_quic_device: construct
+    // inside block_on (CI 45001712772: "no async runtime found").
+    let (server, client) = rt.block_on(async {
+        let server = QuicEndpoint::server(loopback(), &tls, None).expect("server bind");
+        let client = QuicEndpoint::client(loopback(), &tls, None).expect("client bind");
+        (server, client)
+    });
     let addr = server.local_addr().expect("server addr");
-    let client = QuicEndpoint::client(loopback(), &tls, None).expect("client bind");
     let (server_closed_tx, server_closed_rx) = mpsc::channel::<quinn::ConnectionError>();
     let handle = rt.handle().clone();
     let server_task = std::thread::spawn(move || {
