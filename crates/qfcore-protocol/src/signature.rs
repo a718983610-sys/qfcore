@@ -20,8 +20,16 @@
 //! used to authorize a real session.
 
 use crate::authorization::Capability;
-use coset::{iana, CborSerializable, CoseSign1, CoseSign1Builder, RegisteredLabelWithPrivate};
+use coset::{
+    iana, CborSerializable, CoseSign1, CoseSign1Builder, RegisteredLabelWithPrivate,
+    TaggedCborSerializable,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use p256::ecdsa::{
+    signature::hazmat::{PrehashSigner, PrehashVerifier},
+    Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
+};
+use sha2::{Digest, Sha256};
 
 /// Fixed protocol domain for session authorization (ADR-003 §2.9).
 pub const AUTHORIZATION_DOMAIN: &str = "qfcore.authorization.v1";
@@ -251,6 +259,278 @@ pub fn verify_authorization(
         verifying_key
             .verify(tbs, &signature)
             .map_err(|_| SignatureError::InvalidSignature)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Device identity proof: COSE_Sign1 + ES256 (PROTOCOL-v1 §13.4,
+// QFCORE-ADR-012 Q-11-1/Q-11-2/Q-11-3/Q-11-8/Q-11-9; core.proto
+// Handshake fields 12/13).
+//
+// This is the RUST side only: it signs with a TEST-ONLY P-256 key and
+// verifies signatures against a registered P-256 public key. The Windows
+// side (software KSP signing via NCryptSignHash) is S-08A work on
+// another line; Windows↔Rust interop is NOT claimed here. The two
+// algorithms are strictly separated: server short-term authorization is
+// Ed25519 / alg -19 (above); device identity is ES256 / alg -7 (here).
+// A signature carrying the other algorithm identifier is rejected on
+// both paths, never reinterpreted.
+// ---------------------------------------------------------------------------
+
+/// Fixed protocol domain for device identity proofs (§13.4).
+pub const DEVICE_PROOF_DOMAIN: &str = "qfcore.device-proof.v1";
+/// COSE algorithm identifier for ES256 (ECDSA P-256 + SHA-256, RFC 9053).
+pub const COSE_ALG_ES256: i64 = -7;
+/// Device public key length: 65-byte uncompressed SEC1 point `0x04‖X‖Y`.
+pub const DEVICE_PUBLIC_KEY_LEN: usize = 65;
+/// Device key id length: 32-byte SHA-256 digest of the public key.
+pub const DEVICE_KID_LEN: usize = 32;
+
+/// Why a device identity proof could not be built or verified.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum DeviceProofError {
+    /// The purpose / generation pair is illegal (registration needs
+    /// generation 0, connection needs generation >= 1).
+    InvalidGeneration,
+    /// The supplied public key is not a valid 65-byte uncompressed
+    /// P-256 point.
+    InvalidPublicKey,
+    /// The COSE_Sign1 bytes do not parse (as a tag-18 structure).
+    InvalidCoseStructure,
+    /// The structure carries an inline payload instead of a detached one.
+    PayloadNotDetached,
+    /// The protected header algorithm is not ES256 / alg -7.
+    WrongAlgorithm,
+    /// The protected header `kid` does not match the payload's `kid`.
+    WrongKeyId,
+    /// The `kid` does not equal SHA-256 of the registered public key.
+    KidMismatch,
+    /// The ES256 signature does not verify (or is malformed / DER).
+    InvalidSignature,
+    /// The P-256 signing operation itself failed.
+    SigningFailed,
+}
+
+impl DeviceProofError {
+    /// Stable machine-readable reason string.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            DeviceProofError::InvalidGeneration => "INVALID_GENERATION",
+            DeviceProofError::InvalidPublicKey => "INVALID_PUBLIC_KEY",
+            DeviceProofError::InvalidCoseStructure => "INVALID_COSE_STRUCTURE",
+            DeviceProofError::PayloadNotDetached => "PAYLOAD_NOT_DETACHED",
+            DeviceProofError::WrongAlgorithm => "WRONG_ALGORITHM",
+            DeviceProofError::WrongKeyId => "WRONG_KEY_ID",
+            DeviceProofError::KidMismatch => "KID_MISMATCH",
+            DeviceProofError::InvalidSignature => "INVALID_SIGNATURE",
+            DeviceProofError::SigningFailed => "SIGNING_FAILED",
+        }
+    }
+}
+
+/// Purpose of a device identity proof (§13.4). Registration and
+/// connection proofs are not interchangeable: a registration proof
+/// (generation 0) can never be reinterpreted as a connection proof.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum DeviceProofPurpose {
+    /// Device registration. Generation is exactly 0.
+    Registration,
+    /// Session connection. Generation is the real session generation
+    /// (>= 1).
+    Connection,
+}
+
+impl DeviceProofPurpose {
+    /// Frozen purpose string carried in the canonical payload.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeviceProofPurpose::Registration => "registration",
+            DeviceProofPurpose::Connection => "connection",
+        }
+    }
+
+    /// Whether `generation` is legal for this purpose.
+    pub const fn generation_is_valid(self, generation: u64) -> bool {
+        match self {
+            DeviceProofPurpose::Registration => generation == 0,
+            DeviceProofPurpose::Connection => generation >= 1,
+        }
+    }
+}
+
+/// The independent canonical device-proof input (§13.4, Q-11-9).
+///
+/// `DeviceProofPayloadV1 = LP4("qfcore.device-proof.v1") || LP4(purpose)
+/// || nonce[16] || LP4(UTF8(device_id)) || U64_BE(generation) || kid[32]`,
+/// where `LP4` is a 4-byte big-endian length plus raw bytes. Never sign
+/// raw Protobuf bytes.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DeviceProofPayloadV1 {
+    /// `"registration"` or `"connection"`.
+    pub purpose: DeviceProofPurpose,
+    /// Challenge nonce, exactly 16 bytes, issued by the trusted
+    /// coordinator for this handshake.
+    pub nonce: [u8; 16],
+    /// Controlled device identifier, UTF-8, length-prefixed.
+    pub device_id: String,
+    /// Registration: 0. Connection: the real session generation (>= 1).
+    pub generation: u64,
+    /// Device key id: SHA-256 of the 65-byte uncompressed public key.
+    pub kid: [u8; 32],
+}
+
+impl DeviceProofPayloadV1 {
+    /// Encode the canonical device-proof input (§13.4).
+    pub fn encode_canonical(&self) -> Result<Vec<u8>, DeviceProofError> {
+        if !self.purpose.generation_is_valid(self.generation) {
+            return Err(DeviceProofError::InvalidGeneration);
+        }
+        let mut out = Vec::new();
+        put_len_prefixed(&mut out, DEVICE_PROOF_DOMAIN.as_bytes());
+        put_len_prefixed(&mut out, self.purpose.as_str().as_bytes());
+        out.extend_from_slice(&self.nonce);
+        put_len_prefixed(&mut out, self.device_id.as_bytes());
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.extend_from_slice(&self.kid);
+        Ok(out)
+    }
+}
+
+/// Device key id: SHA-256 of the 65-byte uncompressed public key
+/// (`0x04‖X‖Y`), 32 raw digest bytes, no prefix / suffix / domain
+/// separation (§13.4, Q-11-3). The point must be a valid non-infinity
+/// P-256 point; anything else is rejected here, not at verify time.
+pub fn device_kid_from_uncompressed_point(point: &[u8]) -> Result<[u8; 32], DeviceProofError> {
+    if point.len() != DEVICE_PUBLIC_KEY_LEN || point.first() != Some(&0x04) {
+        return Err(DeviceProofError::InvalidPublicKey);
+    }
+    // Validates the point is on the P-256 curve (rejects the point at
+    // infinity and off-curve values); the key itself is discarded.
+    P256VerifyingKey::from_sec1_bytes(point).map_err(|_| DeviceProofError::InvalidPublicKey)?;
+    let digest = Sha256::digest(point);
+    let mut kid = [0u8; 32];
+    kid.copy_from_slice(&digest);
+    Ok(kid)
+}
+
+/// Fixed TEST-ONLY P-256 device signing key seed.
+///
+/// TEST VECTOR ONLY — never a production device key. Production device
+/// keys live in the Windows software KSP / TPM (ADR-004) and are never
+/// materialised as seed bytes in this crate.
+pub const TEST_DEVICE_SEED: [u8; 32] = [0x51; 32];
+
+/// Derive the TEST-ONLY device signing key from the fixed seed.
+pub fn test_device_signing_key() -> P256SigningKey {
+    P256SigningKey::from_bytes(&TEST_DEVICE_SEED.into())
+        .expect("fixed test seed is a valid P-256 scalar")
+}
+
+/// TEST-ONLY device verifying (public) key for the fixed seed.
+pub fn test_device_verifying_key() -> P256VerifyingKey {
+    *test_device_signing_key().verifying_key()
+}
+
+/// TEST-ONLY device public key: 65-byte uncompressed point `0x04‖X‖Y`.
+pub fn test_device_public_key_bytes() -> [u8; 65] {
+    let point = test_device_verifying_key().to_sec1_point(false);
+    let mut out = [0u8; 65];
+    out.copy_from_slice(point.as_bytes());
+    out
+}
+
+/// TEST-ONLY device kid: SHA-256 of the 65-byte public key.
+pub fn test_device_kid() -> [u8; 32] {
+    device_kid_from_uncompressed_point(&test_device_public_key_bytes())
+        .expect("fixed test key yields a valid public point")
+}
+
+/// Sign a device proof as a tag-18 COSE_Sign1 with ES256 (§13.4).
+///
+/// Protected header (deterministic CBOR): `{1: -7, 4: kid[32]}`;
+/// unprotected header empty; detached payload = canonical encoding;
+/// `external_aad = h''`; `Sig_structure` per RFC 9052; the ES256
+/// signature is `ECDSA(SHA-256(Sig_structure))` as a fixed 64-byte
+/// `R‖S` (RFC 9053) — DER is never produced and never accepted.
+/// Returns the tag-18 serialized COSE_Sign1 structure bytes.
+pub fn sign_device_proof(
+    payload: &DeviceProofPayloadV1,
+    signing_key: &P256SigningKey,
+) -> Result<Vec<u8>, DeviceProofError> {
+    let canonical = payload.encode_canonical()?;
+    // The ES256 signature is computed inside the closure: coset hands
+    // us the exact RFC 9052 `Sig_structure` bytes (`tbs`); we hash them
+    // with SHA-256 and ECDSA-sign the digest (RFC 9053, 64-byte R‖S).
+    // The closure cannot report failure, so a failed prehash sign
+    // yields a zeroed signature, detected below (a real ECDSA
+    // signature can never be all zeros).
+    let protected = coset::HeaderBuilder::new()
+        .algorithm(iana::Algorithm::ES256)
+        .key_id(payload.kid.to_vec())
+        .build();
+    let sign1 = CoseSign1Builder::new()
+        .protected(protected)
+        .create_detached_signature(&canonical, COSE_EXTERNAL_AAD, |tbs| {
+            let digest = Sha256::digest(tbs);
+            signing_key
+                .sign_prehash(&digest)
+                .map(|signature: P256Signature| signature.to_bytes().to_vec())
+                .unwrap_or_default()
+        })
+        .build();
+    // A zeroed signature can only come from a failed prehash sign; the
+    // builder closure cannot report failure, so detect it here.
+    if sign1.signature.iter().all(|byte| *byte == 0) {
+        return Err(DeviceProofError::SigningFailed);
+    }
+    sign1
+        .to_tagged_vec()
+        .map_err(|_| DeviceProofError::InvalidCoseStructure)
+}
+
+/// Verify a tag-18 COSE_Sign1 ES256 device proof (§13.4).
+///
+/// Checks, in order: the bytes parse as a tag-18 COSE_Sign1 (an
+/// untagged structure is rejected); no inline payload (detached only);
+/// protected header algorithm is ES256 / alg -7; protected header `kid`
+/// matches the payload's `kid`; the `kid` equals SHA-256 of the
+/// registered public key; purpose / generation pairing is legal; and
+/// the 64-byte `R‖S` signature verifies as
+/// `ECDSA(SHA-256(Sig_structure))` against `verifying_key` with the
+/// fixed empty `external_aad`.
+pub fn verify_device_proof(
+    sign1_bytes: &[u8],
+    payload: &DeviceProofPayloadV1,
+    verifying_key: &P256VerifyingKey,
+) -> Result<(), DeviceProofError> {
+    let sign1 = CoseSign1::from_tagged_slice(sign1_bytes)
+        .map_err(|_| DeviceProofError::InvalidCoseStructure)?;
+    if sign1.payload.is_some() {
+        return Err(DeviceProofError::PayloadNotDetached);
+    }
+    match sign1.protected.header.alg {
+        Some(RegisteredLabelWithPrivate::Assigned(iana::Algorithm::ES256)) => {}
+        _ => return Err(DeviceProofError::WrongAlgorithm),
+    }
+    if sign1.protected.header.key_id.as_slice() != payload.kid.as_slice() {
+        return Err(DeviceProofError::WrongKeyId);
+    }
+    let registered_kid =
+        device_kid_from_uncompressed_point(verifying_key.to_sec1_point(false).as_bytes())?;
+    if registered_kid != payload.kid {
+        return Err(DeviceProofError::KidMismatch);
+    }
+    if !payload.purpose.generation_is_valid(payload.generation) {
+        return Err(DeviceProofError::InvalidGeneration);
+    }
+    let canonical = payload.encode_canonical()?;
+    sign1.verify_detached_signature(&canonical, COSE_EXTERNAL_AAD, |sig, tbs| {
+        let signature =
+            P256Signature::from_slice(sig).map_err(|_| DeviceProofError::InvalidSignature)?;
+        let digest = Sha256::digest(tbs);
+        verifying_key
+            .verify_prehash(&digest, &signature)
+            .map_err(|_| DeviceProofError::InvalidSignature)
     })
 }
 
@@ -512,5 +792,260 @@ mod tests {
         assert_eq!(COSE_ALG_ED25519, -19);
         assert_eq!(COSE_ALG_EDDSA_DEPRECATED, -8);
         assert_eq!(iana::Algorithm::Ed25519 as i64, -19);
+    }
+}
+
+#[cfg(test)]
+mod device_proof_tests {
+    use super::*;
+
+    fn connection_payload() -> DeviceProofPayloadV1 {
+        DeviceProofPayloadV1 {
+            purpose: DeviceProofPurpose::Connection,
+            nonce: [0xAA; 16],
+            device_id: "dev-1".to_string(),
+            generation: 1,
+            kid: test_device_kid(),
+        }
+    }
+
+    #[test]
+    fn device_kid_is_sha256_of_uncompressed_point() {
+        let point = test_device_public_key_bytes();
+        assert_eq!(point.len(), 65);
+        assert_eq!(point[0], 0x04);
+        let kid = device_kid_from_uncompressed_point(&point).unwrap();
+        let digest = Sha256::digest(point);
+        assert_eq!(kid.as_slice(), digest.as_slice());
+        assert_eq!(kid, test_device_kid());
+        // 72-byte Windows EccPublicBlob (8-byte header + point) is NOT
+        // the fingerprint input: hashing it must give a different kid.
+        let mut blob = [0u8; 72];
+        blob[8..].copy_from_slice(&point[1..]);
+        let blob_kid = Sha256::digest(blob);
+        assert_ne!(kid.as_slice(), blob_kid.as_slice());
+        // Bad points are rejected, not hashed.
+        assert_eq!(
+            device_kid_from_uncompressed_point(&point[..64]),
+            Err(DeviceProofError::InvalidPublicKey)
+        );
+        let mut bad_prefix = point;
+        bad_prefix[0] = 0x03;
+        assert_eq!(
+            device_kid_from_uncompressed_point(&bad_prefix),
+            Err(DeviceProofError::InvalidPublicKey)
+        );
+        let zero_point = [0u8; 65];
+        assert_eq!(
+            device_kid_from_uncompressed_point(&zero_point),
+            Err(DeviceProofError::InvalidPublicKey)
+        );
+    }
+
+    #[test]
+    fn device_proof_canonical_encoding_is_fixed() {
+        // LP4("qfcore.device-proof.v1") || LP4("connection") || nonce ||
+        // LP4("dev-1") || U64_BE(1) || kid[32].
+        let payload = connection_payload();
+        let encoded = payload.encode_canonical().unwrap();
+        assert_eq!(encoded.len(), 4 + 22 + 4 + 10 + 16 + 4 + 5 + 8 + 32);
+        assert_eq!(&encoded[0..4], [0, 0, 0, 22]);
+        assert_eq!(&encoded[4..26], b"qfcore.device-proof.v1");
+        assert_eq!(&encoded[26..30], [0, 0, 0, 10]);
+        assert_eq!(&encoded[30..40], b"connection");
+        assert_eq!(&encoded[40..56], [0xAA; 16]);
+        assert_eq!(&encoded[56..60], [0, 0, 0, 5]);
+        assert_eq!(&encoded[60..65], b"dev-1");
+        assert_eq!(&encoded[65..73], [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(&encoded[73..], payload.kid);
+        // Deterministic: re-encoding is byte-identical.
+        assert_eq!(payload.encode_canonical().unwrap(), encoded);
+    }
+
+    #[test]
+    fn device_proof_registration_generation_rules() {
+        let mut registration = connection_payload();
+        registration.purpose = DeviceProofPurpose::Registration;
+        registration.generation = 0;
+        assert!(registration.encode_canonical().is_ok());
+        // Registration with a live generation is illegal; connection
+        // with generation 0 is illegal. Neither may be signed.
+        let mut bad_registration = registration;
+        bad_registration.generation = 1;
+        assert_eq!(
+            bad_registration.encode_canonical(),
+            Err(DeviceProofError::InvalidGeneration)
+        );
+        let mut bad_connection = connection_payload();
+        bad_connection.generation = 0;
+        assert_eq!(
+            bad_connection.encode_canonical(),
+            Err(DeviceProofError::InvalidGeneration)
+        );
+        assert_eq!(
+            sign_device_proof(&bad_connection, &test_device_signing_key()),
+            Err(DeviceProofError::InvalidGeneration)
+        );
+    }
+
+    #[test]
+    fn valid_es256_device_proof_verifies_with_tag_18() {
+        let payload = connection_payload();
+        let signing_key = test_device_signing_key();
+        let sign1 = sign_device_proof(&payload, &signing_key).unwrap();
+        // Outer CBOR tag 18 (0xD2) is present, per §13.4.
+        assert_eq!(sign1[0], 0xD2);
+        let verifying_key = *signing_key.verifying_key();
+        assert_eq!(
+            verify_device_proof(&sign1, &payload, &verifying_key),
+            Ok(())
+        );
+        // Deterministic: RFC 6979 ECDSA + fixed header => identical bytes.
+        let second = sign_device_proof(&payload, &signing_key).unwrap();
+        assert_eq!(sign1, second);
+        // The signature value is a fixed 64-byte R‖S (RFC 9053).
+        let parsed = CoseSign1::from_tagged_slice(&sign1).unwrap();
+        assert_eq!(parsed.signature.len(), 64);
+        // Protected header is the frozen deterministic CBOR
+        // {1: -7, 4: kid}: A2 01 26 04 58 20 <kid[32]>.
+        let mut expected_header = vec![0xA2, 0x01, 0x26, 0x04, 0x58, 0x20];
+        expected_header.extend_from_slice(&payload.kid);
+        assert_eq!(
+            parsed.protected.original_data.as_deref(),
+            Some(expected_header.as_slice())
+        );
+        // Unprotected header is empty.
+        assert!(parsed.unprotected.key_id.is_empty());
+    }
+
+    #[test]
+    fn device_proof_mutations_are_rejected() {
+        let payload = connection_payload();
+        let signing_key = test_device_signing_key();
+        let sign1 = sign_device_proof(&payload, &signing_key).unwrap();
+        let verifying_key = *signing_key.verifying_key();
+        // Mutating the detached payload (device, nonce, generation).
+        for mutated in [
+            {
+                let mut p = connection_payload();
+                p.device_id = "dev-2".to_string();
+                p
+            },
+            {
+                let mut p = connection_payload();
+                p.nonce = [0xBB; 16];
+                p
+            },
+            {
+                let mut p = connection_payload();
+                p.generation = 2;
+                p
+            },
+        ] {
+            assert!(
+                verify_device_proof(&sign1, &mutated, &verifying_key).is_err(),
+                "mutated payload must fail verification"
+            );
+        }
+        // Wrong kid on the payload side.
+        let mut wrong_kid = connection_payload();
+        wrong_kid.kid = [0x00; 32];
+        assert_eq!(
+            verify_device_proof(&sign1, &wrong_kid, &verifying_key),
+            Err(DeviceProofError::WrongKeyId)
+        );
+        // A kid that matches the payload but not the registered key.
+        let other_key = P256SigningKey::from_bytes(&[0x52; 32].into()).unwrap();
+        let other_payload = DeviceProofPayloadV1 {
+            kid: {
+                let point = other_key.verifying_key().to_sec1_point(false);
+                device_kid_from_uncompressed_point(point.as_bytes()).unwrap()
+            },
+            ..connection_payload()
+        };
+        let other_sign1 = sign_device_proof(&other_payload, &other_key).unwrap();
+        // Signed by the other key, verified against ours: kid mismatch.
+        assert_eq!(
+            verify_device_proof(&other_sign1, &other_payload, &verifying_key),
+            Err(DeviceProofError::KidMismatch)
+        );
+        // Same key, tampered signature byte.
+        let mut tampered = sign1.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(
+            verify_device_proof(&tampered, &payload, &verifying_key).is_err(),
+            "flipping a signature byte must fail verification"
+        );
+        // Untagged structure (tag 18 stripped) is rejected.
+        let untagged = CoseSign1::from_tagged_slice(&sign1)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        assert_ne!(untagged[0], 0xD2);
+        assert_eq!(
+            verify_device_proof(&untagged, &payload, &verifying_key),
+            Err(DeviceProofError::InvalidCoseStructure)
+        );
+    }
+
+    #[test]
+    fn device_proof_rejects_wrong_algorithm_and_der() {
+        // An Ed25519 (alg -19) authorization structure presented as a
+        // device proof must be rejected, not reinterpreted.
+        let auth_payload = {
+            use crate::authorization::Capability;
+            AuthorizationPayloadV1 {
+                issuer: "qf-coordinator-1".to_string(),
+                kid: "key-2026-11-a".to_string(),
+                account_id: "acct-1".to_string(),
+                device_id: "dev-1".to_string(),
+                session_id: [0u8; 16],
+                generation: 1,
+                capabilities: vec![Capability::ViewDesktop],
+                issued_at_ms: 1_700_000_000_000,
+                not_before_ms: 1_700_000_000_000,
+                expires_at_ms: 1_700_000_120_000,
+                credential_id: [0u8; 16],
+                has_unknown_security_field: false,
+            }
+        };
+        let issuer_key = test_signing_key_from_seed(&[0x42; 32]);
+        let auth_sign1 = sign_authorization(&auth_payload, &issuer_key).unwrap();
+        let payload = connection_payload();
+        assert_eq!(
+            verify_device_proof(&auth_sign1, &payload, &test_device_verifying_key()),
+            Err(DeviceProofError::InvalidCoseStructure)
+        );
+        // A DER-encoded ECDSA signature inside an otherwise valid
+        // COSE_Sign1 is not a 64-byte R‖S value and must fail.
+        let signing_key = test_device_signing_key();
+        let canonical = payload.encode_canonical().unwrap();
+        let der_sign1 = CoseSign1Builder::new()
+            .protected(
+                coset::HeaderBuilder::new()
+                    .algorithm(iana::Algorithm::ES256)
+                    .key_id(payload.kid.to_vec())
+                    .build(),
+            )
+            .create_detached_signature(&canonical, COSE_EXTERNAL_AAD, |tbs| {
+                let digest = Sha256::digest(tbs);
+                signing_key
+                    .sign_prehash(&digest)
+                    .map(|signature: P256Signature| signature.to_der().as_bytes().to_vec())
+                    .unwrap_or_default()
+            })
+            .build()
+            .to_tagged_vec()
+            .unwrap();
+        // Sanity: the DER form is really not 64 bytes long.
+        let parsed_der = CoseSign1::from_tagged_slice(&der_sign1).unwrap();
+        assert_ne!(parsed_der.signature.len(), 64);
+        assert_eq!(
+            verify_device_proof(&der_sign1, &payload, &test_device_verifying_key()),
+            Err(DeviceProofError::InvalidSignature)
+        );
+        assert_eq!(COSE_ALG_ES256, -7);
+        assert_eq!(iana::Algorithm::ES256 as i64, -7);
     }
 }

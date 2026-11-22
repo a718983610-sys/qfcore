@@ -201,6 +201,31 @@ impl AuthorizationSnapshot {
         })
     }
 
+    /// Build a snapshot from an already-verified credential
+    /// (Sprint 02 S-03).
+    ///
+    /// Callers must pass a [`crate::credential::VerifiedAuthorization`]:
+    /// only a credential that passed window, single-use and COSE_Sign1
+    /// verification may become a snapshot. The shape validation is the
+    /// same as [`AuthorizationSnapshot::synthetic`]; the difference is
+    /// provenance, not fields — this constructor is the one the
+    /// handshake uses, and `synthetic` stays model-only.
+    pub fn verified(
+        verified: &crate::credential::VerifiedAuthorization,
+    ) -> Result<Self, AuthorizationError> {
+        let payload = verified.payload();
+        Self::synthetic(
+            payload.account_id.as_str(),
+            payload.device_id.as_str(),
+            payload.session_id,
+            payload.generation,
+            &payload.capabilities,
+            payload.credential_id,
+            payload.issued_at_ms,
+            payload.expires_at_ms,
+        )
+    }
+
     /// Whether this snapshot authorizes `action`.
     pub fn grants(&self, action: Action) -> bool {
         match action.required_capability() {
