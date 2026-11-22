@@ -87,12 +87,12 @@
 
 ## 6. 权限与能力边界
 
-新 Agent 只执行 ADR-006 §2.5 权限矩阵允许项（第 1～7 项），且每项须有逐项授予的能力（`view.desktop`、`input.pointer`、`input.keyboard`、`clipboard.read`／`clipboard.write`、`file.read`／`file.write` 分别授予）。未列出的操作默认禁止。
+新 Agent 只执行 ADR-006 §2.5 权限矩阵允许项（第 1～7 项），且每项须有逐项授予的能力（`view.desktop`、`input.pointer`、`input.keyboard`、`clipboard.read`／`clipboard.write`、`file.read`／`file.write` 分别授予）。未列出的操作默认禁止。冻结映射（B-03-R1／B-03-R2，见 ADR-006 §2.5 第 6／7 行）：第 6 项只读窗口信息须 `view.desktop`；第 7 项窗口切换须 `input.pointer`＋InputReady；冻结映射不得由实现方自行解释（B-03-R3）。
 
 | 边界 | 内容 |
 |---|---|
 | 能力校验 | 每条操作执行前按授权快照逐项校验能力（`authorize_action` 统一校验，服务端＋设备端双重校验；服务端凭据被伪造或越权签发时，设备端仍能挡住）。能力缺失即拒绝（`POLICY_DENIED`），不降级、不代执行 |
-| UIA 边界 | UIA 操作只读当前会话内的控件树与窗口信息（枚举、查询属性）；不得通过 UIA 调用任意方法、不得代点系统级确认 UI（含 UAC 对话框）、不得跨进程注入、不得向其他进程写内存 |
+| UIA 边界 | UIA 操作只读当前会话内的控件树与窗口信息（枚举、查询属性）；不得通过 UIA 调用任意方法、不得代点系统级确认 UI（含 UAC 对话框）、不得跨进程注入、不得向其他进程写内存；窗口枚举／切换按 ADR-006 §2.5 第 6／7 行冻结映射执行（B-03-R1／B-03-R2），能力缺失即拒绝（`POLICY_DENIED`） |
 | 截图边界 | 截图只取当前会话、当前输入桌面的画面；锁屏、非 `Default` 桌面、其他会话的画面一律不得截取；截图不得绕过锁屏 |
 | 输入边界 | 输入只在当前会话内注入（指针／键盘），只在 InputReady 状态执行；非 InputReady 状态返回 `INPUT_NOT_READY`，不缓存、不代执行；断线后旧输入不复活、未确认输入丢弃、逻辑按键释放（TH-07／TH-10） |
 | 文件／剪贴板边界 | 文件读写只在当前用户权限可达范围；系统目录天然不可达即拒绝；剪贴板读／写分别授予，缺一即拒 |
@@ -141,3 +141,4 @@
 | DRAFT | 2026-11-22 | Sprint 03 L7 线新建：QFCORE-G2-001 §六 ADR-006 路线 B 交付物；旧 USH 实现不复制，只引用已核实审计结论作对照 |
 | DRAFT | 2026-11-22 | Sprint 04 L6 线：§9 第 2 项更新——IPC 三档限流模型测试已交付并通过（T-AG-IPC-RL-01～03，MODEL-COVERED，模型层）；真实 Windows IPC 实现与负向测试仍在实施门禁单独验收 |
 | DRAFT | — | QFCORE-ADR-019 L1 线（B-01＋B-02）：§2 R-ID-3／R-ID-5 订正 Agent 非 Service SID＋单实例绑定说明；§3 R-ST-1／R-ST-2／R-ST-3 补启动权限前提、首次注册启动路径、token 交付／保存／失效机制，新增 R-ST-7 单实例绑定；新增 §3A 启动服务权限模型（冻结）；§6.1 选定保留经严格实例鉴别的 Agent→Broker IPC-B；§9 第 3 项更新为已建档（§3A）。只改文档，不改代码、不声称真机验证 |
+| DRAFT | 2026-11-22 | ADR-019 L2 线（B-03）：§6 首段与 UIA 边界行补冻结映射——第 6 项只读窗口信息须 `view.desktop`（B-03-R1），第 7 项窗口切换须 `input.pointer`＋InputReady（B-03-R2），冻结映射不得由实现方自行解释（B-03-R3）；交叉引用 ADR-006 §2.5 第 6／7 行与 IPC 附录 T-AG-22／T-AG-23 |
