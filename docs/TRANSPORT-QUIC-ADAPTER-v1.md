@@ -47,7 +47,8 @@ GPT），不得据此声称仓库已冻结该硬线。
   两常量与协议层的 `MAX_MESSAGE_BYTES`／`MAX_ENVELOPE_BYTES` 同值，
   在本 crate 内独立声明，以便与 Sprint 02 握手／帧解析层解耦。
 - 超时：握手超时由适配器层强制（`connect` 的 `handshake_timeout`
-  参数）；空闲超时由 quinn `TransportConfig::max_idle_timeout` 执行。
+  参数）；空闲超时由 quinn `TransportConfig::max_idle_timeout` 执行，
+  默认值 **15 秒**（X-12，见下）。
 
 ## 与 prost 线的接口（单次 LP4，冻结）
 
@@ -71,6 +72,57 @@ Envelope::encode_to_vec()            // 裸 Envelope，无前缀
 层 Control 64 KiB 子限值（`CONTROL_PAYLOAD_MAX_BYTES`）。一次一帧
 用一个双向流；并发帧用并发流（quinn 在同一连接上多路复用）。
 Schema 变化不碰本 crate，传输变化不碰 schema。
+
+## K-01：端点证书与设备身份绑定（Sprint 04 L3 落定）
+
+落定方式：**同一密钥对（same keypair）**——端点证书的公钥就是
+该设备的长期身份密钥（ECDSA P-256，ADR-004）。备选的“背书”方式
+（设备身份密钥签名一个独立的 TLS 密钥）被否决：它是新的协议面，
+而同一密钥对是最强、最容易验证的绑定。
+
+- TLS 层：客户端只信任该一张证书（实验期精确证书 pinning），因此
+  TLS 握手本身已保证对端出示的证书就是登记的那一张。
+- 业务层：控制器在 `run_controller_handshake` 前核对
+  `ControllerParams.tls_cert_kid`（该证书公钥的 kid，即未压缩公钥
+  点的 SHA-256）是否等于已验证设备身份的 kid；不等则在任何证明
+  校验之前以 `POLICY_DENIED`（detail 注明 K-01）拒绝。没有 TLS
+  证书的通道（如回环 TCP）传 `None`，跳过此检查。
+- 实验签发：`TestTls::generate_for_device_key(pkcs8_der)`
+  （`crates/qfcore-transport/src/tls.rs`）从设备 P-256 密钥的
+  PKCS#8 DER 直接签发证书；`QuicConnection::peer_identity_der()`
+  返回对端实际出示的证书 DER，供测试证明“出示的就是 pin 的那张”。
+- 证据：`tests/s04_quic_handshake.rs::s04_q11a_k01_matching_cert_key_passes`
+  （匹配通过）与 `s04_q11b_k01_other_cert_key_refused`（证书由另一
+  密钥签发 → `POLICY_DENIED`，注明 K-01）。本地沙箱 UDP 受限时两
+  测试均 SKIP，实证以 CI 为准。
+- 诚实边界：实验用精确证书 pinning，下“出示证书 DER 等于登记证书
+  DER”等价于 SPKI 相等；生产环境须从出示的证书链中提取 SPKI 再
+  比较 kid，不得把“DER 相等”当成生产断言。
+- 契约同步：`docs/TRANSPORT-RELAY-CONTRACT-v1.md` §四.1 K-01 与
+  §八.2 项 4 已改为 SETTLED（本方式）。
+
+## X-12：QUIC 空闲超时 max_idle_timeout = 15 秒（Sprint 04 L3 落定）
+
+取值：**15 秒**（`crates/qfcore-transport/src/lib.rs` 的
+`DEFAULT_MAX_IDLE_TIMEOUT`；`transport_config(None)` 的默认值，
+替代 quinn 默认 30 秒；显式传入的值不受影响）。
+
+依据（ADR-007 的数字）：租约 30 秒、续期节奏 10 秒、恢复退避
+1s／2s／4s。15 秒是租约的一半——单向失效在租约还剩 ≥15 秒时即被
+检出，留出恢复时间；又是续期节奏的 1.5 倍——正常续期的会话永不
+触发（5 秒抖动／丢包余量）。≥租约的值会让 `LeaseExpired` 抢在
+`TransportLost` 之前；≤续期节奏的值会杀死安静但健康的会话。
+quinn-proto 0.11.19 没有公开的取值 getter（字段为 `pub(crate)`，
+只有 setter；quinn 默认 30,000 ms，RFC 9308 §3.2），因此默认值用
+行为证明：`tests/s04_quic_handshake.rs::s04_q14_default_idle_timeout_is_15s`
+（默认配置、无流量、双向均 `TimedOut`，耗时 ∈ [14s, 25s)）。
+单元测试 `tls.rs::default_idle_timeout_is_15s_x12` 锁定该默认值。
+
+注意：本值是 QUIC 传输层空闲超时，不是 ADR-007 应用层计时器
+（租约 30 秒、空闲 120 秒）——两者独立运行，传输层事件不得重置
+或延长应用层计时器（契约 U-05）。中继分配空闲超时（60 秒，L-03）
+也不受本值影响。契约同步：`docs/TRANSPORT-RELAY-CONTRACT-v1.md`
+§五 X-12 与 §八.2 项 10 已改为 SETTLED（本值）。
 
 ## 环境门
 
