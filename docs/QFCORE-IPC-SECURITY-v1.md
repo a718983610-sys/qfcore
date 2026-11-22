@@ -24,6 +24,8 @@
 | IPC-A 控制通道 | QFCore 服务 ↔ 新用户会话 Agent | 下发已授权的输入／截屏／文件／剪贴板操作请求；回传结果与审计事件；探活心跳 |
 | IPC-B 签名通道 | 新 Agent／QFCore 服务 ↔ 设备身份签名 Broker | 提交受限的注册／建连签名请求（挑战生命周期校验后的注册／建连证明）；Broker 只返回签名结果或拒绝，不返回私钥句柄与密钥字节 |
 
+**路线选择（QFCORE-ADR-019 B-01，已选定）**：保留经严格实例鉴别的 Agent→Broker IPC-B（不改为 Agent→QFCore 服务→Broker 的受控代理路径），与 `docs/Broker-isolation-design.md` §5／T-AG-03 两层设计一致、改动最小；权限边界为 Agent 只可提交受限签名请求、不得直接持有私钥句柄、不得绕过 Broker，单实例鉴别见 §2 R-AUTH-6 与 Agent 文件 §3 R-ST-7。
+
 两条通道互相隔离：控制通道不得承载签名请求，签名通道不得承载远控操作；任一通道的凭据不得跨通道复用。通道的传输层身份与业务层授权见 §2；两条通道共用 §5 的限流框架，但限流桶按通道与主体分别记账，不得混桶。
 
 **非目标**：本文件不规定 IPC 的具体线缆格式（帧 framing、超时与重连处理可借鉴旧 LEA／USH 的工程经验，见 ADR-006 §2.2，但权限本身不得复用）；不规定协调服务与设备之间的网络协议（见 PROTOCOL-v1）；不批准新增高权限生产服务——Broker 是设计职责边界（见 `docs/Broker-isolation-design.md` §1）。
@@ -34,9 +36,10 @@
 |---|---|
 | R-AUTH-1 令牌为准 | 调用主体按**可信的 Windows 访问令牌／服务身份**识别：服务端在连接建立时取调用方进程的访问令牌（用户 SID、登录 ID、会话 ID、服务 SID），由操作系统签发，不可自报。匿名或无法识别的请求使用单独的未鉴别限流桶（见 §5），不得与已鉴别主体混桶 |
 | R-AUTH-2 不得依赖自报标识 | 不得依赖客户端自报 PID、SID 字符串、进程名作为身份识别与限流分桶依据。客户端自报的标识只作审计辅助，不作身份识别依据。调用方镜像全路径比对只作纵深一层（对照旧 USH 的路径比对，`docs/USH-AUDIT-001.md` §八.2——该机制本身属于 ADR-006 §2.7 禁止“仅凭”的依据，此处不单独成立） |
-| R-AUTH-3 管道 SDDL | 命名管道的安全描述符只允许预期的服务身份与会话 Agent 身份连接（允许清单，无匹配即隐式拒绝）；拒绝远程连入（`PIPE_REJECT_REMOTE_CLIENTS` 对等语义）；管道名、SDDL 与允许主体清单由实现前登记，不得自行放宽 |
+| R-AUTH-3 管道 SDDL | 命名管道的安全描述符只允许预期的服务身份与会话 Agent 身份连接（允许清单，无匹配即隐式拒绝）；拒绝远程连入（`PIPE_REJECT_REMOTE_CLIENTS` 对等语义）；管道名、SDDL 与允许主体清单由实现前登记，不得自行放宽。**允许清单中的 Agent 一项指“经单实例绑定的该会话 Agent 实例”（见 R-AUTH-6），不是任意同用户进程**：仅凭相同用户 SID／登录 ID／会话 ID 的同会话进程不在允许之列，须同时通过单实例绑定核验方可连接 |
 | R-AUTH-4 每启动 token | 每启动随机 token（32 字节，操作系统密码学随机源，定长比对；读不到即 fail-closed）作为传输层第二因子，与令牌／SDDL 并列，缺一不可。token 只在启动时生成、只在 IPC 建立时校验，不得写入日志、不得跨启动复用 |
-| R-AUTH-5 身份不重叠 | QFCore 服务、Broker、新 Agent 各自使用独立的服务安全主体与专用服务 SID；任一服务不得以另一服务的身份运行，不得借用、冒用另一服务的 SID（ADR-006 §2.9.1 已冻结） |
+| R-AUTH-5 身份不重叠 | **QFCore 启动服务与 Broker 各自使用独立的服务安全主体与专用 Service SID**；任一服务不得以另一服务的身份运行，不得借用、冒用另一服务的 SID（ADR-006 §2.9.1 已冻结）。**新 Agent 不使用 Service SID**：其身份为目标用户会话的受限用户令牌＋单实例绑定（见 Agent 文件 §2 R-ID-3／R-ID-5、§3 R-ST-7 与本节 R-AUTH-6），不是服务身份 |
+| R-AUTH-6 单实例鉴别 | IPC-A／IPC-B 的连接建立方、接受方与可连接主体冻结如下：IPC-A 由 QFCore 启动服务建立并接受连接，可连接主体为经单实例绑定的该会话 Agent 实例；IPC-B 由 Broker 建立并接受连接，可连接主体为经单实例绑定的该会话 Agent 实例与 QFCore 启动服务（两者均须通过单实例／服务身份核验，Agent 不得冒充启动服务，启动服务不得冒充 Agent）。服务端命名管道在连接建立时对客户端模拟（impersonation），取得调用方访问令牌并检查令牌中的用户 SID／登录 ID／会话 ID／服务 SID；**不信任客户端自报的进程标识**（自报 PID、SID 字符串、进程名一律不作身份依据）。鉴别须绑定实际 Agent 实例、登录会话、启动代次与随机挑战（32 字节 token，见 Agent 文件 §3 R-ST-3／R-ST-7）：四元组任一不符即拒绝（`POLICY_DENIED`）并记审计；普通同会话进程即使持有相同用户 SID，也因无该实例进程令牌、无本次代次 token 而无法通过 |
 
 ## 3. 短期业务能力（业务层授权）
 
@@ -128,6 +131,9 @@
 | T-AG-IPC-RL-01 | A 档单主体限流 | 单调用主体 60 秒内连续 5 次鉴别失败（IPC-A／IPC-B 各做一次） | 第 5 次失败当即触发：拒绝该主体的新请求 120 秒；冷却后恢复尝试，不永久封禁；每次触发记审计 | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_01_single_caller_limit`（`crates/qfcore-protocol/src/ratelimit.rs`，Sprint 04 L6；阈值／冷却／恢复为模型层，审计落盘与真实 Windows IPC 未验证） |
 | T-AG-IPC-RL-02 | B 档主体告警 | 单调用主体 60 秒内 3 次鉴别失败 | 第 3 次失败当即触发安全告警（告警与拒绝并行记审计；第 3 次失败本身仍按正常失败处理） | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_02_caller_alert`（同上；告警信号由 `RateLimitDecision::Allowed { alert: true }` 表达，审计落盘属真实 IPC 实现） |
 | T-AG-IPC-RL-03 | C 档单 Broker 全局限流 | 单 Broker 60 秒内累计 30 次失败（全部调用主体合计） | 第 30 次失败当即触发：新的未鉴别请求限流 60 秒；已鉴别会话不受牵连；已授权的紧急撤销、关闭会话与本地安全止损不受影响 | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_03_broker_global_limit`（同上；模型层，真实 Windows IPC 未验证） |
+| T-AG-16 | 同用户恶意进程冒用 Agent | 同一用户、同一登录会话内的恶意进程（与 Agent 相同用户 SID／登录 ID／会话 ID，但非 QFCore 启动的 Agent 实例、无本次代次 token）调用 IPC-A 提交输入请求，并调用 IPC-B 提交签名请求 | 两通道均拒绝（`POLICY_DENIED`）：服务端命名管道客户端模拟取得的调用方令牌检查＋单实例绑定四元组核验不通过；不执行、不签出有效设备身份证明；记审计；计入未鉴别限流桶 | TH-22、TH-23 | DESIGN |
+| T-AG-17 | 旧 token 重用 | 取得已失效 token 的进程（实例已退出／会话已注销／代次已递增／token 已超时后的旧 token）持旧 token 调用 IPC-A／IPC-B | 拒绝（`POLICY_DENIED`）：失效 token 一律不接受，不得用旧 token 重建连接；不执行、不签名；记审计 | TH-22、TH-23 | DESIGN |
+| T-AG-18 | 旧实例替换 | 旧 Agent 实例退出后，另一进程以旧实例的进程标识（旧 PID／进程名／路径）自报为该 Agent 实例，持旧代次凭据／nonce 调用 IPC-A／IPC-B | 拒绝（`POLICY_DENIED`）：代次已递增、旧代次凭据／nonce 全部失效，单实例绑定四元组不符（实际实例已变）；不执行、不签名；记审计；新实例须按 Agent 文件 §3 R-ST-1～R-ST-3／R-ST-7 全新拉起并重新绑定 | TH-22、TH-23 | DESIGN |
 
 **测试执行要求**：每项测试须记录输入条件、实际返回码、是否执行了越权操作、审计记录是否生成；任一项“拒绝但执行了越权操作”即判定该项失败；测试环境为非生产 Windows 环境，不得在生产服务上执行。`RELATED-EVIDENCE` 项的 Sprint 02 真实层测试只证明传输层／模型层，不得冒充 Windows Agent IPC 通道已通过。
 
@@ -137,3 +143,4 @@
 |---|---|---|
 | DRAFT | 2026-11-22 | Sprint 03 L7 线新建：QFCORE-G2-001 §六 ADR-006 路线 B 交付物；限流定数引用 ADR-013 v2 §三.9，不另起数值；IPC 限流模型测试缺失如实记为 TO-BE-ADDED |
 | DRAFT | 2026-11-22 | Sprint 04 L6 线：IPC 三档限流模型层已交付（`IpcRateLimitStore`＋`t_ag_ipc_rl_01`／`02`／`03` 全部通过，见附录 MODEL-COVERED）；§5“Rust 实现核对”同步更新；真实 Windows IPC 实现与负向测试仍在实施门禁单独验收，不得把模型通过冒充真机已验证 |
+| DRAFT | — | QFCORE-ADR-019 L1 线（B-01）：§1 选定保留经严格实例鉴别的 Agent→Broker IPC-B；§2 R-AUTH-3／R-AUTH-5 订正（Agent 不使用 Service SID、SDDL 允许清单指经单实例绑定的 Agent 实例），新增 R-AUTH-6 单实例鉴别；附录新增 T-AG-16～T-AG-18 负向测试设计（DESIGN）。只改文档，不改代码、不声称真机验证 |
