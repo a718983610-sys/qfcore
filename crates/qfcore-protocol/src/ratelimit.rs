@@ -395,6 +395,11 @@ impl IpcCallerId {
 ///   explicit — see [`IpcRateLimitStore::check_emergency_action`] —
 ///   so a test can pin it, rather than relying on "no code path
 ///   happens to call the limiter".
+///
+/// * QFCORE-ADR-021 同步：B-04（紧急操作授权与限流豁免）设计已关——本模型层实现与测试
+///   （`t_ag_ipc_rl_01`／`02`／`03`）即裁决 §二 B-04 的工程证据；限流允许 ≠ 身份鉴别通过 ≠ 业务授权通过。
+///   真实 Windows IPC 实现与负向测试仍属实施门禁，不得把模型通过冒充真机已验证。
+///   B-01 实例鉴别仍 OPEN，与本限流器无关。
 #[derive(Debug, Default)]
 pub struct IpcRateLimitStore {
     /// Per-caller buckets, keyed by (channel, caller).

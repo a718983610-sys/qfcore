@@ -10,6 +10,7 @@
 | QFCORE-ADR-015 | 2026-11-22 针对性再审第二轮（03 ADR-004 继续 OPEN，Q-11-9 ⑤ 与 QFC-KSP-ACL-001 继续 OPEN）：本 ADR 继续 **DRAFT / OPEN**（05 ADR-006 LEA/USH），未改 verdict。本次修订按 ADR-015 §四同步三阶段术语：§2.7.1 新增“启动阶段与签名准入”段落——Broker 启动按 PRECHECK → VERIFYING → ACTIVE 执行，IPC 入口直到 ACTIVE 阶段才允许签名请求；身份与能力边界不变（专用服务身份、密钥访问 ACL、双重鉴权、签名用途限制与安全边界均不动）；真实 ACL 配置、未授权密钥使用拒绝与 Windows↔Rust 互通继续列 G2，不做真机测试。 |
 | QFCORE-ADR-017 | 2026-11-22 专项裁决（USH 自助绑定密钥与 QFCore 设备身份密钥边界）：选择（c）证据不足，身份归类 OPEN；QFCore v1 不复用 `"QFR-LEA-DeviceKey"`，不引入现役 USH 自助绑定 C1 能力。本 ADR 继续 **DRAFT / OPEN**，未改 verdict。本次修订按 ADR-017 §五：§2.5 补自助绑定不入表说明（矩阵仍为 16 项）、§2.6 补自助绑定边界、§2.7.1 新增自助绑定边界小节；E-1～E-5 继续 NOT_EVIDENCED。ADR-004 维持 APPROVED (DESIGN)。 |
 | QFCORE-G2-001 §六 | 2026-11-22 G2 裁决：路线 B（独立自研）批准不等待现役 USH E-1～E-5 的真机审计结论；但不允许把旧 USH 的实现直接复制进来。本次修订按 G2 §六正式改判复用结论为 **REJECT_REUSE**（见 §2.6／§2.9 路线 B 改判小节与 §2.10）：旧 USH／LEA、自助绑定、SYSTEM 执行入口均不复用，改由新用户会话 Agent 自研等效能力（设计见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` 与 `docs/QFCORE-IPC-SECURITY-v1.md`）；§2.5 矩阵 16 项逐项补“新 Agent 实现方式”列；§2.7.1 同步 Q-11-6 措辞滞后（ADR-004 已由 ADR-016 改判 APPROVED (DESIGN)，EV-013）。**本 ADR 整体仍为 DRAFT / OPEN**：改判的是复用结论（REJECT_REUSE），不是 ADR 本身的批准——ADR-006 须经重新审查改判 APPROVED (DESIGN) 后方可作为实现依据；真实 Windows Agent／IPC 负向测试仍在实施门禁单独验收。 |
+| QFCORE-ADR-021 | 针对性复核裁决（复读版）：B-02、B-03、B-04、B-05 已 CLOSED，剩余唯一实质阻塞为 B-01（同用户进程的可信实例鉴别与启动凭据隔离机制尚未成立）；ADR-006 继续 **DRAFT / OPEN**，不批准为 QFCORE 核心架构，未改 verdict。本次修订按裁决 §六 Q4 第 5–11 项同步：§2.5 矩阵 16 项的 Broker 强制执行状态与 B-01 除外说明、§2.7.2 的 B-04 设计关闭状态与 B-05 交叉核对、§2.10 的 B-01 剩余关闭条件、ADR-019 原 11 项 Verdict 更新与 ROUTEB-003 分项状态、§六第 7 项的复核结果；R-ST-3／R-ST-7 与 R-AUTH-3／R-AUTH-6 的规则修订属 L1 线，不由本次同步改写。 |
 | 日期 | 2026-11-20 |
 | Sprint | Sprint 01（QFCore 0.1.0-alpha） |
 | 负责人 | Muse／Windows 负责人 |
@@ -73,7 +74,9 @@
 
 ### 2.5 权限矩阵（第一版）
 
-矩阵分三组权限列：**远控权限（QFCore v1，短期授权凭据可授予）**、**高权限执行（独立权限范围，v1 不提供）**与**新 Agent 实现方式（路线 B，QFCORE-G2-001 §六）**，另附测试编号列。逐项列出允许／禁止；未列出的操作默认**禁止**（默认拒绝）。**测试编号列**：每行对应 M/G/T 测试编号（M-01～M-12 见 12 用例矩阵；T-01～T-17 见 `docs/AUTH-REVOCATION-TEST-PLAN.md`；G-01～G-08 见 ADR-009 §六补测表）；仍标注 NOT_IMPLEMENTED 的行表示该测试尚不存在，不得冒充通过。**G-01／M-04 相关行已按 QFCORE-ADR-010 §二 D 更新为 MODEL-COVERED（模型层）：能力校验已由第二阶段模型线实现（`authorize_action` 统一校验），真实设备端未验证——模型覆盖不得冒充真实设备端通过。**新 Agent 安全测试矩阵见 `docs/QFCORE-IPC-SECURITY-v1.md` 附录（T-AG-01～T-AG-15、T-AG-IPC-RL-01～03）。**冻结能力映射（B-03-R3，QFCORE-ADR-019 B-03）：第 6／7 行的能力映射一经冻结，不得由实现方自行解释；如需调整须经设计审查改判。**
+矩阵分三组权限列：**远控权限（QFCore v1，短期授权凭据可授予）**、**高权限执行（独立权限范围，v1 不提供）**与**新 Agent 实现方式（路线 B，QFCORE-G2-001 §六）**，另附测试编号列。逐项列出允许／禁止；未列出的操作默认**禁止**（默认拒绝）。**测试编号列**：每行对应 M/G/T 测试编号（M-01～M-12 见 12 用例矩阵；T-01～T-17 见 `docs/AUTH-REVOCATION-TEST-PLAN.md`；G-01～G-08 见 ADR-009 §六补测表）；仍标注 NOT_IMPLEMENTED 的行表示该测试尚不存在，不得冒充通过。**G-01／M-04 相关行已按 QFCORE-ADR-010 §二 D 更新为 MODEL-COVERED（模型层）：能力校验已由第二阶段模型线实现（`authorize_action` 统一校验），真实设备端未验证——模型覆盖不得冒充真实设备端通过。**新 Agent 安全测试矩阵见 `docs/QFCORE-IPC-SECURITY-v1.md` 附录（T-AG-01～T-AG-26、T-AG-IPC-RL-01～03）。**冻结能力映射（B-03-R3，QFCORE-ADR-019 B-03）：第 6／7 行的能力映射一经冻结，不得由实现方自行解释；如需调整须经设计审查改判。**
+
+**QFCORE-ADR-021 同步（B-01 仍 OPEN；矩阵状态不得冒充 B-01 已关闭）**：裁决最终裁决定版称 16 项权限矩阵的设计结论保持有效；按本仓实际落点，16 项为本矩阵第 1～16 行（01:10 版裁决所列 R-FS-1～R-FS-3、R-NET-1～R-NET-5、R-PROC-1～R-PROC-4、R-IPC-1～R-IPC-2 一组编号在本仓无对应规则，复读版亦未采用，不得按此组编号反查规则——实际规则见 IPC 安全文件 §2 R-AUTH-1～6／§3 R-CAP-1～5 与本矩阵各行“新 Agent 实现方式”列）。强制执行分通道落点：IPC-B 签名通道的规则由 Broker 强制执行（管道 SDDL 允许清单、单实例绑定核验、挑战生命周期校验、三档限流，见 IPC 安全文件 §2／§3／§5）；IPC-A 控制通道的规则由服务端与 Agent 双重校验（`authorize_action` 统一校验，见 Agent 文件 §6）。**B-01 除外**：实例鉴别（IPC §2 R-AUTH-3／R-AUTH-6 的 B-01 部分）仍 OPEN——Broker 尚不能证明可区分同一 SID 下的不同实例，旧实例、旧 token 的撤销规则亦未冻结（裁决 §三 B-01-C、§六 P0-A）；矩阵其余项的已声明状态不得读成 B-01 已关闭。
 
 | # | 操作 | 远控权限（v1） | 高权限执行（独立范围） | 新 Agent 实现方式（路线 B） | 测试编号 |
 |---|---|---|---|---|---|
@@ -212,6 +215,8 @@ Q-11-6 当前 **已关闭（设计层）**：ADR-004 已由 QFCORE-ADR-016（202
 3. 现有机制可复用的部分：单调时钟注入（`now_ms` 显式传入，无墙钟）、到达阈值即触发（`record_failure` 达 `max_failures` 当即进冷却）、冷却后恢复（冷却期满清空重算）、不永久封禁——以上四条执行规则与 IPC 定数一致，实现时可沿用同一桶机制。
 4. ~~现有测试不覆盖 IPC 定数~~**已交付（模型层，Sprint 04 L6，2026-11-22）**：`ratelimit.rs` 内 9 项 Q-1 测试全部针对注册／登录规则；IPC 三档定数已有 3 项模型测试（`t_ag_ipc_rl_01`／`02`／`03`）并通过，不得把 Q-1 测试计数冒充 IPC 定数已验证——IPC 定数由 IPC 测试覆盖，Q-1 测试仍只覆盖注册／登录。（计数口径钉死：9 项指 `ratelimit.rs` 文件内 `q1_*` 测试；TH-19 所称“11 项”指全仓库 `q1_*` 测试总数，另 2 项为 `tests/protocol_v1_contract.rs` 与 `tests/session_contract_consistency.rs` 内的规则取值一致性测试；两数口径不同，并无矛盾。）
 
+**QFCORE-ADR-021 同步（B-04 设计已关，B-01 仍 OPEN）**：B-04（紧急操作授权与限流豁免）已 CLOSED——三档限流与紧急通道的模型层实现（`IpcRateLimitStore` 与 `t_ag_ipc_rl_01`／`02`／`03`，见 `crates/qfcore-protocol/src/ratelimit.rs` 注释）与本节冻结定数一致，紧急通道授权前提（B-04-R1～R3）已冻结，限流允许 ≠ 身份鉴别通过 ≠ 业务授权通过；B-05（威胁、测试与风险交叉闭环）已在证据与登记层关闭（裁决 §五交叉核对：T-AG-01～26 连续、T-AG-IPC-RL-01～03 独立存在、ROUTEB-003 登记正确，DESIGN_OPEN 与 NOT_VERIFIED 已区分）。上述两项关闭只解决设计层，真实 Windows IPC 实现与负向测试仍属实施门禁。Q-1 注册／登录规则与 IPC 三档定数仍不是同一限流对象（计数对象、窗口、冷却均不同），本节“核对结论：不一致”一句仍指 Q-1 桶，不得读成 IPC 限流未实现。
+
 ### 2.8 锁屏能力边界（QFCORE-ADR-010 §二 D：v1 默认禁止远程触发）
 
 - 锁屏／注销（矩阵第 8 项）在 QFCore v1 中**默认禁止远程触发**：远控会话发起锁屏／注销一律拒绝（`POLICY_DENIED`），不得以“单独能力”“设备所有者显式授予”为名在 v1 开放。此前本节“受限能力：须单独能力、设备所有者显式授予”的写法已按 ADR-010 废止。
@@ -257,13 +262,13 @@ Q-11-6 当前 **已关闭（设计层）**：ADR-004 已由 QFCORE-ADR-016（202
 |---|---|---|---|
 | 1 | 本 ADR（006） | 正式改判 REJECT_REUSE；§2.5 矩阵 16 项逐项补新 Agent 实现方式；§2.6／§2.9 评估框架改为历史记录 | DRAFT / OPEN（待重新审查） |
 | 2 | `docs/QFCORE-USER-SESSION-AGENT-v1.md`（新建） | 新 Agent 进程身份、启动机制、权限、会话归属、锁屏／注销、UIA／截图／输入边界；不得直接持有设备身份私钥句柄 | DRAFT |
-| 3 | `docs/QFCORE-IPC-SECURITY-v1.md`（新建） | 受信任 OS 身份核验、短期业务能力、挑战／重放防护、三档限流（ADR-013 冻结定数）、审计、撤销及异常关闭；附录安全测试矩阵 T-AG-01～T-AG-15、T-AG-IPC-RL-01～03 | DRAFT（ADR-019 修订注记：R-AUTH-5 实例鉴别与紧急通道授权前提按 B-01／B-04 待冻结，本行交付物状态不变） |
+| 3 | `docs/QFCORE-IPC-SECURITY-v1.md`（新建） | 受信任 OS 身份核验、短期业务能力、挑战／重放防护、三档限流（ADR-013 冻结定数）、审计、撤销及异常关闭；附录安全测试矩阵 T-AG-01～T-AG-26、T-AG-IPC-RL-01～03 | DRAFT（ADR-021 同步：B-04 已关闭；B-01 已由本轮补证（IPC §2 R-AUTH-6 实例鉴别仍 OPEN，待针对性复核改判），本行交付物状态不变） |
 | 4 | `docs/Broker-isolation-design.md`（同步） | 保留专用 Broker 服务身份及 KSP 隔离；新增 §10 路线 B 边界：新 Agent 不得直接持有设备身份私钥句柄，不得经 IPC 接收／传递句柄 | DRAFT（ADR-004 已 APPROVED (DESIGN)，本文件同步不改其结论） |
 | 5 | `docs/TRUST-MODEL.md`（同步） | 新增“新用户会话 Agent（路线 B）”信任域与边界规则；撤销“旧 USH 可评估复用”的信任假设 | APPROVED (DESIGN) 底稿＋本次修订（修订本身待复核） |
 | 6 | `docs/THREAT-MODEL.md`（同步） | TH-14 行更新（复用已改判 REJECT_REUSE）；新增 TH-22（新 Agent 越权与跨会话攻击）、TH-23（IPC 身份冒用与限流绕过），均为 NOT_IMPLEMENTED | APPROVED (DESIGN) 底稿＋本次修订（修订本身待复核） |
-| 7 | `docs/RISK-REGISTER.md`（同步） | 新增 §11：QFC-ADR006-ROUTEB-001（自研理由与遗留组件不复用）、QFC-ADR006-ROUTEB-002（未实现防护与后续门禁）、QFC-ADR006-ROUTEB-003（两项潜在 P0 设计风险，DESIGN_OPEN） | 本次登记（ADR-019 修订注记：§11 新增 QFC-ADR006-ROUTEB-003，两项潜在 P0 设计风险，状态 DESIGN_OPEN，见 B-05） |
+| 7 | `docs/RISK-REGISTER.md`（同步） | 新增 §11：QFC-ADR006-ROUTEB-001（自研理由与遗留组件不复用）、QFC-ADR006-ROUTEB-002（未实现防护与后续门禁）、QFC-ADR006-ROUTEB-003（两项潜在 P0 设计风险，DESIGN_OPEN） | 本次登记（ADR-021 同步：QFC-ADR006-ROUTEB-003 分项登记——第 1 项实例鉴别风险（B-01，P0-A）仍为潜在 P0／DESIGN_OPEN，第 2 项紧急通道错误接线风险（B-04，P0-B）设计已关（DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）、残余 P1；条目整体仍 DESIGN_OPEN，见 `docs/RISK-REGISTER.md` §11） |
 
-**重新审查条件（全部满足方可改判 APPROVED (DESIGN)）**：七份文件互相引用一致；新 Agent 安全测试矩阵逐项有测试编号、输入、预期与对应威胁；无未交代的 P0 安全缺口（缺口逐项登记于风险台账 §11，不得虚报完成）；真实 Windows Agent／IPC 负向测试仍在实施门禁单独验收，不属于本次设计审查的通过条件，但设计审查通过不等于实施通过。本次设计关闭条件另见 ADR-019 B-01～B-05（身份与启动、授权与限流、威胁与测试、文档与风险闭环四组），模型通过不得写成 Windows IPC 已验证。
+**重新审查条件（全部满足方可改判 APPROVED (DESIGN)）**：七份文件互相引用一致；新 Agent 安全测试矩阵逐项有测试编号、输入、预期与对应威胁；无未交代的 P0 安全缺口（缺口逐项登记于风险台账 §11，不得虚报完成）；真实 Windows Agent／IPC 负向测试仍在实施门禁单独验收，不属于本次设计审查的通过条件，但设计审查通过不等于实施通过。本次设计关闭条件另见 ADR-019 B-01～B-05（身份与启动、授权与限流、威胁与测试、文档与风险闭环四组），模型通过不得写成 Windows IPC 已验证。QFCORE-ADR-021 同步：B-02、B-03、B-04、B-05 设计已关，剩余唯一实质阻塞为 B-01——其关闭条件为裁决 §七第 1～4 项（修正 Agent R-ST-3／R-ST-7、修正 IPC R-AUTH-3／R-AUTH-6、补齐 Agent→Broker IPC-B 实例绑定信息来源与撤销路径、将 T-AG-16／17／18／21 增强为能区分 Agent 与同 SID 恶意进程的测试设计），规则修订属 L1 线，本次同步只登记条件、不改写规则；B-01 差异修订通过针对性复核前，ADR-006 不改判。ADR-019 原 11 项 Verdict 更新（裁决 §六）：2 权限矩阵、6 TRUST／THREAT、7 测试矩阵、8 风险台账、11 F-01～F-08 改判通过；3 新 Agent 设计、4 IPC 安全设计、10 七份文件自洽仍不通过（均因 B-01 单实例身份隔离未闭合）；1 REJECT_REUSE、5 Broker 隔离、9 64 KiB／1 MiB 维持通过。
 
 ## 三、被否决的备选方案及否决理由
 
@@ -308,4 +313,4 @@ Q-11-6 当前 **已关闭（设计层）**：ADR-004 已由 QFCORE-ADR-016（202
 4. LEA 自动化独立 scope 的审批主体与流程待后续 ADR，本 ADR 不预设；QFCore v1 一律禁止 `automation.execute`（ADR-009 F-05）。
 5. 设备端双重校验的负面测试（越权凭据在设备端被拒，M-04/G-01）已由第二阶段模型线实现并覆盖（MODEL-COVERED，模型层；真实设备端未验证）；本 ADR 继续 **OPEN**（QFCORE-ADR-009），真实设备端校验待 Sprint 02。
 6. LEA 复用可行性评估已改判（QFCORE-G2-001 §六，2026-11-22）：复用结论正式为 **REJECT_REUSE**（见 §2.9 路线 B 改判小节）；评估框架见 §2.9，检查清单与评估设计见 `docs/LEA-reuse-design.md`（该文件同步记为历史记录）；LEA 服务不得与 QFCore 共享同一服务身份（已冻结）；USH 复用安全审计 QFC-USH-AUDIT-001 已于 2026-11-22 启动，11 月 26 日检查交付调用入口清单、E-1～E-5 审计计划及第一批静态审查证据；最终结论截止 2026-12-10，格式 REUSE_APPROVED／REUSE_WITH_REWORK／REJECT_REUSE；12 月 10 日前无结论即继续 OPEN，不得默认复用——但该结论只作证据收口，不改变路线 B 的 REJECT_REUSE 改判。
-7. 路线 B 重新审查条件（QFCORE-G2-001 §六，见 §2.10）：七份文件互相引用一致、新 Agent 安全测试矩阵逐项齐全、无未交代的 P0 安全缺口时，ADR-006 可以重新审查 APPROVED (DESIGN)；真实 Windows Agent／IPC 负向测试仍在实施门禁单独验收，不属于本次设计审查的通过条件。QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限已按 ADR-019 B-02 建档（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` §3A 启动服务权限模型，§9 第 3 项已更新为已建档）；真实 `CreateProcessAsUser` 启动验证仍属实施门禁，未验证前启动机制不可执行。
+7. 路线 B 重新审查条件（QFCORE-G2-001 §六，见 §2.10）：七份文件互相引用一致、新 Agent 安全测试矩阵逐项齐全、无未交代的 P0 安全缺口时，ADR-006 可以重新审查 APPROVED (DESIGN)；真实 Windows Agent／IPC 负向测试仍在实施门禁单独验收，不属于本次设计审查的通过条件。QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限已按 ADR-019 B-02 建档（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` §3A 启动服务权限模型，§9 第 3 项已更新为已建档）；真实 `CreateProcessAsUser` 启动验证仍属实施门禁，未验证前启动机制不可执行。QFCORE-ADR-021 同步：B-02、B-03、B-04、B-05 设计已关，B-01 仍 OPEN（关闭条件见 §2.10），ADR-006 继续 DRAFT / OPEN；ADR-019 原 11 项中 3、4、10 仍不通过（均因 B-01 单实例身份隔离未闭合）；真实 Windows Agent／IPC 负向测试仍在实施门禁单独验收。
