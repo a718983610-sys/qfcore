@@ -73,7 +73,8 @@ use prost::Message;
 
 use crate::frame::{
     check_frame_prefix, parse_envelope, parse_frame_bytes, parse_inner_message, FrameError,
-    FrameRejection, MessageKind, RejectLayer, LENGTH_PREFIX_BYTES, MAX_ENVELOPE_BYTES,
+    FrameRejection, MessageKind, RejectLayer, CONTROL_PAYLOAD_MAX_BYTES, LENGTH_PREFIX_BYTES,
+    MAX_ENVELOPE_BYTES,
 };
 
 /// The inner message of a trusted frame, decoded from generated types
@@ -102,6 +103,15 @@ pub struct TrustedFrame {
 /// Encode one `Envelope` into wire bytes: 4-byte big-endian length
 /// prefix + prost-encoded envelope (QFCore Control Framing v1,
 /// ADR-003 §2.10.5).
+///
+/// **Frozen single-LP4 path (Sprint 04 L1 修订 3): the output of this
+/// function is a complete wire frame and must NEVER be passed to
+/// `qfcore_transport::QuicSendStream::send_frame` — that would add a
+/// second length prefix. The QUIC path takes the bare Envelope
+/// (`envelope.encode_to_vec()`) and lets `send_frame` add the one and
+/// only prefix. A double-prefixed frame is rejected at the receiver
+/// by `decode_trusted_frame` (`MALFORMED_FRAME`), proven by
+/// `tests/s04_single_lp4.rs`.**
 pub fn encode_frame(envelope: &Envelope) -> Vec<u8> {
     let body = envelope.encode_to_vec();
     debug_assert!(
@@ -131,6 +141,22 @@ pub fn decode_trusted_frame(bytes: &[u8]) -> Result<TrustedFrame, FrameRejection
 /// Decode bare `Envelope` bytes through the trusted receive path —
 /// test entrypoint `ENVELOPE_PARSER`.
 ///
+/// This is the **frozen QUIC-path decode entrypoint** (Sprint 04 L1
+/// 修订 3): `QuicRecvStream::recv_frame` strips the single length
+/// prefix and hands the bare Envelope here. Callers must pass bare
+/// bytes (`Envelope::encode_to_vec()` output), never `encode_frame`
+/// output — a prefixed input is rejected as `MALFORMED_FRAME`.
+///
+/// Size checks are NOT bypassed by skipping the complete-frame
+/// entrypoint: this function enforces the same two limits as
+/// `parse_frame_bytes` / `decode_trusted_frame` before any scan runs:
+/// 1. outer length — bare bytes over `MAX_ENVELOPE_BYTES` (1,048,572)
+///    are `FRAME_TOO_LARGE`;
+/// 2. inner Control sub-limit — a `message_type=CONTROL` inner message
+///    over `CONTROL_PAYLOAD_MAX_BYTES` (65,536) is `FRAME_TOO_LARGE`
+///    (QFCORE-G2-001 §四 reading B; Handshake / Authorization / Error
+///    are not subject to this sub-limit).
+///
 /// Runs the envelope scan (which includes the inner scan) and then
 /// prost-decodes envelope and inner message, in that order.
 pub fn decode_trusted_envelope(bytes: &[u8]) -> Result<TrustedFrame, FrameRejection> {
@@ -140,7 +166,21 @@ pub fn decode_trusted_envelope(bytes: &[u8]) -> Result<TrustedFrame, FrameReject
             RejectLayer::EnvelopeScan,
         ));
     }
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(FrameRejection::new(
+            FrameError::FrameTooLarge,
+            RejectLayer::FrameLength,
+        ));
+    }
     let parsed = parse_envelope(bytes)?;
+    if parsed.message_type == MessageKind::Control
+        && parsed.payload.len() > CONTROL_PAYLOAD_MAX_BYTES
+    {
+        return Err(FrameRejection::new(
+            FrameError::FrameTooLarge,
+            RejectLayer::InnerScan,
+        ));
+    }
     let envelope = Envelope::decode(bytes).map_err(|_| {
         // The scanner already accepted these bytes, so a prost failure
         // here is a wire-type disagreement: fail closed.

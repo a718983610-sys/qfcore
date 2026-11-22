@@ -13,9 +13,11 @@
 //!   crate has no session id, no authorization check, no lease, no
 //!   revocation, no device identity and no handshake with the Sprint 02
 //!   protocol layer (`qfcore-protocol`). The adapter is deliberately
-//!   decoupled from it: the only shared fact is the 1 MiB frame cap
-//!   (PROTOCOL-v1 §2.2), re-declared here as [`MAX_FRAME_BYTES`] so the
-//!   two layers can evolve independently.
+//!   decoupled from it: the only shared fact is the 1 MiB wire-frame cap
+//!   (PROTOCOL-v1 §2.2), re-declared here as [`MAX_WIRE_FRAME_BYTES`]
+//!   with the payload cap [`MAX_ENVELOPE_BYTES`] (= wire cap − 4, see
+//!   [`stream`] docs, Sprint 04 L1 修订 2) so the two layers can evolve
+//!   independently.
 //! - **Not remote control.** There is no input injection, no screen
 //!   capture, no file access and no command execution anywhere in this
 //!   crate. The layout gate (`scripts/verify_layout.py`) and this doc
@@ -29,21 +31,32 @@
 //!   `max_early_data_size = 0`, and the negative test proves the
 //!   behaviour (see [`tls`] docs and `tests/s03_quic.rs`).
 //!
-//! # How the prost line's frames ride this adapter
+//! # How the prost line's frames ride this adapter (single LP4, frozen)
 //!
 //! The adapter carries opaque bytes. A future Protobuf frame (owned by
 //! the prost line: schema in `proto/qfcore/v1/`, generated types in its
-//! crate) is encoded to bytes, handed to
+//! crate) is encoded **bare** — `Envelope::encode_to_vec()` — handed to
 //! [`QuicSendStream::send_frame`](stream::QuicSendStream::send_frame),
 //! and re-emerges whole from
 //! [`QuicRecvStream::recv_frame`](stream::QuicRecvStream::recv_frame) on
-//! the peer. The transport adds exactly one thing: a 4-byte big-endian
-//! length prefix, validated before any payload buffer is allocated, with
-//! the same 1 MiB cap the protocol layer enforces. The transport never
-//! parses the payload, so a Protobuf schema change never touches this
-//! crate, and a transport change never touches the schema. One
-//! bidirectional stream carries one frame at a time; concurrent frames
-//! use concurrent streams (quinn multiplexes them on one connection).
+//! the peer, where it is decoded with
+//! `qfcore_protocol::proto::decode_trusted_envelope`. The transport adds
+//! exactly one thing: a 4-byte big-endian length prefix, validated before
+//! any payload buffer is allocated, with the payload cap
+//! [`MAX_ENVELOPE_BYTES`] (1,048,572) so the wire total never exceeds
+//! [`MAX_WIRE_FRAME_BYTES`] (1,048,576, PROTOCOL-v1 §2.2).
+//!
+//! **Never feed `proto::encode_frame` output into `send_frame`:** that
+//! output already carries a length prefix, so the transport would add a
+//! second one (double LP4). The receiver rejects it: the trusted
+//! decoder sees the extra prefix as a malformed Envelope
+//! (`MALFORMED_FRAME`), proven by
+//! `crates/qfcore-protocol/tests/s04_single_lp4.rs::s04_lp4_double_prefix_rejected_at_receiver`.
+//! The transport never parses the payload, so a Protobuf schema change
+//! never touches this crate, and a transport change never touches the
+//! schema. One bidirectional stream carries one frame at a time;
+//! concurrent frames use concurrent streams (quinn multiplexes them on
+//! one connection).
 //!
 //! # Evidence
 //!
@@ -65,7 +78,9 @@ mod tls;
 pub use connection::QuicConnection;
 pub use endpoint::{QuicEndpoint, ZeroRttOutcome};
 pub use error::TransportError;
-pub use stream::{QuicRecvStream, QuicSendStream, FRAME_LEN_BYTES, MAX_FRAME_BYTES};
+pub use stream::{
+    QuicRecvStream, QuicSendStream, FRAME_LEN_BYTES, MAX_ENVELOPE_BYTES, MAX_WIRE_FRAME_BYTES,
+};
 pub use tls::{
     TestTls, DEFAULT_HANDSHAKE_TIMEOUT, TEST_ONLY_ALPN, TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
 };
