@@ -3,21 +3,36 @@
 //
 // What this proves (when run on an isolated Windows machine):
 //   1. A persistent ECDSA P-256 machine key can be created in the
-//      Microsoft Software KSP with ExportPolicy=None.
-//   2. The key can be re-opened by name and signs again (persistence).
+//      Microsoft Software KSP with ExportPolicy=None (numeric 0).
+//   2. The key can be re-opened by name AFTER the original handle is
+//      closed, and signs again (persistence).
 //   3. The 72-byte public blob exports; the Rust side converts it to
-//      SEC1 and verifies the signature (see tests/s02_ksp_verify.rs).
-//   4. The private export is refused, with the HRESULT recorded
-//      (the 2026-11-21 fourth-round run recorded only the .NET message
+//      SEC1 and verifies the signature (see
+//      crates/qfcore-protocol/tests/s02_ksp_verify.rs).
+//   4. The private export is refused, with the HRESULT, the exception
+//      type, the message and the export format recorded (the 2026-11-21
+//      fourth-round run recorded only the .NET message
 //      "不支持请求的操作。" — the HRESULT was NOT recorded; this probe
-//      records it, which is the missing datum).
+//      records it, which is the missing datum). An unexpected error code
+//      is INCONCLUSIVE, not a pass.
 //   5. Service identity + key-file DACL are dumped, so the reviewer can
 //      see who may open the key (Broker unauthorized-refusal step is a
-//      manual follow-up, see docs/S08A-KSP-PROBE-PLAN.md §5).
+//      manual follow-up, see docs/S08A-KSP-PROBE-PLAN.md §3 step 3).
+//   6. Probe version, probe-source SHA-256, process identity, token
+//      groups, exit code and cleanup result are logged, so a live run
+//      can be tied back to exactly this probe source.
+//
+// Scope (G2 QFCORE-G2-001 §六 Q5): this probe proves L2 only
+// (Microsoft Software KSP). A missing TPM does NOT block a full L2
+// pass; L1 (TPM hardware protection) is recorded separately as
+// OPEN / NOT_TESTED, and an L2 PASS must never be described as
+// hardware-grade private-key non-extractability.
 //
 // Security boundaries:
 //   - One test key only, fixed name "qfcore-s08a-test" (overridable with
-//     --key-name). Deleted at the end of every run; deletion is verified.
+//     --key-name). Deleted at the end of every run (except an explicit
+//     --keep run for the Broker step, which must then be cleaned up by
+//     hand); deletion is verified.
 //   - Private-key bytes are NEVER printed or written to the log, even if
 //     the private export unexpectedly succeeds: only its length and the
 //     verdict are recorded, and the buffer is cleared immediately.
@@ -37,13 +52,20 @@
 //
 // Run:
 //   KspProbeS08A.exe [log-path] [--key-name NAME] [--device-id ID]
-//                    [--nonce-hex HEX32] [--open-only]
+//                    [--nonce-hex HEX32] [--open-only] [--keep]
+//                    [--source-sha256 HEX64]
 //   Defaults: log-path = .\ksp-s08a.log, key "qfcore-s08a-test",
 //   device-id "s08a-probe-device", nonce 16 bytes of 0xAB.
 //   --open-only skips create/sign/delete: it only opens the named key
 //   and tries to sign (the Broker unauthorized-refusal manual step).
+//   --keep leaves the test key behind at the end (only for the Broker
+//   step: create with --keep as SYSTEM, then open-only as another
+//   identity, then clean up by hand; see the plan §3 step 3).
+//   --source-sha256 is filled in by the wrapper (Get-FileHash of this
+//   source file); running the exe directly leaves it "not supplied".
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -55,6 +77,15 @@ public static class KspProbeS08A
     private const string DefaultKeyName = "qfcore-s08a-test";
     private const string SoftwareProvider = "Microsoft Software Key Storage Provider";
     private const string MachineKeysDir = @"C:\ProgramData\Microsoft\Crypto\Keys";
+
+    // 探针版本：每次改动探针源码须同步 bump；日志首行即记版本与源码 SHA-256
+    //（SHA-256 由包装器 KspProbeS08A.ps1 用 Get-FileHash 算出后经
+    // --source-sha256 传入；直接运行 exe 时记“未传入”）。
+    private const string ProbeVersion = "s03-s08a-1.0";
+
+    // 由包装器或 Add-Type 调用方在 Run 之前写入；exe 路径由 Main 解析
+    // --source-sha256 写入。默认“未传入”，不得伪造成已校验。
+    public static string SourceSha256 = "(未传入：直接运行 exe，未经包装器传 SHA-256)";
 
     private const int NTE_NOT_SUPPORTED = unchecked((int)0x80090029);
     private const int NTE_BAD_KEY_STATE = unchecked((int)0x8009000B);
@@ -271,12 +302,39 @@ public static class KspProbeS08A
         Log(".NET CLR=" + Environment.Version.ToString() + " 机器=" + Environment.MachineName + " 用户=" + Environment.UserName);
         try
         {
-            // TPM presence is context, not a gate: no-TPM is PARTIAL, never PASS.
-            Log("TPM 信息见执行检查清单（Get-Tpm 另行记录，不由本探针判定）。");
+            Process proc = Process.GetCurrentProcess();
+            Log("进程 PID=" + proc.Id + " 进程名=" + proc.ProcessName);
         }
-        catch
+        catch (Exception ex)
         {
+            Log("进程信息读取失败: " + ex.GetType().FullName + ": " + ex.Message);
         }
+        try
+        {
+            WindowsIdentity id2 = WindowsIdentity.GetCurrent();
+            IdentityReferenceCollection groups = id2.Groups;
+            if (groups == null)
+            {
+                Log("访问令牌组=（空）");
+            }
+            else
+            {
+                Log("访问令牌组数=" + groups.Count);
+                foreach (IdentityReference g in groups)
+                {
+                    Log("  令牌组 SID=" + g.Value);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("访问令牌组读取失败: " + ex.GetType().FullName + ": " + ex.Message);
+        }
+        // TPM 状态只作环境记录，不作 L2 门禁（G2 QFCORE-G2-001 §六 Q5）：
+        // 无 TPM 不妨碍 L2 完整通过；L1 另记 OPEN／NOT_TESTED。
+        // 本探针不直接查 TPM；TpmPresent/TpmReady 由执行者按检查清单
+        // 步骤 0 用 Get-Tpm 记入执行记录。
+        Log("TPM 状态见执行检查清单步骤 0（Get-Tpm 另行记录，不由本探针判定；无 TPM 不影响 L2 判定）。");
     }
 
     public static void Main(string[] args)
@@ -290,6 +348,7 @@ public static class KspProbeS08A
             nonce16[i] = 0xAB;
         }
         bool openOnly = false;
+        bool keepKey = false;
         if (args != null)
         {
             for (int i = 0; i < args.Length; i++)
@@ -318,17 +377,33 @@ public static class KspProbeS08A
                 {
                     openOnly = true;
                 }
+                else if (args[i] == "--keep")
+                {
+                    keepKey = true;
+                }
+                else if (args[i] == "--source-sha256" && i + 1 < args.Length)
+                {
+                    SourceSha256 = args[++i];
+                }
                 else if (!args[i].StartsWith("--"))
                 {
                     logPath = args[i];
                 }
             }
         }
-        Run(logPath, keyName, deviceId, nonce16, openOnly);
+        Run(logPath, keyName, deviceId, nonce16, openOnly, keepKey);
     }
 
-    // Add-Type 路线入口：[KspProbeS08A]::Run("C:\qfcore-ksp-test\ksp-s08a.log", "qfcore-s08a-test", "s08a-probe-device", $nonce16, $false)
+    // Add-Type 路线入口：[KspProbeS08A]::Run("C:\qfcore-ksp-test\ksp-s08a.log", "qfcore-s08a-test", "s08a-probe-device", $nonce16, $false, $false)
+    // 旧的 5 参数调用仍可用（见下方重载，keepKey 默认为 false）。
+    // keepKey=true 时跑完不删除测试密钥，仅供 Broker 越权步骤留钥匙用；
+    // 用完必须手工清理（见检查清单 §3 步骤 3），否则 live 记录不完整。
     public static void Run(string logPath, string keyName, string deviceId, byte[] nonce16, bool openOnly)
+    {
+        Run(logPath, keyName, deviceId, nonce16, openOnly, false);
+    }
+
+    public static void Run(string logPath, string keyName, string deviceId, byte[] nonce16, bool openOnly, bool keepKey)
     {
         int exitCode = 0;
         try
@@ -336,7 +411,9 @@ public static class KspProbeS08A
             _log = new StreamWriter(logPath, false, new UTF8Encoding(false));
             Log("=== QFCore Sprint 02 S-08A：软件 KSP 非导出证明探针（.NET 路径） ===");
             Log("时间(本地)=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " 时间(UTC)=" + DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss"));
-            Log("测试密钥名=" + keyName + " 设备ID=" + deviceId + " 模式=" + (openOnly ? "open-only（只打开不建钥）" : "full（建钥/签名/导出/删除）"));
+            Log("探针版本=" + ProbeVersion + " 源码 SHA-256=" + SourceSha256);
+            Log("KSP=" + SoftwareProvider + "（L2 软件 KSP；L1 TPM 硬件保护不在本探针范围，另记 OPEN／NOT_TESTED）");
+            Log("测试密钥名=" + keyName + " 设备ID=" + deviceId + " 模式=" + (openOnly ? "open-only（只打开不建钥）" : "full（建钥/签名/导出/删除）") + " 保留密钥=" + (keepKey ? "是（--keep，仅供 Broker 步骤）" : "否"));
             DumpIdentity();
             Log("");
 
@@ -347,18 +424,31 @@ public static class KspProbeS08A
             }
             else
             {
-                RunFull(provider, keyName, deviceId, nonce16);
+                RunFull(provider, keyName, deviceId, nonce16, keepKey);
             }
             Log("=== 探针流程结束 ===");
         }
         catch (Exception ex)
         {
-            try { Log("程序自身异常: " + ex.GetType().FullName + ": " + ex.Message); } catch { }
+            try
+            {
+                CryptographicException cex = ex as CryptographicException;
+                if (cex != null)
+                {
+                    Log("程序自身异常: " + ex.GetType().FullName + ": " + ex.Message + " HRESULT=" + Hr(cex.HResult));
+                }
+                else
+                {
+                    Log("程序自身异常: " + ex.GetType().FullName + ": " + ex.Message);
+                }
+            }
+            catch { }
             try { Console.WriteLine("程序自身异常: " + ex); } catch { }
             exitCode = 1;
         }
         finally
         {
+            try { Log("退出码=" + exitCode + "（0=探针跑完，1=探针自身异常）。"); } catch { }
             if (_log != null)
             {
                 try { _log.Flush(); _log.Close(); } catch { }
@@ -383,7 +473,7 @@ public static class KspProbeS08A
         }
     }
 
-    private static void RunFull(CngProvider provider, string keyName, string deviceId, byte[] nonce16)
+    private static void RunFull(CngProvider provider, string keyName, string deviceId, byte[] nonce16, bool keepKey)
     {
         CleanupLeftover(provider, keyName);
 
@@ -395,14 +485,19 @@ public static class KspProbeS08A
         creation.ExportPolicy = CngExportPolicies.None;
         CngKey key = CngKey.Create(CngAlgorithm.ECDsaP256, keyName, creation);
         Log("CngKey.Create(ECDsaP256, machine, ExportPolicy=None) => SUCCESS");
+        Log("建钥参数：算法=ECDsaP256 用途=Signing 机器密钥=True ExportPolicy=None（数值 0） KSP=" + SoftwareProvider);
         Log("密钥已持久化：IsMachineKey=" + key.IsMachineKey + " IsEphemeral=" + key.IsEphemeral);
 
         bool signOk = false;
         bool verifyOk = false;
         bool privExportRefused = false;
+        bool privExportSucceeded = false;
         int privExportHr = 0;
         bool pubExportOk = false;
         int pubBlobLen = -1;
+        bool cleanupOk = false;
+        bool cleanupDeferred = keepKey;
+        CngKey reopened = null;
         try
         {
             DumpKeyFileDacl(key);
@@ -453,10 +548,13 @@ public static class KspProbeS08A
             }
 
             // 4) 私钥导出：预期被拒；私钥行为与公钥行为分别记录。
-            //    绝不把私钥字节写进日志。
+            //    绝不把私钥字节写进日志。记录 HRESULT、异常类型、消息
+            //    与导出格式（EccPrivateBlob）；意外错误码不是“拒绝成功”，
+            //    须判 INCONCLUSIVE 并人工复核。
             try
             {
                 byte[] privBlob = key.Export(CngKeyBlobFormat.EccPrivateBlob);
+                privExportSucceeded = true;
                 Log(string.Format("私钥导出 EccPrivateBlob => UNEXPECTED SUCCESS，长度={0} 字节（密钥内容不记日志）。", privBlob.Length));
                 Array.Clear(privBlob, 0, privBlob.Length);
                 privExportRefused = false;
@@ -465,12 +563,25 @@ public static class KspProbeS08A
             {
                 privExportHr = ex.HResult;
                 privExportRefused = (privExportHr == NTE_NOT_SUPPORTED || privExportHr == NTE_BAD_KEY_STATE);
-                Log(string.Format("私钥导出 EccPrivateBlob => 拒绝，HRESULT={0}，消息=\"{1}\"。", Hr(privExportHr), ex.Message));
+                Log(string.Format("私钥导出 EccPrivateBlob => 拒绝，异常类型={0}，HRESULT={1}，消息=\"{2}\"。", ex.GetType().FullName, Hr(privExportHr), ex.Message));
+            }
+            catch (Exception ex)
+            {
+                // 非 CryptographicException 没有可记的 HRESULT：只记类型
+                // 与消息，判 INCONCLUSIVE（不得把“导出抛了别的异常”
+                // 当成拒绝成功）。
+                privExportRefused = false;
+                Log(string.Format("私钥导出 EccPrivateBlob => 异常（非 CryptographicException，无 HRESULT 可记），异常类型={0}，消息=\"{1}\"。", ex.GetType().FullName, ex.Message));
             }
 
-            // 5) 重新打开：证明密钥持久存在，打开后能再次签名。
-            CngKey reopened = CngKey.Open(keyName, provider, CngKeyOpenOptions.MachineKey);
-            Log("CngKey.Open(重开) => SUCCESS");
+            // 5) 持久性（G2 Q5：关句柄后按名重开再签名）：先 Dispose 原
+            //    CngKey 句柄（只关句柄，不删持久密钥），再按名重开并再
+            //    次签名。原句柄还开着就重开，证明的只是“多句柄”，不是
+            //    密钥持久存在。
+            key.Dispose();
+            key = null;
+            reopened = CngKey.Open(keyName, provider, CngKeyOpenOptions.MachineKey);
+            Log("CngKey.Open(重开，原句柄已关) => SUCCESS");
             byte[] signature2;
             using (ECDsaCng ecdsa2 = new ECDsaCng(reopened))
             {
@@ -485,41 +596,66 @@ public static class KspProbeS08A
         finally
         {
             // 6) 必删：无论前面成败，测试密钥必须删除；删完验证打不开。
-            try
+            //    --keep 时跳过删除与残留清理（仅供 Broker 越权步骤留钥匙；
+            //    用完必须按检查清单手工清理并补记清理结果）。
+            //    删除走重开后的句柄（原句柄在步骤 5 已关）；若重开前即
+            //    出错，原句柄仍在 key 里，删它。
+            if (keepKey)
             {
-                key.Delete();
-                Log("CngKey.Delete(" + keyName + ") => SUCCESS");
+                Log("已按 --keep 保留测试密钥（不删除、不做残留清理），供 Broker 越权步骤使用；用完必须手工清理并补记清理结果。");
             }
-            catch (Exception ex)
+            else
             {
-                Log("删除失败，残留须按手册手工清理: " + ex.GetType().FullName + ": " + ex.Message);
+                CngKey toDelete = reopened ?? key;
+                bool deleteOk = false;
+                if (toDelete == null)
+                {
+                    Log("删除跳过：建钥前即失败，无密钥句柄（见上方异常）。");
+                }
+                else
+                {
+                    try
+                    {
+                        toDelete.Delete();
+                        Log("CngKey.Delete(" + keyName + ") => SUCCESS");
+                        deleteOk = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("删除失败，残留须按手册手工清理: " + ex.GetType().FullName + ": " + ex.Message);
+                    }
+                }
+                try
+                {
+                    CngKey gone = CngKey.Open(keyName, provider, CngKeyOpenOptions.MachineKey);
+                    Log("删除验证：密钥居然还能打开，清理失败，须人工处理。");
+                    cleanupOk = false;
+                    gone.Dispose();
+                }
+                catch (CryptographicException ex)
+                {
+                    Log(string.Format("删除验证：重开已被拒，{0}（预期，密钥已清除）。", Hr(ex.HResult)));
+                    cleanupOk = deleteOk;
+                }
+                CleanupLeftover(provider, keyName);
             }
-            try
-            {
-                CngKey gone = CngKey.Open(keyName, provider, CngKeyOpenOptions.MachineKey);
-                Log("删除验证：密钥居然还能打开，清理失败，须人工处理。");
-            }
-            catch (CryptographicException ex)
-            {
-                Log(string.Format("删除验证：重开已被拒，{0}（预期，密钥已清除）。", Hr(ex.HResult)));
-            }
-            CleanupLeftover(provider, keyName);
         }
 
-        // ---- 判定 ----
+        // ---- 判定（L2 软件 KSP 范围） ----
         Log("");
-        Log("=== 汇总判定 ===");
+        Log("=== 汇总判定（L2 软件 KSP 范围） ===");
         Log(string.Format("公钥导出={0}（长度 {1}，预期 72）", pubExportOk ? "OK" : "FAIL", pubBlobLen));
         Log(string.Format("签名+本地验签={0}", (signOk && verifyOk) ? "OK" : "FAIL"));
         Log(string.Format("私钥导出被拒={0}（HRESULT={1}）", privExportRefused ? "YES" : "NO", Hr(privExportHr)));
+        Log(string.Format("清理={0}", cleanupDeferred ? "已延期（--keep，须手工清理后补记）" : (cleanupOk ? "OK（已删除且重开被拒）" : "FAIL（见上方删除／删除验证记录）")));
         string verdict;
         string reason;
-        if (signOk && verifyOk && pubExportOk && privExportRefused)
+        if (signOk && verifyOk && pubExportOk && privExportRefused && (cleanupOk || cleanupDeferred))
         {
             verdict = "SUPPORTED_NONEXPORTABLE";
             reason = "可建持久机器密钥、可重开、可签名验签、公钥导出 72 字节、私钥导出被拒。";
         }
-        else if (signOk && verifyOk && pubExportOk && !privExportRefused && privExportHr == 0)
+        else if (privExportSucceeded)
         {
             verdict = "SUPPORTED_EXPORTABLE";
             reason = "密钥可用但私钥能导出，不符合设备身份非导出要求。";
@@ -527,10 +663,10 @@ public static class KspProbeS08A
         else
         {
             verdict = "INCONCLUSIVE";
-            reason = "有一项以上未达预期，须人工复核逐项 HRESULT。";
+            reason = "有一项以上未达预期（或清理失败、或私钥导出报了意外错误码），须人工复核逐项 HRESULT。";
         }
         Log("判定: " + verdict + " | " + reason);
-        Log("注意：无 TPM 环境下本探针最多记 PARTIAL，绝不记 PASS；live 证据须经 Rust 验签复核后才算证明。");
+        Log("范围说明：本判定只覆盖 L2（Microsoft Software KSP）。无 TPM 不妨碍 L2 完整通过；L1（TPM 硬件保护）另记 OPEN／NOT_TESTED；绝不把 L2 PASS 描述为硬件级私钥不可提取（G2 QFCORE-G2-001 §六 Q5）。live 证据须经 Rust 验签复核后才算证明。");
     }
 
     private static void RunOpenOnly(CngProvider provider, string keyName, string deviceId, byte[] nonce16)
@@ -572,7 +708,11 @@ public static class KspProbeS08A
         }
         catch (CryptographicException ex)
         {
-            Log(string.Format("CngKey.Open/签名 => 拒绝，HRESULT={0}，消息=\"{1}\"。判定：越权拒绝已发生（预期结果之一），记下来复核。", Hr(ex.HResult), ex.Message));
+            Log(string.Format("CngKey.Open/签名 => 拒绝，异常类型={0}，HRESULT={1}，消息=\"{2}\"。判定：越权拒绝已发生（预期结果之一），记下来复核。", ex.GetType().FullName, Hr(ex.HResult), ex.Message));
+        }
+        catch (Exception ex)
+        {
+            Log(string.Format("CngKey.Open/签名 => 异常（非 CryptographicException，无 HRESULT 可记），异常类型={0}，消息=\"{1}\"。判定：INCONCLUSIVE，记下来复核。", ex.GetType().FullName, ex.Message));
         }
         Log("open-only 结束（密钥未删除，仍在原地）。");
     }
