@@ -494,6 +494,46 @@ pub const RATE_LIMIT_LOGIN_IP: RateLimitRule = RateLimitRule {
 };
 
 // ---------------------------------------------------------------------------
+// IPC — Broker IPC authentication-failure limits (ADR-013 v2 §三.9,
+// QFCORE-ADR-013 Q9, frozen). These are a different limiter from the
+// Q-1 registration / login rules above: different counted object
+// (IPC authentication failures per trusted caller / per Broker),
+// different window (60 s) and cooldowns (120 s / 60 s). The Q-1
+// values must NOT be edited to match these, and these values must
+// NOT be edited without a new ruling — see ADR-006 §2.7.2.
+// ---------------------------------------------------------------------------
+
+/// IPC authentication failures, one verified caller: 5 failures in
+/// 60 seconds, refuse that caller's new requests for 120 seconds,
+/// alert at 3 failures (档位 A + B). The caller is identified by a
+/// trusted Windows access token / service identity, never by a
+/// client-reported PID, SID string or process name; anonymous or
+/// unidentifiable requests use the separate unauthenticated bucket
+/// (see [`crate::ratelimit::IpcCallerId::Unauthenticated`]).
+pub const RATE_LIMIT_IPC_CALLER: RateLimitRule = RateLimitRule {
+    window_ms: 60 * 1000,
+    max_failures: 5,
+    cooldown_ms: 120 * 1000,
+    alert_threshold: 3,
+};
+
+/// IPC authentication failures, one Broker, all callers combined:
+/// 30 failures in 60 seconds, limit new unauthenticated requests
+/// for 60 seconds (档位 C). The ruling defines no separate alert
+/// threshold for the global bucket, so `alert_threshold` equals
+/// `max_failures`: the bucket raises no standalone alert — the 30th
+/// failure triggers the cooldown directly. The global bucket limits
+/// only *new unauthenticated* requests: an already-authenticated
+/// caller's new request and an already-authorized emergency action
+/// are never refused by this bucket.
+pub const RATE_LIMIT_IPC_BROKER_GLOBAL: RateLimitRule = RateLimitRule {
+    window_ms: 60 * 1000,
+    max_failures: 30,
+    cooldown_ms: 60 * 1000,
+    alert_threshold: 30,
+};
+
+// ---------------------------------------------------------------------------
 // §8 — Error-code table: trigger -> retryable?
 // ---------------------------------------------------------------------------
 
