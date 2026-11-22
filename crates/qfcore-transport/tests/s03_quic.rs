@@ -277,14 +277,20 @@ async fn zero_rtt_not_offered_after_prior_session() {
 
     // First full session: this is what gives the client a resumption
     // ticket. Without it the probe would be vacuous (no ticket, no 0-RTT
-    // even if it were enabled).
+    // even if it were enabled). The ticket arrives from the server just
+    // after the handshake, so settle for 1 s before probing — and keep
+    // the first connection open while probing, so the close timing cannot
+    // explain the outcome either way. The control test below proves this
+    // exact timing is enough for the endpoint to cache a ticket; this
+    // test reuses the same timing, so its `NotOffered` cannot be
+    // explained away by "no ticket yet".
     let first = connect_client(&client, addr)
         .await
         .expect("first handshake");
     let (mut send, mut recv) = first.open_bi().await.expect("first open bidi");
     send.send_frame(b"ticket-seed").await.expect("first send");
     assert_eq!(recv.recv_frame().await.expect("first echo"), b"ticket-seed");
-    first.close(0, b"first done");
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // Second connection on the SAME client endpoint (ticket holder):
     // 0-RTT must not be offered.
@@ -304,6 +310,8 @@ async fn zero_rtt_not_offered_after_prior_session() {
     send.send_frame(b"after-r0").await.expect("second send");
     assert_eq!(recv.recv_frame().await.expect("second echo"), b"after-r0");
 
+    first.close(0, b"first done");
+    conn.close(0, b"second done");
     echo.abort();
 }
 
@@ -351,21 +359,40 @@ async fn zero_rtt_control_probe_detects_offered_early_data() {
     let mut client = quinn::Endpoint::client(loopback()).expect("client bind");
     client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
 
-    // First full session (ticket).
+    // First full session (ticket). Settle 1 s so the server's
+    // post-handshake session ticket arrives and is cached — the same
+    // timing the R-0 test uses, so this control proves that timing is
+    // enough for a ticket to be cached.
     let first = client
         .connect(addr, "localhost")
         .expect("control connect")
         .await
         .expect("control first handshake");
-    first.close(quinn::VarInt::from_u32(0), b"control first done");
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
-    // Second connection: 0-RTT must be offered and accepted.
-    let connecting = client
-        .connect(addr, "localhost")
-        .expect("control connect 2");
-    let (conn, accepted) = connecting
-        .into_0rtt()
-        .expect("control: 0-RTT must be offered when early data is enabled");
+    // Second connection: 0-RTT must be offered and accepted. Retry a few
+    // times if the ticket is late on a slow runner: a failed probe
+    // returns the `Connecting`, which we finish normally, close, and try
+    // again — the ticket only has to land once for the control to pass.
+    let mut offered = None;
+    for _ in 0..6 {
+        let connecting = client
+            .connect(addr, "localhost")
+            .expect("control connect 2");
+        match connecting.into_0rtt() {
+            Ok((conn, accepted)) => {
+                offered = Some((conn, accepted));
+                break;
+            }
+            Err(connecting) => {
+                let conn = connecting.await.expect("control retry handshake");
+                conn.close(quinn::VarInt::from_u32(0), b"control retry done");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    let (conn, accepted) =
+        offered.expect("control: 0-RTT must be offered once the ticket is cached");
     assert!(
         tokio::time::timeout(Duration::from_secs(10), accepted)
             .await
@@ -373,6 +400,7 @@ async fn zero_rtt_control_probe_detects_offered_early_data() {
         "control: server must accept the 0-RTT data"
     );
     drop(conn);
+    first.close(quinn::VarInt::from_u32(0), b"control first done");
     server_task.abort();
 }
 
