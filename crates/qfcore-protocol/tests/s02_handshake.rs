@@ -510,10 +510,7 @@ fn s01_revoked_device_handshake_is_refused() {
     assert_eq!(reports.len(), 2);
     for report in &reports {
         assert!(!report.completed_handshake);
-        assert_eq!(
-            error_code(report.error.as_ref().unwrap()),
-            "DEVICE_REVOKED"
-        );
+        assert_eq!(error_code(report.error.as_ref().unwrap()), "DEVICE_REVOKED");
     }
     // The refusal did not spend the credential: the same issued
     // credential verifies on a fresh (unrevoked) device server.

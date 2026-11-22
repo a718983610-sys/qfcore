@@ -69,9 +69,8 @@ pub(crate) fn transport_config(
 ) -> Result<Arc<quinn::TransportConfig>, Error> {
     let mut config = quinn::TransportConfig::default();
     let timeout = idle_timeout.unwrap_or(DEFAULT_MAX_IDLE_TIMEOUT);
-    let idle = quinn::IdleTimeout::try_from(timeout).map_err(|_| {
-        TransportError::InvalidValue("idle timeout does not fit in a QUIC varint")
-    })?;
+    let idle = quinn::IdleTimeout::try_from(timeout)
+        .map_err(|_| TransportError::InvalidValue("idle timeout does not fit in a QUIC varint"))?;
     config.max_idle_timeout(Some(idle));
     Ok(Arc::new(config))
 }

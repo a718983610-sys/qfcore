@@ -463,10 +463,7 @@ const ZERO_RTT_PROBE_SUFFIX: &[u8] = &[0x98, 0x06, 0x01];
 /// on any handshake channel. The size bound is the channel's own:
 /// the TCP experiment channel enforces its 64 KiB bound, the QUIC
 /// channel enforces the 1 MiB total (single LP4, Sprint 04 L1).
-fn write_frame(
-    channel: &mut dyn HandshakeChannel,
-    wire: &[u8],
-) -> Result<(), HandshakeError> {
+fn write_frame(channel: &mut dyn HandshakeChannel, wire: &[u8]) -> Result<(), HandshakeError> {
     channel.write_wire_frame(wire)
 }
 
@@ -1375,10 +1372,7 @@ impl DeviceServer {
     /// Serve one connection: handshake, then the post-handshake frame
     /// loop, then the closed-session drain window. The channel may be
     /// a loopback `TcpStream` or a QUIC channel; the flow is the same.
-    pub fn serve_connection(
-        &self,
-        mut channel: impl HandshakeChannel,
-    ) -> DeviceConnectionReport {
+    pub fn serve_connection(&self, mut channel: impl HandshakeChannel) -> DeviceConnectionReport {
         let started = Instant::now();
         let connect_deadline = started + self.config.connect_timeout;
         let mut session = Session::new();
@@ -1437,7 +1431,11 @@ impl DeviceServer {
 
     /// Answer `SESSION_EXPIRED` to any further frame for a short
     /// window after close, then drop the socket.
-    fn drain_closed(&self, channel: &mut dyn HandshakeChannel, report: &mut DeviceConnectionReport) {
+    fn drain_closed(
+        &self,
+        channel: &mut dyn HandshakeChannel,
+        report: &mut DeviceConnectionReport,
+    ) {
         let deadline = Instant::now() + self.config.close_drain_timeout;
         while read_frame(channel, deadline).is_ok() {
             let error = HandshakeError::new(
@@ -1581,10 +1579,7 @@ impl DeviceServer {
         // The notice itself arrives over the S-06 coordinator channel;
         // this is only the admission-time enforcement of it.
         if self.is_revoked(&payload.device_id) {
-            let error = HandshakeError::new(
-                "DEVICE_REVOKED",
-                "device identity has been revoked",
-            );
+            let error = HandshakeError::new("DEVICE_REVOKED", "device identity has been revoked");
             return Err(send_error(channel, &error));
         }
         let verified = {
@@ -1961,7 +1956,6 @@ impl ControllerSession {
             )),
         }
     }
-
 }
 
 /// Run the controller half of the handshake over `channel`.

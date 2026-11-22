@@ -7,6 +7,8 @@
 
 use std::{fmt, net::SocketAddr};
 
+use rustls::pki_types::CertificateDer;
+
 use crate::{
     stream::{QuicRecvStream, QuicSendStream},
     TransportError,
@@ -67,6 +69,17 @@ impl QuicConnection {
     /// How this connection already ended, if it has.
     pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
         self.inner.close_reason()
+    }
+
+    /// DER bytes of the certificates the peer presented in the TLS
+    /// handshake, if any (K-01 test use: prove the certificate the
+    /// peer actually presented is the pinned one). For the rustls
+    /// session the identity is `Vec<CertificateDer<'static>>`; any
+    /// other shape yields `None` instead of a wrong answer.
+    pub fn peer_identity_der(&self) -> Option<Vec<Vec<u8>>> {
+        let identity = self.inner.peer_identity()?;
+        let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+        Some(certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
     }
 
     /// The peer's socket address.
