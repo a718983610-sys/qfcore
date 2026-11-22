@@ -2,7 +2,7 @@
 //!
 //! An independent coordination service ([`Coordinator`]) plus a device
 //! endpoint ([`DeviceEndpoint`]), wired over real loopback TCP in
-//! `examples/s02_coordinator.rs` + `examples/s02_device.rs`. Nothing here
+//! `examples/s02_coordinator.rs` + `examples/s02_revocation_device.rs`. Nothing here
 //! touches a live account authorization service: the coordinator is a
 //! standalone experiment process and the device ids / credentials are
 //! synthetic test values (G1 Q2 S-06 boundary — never connect to the

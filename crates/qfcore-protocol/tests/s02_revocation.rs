@@ -1,7 +1,7 @@
 //! S-06 real revocation propagation (Sprint 02, Phase C).
 //!
 //! Evidence channel: real loopback TCP between the coordinator process
-//! (`s02_coordinator`) and the device process (`s02_device`). T1 measures
+//! (`s02_coordinator`) and the device process (`s02_revocation_device`). T1 measures
 //! the online-revocation latency over 11 repeated runs and reports the
 //! P99 (nearest-rank) — never a single run. T2 uses the real 30 s lease.
 //!
@@ -68,7 +68,7 @@ fn spawn_coord(extra: &[&str]) -> Rig {
 
 fn spawn_device(port: u16, device_id: &str, lease_ms: u64, renew_ms: u64) -> Proc {
     let mut device = Proc::spawn(
-        "s02_device",
+        "s02_revocation_device",
         &[
             "--coordinator",
             &format!("127.0.0.1:{port}"),
@@ -162,7 +162,7 @@ fn s06_t3_revocation_during_outage_blocks_recovery_and_renewal() {
     // The first device keeps its lease until expiry (it never learns of
     // the revocation); what must fail is any NEW handshake / recovery.
     let mut retry = Proc::spawn(
-        "s02_device",
+        "s02_revocation_device",
         &[
             "--coordinator",
             &format!("127.0.0.1:{}", rig.port),
