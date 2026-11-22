@@ -106,6 +106,7 @@ pub mod ratelimit;
 pub mod recovery;
 pub mod revocation;
 pub mod signature;
+pub mod weaknet;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};
