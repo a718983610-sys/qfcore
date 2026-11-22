@@ -306,8 +306,17 @@ fn start_quic_device(
                     .map_err(|e| format!("server accept_bi failed: {e}"))?;
                 let server = server.clone();
                 let handle = handle.clone();
+                // The device-side connection MUST live in the device
+                // thread until serving ends: dropping a quinn
+                // Connection sends CONNECTION_CLOSE (code 0), and
+                // dropping it here — right after accept_bi — races
+                // the error/hello frames the device still has to
+                // send (CI 45002241150: 10/15 failed with "closed by
+                // peer: 0", the other 5 won the race).
                 threads.push(std::thread::spawn(move || {
-                    server.serve_connection(QuicChannel::new(send, recv, handle))
+                    let report = server.serve_connection(QuicChannel::new(send, recv, handle));
+                    drop(conn);
+                    report
                 }));
             }
             let mut reports = Vec::new();
