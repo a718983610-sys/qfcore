@@ -309,7 +309,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 | 01 | PROTOCOL-v1 | APPROVED | Muse／协议与会话；QFCORE-ADR-015 改判 APPROVED (DESIGN)，真实版本握手检查留 G2（12/03 检查） | APPROVED（见 8.3） |
 | 02 | ADR-003 序列化 | APPROVED | Muse／协议与序列化；QFCORE-ADR-016 改判 APPROVED (DESIGN)，12/03 G2 检查（真实生成代码与恶意字节测试） | APPROVED（见 8.3） |
 | 03 | ADR-004 密钥生命周期 | APPROVED | Muse／Windows 安全与身份；QFCORE-ADR-016 改判 APPROVED (DESIGN)，Q-11-9 六项全部 PASS (DESIGN)，12/03 G2 检查 | APPROVED（见 8.3） |
-| 04 | ADR-005 传输分界 | OPEN | Muse／传输负责人；QFCORE-ADR-022（2026-11-23）仍 OPEN，B-01 已 CLOSED (DESIGN)、B-02～B-05 四处小修已交付，待第三轮针对性复核 | OPEN（见 8.2） |
+| 04 | ADR-005 传输分界 | OPEN | Muse／传输负责人；QFCORE-ADR-024（2026-11-23）仍 OPEN，B-02／B-03／B-05 已 CLOSED (DESIGN)、B-04 为唯一剩余阻塞仍 OPEN；契约 §八.2 项 5 已 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED、项 9 B-03 已 DESIGN_CLOSED 且 R-08 仍实施前置、N14 为 PARTIAL 待补；待第四轮针对性复核，只审 B-04 | OPEN（见 8.2） |
 | 05 | ADR-006 LEA/USH | OPEN | Muse／Windows 安全负责人；11/23 计划，12/10 审计结论 | OPEN（见 8.2） |
 | 06 | ADR-007 断线重授权 | APPROVED | Muse／会话负责人；QFCORE-ADR-014 改判 APPROVED (DESIGN)，12/03 G2 检查（真实恢复鉴别等） | APPROVED（见 8.3） |
 | 07 | DEVICE-REGISTRATION-AUTH-v1 | APPROVED | Muse／身份安全；11/23 文字收尾，12/03 G2 检查 | APPROVED（见 8.3） |
