@@ -58,6 +58,20 @@
 //! concurrent frames use concurrent streams (quinn multiplexes them on
 //! one connection).
 //!
+//! # K-01 and X-12 (Sprint 04 L3)
+//!
+//! - **K-01**: the endpoint certificate's public key IS the device
+//!   identity key (same ECDSA P-256 keypair; see
+//!   [`tls::TestTls::generate_for_device_key`]). The controller-side
+//!   enforcement (certificate `kid` must equal the proven device
+//!   `kid`) lives in `qfcore_protocol::handshake`
+//!   (`ControllerParams::tls_cert_kid`); this adapter only mints the
+//!   certificate. Settled in
+//!   `docs/TRANSPORT-QUIC-ADAPTER-v1.md` §K-01.
+//! - **X-12**: the default QUIC idle timeout is
+//!   [`tls::DEFAULT_MAX_IDLE_TIMEOUT`] (15 s, derived from ADR-007:
+//!   half the 30 s lease, 1.5× the 10 s renewal cadence).
+//!
 //! # Evidence
 //!
 //! `tests/s03_quic.rs` runs the loopback experiment over real UDP
@@ -66,7 +80,9 @@
 //! black-hole socket, idle timeout, unknown-certificate rejection, the
 //! 0-RTT negative, and frame-size limits. The dual-process variant is
 //! `examples/quic_loopback_dual_process.rs` (parent + child processes).
-//! In-memory, single-process calls are not evidence and are not used as
+//! The S-01 handshake over the same real UDP channel is
+//! `tests/s04_quic_handshake.rs` (Sprint 04 L3). In-memory,
+//! single-process calls are not evidence and are not used as
 //! such here: every test binds real sockets.
 
 mod connection;
@@ -82,5 +98,6 @@ pub use stream::{
     QuicRecvStream, QuicSendStream, FRAME_LEN_BYTES, MAX_ENVELOPE_BYTES, MAX_WIRE_FRAME_BYTES,
 };
 pub use tls::{
-    TestTls, DEFAULT_HANDSHAKE_TIMEOUT, TEST_ONLY_ALPN, TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
+    TestTls, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_IDLE_TIMEOUT, TEST_ONLY_ALPN,
+    TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
 };

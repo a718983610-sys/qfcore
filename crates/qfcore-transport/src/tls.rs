@@ -43,20 +43,36 @@ pub const TEST_ONLY_CERT_CN: &str = "QFCORE-TEST-ONLY";
 /// Default handshake deadline for [`crate::QuicEndpoint::connect`].
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default QUIC idle timeout (X-12, Sprint 04 L3, settled from
+/// ADR-007: 30 s lease / 10 s renewal / 1 s–2 s–4 s recovery
+/// backoff).
+///
+/// 15 s = half the 30 s lease, so a one-way path failure is detected
+/// (QUIC `max_idle_timeout`) while at least 15 s of lease remain for
+/// the ADR-007 recovery (three attempts, 1 s + 2 s + 4 s backoff plus
+/// a fresh handshake); and 1.5× the 10 s renewal cadence, so a live
+/// session that renews on schedule never trips it (5 s of slack for
+/// jitter and loss). A value at or above the lease would let
+/// `LeaseExpired` pre-empt `TransportLost` and make recovery
+/// impossible; a value at or below the renewal cadence would kill
+/// healthy quiet sessions. See
+/// `docs/TRANSPORT-QUIC-ADAPTER-v1.md` §X-12 and
+/// `docs/TRANSPORT-RELAY-CONTRACT-v1.md` §五 X-12.
+pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Build a [`quinn::TransportConfig`] with the requested idle timeout.
 ///
-/// `None` keeps quinn's default (30 s at the time of writing); tests pass
+/// `None` uses [`DEFAULT_MAX_IDLE_TIMEOUT`] (15 s, X-12); tests pass
 /// an explicit short timeout so the idle-timeout experiment finishes fast.
 pub(crate) fn transport_config(
     idle_timeout: Option<Duration>,
 ) -> Result<Arc<quinn::TransportConfig>, Error> {
     let mut config = quinn::TransportConfig::default();
-    if let Some(timeout) = idle_timeout {
-        let idle = quinn::IdleTimeout::try_from(timeout).map_err(|_| {
-            TransportError::InvalidValue("idle timeout does not fit in a QUIC varint")
-        })?;
-        config.max_idle_timeout(Some(idle));
-    }
+    let timeout = idle_timeout.unwrap_or(DEFAULT_MAX_IDLE_TIMEOUT);
+    let idle = quinn::IdleTimeout::try_from(timeout).map_err(|_| {
+        TransportError::InvalidValue("idle timeout does not fit in a QUIC varint")
+    })?;
+    config.max_idle_timeout(Some(idle));
     Ok(Arc::new(config))
 }
 
@@ -78,6 +94,31 @@ impl TestTls {
     /// TEST-ONLY marking so the certificate is recognisable as an
     /// experiment artifact even outside this code.
     pub fn generate() -> Result<Self, Error> {
+        let key = KeyPair::generate()?;
+        Self::from_key_pair(key)
+    }
+
+    /// Mint a self-signed certificate whose public key IS the given
+    /// device identity key (K-01, Sprint 04 L3).
+    ///
+    /// `pkcs8_der` is the PKCS#8 DER of the device's ECDSA P-256
+    /// identity key (ADR-004; in the experiment, the Rust-side
+    /// software-KSP key). The certificate is built from that key
+    /// instead of a fresh one, so the endpoint certificate's public
+    /// key and the device identity key are the same keypair: the
+    /// controller's K-01 gate (`tls_cert_kid` in
+    /// `qfcore_protocol::handshake::ControllerParams`) can then
+    /// compare the certificate key's `kid` with the proven device
+    /// `kid` and refuse a channel whose TLS key is not the device
+    /// key. See `docs/TRANSPORT-QUIC-ADAPTER-v1.md` §K-01.
+    pub fn generate_for_device_key(pkcs8_der: &[u8]) -> Result<Self, Error> {
+        let key = KeyPair::try_from(pkcs8_der)?;
+        Self::from_key_pair(key)
+    }
+
+    /// Build the TEST-ONLY identity from one keypair (fresh or
+    /// device-bound): same subject, same SANs, same TEST-ONLY marks.
+    fn from_key_pair(key: KeyPair) -> Result<Self, Error> {
         let mut params =
             CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
         let mut dn = DistinguishedName::new();
@@ -87,7 +128,6 @@ impl TestTls {
             "QFCORE TEST ONLY - NOT A PRODUCTION CERTIFICATE",
         );
         params.distinguished_name = dn;
-        let key = KeyPair::generate()?;
         let cert = params.self_signed(&key)?;
         Ok(Self {
             cert_der: cert.der().clone(),
@@ -200,6 +240,35 @@ impl TestTls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_idle_timeout_is_15s_x12() {
+        // X-12 (Sprint 04 L3, from ADR-007: 30 s lease / 10 s
+        // renewal / 1 s–2 s–4 s backoff): half the lease, 1.5× the
+        // renewal cadence. The behavioural proof that the default is
+        // actually wired lives in tests/s04_quic_handshake.rs
+        // (s04_q14_default_idle_timeout_is_15s); this pins the number.
+        assert_eq!(DEFAULT_MAX_IDLE_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn generate_for_device_key_round_trips() {
+        // A certificate minted from an existing P-256 PKCS#8 key
+        // keeps the TEST-ONLY marks and builds both configs. The
+        // proof that the certificate key IS the device key lives in
+        // tests/s04_quic_handshake.rs (K-01, s04_q11_*): there the
+        // same construction is fed a real device identity key and
+        // the controller's kid gate accepts it — and refuses a
+        // certificate minted from a different key.
+        let first = TestTls::generate().expect("test cert generation");
+        let (_, key_der) = first.to_parts();
+        let second =
+            TestTls::generate_for_device_key(&key_der).expect("mint from existing PKCS#8 key");
+        assert_eq!(second.common_name(), TEST_ONLY_CERT_CN);
+        assert_eq!(second.subject_alt_names(), ["localhost", "127.0.0.1"]);
+        assert!(second.rustls_server_config().is_ok());
+        assert!(second.rustls_client_config().is_ok());
+    }
 
     #[test]
     fn client_config_disables_early_data() {

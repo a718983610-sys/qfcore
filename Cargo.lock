@@ -1129,6 +1129,9 @@ dependencies = [
 name = "qfcore-transport"
 version = "0.1.0-alpha"
 dependencies = [
+ "p256",
+ "prost",
+ "qfcore-protocol",
  "quinn",
  "rcgen",
  "rustls",

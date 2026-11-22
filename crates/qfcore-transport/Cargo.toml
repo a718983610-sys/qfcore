@@ -24,6 +24,16 @@ tokio = { version = "1", features = ["full"] }
 # Raw quinn for the 0-RTT control test only (proves the probe detects
 # 0-RTT when early data is enabled); the adapter itself never enables it.
 quinn = "=0.11.12"
+# Sprint 04 L3 QUIC handshake integration tests: the S-01 handshake
+# (qfcore-protocol) over the real QUIC channel. Test-only: the adapter
+# library itself stays decoupled from the protocol crate.
+qfcore-protocol = { path = "../qfcore-protocol" }
+# A second device identity key for the K-01 negative test, and PKCS#8
+# export of the device key for TestTls::generate_for_device_key.
+p256 = { version = "0.14", features = ["pkcs8"] }
+# Hand-crafted probe envelopes (unknown enum / illegal alg / duplicate
+# field / oversized Control) in the QUIC negative tests.
+prost = "=0.14.6"
 
 [lints.rust]
 warnings = "deny"
