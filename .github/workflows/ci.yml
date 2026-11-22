@@ -44,7 +44,7 @@ name: QFCore CI
 
 on:
   push:
-    branches: [feat/s01-foundation, feat/s02-auth, 'feat/s02-*']
+    branches: [feat/s01-foundation, feat/s02-auth, 'feat/s02-*', feat/s03-quic, 'feat/s03-*']
   pull_request:
     branches: [main]
   workflow_dispatch:
