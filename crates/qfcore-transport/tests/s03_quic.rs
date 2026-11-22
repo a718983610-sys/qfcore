@@ -317,9 +317,13 @@ async fn zero_rtt_control_probe_detects_offered_early_data() {
     require_udp!();
     let tls = TestTls::generate().expect("test cert generation");
 
-    // Server that accepts early data (max_early_data_size > 0).
+    // Server that accepts early data. rustls QUIC requires
+    // `max_early_data_size` to be exactly 0 or u32::MAX (2^32-1); any
+    // other value makes quinn panic when the first session starts
+    // (rustls error "QUIC sessions must set a max early data of 0 or
+    // 2^32-1"). u32::MAX means "unlimited" here, not a 4 GiB budget.
     let mut server_rustls = tls.rustls_server_config().expect("server rustls config");
-    server_rustls.max_early_data_size = 4096;
+    server_rustls.max_early_data_size = u32::MAX;
     let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_rustls))
         .expect("server crypto config");
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
