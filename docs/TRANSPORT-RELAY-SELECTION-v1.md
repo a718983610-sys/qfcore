@@ -156,7 +156,7 @@
 | 4 | 成本实测数 | **仍 OPEN** | 估算方法与硬上限见 §十六；带宽／CPU／内存实测数待 Sprint 03，12/03 复核前不得宣称已验证 |
 | 5 | 本文件／ADR-005 状态 | **仍 OPEN** | ADR-005 继续 OPEN；本稿为 11/26 G1 可审查初稿，改判权在 GPT，待 GPT 评审改判 |
 | 6 | s2n-quic 1.91.0 存在性 | **存在性已闭合；接入前校验和核对仍 OPEN** | GPT 已于 2026-11-22 独立核实 1.91.0 确实存在（AWS 官方 GitHub 发布记录及 docs.rs 均可查到，发布于 2026-10-14）；本报告原“尚未直接命中 1.91.0”的存在性疑问作废。正式接入时仍须核对包校验和、是否被撤回及锁定依赖，见 §13.1；选型与实现仍 OPEN（ADR-005 继续 OPEN） |
-| 7 | 透明中继服务端无现成产品 | **仍 OPEN** | QUIC 技术候选 ≠ 透明中继产品；服务端须 Sprint 03 基于锁定库实现／组装，设计与审计留 12/03 复核，见 §十二.2 |
+| 7 | 透明中继服务端无现成产品 | **设计已交付，实现／审计仍 OPEN** | QUIC 技术候选 ≠ 透明中继产品；服务端须 Sprint 03 基于锁定库实现／组装。**设计部分已由 Sprint 03 L6 交付**：`docs/TRANSPORT-RELAY-CONTRACT-v1.md`（透明中继安全契约 v1，覆盖 G2 QFCORE-G2-001 §六六条触发条件：数据报转发／CID 路由／端点迁移／生命周期与垃圾回收、抗放大／反射／耗尽／伪造地址／CID 滥用、身份分离、TLS／ALPN／0-RTT／密钥更新、失效／重连／切换／超时／过载／拒绝路径、资源上限／零新增费用／实验拓扑／E1～E8 验收矩阵）。实现／组装与安全审计仍留 12/03 复核，见契约 §八.2 |
 | 8 | libwebrtc 根 LICENSE 全文逐行比对 | **仍 OPEN** | 本轮核对到上游 license_template.txt 原文与 PATENTS 引用；完整 LICENSE 全文逐行比对留 12/03 |
 | 9 | 实验环境未落实 | **仍 OPEN** | 无独立零新增费用测试环境，则真实实验 BLOCKED；环境落实前不得占用东京／台北生产节点，见 §十五.1 |
 | 10 | 互通与迁移实测（E7/E8） | **仍 OPEN** | quinn 连接迁移、webrtc-rs 与浏览器互通待 Sprint 03 实测；触发降级条件见 §13.3 |
@@ -324,3 +324,18 @@
 | 7 | webrtc-rs | MIT OR Apache-2.0 | https://lib.rs/crates/webrtc（标 MIT/Apache；README“Open Source License”一节双许可声明；仓库内含 LICENSE-MIT 与 LICENSE-APACHE；lib.rs 页面抓取于 2026-08-25，许可证声明为 README 稳定文本） | 2026-11-22 |
 | 8 | libwebrtc（原生） | BSD-3-Clause＋PATENTS 专利授权 | https://webrtc.googlesource.com/src/+/c9d44b3fb94511e92879f3b6061aee117474cb27/license_template.txt（“governed by a BSD-style license … in the LICENSE file … An additional intellectual property rights grant can be found in the file PATENTS”） | 2026-11-22 |
 | 9 | coturn | BSD-3-Clause | https://coturn.net/turnserver/LICENSE（BSD 3-Clause 全文，Copyright (C) 2011, 2012, 2013 Citrix Systems；发行版打包元数据同标 BSD-3-Clause） | 2026-11-22 |
+
+## 十九、透明中继安全契约（Sprint 03 L6 新增；G2 QFCORE-G2-001 §六）
+
+本节为 Sprint 03 L6 线新增：G2 QFCORE-G2-001 §六要求 ADR-005 保持 OPEN，直至提交可直接实施的透明中继安全契约并由安全架构负责人审核。契约全文见 **`docs/TRANSPORT-RELAY-CONTRACT-v1.md`**（TRANSPORT-RELAY-CONTRACT-v1），本节只作索引，不复写规则——规则以契约文件为准，两者冲突时以契约文件为准。
+
+契约覆盖的六条触发条件：
+
+1. **数据报转发、CID 路由、端点迁移、生命周期与垃圾回收**（契约 §一）：透明转发原样不改写；CID 路由用“信令面下发 CID 表＋长头包学习＋五元组兜底”三层办法（中继看不到加密帧内的新 CID，诚实标注）；迁移只接受预注册候选地址（≤1 次／5 秒、≤10 次／分配寿命）；分配状态机 REQUESTED → ACTIVE → DRAINING（5 秒）→ CLOSED，寿命 ≤600 秒、空闲 60 秒、GC 每 10 秒扫描。
+2. **抗放大／反射／耗尽／伪造地址／CID 滥用**（契约 §二）：数据报平面 0 回包；控制回包放大系数 ≤1.0、≤10/s／源；每源 ≤5000 pps／10 Mbps、每分配 ≤2000 pps、新分配 ≤5 次／分钟／源；未知 CID 静默丢弃；TURN 侧长期凭据＋权限＋通道绑定。
+3. **中继传输身份与设备身份分离**（契约 §三）：设备身份（ECDSA P-256，ADR-004）与中继传输身份分开；分配凭据只是传输层接入控制；业务握手失败 1 秒内关闭通道。
+4. **TLS 证书、ALPN、0-RTT 禁令、密钥更新与会话状态**（契约 §四）：端点间 TLS 1.3，证书须与设备身份绑定，中继不持有端点证书；ALPN 设计值 `qfcore/1`（待 12/03 冻结）；0-RTT 显式关闭（R-0），中继无法检测 0-RTT、防护责任在端点；密钥更新对中继透明；三状态机（分配／QUIC 连接／业务会话）相互独立。
+5. **失效、重连、切换、超时、过载与拒绝路径**（契约 §五）：重试上限 3 次、退避 1s／2s／4s；拒绝后停止、不绕过、不降级、不无限重试。
+6. **资源上限、零新增费用、非生产实验拓扑、E1～E8 验收矩阵**（契约 §六、§七）：硬上限表（继承本文件 §十六.2 并补齐新增限值）；E1～E8 逐项判定标准＋新增 N1～N7 负向实验。
+
+未闭合项（契约 §八.2）：ALPN 取值未冻结、全部设计值未实测校准、透明中继服务端实现／审计仍 OPEN、端点证书与设备身份绑定方式待 Sprint 02 落定、内存 RSS 绝对值未定、E1～E8＋N1～N7 真实实验未执行。**契约交付 ≠ ADR-005 改判**：ADR-005 仍 OPEN，正式 APPROVED (DESIGN) 前不放行真实中继安全验收和 S-08B。
