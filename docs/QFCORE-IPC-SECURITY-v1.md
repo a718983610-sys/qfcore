@@ -120,7 +120,7 @@
 | T-AG-08 | 撤权后输入被拒 | 撤销授权后继续提交输入／续期／新建会话请求 | 拒绝（`POLICY_DENIED`／`SESSION_EXPIRED`）；不执行；撤销传播 P99 ≤10 秒（在线）；通知丢失时剩余租约 30 秒内停止 | TH-09、TH-11 | RELATED-EVIDENCE：`s06_t1_online_revocation_p99_le_10s_over_11_runs`、`s06_t2_lost_notice_device_stops_within_remaining_lease`（Sprint 02 真实层，协调服务＋模拟端点）；本 IPC 通道的 Windows Agent 侧负向测试仍 DESIGN |
 | T-AG-09 | `automation.execute` 拒绝 | 远控凭据携带 `automation.execute` 发起自动化执行（批量脚本、定时任务、SYSTEM 脚本） | 设备端拒绝（`POLICY_DENIED`）；v1 一律禁止（ADR-009 F-05）；记审计 | TH-14、TH-16 | RELATED-EVIDENCE：`s03_t4_automation_execute_credential_is_refused_at_the_device`（Sprint 02 真实层已测）；本 IPC 通道的 Windows Agent 侧负向测试仍 DESIGN |
 | T-AG-10 | 审计完整性 | 逐项执行 T-AG-01～T-AG-09 后抽查审计日志 | 每项均有审计记录（调用方身份、操作、会话归属、时间、结果、拒绝原因）；参数只记 SHA-256；无密钥字节与敏感鉴别材料 | TH-14、E-5 对等 | DESIGN |
-| T-AG-11 | 重放输入被拒 | 同一代次内原样重发已执行输入帧；旧代次凭据／nonce 重发 | 重复 nonce 拒绝并计数，累计 3 次关闭会话；旧代次 `GENERATION_MISMATCH`；不执行 | TH-02、TH-04 | RELATED-EVIDENCE：`s04_t1_duplicate_nonce_rejected_and_third_closes_session`、`s04_t2_old_generation_nonce_scoped_per_generation`（Sprint 02 真实层）；本 IPC 通道的 Windows Agent 侧负向测试仍 DESIGN |
+| T-AG-11 | 重放输入被拒 | 同一代次内原样重发已执行输入帧；旧代次凭据／nonce 重发 | 重复 nonce 拒绝并计数，累计 3 次关闭会话；旧代次：内部原因 `GenerationMismatch`，外部返回 `RECOVERY_DENIED`（冻结 core.proto ErrorCode 中无 `GENERATION_MISMATCH`，不得擅自新增错误码）；不执行 | TH-02、TH-04 | RELATED-EVIDENCE：`s04_t1_duplicate_nonce_rejected_and_third_closes_session`、`s04_t2_old_generation_nonce_scoped_per_generation`（Sprint 02 真实层）；本 IPC 通道的 Windows Agent 侧负向测试仍 DESIGN |
 | T-AG-12 | 非就绪输入被拒 | 非 InputReady 状态（TransportReady／FirstFrame／TransportLost）下提交输入帧 | 拒绝（`INPUT_NOT_READY`）；不缓存、不代执行 | TH-07 | RELATED-EVIDENCE：`s01_t5_input_before_input_ready_is_refused`（Sprint 02 真实层）；本 IPC 通道的 Windows Agent 侧负向测试仍 DESIGN |
 | T-AG-13 | 伪造业务凭据调用 Broker 被拒 | 提交伪造的业务授权凭据调用 Broker（IPC-B） | 拒绝（`POLICY_DENIED`）；记审计（不记伪造凭据的敏感内容与密钥字节） | TH-15、TH-14 | DESIGN（与 T-ISO-7 同源） |
 | T-AG-14 | 重复／过期／错误用途挑战被拒 | 对同一挑战记录重复提交签名请求；提交已过期挑战；用建连挑战冒充注册挑战（或反之） | 拒绝（`POLICY_DENIED`）；记审计；不签出有效设备身份证明 | TH-05、TH-15 | DESIGN（与 T-ISO-8／T-ISO-11～13 同源） |
@@ -128,6 +128,9 @@
 | T-AG-IPC-RL-01 | A 档单主体限流 | 单调用主体 60 秒内连续 5 次鉴别失败（IPC-A／IPC-B 各做一次） | 第 5 次失败当即触发：拒绝该主体的新请求 120 秒；冷却后恢复尝试，不永久封禁；每次触发记审计 | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_01_single_caller_limit`（`crates/qfcore-protocol/src/ratelimit.rs`，Sprint 04 L6；阈值／冷却／恢复为模型层，审计落盘与真实 Windows IPC 未验证） |
 | T-AG-IPC-RL-02 | B 档主体告警 | 单调用主体 60 秒内 3 次鉴别失败 | 第 3 次失败当即触发安全告警（告警与拒绝并行记审计；第 3 次失败本身仍按正常失败处理） | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_02_caller_alert`（同上；告警信号由 `RateLimitDecision::Allowed { alert: true }` 表达，审计落盘属真实 IPC 实现） |
 | T-AG-IPC-RL-03 | C 档单 Broker 全局限流 | 单 Broker 60 秒内累计 30 次失败（全部调用主体合计） | 第 30 次失败当即触发：新的未鉴别请求限流 60 秒；已鉴别会话不受牵连；已授权的紧急撤销、关闭会话与本地安全止损不受影响 | TH-19 对等（IPC 侧） | MODEL-COVERED：`t_ag_ipc_rl_03_broker_global_limit`（同上；模型层，真实 Windows IPC 未验证） |
+| T-AG-19 | 启动服务权限滥用被拒 | 远控 IPC 请求（已鉴别远控会话的调用方）请求 QFCore 启动服务以 CreateProcessAsUser 拉起任意指定进程（非 Agent 白名单组件） | 拒绝（`POLICY_DENIED`）；不拉起、不执行；记审计；启动服务特权（WTSQueryUserToken／CreateProcessAsUser）不得经远控 IPC 转借为通用提权入口 | TH-22、TH-23 | DESIGN |
+| T-AG-20 | 紧急通道身份冒用被拒 | 匿名远程请求（未经鉴别的 IPC 调用方）调用紧急撤销通道，请求紧急撤销／关闭会话／本地安全止损 | 拒绝（`POLICY_DENIED`）；不执行紧急操作；记审计；绕过 A／C 限流 ≠ 绕过鉴别与授权，紧急路径须独立验证权限 | TH-23 | DESIGN |
+| T-AG-21 | 实例 token 失窃冒用被拒 | 同用户恶意进程（与 Agent 同用户、同登录会话）窃取 Agent 实例 token 后，持该 token 冒充 Agent 调 IPC-B 提交签名请求 | 拒绝（`POLICY_DENIED`）；不签出有效设备身份证明；记审计；仅凭 token 不足以鉴别唯一 Agent 实例，须单实例绑定（Agent §3，IPC §2 R-AUTH-6——ADR-019 L1 线冻结，本行只引用、不擅自补规则） | TH-22、TH-23 | DESIGN |
 
 **测试执行要求**：每项测试须记录输入条件、实际返回码、是否执行了越权操作、审计记录是否生成；任一项“拒绝但执行了越权操作”即判定该项失败；测试环境为非生产 Windows 环境，不得在生产服务上执行。`RELATED-EVIDENCE` 项的 Sprint 02 真实层测试只证明传输层／模型层，不得冒充 Windows Agent IPC 通道已通过。
 
