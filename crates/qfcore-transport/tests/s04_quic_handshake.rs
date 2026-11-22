@@ -1172,6 +1172,22 @@ fn s04_q11a_k01_matching_cert_key_passes() {
     );
     let mut controller =
         run_controller_handshake(channel, &params, config).expect("QUIC handshake");
+    // Synchronize with the device before closing: the first-frame
+    // marker round-trips through the device, which only answers it
+    // after consuming VERSION_CONFIRM, so an Ack proves the device
+    // completed the handshake. Closing immediately after Ok can
+    // discard the still-queued confirm (quinn drops unsent stream
+    // data with the connection, cf. CI 45002947178) and the device
+    // then times out waiting for it — flake, 3 of 6 full runs failed
+    // at reports[0].completed_handshake below (run 45008432347
+    // attempt 1, job 137165113980). Q01 uses the same round trip
+    // before closing and never flaked.
+    assert_eq!(
+        controller.send_first_frame_marker().unwrap(),
+        FrameReply::Ack {
+            state: SessionState::FirstFrame
+        }
+    );
     controller.send_close().unwrap();
     drop(controller);
     drop(conn);
