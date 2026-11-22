@@ -14,7 +14,17 @@
 # 选型说明（均经 2026-11-21 实查）：
 # - actions/checkout@v6：Node 24 动作，当前可用（tag 已核实存在）。
 # - dtolnay/rust-toolchain@1.100.0：composite 动作，不依赖 Node 运行器；
-#   ref 1.100.0 是该仓库的版本分支（已核实存在），toolchain 输入锁 1.100.0。
+#   ref 1.100.0 是该仓库的版本分支（已核实存在），版本只由 ref 锁定。
+#   注意：该 ref 的 action.yml 只声明 targets/target/components 三个输入，
+#   没有 `toolchain` 输入（2026-11-22 核实 action.yml @ 1.100.0；该 ref
+#   分支头 SHA d5e4d57b030548f435d0befec15ff413a2c60eff），所以不得再写
+#   `with: toolchain:`——Actions 会报 warning annotation
+#   "Unexpected input(s) 'toolchain', valid inputs are ['targets',
+#   'target', 'components']"（运行 44849678985、44979976680 各两条，
+#   均非阻塞、运行仍 success）。2026-11-22 已删冗余输入，Rust 版本
+#   仍锁 1.100.0，未升级。ADR-008 §四要求 Action 依赖固定到审核过的
+#   完整提交 SHA“或采用可信的依赖锁定机制”；本文件沿用版本分支 ref
+#   作为锁定机制，改 SHA 固定须另行评审，不在本清理项内改动。
 # - Gitleaks 不用官方 gitleaks-action@v3：其源码（src/gitleaks.js）显示默认跑
 #   `gitleaks detect` 且只扫推送区间，不扫全历史；且会上传 SARIF 制品、写 PR
 #   评论。本文件改用官方镜像 zricethezav/gitleaks:v8.30.1 直接跑
@@ -63,9 +73,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust 1.100.0
+        # 版本由 ref 1.100.0 锁定；该 ref 不声明 `toolchain` 输入，不得加 with: toolchain:（见文件头注释）。
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          toolchain: 1.100.0
           components: rustfmt, clippy
       - name: Toolchain versions
         run: rustc --version && cargo --version
@@ -83,9 +93,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust 1.100.0
+        # 版本由 ref 1.100.0 锁定；该 ref 不声明 `toolchain` 输入，不得加 with: toolchain:（见文件头注释）。
         uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          toolchain: 1.100.0
       - name: Run simulator
         run: cargo run --locked -p qfcore-sim
 
