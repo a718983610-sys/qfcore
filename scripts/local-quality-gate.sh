@@ -7,11 +7,14 @@ set -euo pipefail
 # 固定工具链路径（本机 cargo 在 /home/hatch/.cargo/bin，gitleaks 在 ~/.local/bin）
 export PATH="/home/hatch/.cargo/bin:$HOME/.local/bin:$PATH"
 
-cd ~/workspace/qfcore
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# 只验证正常开发分支
+# 只验证正常开发分支（Sprint 01 主分支与 Sprint 02 主分支及各并行线分支）
 BRANCH="$(git branch --show-current)"
-test "$BRANCH" = "feat/s01-foundation"
+case "$BRANCH" in
+  feat/s01-foundation|feat/s02-auth|feat/s02-*) ;;
+  *) echo "unexpected branch: $BRANCH" >&2; exit 1 ;;
+esac
 
 # 确保工作区干净
 test -z "$(git status --porcelain)"
