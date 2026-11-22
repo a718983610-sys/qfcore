@@ -515,7 +515,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **描述：** 路线 B 本线只交付设计，以下防护与验证均未实现，不得虚报完成：
   1. 真实 Windows 新 Agent 实现未开始；IPC 负向测试（T-AG-01～T-AG-15）只交付测试设计，真机执行属实施门禁（G2），在非生产 Windows 环境执行。
   2. IPC 三档限流模型层已交付、真实实现仍缺：模型层三档限流桶与测试（T-AG-IPC-RL-01～03）已于 Sprint 04 L6 交付并通过（`crates/qfcore-protocol/src/ratelimit.rs` 的 `IpcRateLimitStore`，ADR-013 冻结定数 60 秒窗口、120／60 秒冷却；`ipc` 字串在 `crates/` 内不再零命中）；TH-19 的 11 项模型测试针对 Q-1，不覆盖 IPC 定数。真实 Windows IPC 实现与负向测试（T-AG-01～T-AG-15）仍未执行，属实施门禁，不得把模型通过冒充真机已验证。
-  3. QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限已按 ADR-019 B-02 建档（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` 新增的启动服务权限模型小节；运行账户、服务 SID、令牌权限与最小化方案已冻结，不得与 Broker、LEA／USH 身份重叠），但真实 `CreateProcessAsUser` 启动验证仍属实施门禁（须在非生产 Windows 环境执行 `WTSQueryUserToken`→`CreateProcessAsUser` 真机验证），未验证前不得把设计建档读成启动已验证。
+  3. QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限已按 ADR-019 B-02 建档（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` §3A 启动服务权限模型；运行账户、服务 SID、令牌权限与最小化方案已冻结，不得与 Broker、LEA／USH 身份重叠），但真实 `CreateProcessAsUser` 启动验证仍属实施门禁（须在非生产 Windows 环境执行 `WTSQueryUserToken`→`CreateProcessAsUser` 真机验证），未验证前不得把设计建档读成启动已验证。
   4. Agent 退出时的逻辑按键释放与危险操作不重放，真实层未单独实测（TH-10 残余风险）；模型层已覆盖，真实桌面输入通道待实施门禁验证。
   5. USH 复用安全审计 QFC-USH-AUDIT-001 继续走到 2026-12-10 交付正式结论作证据收口（E-1～E-5、E-SB-02～E-SB-07），结论不改变 REJECT_REUSE 改判、不阻塞路线 B；但 12/10 前不得以审计未完成为名拖延路线 B 设计审查。
 - **严重度：** 高（任一未实现防护被虚报为已实现，即等于 P0 安全缺口未交代）。
@@ -532,7 +532,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **严重度：** 潜在 P0（设计级；任一失败模式在实现中落地即可能达到 P0 影响）。
 - **状态：** DESIGN_OPEN（设计未闭合）。
 - **状态词说明：** DESIGN_OPEN ≠ NOT_VERIFIED。DESIGN_OPEN＝设计规则未冻结（本项两项风险须先在 ADR-019 B-01／B-04 设计修订中闭合：冻结实例鉴别与紧急通道授权前提）；NOT_VERIFIED＝设计已冻结、规则已定，但真机验证尚未执行（属实施门禁）。本项关闭只解决设计层，关闭后真机验证仍须在实施门禁单独验收，不得混写。
-- **关联：** ADR-019 §三 B-01／B-04、§六；ADR-006 §2.10；`docs/QFCORE-IPC-SECURITY-v1.md` R-AUTH-5／附录 T-AG-01～T-AG-15；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §2 R-ID-3／R-ID-5、§3 R-ST-3；TH-22／TH-23。
+- **关联：** ADR-019 §三 B-01／B-04、§六；ADR-006 §2.10；`docs/QFCORE-IPC-SECURITY-v1.md` R-AUTH-5／R-AUTH-6／附录 T-AG-01～T-AG-26；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §2 R-ID-3／R-ID-5、§3 R-ST-3；TH-22／TH-23。
 - **关闭条件：** ADR-019 差异修订通过针对性复核（设计关闭：B-01 实例鉴别与 B-04 紧急通道授权前提均已冻结并通过复核）；真机验证（同用户恶意进程冒用、旧 token 重用、未授权紧急操作等负向测试执行）另属实施门禁，不属于本项设计关闭条件。
 - **Owner：** Muse／Windows 安全负责人。
 
