@@ -107,9 +107,25 @@ const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime")
+}
+
+/// Serialize the QUIC tests in this binary: each test builds its own
+/// runtime + echo server, and libtest runs tests in parallel — without
+/// this, several runtimes compete on the shared CI runner and a
+/// 500 ms handshake deadline in a parallel binary (`s04_q11a`,
+/// CI 45007200492) can be starved past its deadline. The guard is
+/// held for the whole test; model-only tests (no runtime, no UDP)
+/// skip it. Poisoning is tolerated: a test that panics while holding
+/// the guard must not fail every later test.
+fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+    static E8_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    E8_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Probe whether this process can actually send UDP datagrams (same
@@ -479,6 +495,7 @@ fn wire_for(conn: &mut EchoConn) -> impl FnMut(&[u8]) -> Option<Vec<u8>> + '_ {
 
 #[test]
 fn e8q_w1_direct_connection_all_inputs_execute_in_order() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let (mut harness, server, mut conn) =
@@ -500,6 +517,7 @@ fn e8q_w1_direct_connection_all_inputs_execute_in_order() {
 
 #[test]
 fn e8q_w2_loss_5_percent_retransmission_recovers_everything_once() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(5, 0, 0, 0, 0).unwrap().with_seed(42);
@@ -532,6 +550,7 @@ fn e8q_w2_loss_5_percent_retransmission_recovers_everything_once() {
 
 #[test]
 fn e8q_w3_loss_20_percent_retransmission_recovers_everything_once() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(20, 0, 0, 0, 0).unwrap().with_seed(42);
@@ -560,6 +579,7 @@ fn e8q_w3_loss_20_percent_retransmission_recovers_everything_once() {
 
 #[test]
 fn e8q_w4_loss_50_percent_recovers_then_reauth_after_loss() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(50, 0, 0, 0, 0).unwrap().with_seed(21);
@@ -602,6 +622,7 @@ fn e8q_w4_loss_50_percent_recovers_then_reauth_after_loss() {
 
 #[test]
 fn e8q_w5_delay_100ms_with_jitter_all_inputs_execute_in_order() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(0, 100, 20, 0, 0).unwrap().with_seed(7);
@@ -631,6 +652,7 @@ fn e8q_w5_delay_100ms_with_jitter_all_inputs_execute_in_order() {
 
 #[test]
 fn e8q_w6_delay_500ms_with_jitter_all_inputs_execute_in_order() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(0, 500, 50, 0, 0).unwrap().with_seed(7);
@@ -664,6 +686,7 @@ fn e8q_w6_delay_500ms_with_jitter_all_inputs_execute_in_order() {
 
 #[test]
 fn e8q_w7_reorder_arrives_out_of_order_but_executes_in_order() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(0, 0, 0, 50, 100).unwrap().with_seed(11);
@@ -716,6 +739,7 @@ fn e8q_w7b_out_of_order_frame_submitted_directly_is_rejected() {
 
 #[test]
 fn e8q_w8_short_blackout_5s_quic_idle_timeout_kills_connection_then_reauth() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     // Explicit 2 s idle timeout (test parameter, not the frozen
@@ -797,6 +821,7 @@ fn e8q_w8_short_blackout_5s_quic_idle_timeout_kills_connection_then_reauth() {
 
 #[test]
 fn e8q_w8b_default_idle_timeout_15s_blackout_kills_connection() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     // Frozen X-12 default (max_idle_timeout = 15 s, None here): a
@@ -854,6 +879,7 @@ fn e8q_w8b_default_idle_timeout_15s_blackout_kills_connection() {
 
 #[test]
 fn e8q_w9_long_blackout_three_transient_failures_close_session() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(0, 0, 0, 0, 0)
@@ -1009,6 +1035,7 @@ fn e8q_w9d_permanent_rejection_closes_at_once_without_retry() {
 
 #[test]
 fn e8q_w10_udp_blocked_datagrams_drop_control_channel_unaffected() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     // Boundary, read carefully: this proves the APPLICATION-level
@@ -1046,6 +1073,7 @@ fn e8q_w10_udp_blocked_datagrams_drop_control_channel_unaffected() {
 
 #[test]
 fn e8q_w10b_udp_blackhole_quic_cannot_connect_no_input_executes() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     // A real UDP socket that never reads and never replies: packets
@@ -1088,6 +1116,7 @@ fn e8q_w10b_udp_blackhole_quic_cannot_connect_no_input_executes() {
 
 #[test]
 fn e8q_w11_interface_switch_new_quic_connection_requires_reauth() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(0, 500, 0, 0, 0).unwrap().with_seed(4);
@@ -1143,6 +1172,7 @@ fn e8q_w11_interface_switch_new_quic_connection_requires_reauth() {
 
 #[test]
 fn e8q_w12_connection_migration_same_quic_connection_survives_rebind() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(0, 500, 0, 0, 0).unwrap().with_seed(4);
@@ -1211,6 +1241,7 @@ fn e8q_w12_connection_migration_same_quic_connection_survives_rebind() {
 
 #[test]
 fn e8q_stale_input_after_loss_is_never_executed() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let (mut harness, server, mut conn) =
@@ -1235,6 +1266,7 @@ fn e8q_stale_input_after_loss_is_never_executed() {
 
 #[test]
 fn e8q_closed_session_never_revives() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let (mut harness, server, mut conn) =
@@ -1277,6 +1309,7 @@ fn e8q_closed_session_never_revives() {
 
 #[test]
 fn e8q_real_quic_roundtrip_loss_matches_injected_rate() {
+    let _serial = serial_guard();
     let rt = runtime();
     require_udp!(rt);
     let config = WeaknetConfig::new(20, 20, 0, 0, 0).unwrap().with_seed(42);
