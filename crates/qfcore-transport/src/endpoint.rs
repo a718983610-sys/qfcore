@@ -82,6 +82,25 @@ impl QuicEndpoint {
         Ok(self.inner.local_addr()?)
     }
 
+    /// Switch this endpoint to a new UDP socket, live (Sprint 04 L4,
+    /// E8-Q-W12 connection migration).
+    ///
+    /// The switch affects all active connections: the next packet a
+    /// connection sends from the new address is treated by the peer
+    /// as a migration (quinn-proto path validation; the server side
+    /// accepts migration by default — `ServerConfig.migration` is
+    /// `true` unless disabled). A connection whose peer cannot be
+    /// reached from the new address is lost instead. On error the
+    /// old socket is retained.
+    ///
+    /// The caller supplies a bound [`std::net::UdpSocket`] (usually
+    /// `127.0.0.1:0`); this adapter never picks a migration address
+    /// on its own. Test-only use in this crate: production callers
+    /// migrate only on an explicit interface-change event.
+    pub fn rebind(&self, socket: std::net::UdpSocket) -> Result<(), TransportError> {
+        Ok(self.inner.rebind(socket)?)
+    }
+
     /// Connect to `addr` and wait for the TLS handshake, with a deadline.
     ///
     /// The deadline is enforced by the adapter (not by quinn): if the

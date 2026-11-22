@@ -22,11 +22,17 @@
 //!   connection migration are simulated by swapping the channel
 //!   endpoint and re-authenticating; UDP blocking is simulated by
 //!   dropping every datagram plus a real-socket blackhole probe.
-//! * QUIC: no QUIC adapter exists in this tree yet (only doc
-//!   mentions), so this matrix runs on the Sprint 02 loopback-TCP
-//!   experimental channel. QUIC behaviour must be re-validated once
-//!   the L4 QUIC adapter lands; nothing here may be cited as a QUIC
-//!   result.
+//! * QUIC: the matrix was re-run on the real QUIC adapter in
+//!   Sprint 04 L4 (`crates/qfcore-transport/tests/s04_quic_weaknet.rs`,
+//!   E8-Q-W1…W12): every frame the channel delivers crosses a real
+//!   QUIC stream (echo round-trip) before it reaches the session.
+//!   The damage itself is still application-layer fault injection
+//!   above the transport — the same boundary as above — so packet-
+//!   level QUIC loss recovery is exercised only implicitly (a QUIC
+//!   delivery failure would break the echo byte-equality check).
+//!   True path migration (same connection surviving a client
+//!   rebind) is proven by E8-Q-W12; interface switch (new
+//!   connection) by E8-Q-W11.
 //!
 //! Determinism: the channel PRNG is a seeded xorshift64star, so every
 //! scenario reproduces exactly. The seed is part of the scenario
@@ -607,6 +613,46 @@ impl WeaknetHarness {
     /// next expected sequence reaches the session.
     pub fn deliver_due(&mut self) {
         let due = self.channel.poll(self.now_ms);
+        self.deliver_payloads(due);
+    }
+
+    /// Same as [`WeaknetHarness::deliver_due`], but every due payload
+    /// first crosses a real wire: `wire` receives the channel bytes
+    /// and returns the bytes as they arrived at the far end, or
+    /// `None` when the wire itself lost them (a wire loss is logged
+    /// as `WIRE-LOST` and the frame is never submitted — it counts
+    /// as lost in transit, not as executed).
+    ///
+    /// Sprint 04 L4 (E8 QUIC re-verification) uses this to send each
+    /// delivered frame over a real QUIC stream (echo round-trip) so
+    /// the matrix runs on the real QUIC path while the damage model
+    /// (seed, rates, timing) stays identical to Sprint 03. The
+    /// damage is still application-layer fault injection above the
+    /// transport — see the module docs — not kernel netem.
+    pub fn deliver_due_via_wire(&mut self, wire: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>) {
+        let due = self.channel.poll(self.now_ms);
+        let mut through_wire = Vec::with_capacity(due.len());
+        for (payload, kind, channel_seq, delay_ms) in due {
+            match wire(&payload) {
+                Some(received) => {
+                    self.log(&format!("WIRE-OK channel_seq={channel_seq}"));
+                    through_wire.push((received, kind, channel_seq, delay_ms));
+                }
+                None => {
+                    self.log(&format!(
+                        "WIRE-LOST channel_seq={channel_seq} dropped by the wire, never submitted"
+                    ));
+                }
+            }
+        }
+        self.deliver_payloads(through_wire);
+    }
+
+    /// Submit already-delivered payloads to the session: stale
+    /// generations at once (rejection proof); current-generation
+    /// frames through the reorder buffer, only the next expected
+    /// sequence reaching the session.
+    fn deliver_payloads(&mut self, due: Vec<(Vec<u8>, ChannelKind, u64, u64)>) {
         for (payload, _kind, channel_seq, delay_ms) in due {
             let Some((generation, seq, nonce)) = decode_input(&payload) else {
                 self.log(&format!("DROP-MALFORMED channel_seq={channel_seq}"));
@@ -885,5 +931,38 @@ mod tests {
             assert_eq!(payload[0] as usize, index);
         }
         assert_eq!(channel.stats().reordered_deliveries, 0);
+    }
+
+    #[test]
+    fn tool_deliver_due_via_wire_identity_wire_executes_all() {
+        // Sprint 04 L4 hook: an identity wire changes nothing.
+        let mut harness = WeaknetHarness::new(WeaknetConfig::default(), "lo");
+        for _ in 0..3 {
+            harness.send_input();
+        }
+        harness.deliver_due_via_wire(&mut |payload| Some(payload.to_vec()));
+        assert_eq!(harness.executed, vec![1, 2, 3]);
+        assert!(harness.rejected.is_empty());
+        assert!(harness.evidence.iter().any(|line| line.contains("WIRE-OK")));
+    }
+
+    #[test]
+    fn tool_deliver_due_via_wire_wire_loss_never_executes() {
+        // A wire that drops everything: no frame reaches the session.
+        let mut harness = WeaknetHarness::new(WeaknetConfig::default(), "lo");
+        for _ in 0..3 {
+            harness.send_input();
+        }
+        harness.deliver_due_via_wire(&mut |_| None);
+        assert!(harness.executed.is_empty());
+        assert!(harness.rejected.is_empty());
+        assert_eq!(
+            harness
+                .evidence
+                .iter()
+                .filter(|line| line.contains("WIRE-LOST"))
+                .count(),
+            3
+        );
     }
 }

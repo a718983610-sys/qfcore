@@ -124,6 +124,33 @@ quinn-proto 0.11.19 没有公开的取值 getter（字段为 `pub(crate)`，
 也不受本值影响。契约同步：`docs/TRANSPORT-RELAY-CONTRACT-v1.md`
 §五 X-12 与 §八.2 项 10 已改为 SETTLED（本值）。
 
+## E8：QUIC 弱网矩阵重验（Sprint 04 L4）
+
+Sprint 03 L5 的弱网矩阵（12 类场景，TCP 实验通道 PASS）在真实
+QUIC 路径上重跑：`tests/s04_quic_weaknet.rs`（E8-Q-W1…W12＋交叉
+2 项＋真实通道 1 项，共 21 项），损伤模型与种子、参数与 Sprint
+03 完全相同，每帧交付前先过真实 QUIC 双向流回显
+（`WeaknetHarness::deliver_due_via_wire`），三项超出通道模型
+的传输层实证：
+
+- 黑洞长于空闲超时即杀连接：W8（显式 2 秒超时）与 W8b（冻结
+  默认 15 秒，X-12）均在两端观测到 `TimedOut`，恢复须建新 QUIC
+  连接＋重鉴别（代次＋1），旧代帧 `RECOVERY_DENIED`。
+- 接口切换（W11）：旧 QUIC 连接优雅关闭（服务端观测
+  `ApplicationClosed`），新端点＋新连接＋重鉴别，旧路在途帧作废。
+- 真迁移（W12）：`QuicEndpoint::rebind`（新增，quinn 0.11
+  `Endpoint::rebind` 的薄封装）把客户端点换到新 UDP 套接字后，
+  同一连接继续承载流量，服务端在同一连接上先后观测到新旧两个远
+  端地址（quinn-proto 服务端迁移默认允许，`ServerConfig.migration`
+  为 `true`）；会话层仍须重鉴别，旧代帧拒绝。
+
+工具边界（引用结论时必须带上）：损伤仍是故障通道之上的应用层
+注入，不是内核 netem；QUIC 包级丢包恢复只被隐式锻炼（回显字
+节相等断言）。W10 的 QUIC 修正：应用层数据报可丢而不影响已建
+QUIC 连接上的控制帧，但 UDP 本身黑洞时 QUIC 无法建连
+（`HandshakeTimeout`），控制通道同样不可用——Sprint 03 “控制通
+道不依赖 UDP”只对 TCP 实验通道成立，不得引用于 QUIC。
+
 ## 环境门
 
 本地沙箱禁 UDP 发送（seccomp，`send_to` 报 EPERM，Rust 最小程
