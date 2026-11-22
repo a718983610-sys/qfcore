@@ -28,7 +28,9 @@ pub enum TransportError {
         /// Deadline that expired.
         after: Duration,
     },
-    /// A frame (length prefix + payload) exceeds [`crate::MAX_FRAME_BYTES`].
+    /// A frame payload exceeds [`crate::MAX_ENVELOPE_BYTES`]
+    /// (bare Envelope cap, 1,048,572 bytes; wire total with the 4-byte
+    /// prefix is [`crate::MAX_WIRE_FRAME_BYTES`], 1,048,576).
     FrameTooLarge {
         /// Declared or attempted frame size in bytes.
         size: usize,
@@ -64,8 +66,8 @@ impl fmt::Display for TransportError {
             }
             Self::FrameTooLarge { size } => write!(
                 f,
-                "frame of {size} bytes exceeds MAX_FRAME_BYTES ({})",
-                crate::MAX_FRAME_BYTES
+                "frame payload of {size} bytes exceeds MAX_ENVELOPE_BYTES ({})",
+                crate::MAX_ENVELOPE_BYTES
             ),
             Self::MalformedFrame(what) => write!(f, "malformed frame: {what}"),
             Self::UnexpectedEndOfStream => {
