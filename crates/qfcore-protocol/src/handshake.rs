@@ -6,7 +6,12 @@
 //!
 //! Channel shape:
 //! - Two processes — a controller and a controlled device — talk over a
-//!   real `TcpStream` on 127.0.0.1. In-memory single-process calls are
+//!   real `TcpStream` on 127.0.0.1, or over a real QUIC channel on the
+//!   same loopback (Sprint 04 L3). The handshake flow is written once
+//!   against the [`HandshakeChannel`] trait; the TCP experiment
+//!   channel and the QUIC adapter channel are two implementations of
+//!   the same flow, so a behaviour verified on one channel is the same
+//!   code path on the other. In-memory single-process calls are
 //!   Sprint 01 model evidence and do NOT count as Sprint 02 evidence;
 //!   every test in `tests/s02_handshake.rs` runs this module over a
 //!   real loopback socket, and the report states the channel type.
@@ -289,6 +294,109 @@ impl HandshakeConfig {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Transport channel (Sprint 04 L3).
+//
+// The S-01 handshake flow is written once against [`HandshakeChannel`].
+// The loopback TCP experiment channel (`TcpStream`, 64 KiB experiment
+// bound) and the QUIC adapter channel (single LP4, 1 MiB total per the
+// Sprint 04 L1 freeze) are two implementations; the flow — version
+// negotiation, device proof, credential, accept, version confirm,
+// post-handshake loop — is identical on both, so a behaviour verified
+// on one channel is the same code path on the other. Each
+// implementation owns its frame-size bound and its read-deadline
+// mechanism; the flow never assumes either. The QUIC implementation
+// lives with the adapter's tests (`qfcore-transport`, which owns the
+// async runtime); this crate stays synchronous and runtime-free.
+// ---------------------------------------------------------------------------
+
+/// A synchronous channel carrying complete QFCore Control Framing v1
+/// wire frames (4-byte big-endian length prefix + `Envelope` bytes).
+///
+/// Implementations must enforce their own frame-size bound on both
+/// directions and must bound every read by `deadline`: a read that
+/// cannot complete in time reports `FRAME_TIMEOUT` (the flow maps it
+/// to the connect / first-frame / lease timer in force), a peer that
+/// goes away reports `TRANSPORT_LOST`, and a frame that violates the
+/// wire shape reports the corresponding protocol error
+/// (`FRAME_TOO_LARGE` / `MALFORMED_FRAME`) without side effects.
+pub trait HandshakeChannel: Send + std::fmt::Debug {
+    /// Write one complete wire frame (length prefix + envelope bytes).
+    fn write_wire_frame(&mut self, wire: &[u8]) -> Result<(), HandshakeError>;
+    /// Read one length-prefixed frame and return the envelope bytes
+    /// (without the prefix), bounded by `deadline`. No decoding
+    /// happens here; the caller runs the trusted receive path.
+    fn read_wire_frame(&mut self, deadline: Instant) -> Result<Vec<u8>, HandshakeError>;
+    /// Bound how long a single write may block. TCP-only knob: the
+    /// QUIC implementation leaves the default no-op, because QUIC
+    /// writes are bounded by the connection idle timeout instead.
+    fn set_write_timeout(&mut self, _timeout: Duration) -> Result<(), HandshakeError> {
+        Ok(())
+    }
+}
+
+impl HandshakeChannel for TcpStream {
+    fn write_wire_frame(&mut self, wire: &[u8]) -> Result<(), HandshakeError> {
+        if wire.len() <= 4 {
+            return Err(HandshakeError::new(
+                "MALFORMED_FRAME",
+                "cannot send an empty frame",
+            ));
+        }
+        if wire.len() - 4 > EXPERIMENT_FRAME_MAX_BYTES {
+            return Err(HandshakeError::new(
+                "FRAME_TOO_LARGE",
+                "frame body exceeds the experiment-frame limit",
+            ));
+        }
+        self.write_all(wire)?;
+        self.flush()?;
+        Ok(())
+    }
+
+    fn read_wire_frame(&mut self, deadline: Instant) -> Result<Vec<u8>, HandshakeError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.set_read_timeout(Some(remaining))?;
+        let mut prefix = [0u8; 4];
+        match self.read_exact(&mut prefix) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(HandshakeError::new(
+                    "TRANSPORT_LOST",
+                    "peer closed the connection",
+                ));
+            }
+            Err(error) => return Err(HandshakeError::from(error)),
+        }
+        let len = crate::frame::check_frame_prefix(&prefix).map_err(|rejection| {
+            HandshakeError::new(
+                rejection.error_code(),
+                format!("frame length prefix rejected at {:?}", rejection.layer),
+            )
+        })?;
+        if len > EXPERIMENT_FRAME_MAX_BYTES {
+            return Err(HandshakeError::new(
+                "FRAME_TOO_LARGE",
+                "frame length exceeds the experiment-frame limit",
+            ));
+        }
+        let mut body = vec![0u8; len];
+        self.read_exact(&mut body).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                HandshakeError::new("MALFORMED_FRAME", "frame body is truncated")
+            } else {
+                HandshakeError::from(error)
+            }
+        })?;
+        Ok(body)
+    }
+
+    fn set_write_timeout(&mut self, timeout: Duration) -> Result<(), HandshakeError> {
+        TcpStream::set_write_timeout(self, Some(timeout))?;
+        Ok(())
+    }
+}
+
 /// Unix epoch milliseconds (wall clock).
 ///
 /// Used ONLY for the credential validity window (`issued_at` /
@@ -351,72 +459,35 @@ const POST_INPUT_ATTEMPT: i32 = 3; // INPUT_TYPE_KEY
 /// 0-RTT attempt is extra wire data by construction (R-0).
 const ZERO_RTT_PROBE_SUFFIX: &[u8] = &[0x98, 0x06, 0x01];
 
-/// Write one complete wire frame (length prefix + envelope bytes).
-/// The envelope body is checked against the 64 KiB control-frame
-/// limit before sending.
-fn write_frame(stream: &mut TcpStream, wire: &[u8]) -> Result<(), HandshakeError> {
-    if wire.len() <= 4 {
-        return Err(HandshakeError::new(
-            "MALFORMED_FRAME",
-            "cannot send an empty frame",
-        ));
-    }
-    if wire.len() - 4 > EXPERIMENT_FRAME_MAX_BYTES {
-        return Err(HandshakeError::new(
-            "FRAME_TOO_LARGE",
-            "frame body exceeds the experiment-frame limit",
-        ));
-    }
-    stream.write_all(wire)?;
-    stream.flush()?;
-    Ok(())
+/// Write one complete wire frame (length prefix + envelope bytes)
+/// on any handshake channel. The size bound is the channel's own:
+/// the TCP experiment channel enforces its 64 KiB bound, the QUIC
+/// channel enforces the 1 MiB total (single LP4, Sprint 04 L1).
+fn write_frame(
+    channel: &mut dyn HandshakeChannel,
+    wire: &[u8],
+) -> Result<(), HandshakeError> {
+    channel.write_wire_frame(wire)
 }
 
 /// Write one envelope as a wire frame.
-fn write_envelope(stream: &mut TcpStream, envelope: &ProtoEnvelope) -> Result<(), HandshakeError> {
-    write_frame(stream, &encode_frame(envelope))
+fn write_envelope(
+    channel: &mut dyn HandshakeChannel,
+    envelope: &ProtoEnvelope,
+) -> Result<(), HandshakeError> {
+    write_frame(channel, &encode_frame(envelope))
 }
 
-/// Read one length-prefixed frame, enforcing the size limit before
-/// allocating the payload buffer. `deadline` bounds the whole read;
-/// a `WouldBlock` expiry surfaces as `FRAME_TIMEOUT` for the caller
-/// to classify (connect vs. first-frame) by context. Returns the
-/// envelope bytes (without the prefix).
-fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, HandshakeError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    stream.set_read_timeout(Some(remaining))?;
-    let mut prefix = [0u8; 4];
-    match stream.read_exact(&mut prefix) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(HandshakeError::new(
-                "TRANSPORT_LOST",
-                "peer closed the connection",
-            ));
-        }
-        Err(error) => return Err(HandshakeError::from(error)),
-    }
-    let len = crate::frame::check_frame_prefix(&prefix).map_err(|rejection| {
-        HandshakeError::new(
-            rejection.error_code(),
-            format!("frame length prefix rejected at {:?}", rejection.layer),
-        )
-    })?;
-    if len > EXPERIMENT_FRAME_MAX_BYTES {
-        return Err(HandshakeError::new(
-            "FRAME_TOO_LARGE",
-            "frame length exceeds the experiment-frame limit",
-        ));
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            HandshakeError::new("MALFORMED_FRAME", "frame body is truncated")
-        } else {
-            HandshakeError::from(error)
-        }
-    })?;
-    Ok(body)
+/// Read one length-prefixed frame on any handshake channel.
+/// `deadline` bounds the whole read; a timeout expiry surfaces as
+/// `FRAME_TIMEOUT` for the caller to classify (connect vs.
+/// first-frame) by context. Returns the envelope bytes (without the
+/// prefix).
+fn read_frame(
+    channel: &mut dyn HandshakeChannel,
+    deadline: Instant,
+) -> Result<Vec<u8>, HandshakeError> {
+    channel.read_wire_frame(deadline)
 }
 
 /// Read one frame and run it through the trusted receive path
@@ -425,10 +496,10 @@ fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Hand
 /// and the rejection layer, so the caller can send it back as an
 /// `Error` frame where the flow requires one.
 fn read_trusted_frame(
-    stream: &mut TcpStream,
+    channel: &mut dyn HandshakeChannel,
     deadline: Instant,
 ) -> Result<TrustedFrame, HandshakeError> {
-    let body = read_frame(stream, deadline)?;
+    let body = read_frame(channel, deadline)?;
     decode_trusted_envelope(&body).map_err(|rejection| {
         HandshakeError::new(
             rejection.error_code(),
@@ -450,7 +521,7 @@ fn read_trusted_frame(
 /// envelope's `frame_seq` is 0: the experiment does not sequence
 /// error frames — they are terminal notifications, and the receiver
 /// never checks their sequence.
-fn send_error(stream: &mut TcpStream, error: &HandshakeError) -> HandshakeError {
+fn send_error(channel: &mut dyn HandshakeChannel, error: &HandshakeError) -> HandshakeError {
     let (code, detail) = if error.code == "INTERNAL_ERROR" {
         (0, format!("INTERNAL_ERROR: {}", error.detail))
     } else {
@@ -480,7 +551,7 @@ fn send_error(stream: &mut TcpStream, error: &HandshakeError) -> HandshakeError 
         }
         .encode_to_vec(),
     };
-    let _ = write_envelope(stream, &envelope);
+    let _ = write_envelope(channel, &envelope);
     error.clone()
 }
 
@@ -1273,9 +1344,12 @@ impl DeviceServer {
     }
 
     /// Serve one connection: handshake, then the post-handshake frame
-    /// loop, then the closed-session drain window.
-    pub fn serve_connection(&self, stream: TcpStream) -> DeviceConnectionReport {
-        let mut stream = stream;
+    /// loop, then the closed-session drain window. The channel may be
+    /// a loopback `TcpStream` or a QUIC channel; the flow is the same.
+    pub fn serve_connection(
+        &self,
+        mut channel: impl HandshakeChannel,
+    ) -> DeviceConnectionReport {
         let started = Instant::now();
         let connect_deadline = started + self.config.connect_timeout;
         let mut session = Session::new();
@@ -1289,11 +1363,11 @@ impl DeviceServer {
             frames_after_close_answered: 0,
             error: None,
         };
-        match self.run_handshake(&mut stream, &mut session, &mut report, connect_deadline) {
+        match self.run_handshake(&mut channel, &mut session, &mut report, connect_deadline) {
             Ok((lease_deadline, first_frame_deadline, next_frame_seq)) => {
                 report.completed_handshake = true;
                 match self.run_post_handshake(
-                    &mut stream,
+                    &mut channel,
                     &mut session,
                     &mut report,
                     lease_deadline,
@@ -1301,19 +1375,19 @@ impl DeviceServer {
                     next_frame_seq,
                 ) {
                     Some(error) => {
-                        report.error = Some(send_error(&mut stream, &error));
+                        report.error = Some(send_error(&mut channel, &error));
                         if session.state() != SessionState::Closed {
                             let _ = session.apply(SessionEvent::ClosedByUser);
                         }
                         self.mark_closed(report.session_id);
-                        self.drain_closed(&mut stream, &mut report);
+                        self.drain_closed(&mut channel, &mut report);
                     }
                     None => {
                         if session.state() != SessionState::Closed {
                             let _ = session.apply(SessionEvent::ClosedByUser);
                         }
                         self.mark_closed(report.session_id);
-                        self.drain_closed(&mut stream, &mut report);
+                        self.drain_closed(&mut channel, &mut report);
                     }
                 }
             }
@@ -1334,14 +1408,14 @@ impl DeviceServer {
 
     /// Answer `SESSION_EXPIRED` to any further frame for a short
     /// window after close, then drop the socket.
-    fn drain_closed(&self, stream: &mut TcpStream, report: &mut DeviceConnectionReport) {
+    fn drain_closed(&self, channel: &mut dyn HandshakeChannel, report: &mut DeviceConnectionReport) {
         let deadline = Instant::now() + self.config.close_drain_timeout;
-        while read_frame(stream, deadline).is_ok() {
+        while read_frame(channel, deadline).is_ok() {
             let error = HandshakeError::new(
                 "SESSION_EXPIRED",
                 "session is closed and cannot be reactivated",
             );
-            let _ = send_error(stream, &error);
+            let _ = send_error(channel, &error);
             report.frames_after_close_answered += 1;
             if report.frames_after_close_answered >= 3 {
                 break;
@@ -1356,7 +1430,7 @@ impl DeviceServer {
     /// replies start at 2).
     fn run_handshake(
         &self,
-        stream: &mut TcpStream,
+        channel: &mut dyn HandshakeChannel,
         session: &mut Session,
         report: &mut DeviceConnectionReport,
         connect_deadline: Instant,
@@ -1365,7 +1439,7 @@ impl DeviceServer {
         // A scanner rejection (unknown field, duplicate, bad version,
         // 0-RTT probe bytes, …) is sent back as an `Error` frame;
         // a transport failure just propagates.
-        let hello_frame = match read_trusted_frame(stream, connect_deadline) {
+        let hello_frame = match read_trusted_frame(channel, connect_deadline) {
             Ok(frame) => frame,
             Err(error) => {
                 if error.code == "FRAME_TIMEOUT" {
@@ -1374,12 +1448,12 @@ impl DeviceServer {
                         "connect timeout waiting for HELLO",
                     ));
                 }
-                return Err(send_or_propagate(stream, error));
+                return Err(send_or_propagate(channel, error));
             }
         };
         let hello = match decode_hello(&hello_frame) {
             Ok(hello) => hello,
-            Err(error) => return Err(send_error(stream, &error)),
+            Err(error) => return Err(send_error(channel, &error)),
         };
         report.session_id = hello.session_id;
         // A closed session id can never be reactivated.
@@ -1388,7 +1462,7 @@ impl DeviceServer {
                 "SESSION_EXPIRED",
                 "session id is already closed and cannot be reactivated",
             );
-            return Err(send_error(stream, &error));
+            return Err(send_error(channel, &error));
         }
         // 2. Version negotiation (strict: only 0.1 is registered).
         let version = WireVersion {
@@ -1396,7 +1470,7 @@ impl DeviceServer {
             minor: hello.minor_present.then_some(u32::from(hello.minor)),
         };
         if let Err(error) = negotiate_strict(version) {
-            return Err(send_error(stream, &error));
+            return Err(send_error(channel, &error));
         }
         // 3. 0-RTT is disabled (R-0). There is no explicit check here
         // any more: the v1 `.proto` has no 0-RTT field, so a 0-RTT
@@ -1406,14 +1480,14 @@ impl DeviceServer {
         if hello.generation != 1 {
             let error =
                 HandshakeError::new("POLICY_DENIED", "a new session must start at generation 1");
-            return Err(send_error(stream, &error));
+            return Err(send_error(channel, &error));
         }
         if hello.device_id != self.device_id {
             let error = HandshakeError::new(
                 "POLICY_DENIED",
                 "hello device id does not match this device",
             );
-            return Err(send_error(stream, &error));
+            return Err(send_error(channel, &error));
         }
         // 4. Device identity proof (ES256, alg -7, purpose connection).
         let proof_payload = DeviceProofPayloadV1 {
@@ -1430,7 +1504,7 @@ impl DeviceServer {
             )
         })?;
         write_frame(
-            stream,
+            channel,
             &encode_server_hello(
                 hello.session_id,
                 &self.device_id,
@@ -1442,7 +1516,7 @@ impl DeviceServer {
             ),
         )?;
         // 5. Session authorization credential (Ed25519, alg -19).
-        let credential_frame = match read_trusted_frame(stream, connect_deadline) {
+        let credential_frame = match read_trusted_frame(channel, connect_deadline) {
             Ok(frame) => frame,
             Err(error) => {
                 if error.code == "FRAME_TIMEOUT" {
@@ -1451,12 +1525,12 @@ impl DeviceServer {
                         "connect timeout waiting for CREDENTIAL",
                     ));
                 }
-                return Err(send_or_propagate(stream, error));
+                return Err(send_or_propagate(channel, error));
             }
         };
         let credential = match decode_credential(&credential_frame) {
             Ok(credential) => credential,
-            Err(error) => return Err(send_error(stream, &error)),
+            Err(error) => return Err(send_error(channel, &error)),
         };
         let payload = credential.issued.payload();
         // Binding is checked BEFORE the credential is burned: a
@@ -1470,7 +1544,7 @@ impl DeviceServer {
                 "POLICY_DENIED",
                 "credential does not bind this hello (account/device/session/generation mismatch)",
             );
-            return Err(send_error(stream, &error));
+            return Err(send_error(channel, &error));
         }
         let verified = {
             let mut shared = self.shared.lock().expect("device shared state lock");
@@ -1485,7 +1559,7 @@ impl DeviceServer {
             Ok(verified) => verified,
             Err(error) => {
                 let error: HandshakeError = error.into();
-                return Err(send_error(stream, &error));
+                return Err(send_error(channel, &error));
             }
         };
         // Requested capabilities must be covered by the grant.
@@ -1498,7 +1572,7 @@ impl DeviceServer {
                         capability.proto_number()
                     ),
                 );
-                return Err(send_error(stream, &error));
+                return Err(send_error(channel, &error));
             }
         }
         let snapshot = AuthorizationSnapshot::verified(&verified).map_err(|error| {
@@ -1518,7 +1592,7 @@ impl DeviceServer {
         apply_model(session, SessionEvent::TransportEstablished)?;
         report.reached_transport_ready = true;
         write_frame(
-            stream,
+            channel,
             &encode_accept(
                 hello.session_id,
                 &hello.device_id,
@@ -1529,7 +1603,7 @@ impl DeviceServer {
         )?;
         // 7. Both sides confirm the negotiated version before the
         //    session is usable.
-        let confirm_frame = match read_trusted_frame(stream, connect_deadline) {
+        let confirm_frame = match read_trusted_frame(channel, connect_deadline) {
             Ok(frame) => frame,
             Err(error) => {
                 if error.code == "FRAME_TIMEOUT" {
@@ -1538,19 +1612,19 @@ impl DeviceServer {
                         "connect timeout waiting for VERSION_CONFIRM",
                     ));
                 }
-                return Err(send_or_propagate(stream, error));
+                return Err(send_or_propagate(channel, error));
             }
         };
         let (major, minor) = match decode_version_confirm(&confirm_frame) {
             Ok(version) => version,
-            Err(error) => return Err(send_error(stream, &error)),
+            Err(error) => return Err(send_error(channel, &error)),
         };
         if major != NEGOTIATED_MAJOR || minor != NEGOTIATED_MINOR {
             let error = HandshakeError::new(
                 "INCOMPATIBLE_VERSION",
                 format!("controller confirmed version {major}.{minor}, not 0.1"),
             );
-            return Err(send_error(stream, &error));
+            return Err(send_error(channel, &error));
         }
         let authorized_at = Instant::now();
         Ok((
@@ -1565,7 +1639,7 @@ impl DeviceServer {
     /// for a graceful close / peer disconnect.
     fn run_post_handshake(
         &self,
-        stream: &mut TcpStream,
+        channel: &mut dyn HandshakeChannel,
         session: &mut Session,
         report: &mut DeviceConnectionReport,
         lease_deadline: Instant,
@@ -1588,13 +1662,13 @@ impl DeviceServer {
             if let Some(first_frame) = first_frame_deadline {
                 deadline = deadline.min(first_frame);
             }
-            match read_trusted_frame(stream, deadline) {
+            match read_trusted_frame(channel, deadline) {
                 Ok(frame) => match &frame.inner {
                     TrustedInner::Control(_) => {
                         let post = match decode_post_frame(&frame) {
                             Ok(post) => post,
                             Err(error) => {
-                                let _ = send_error(stream, &error);
+                                let _ = send_error(channel, &error);
                                 return Some(error);
                             }
                         };
@@ -1610,7 +1684,7 @@ impl DeviceServer {
                                     "INPUT_NOT_READY",
                                     "input is only accepted in InputReady; the handshake never enters InputReady",
                                 );
-                                let _ = send_error(stream, &error);
+                                let _ = send_error(channel, &error);
                             }
                             POST_FIRST_FRAME_MARKER => {
                                 if session.state() == SessionState::TransportReady {
@@ -1622,7 +1696,7 @@ impl DeviceServer {
                                     first_frame_deadline = None;
                                 }
                                 let _ = write_frame(
-                                    stream,
+                                    channel,
                                     &encode_frame_ack(
                                         session.state(),
                                         report.session_id,
@@ -1637,7 +1711,7 @@ impl DeviceServer {
                                     "MALFORMED_FRAME",
                                     "unknown post-handshake frame kind",
                                 );
-                                let _ = send_error(stream, &error);
+                                let _ = send_error(channel, &error);
                                 return Some(error);
                             }
                         }
@@ -1658,7 +1732,7 @@ impl DeviceServer {
                             "MALFORMED_FRAME",
                             "unexpected frame kind after handshake",
                         );
-                        let _ = send_error(stream, &error);
+                        let _ = send_error(channel, &error);
                         return Some(error);
                     }
                 },
@@ -1703,10 +1777,10 @@ impl DeviceServer {
 /// A read failure that is a protocol rejection gets sent back as an
 /// `Error` frame; a transport failure (timeout / peer gone) just
 /// propagates — there is nobody to send to, or nothing to send.
-fn send_or_propagate(stream: &mut TcpStream, error: HandshakeError) -> HandshakeError {
+fn send_or_propagate(channel: &mut dyn HandshakeChannel, error: HandshakeError) -> HandshakeError {
     match error.code {
         "FRAME_TIMEOUT" | "TRANSPORT_LOST" => error,
-        _ => send_error(stream, &error),
+        _ => send_error(channel, &error),
     }
 }
 
@@ -1766,7 +1840,7 @@ pub struct ControllerParams {
 /// desktop control is performed through it.
 #[derive(Debug)]
 pub struct ControllerSession {
-    stream: TcpStream,
+    channel: Box<dyn HandshakeChannel>,
     config: HandshakeConfig,
     /// Wire session id.
     pub session_id: [u8; 16],
@@ -1796,7 +1870,7 @@ impl ControllerSession {
         let frame_seq = self.next_frame_seq;
         self.next_frame_seq += 1;
         write_frame(
-            &mut self.stream,
+            &mut *self.channel,
             &encode_post_frame(frame_seq, kind, self.session_id, self.generation),
         )?;
         self.read_reply(self.config.first_frame_timeout)
@@ -1807,7 +1881,7 @@ impl ControllerSession {
         let frame_seq = self.next_frame_seq;
         self.next_frame_seq += 1;
         write_frame(
-            &mut self.stream,
+            &mut *self.channel,
             &encode_close(
                 "controller closing the session",
                 self.session_id,
@@ -1821,12 +1895,12 @@ impl ControllerSession {
     /// probes). `wire` must already carry its 4-byte length prefix.
     /// No reply is read.
     pub fn send_raw_frame(&mut self, wire: &[u8]) -> Result<(), HandshakeError> {
-        write_frame(&mut self.stream, wire)
+        write_frame(&mut *self.channel, wire)
     }
 
     /// Read one reply frame (ack or error), bounded by `timeout`.
     pub fn read_reply(&mut self, timeout: Duration) -> Result<FrameReply, HandshakeError> {
-        let frame = read_trusted_frame(&mut self.stream, Instant::now() + timeout)?;
+        let frame = read_trusted_frame(&mut *self.channel, Instant::now() + timeout)?;
         self.decode_reply(&frame)
     }
 
@@ -1840,27 +1914,23 @@ impl ControllerSession {
         }
     }
 
-    /// Release the underlying stream (test use).
-    pub fn into_stream(self) -> TcpStream {
-        self.stream
-    }
 }
 
-/// Run the controller half of the handshake over `stream`.
+/// Run the controller half of the handshake over `channel`.
 ///
 /// Sends hello → verifies the device proof → presents the credential
 /// → checks the accept → confirms the negotiated version. Returns a
 /// `TransportReady` session; any failure aborts before `Authorized`.
 pub fn run_controller_handshake(
-    mut stream: TcpStream,
+    mut channel: impl HandshakeChannel + 'static,
     params: &ControllerParams,
     config: HandshakeConfig,
 ) -> Result<ControllerSession, HandshakeError> {
     let started = Instant::now();
     let connect_deadline = started + config.connect_timeout;
-    stream.set_write_timeout(Some(config.connect_timeout))?;
+    channel.set_write_timeout(config.connect_timeout)?;
     write_frame(
-        &mut stream,
+        &mut channel,
         &encode_hello(
             true,
             NEGOTIATED_MAJOR,
@@ -1879,7 +1949,7 @@ pub fn run_controller_handshake(
     // Device proof. A valid `Error` frame decodes fine through the
     // trusted path, so a refusal arrives here as an `Error` inner
     // message — not as a decode failure.
-    let server_hello_frame = read_trusted_frame(&mut stream, connect_deadline)?;
+    let server_hello_frame = read_trusted_frame(&mut channel, connect_deadline)?;
     if let TrustedInner::Error(_) = &server_hello_frame.inner {
         return Err(parse_error_frame(&server_hello_frame)?);
     }
@@ -1924,8 +1994,8 @@ pub fn run_controller_handshake(
         )
     })?;
     // Session authorization credential.
-    write_frame(&mut stream, &encode_credential(&params.issued))?;
-    let accept_frame = read_trusted_frame(&mut stream, connect_deadline)?;
+    write_frame(&mut channel, &encode_credential(&params.issued))?;
+    let accept_frame = read_trusted_frame(&mut channel, connect_deadline)?;
     if let TrustedInner::Error(_) = &accept_frame.inner {
         return Err(parse_error_frame(&accept_frame)?);
     }
@@ -1947,7 +2017,7 @@ pub fn run_controller_handshake(
     }
     // Both sides confirm the negotiated version before use.
     write_frame(
-        &mut stream,
+        &mut channel,
         &encode_version_confirm(
             params.session_id,
             &params.device_id,
@@ -1957,7 +2027,7 @@ pub fn run_controller_handshake(
         ),
     )?;
     Ok(ControllerSession {
-        stream,
+        channel: Box::new(channel),
         config,
         session_id: params.session_id,
         generation: params.generation,
@@ -1973,7 +2043,7 @@ pub fn run_controller_handshake(
 // Raw experiment probes (test / example harness use only).
 // ---------------------------------------------------------------------------
 
-/// Send a hand-built `HELLO` on a raw stream.
+/// Send a hand-built `HELLO` on a raw channel.
 ///
 /// `run_controller_handshake` always sends a well-formed 0.1 hello;
 /// this entry exists so version-mismatch and 0-RTT probes can express
@@ -1981,7 +2051,7 @@ pub fn run_controller_handshake(
 /// major, an unreviewed minor, the 0-RTT flag, early data).
 #[allow(clippy::too_many_arguments)]
 pub fn send_raw_hello(
-    stream: &mut TcpStream,
+    channel: &mut dyn HandshakeChannel,
     major_present: bool,
     major: u16,
     minor_present: bool,
@@ -1996,7 +2066,7 @@ pub fn send_raw_hello(
     early_data: &[u8],
 ) -> Result<(), HandshakeError> {
     write_frame(
-        stream,
+        channel,
         &encode_hello(
             major_present,
             major,
@@ -2014,15 +2084,15 @@ pub fn send_raw_hello(
     )
 }
 
-/// Read one frame from a raw stream and parse it as an `ERROR` frame.
+/// Read one frame from a raw channel and parse it as an `ERROR` frame.
 ///
 /// Used by probes that expect a refusal (version mismatch, 0-RTT,
 /// replayed credential). Any non-error frame is itself a failure.
 pub fn read_error_reply(
-    stream: &mut TcpStream,
+    channel: &mut dyn HandshakeChannel,
     timeout: Duration,
 ) -> Result<HandshakeError, HandshakeError> {
-    let frame = read_trusted_frame(stream, Instant::now() + timeout)?;
+    let frame = read_trusted_frame(channel, Instant::now() + timeout)?;
     match &frame.inner {
         TrustedInner::Error(_) => parse_error_frame(&frame),
         _ => Err(HandshakeError::new(
