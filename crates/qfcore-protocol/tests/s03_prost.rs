@@ -974,6 +974,7 @@ fn s03_handshake_wire_is_real_protobuf_dual_process() {
         device_kid: test_device_kid(),
         issued: s03_issue(session2, [0x23u8; 16]),
         attempt_zero_rtt: false,
+        tls_cert_kid: None,
         early_data: Vec::new(),
     };
     let stream = TcpStream::connect(addr).unwrap();

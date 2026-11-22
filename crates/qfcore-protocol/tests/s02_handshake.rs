@@ -91,6 +91,7 @@ fn controller_params(session: [u8; 16], issued: IssuedAuthorization) -> Controll
         device_kid: test_device_kid(),
         issued,
         attempt_zero_rtt: false,
+        tls_cert_kid: None,
         early_data: Vec::new(),
     }
 }
@@ -469,4 +470,92 @@ fn s01_credential_binding_mismatch_is_refused() {
     let reports = device.join().unwrap();
     assert_eq!(reports.len(), 1);
     assert!(!reports[0].completed_handshake);
+}
+
+// --- Revocation admission (Sprint 04 L3) -----------------------------------
+
+#[test]
+fn s01_revoked_device_handshake_is_refused() {
+    let config = HandshakeConfig::short_timeouts();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = DeviceServer::new(
+        DeviceParams {
+            device_id: DEVICE_ID.to_string(),
+            signing_key: test_device_signing_key(),
+            issuer_verifying_key: test_only_issuer_verifying_key(),
+        },
+        config,
+    );
+    let handle = thread::spawn({
+        let server = server.clone();
+        move || server.serve_listener(&listener, 2)
+    });
+    // The revocation notice arrives before any handshake: both
+    // attempts are refused DEVICE_REVOKED (PROTOCOL-v1 §8), and the
+    // refusal is per-device, not per-credential — a fresh credential
+    // for the same device is refused the same way.
+    server.revoke_device(DEVICE_ID);
+    let session = session_id(0x0E);
+    let issued = fresh_credential(session, credential_id(0x1D));
+    let params = controller_params(session, issued);
+    let error = connect_controller(addr, &params, config).unwrap_err();
+    assert_eq!(error_code(&error), "DEVICE_REVOKED");
+    let session = session_id(0x0F);
+    let issued = fresh_credential(session, credential_id(0x1E));
+    let params = controller_params(session, issued);
+    let error = connect_controller(addr, &params, config).unwrap_err();
+    assert_eq!(error_code(&error), "DEVICE_REVOKED");
+    let reports = handle.join().unwrap();
+    assert_eq!(reports.len(), 2);
+    for report in &reports {
+        assert!(!report.completed_handshake);
+        assert_eq!(
+            error_code(report.error.as_ref().unwrap()),
+            "DEVICE_REVOKED"
+        );
+    }
+    // The refusal did not spend the credential: the same issued
+    // credential verifies on a fresh (unrevoked) device server.
+    let (addr, device) = start_device(config, 1);
+    let session = session_id(0x0E);
+    let params = controller_params(session, fresh_credential(session, credential_id(0x1D)));
+    let mut controller = connect_controller(addr, &params, config).unwrap();
+    controller.send_close().unwrap();
+    drop(controller);
+    let reports = device.join().unwrap();
+    assert!(reports[0].completed_handshake);
+}
+
+// --- K-01 certificate binding (Sprint 04 L3) --------------------------------
+
+#[test]
+fn s01_tls_cert_kid_mismatch_is_refused() {
+    let config = HandshakeConfig::short_timeouts();
+    let (addr, device) = start_device(config, 2);
+    // The transport reports a certificate key that is NOT the device
+    // identity key: the controller refuses before verifying the
+    // device proof, even though the proof itself is valid.
+    let session = session_id(0x10);
+    let mut params = controller_params(session, fresh_credential(session, credential_id(0x1F)));
+    params.tls_cert_kid = Some([0x77u8; 32]);
+    let error = connect_controller(addr, &params, config).unwrap_err();
+    assert_eq!(error_code(&error), "POLICY_DENIED");
+    assert!(
+        error.detail.contains("K-01"),
+        "refusal must name the K-01 binding: {}",
+        error.detail
+    );
+    // The matching certificate key passes the gate: the handshake
+    // completes exactly as with no certificate (tls_cert_kid None).
+    let session = session_id(0x11);
+    let mut params = controller_params(session, fresh_credential(session, credential_id(0x20)));
+    params.tls_cert_kid = Some(test_device_kid());
+    let mut controller = connect_controller(addr, &params, config).unwrap();
+    controller.send_close().unwrap();
+    drop(controller);
+    let reports = device.join().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(!reports[0].completed_handshake);
+    assert!(reports[1].completed_handshake);
 }

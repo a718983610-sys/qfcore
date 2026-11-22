@@ -69,6 +69,7 @@ fn main() {
         device_kid: test_device_kid(),
         issued,
         attempt_zero_rtt: false,
+        tls_cert_kid: None,
         early_data: Vec::new(),
     };
     let stream = match TcpStream::connect(&addr) {

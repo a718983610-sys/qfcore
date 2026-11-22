@@ -1248,13 +1248,15 @@ pub struct DeviceConnectionReport {
 }
 
 /// Device state shared across connection threads: the single-use
-/// registry and the set of closed session ids. Both live for the
-/// lifetime of the process: a credential burns on first presentation
-/// and a closed session id is never reactivated, even across
-/// connections.
+/// registry, the set of closed session ids, and the set of revoked
+/// device ids. All live for the lifetime of the process: a credential
+/// burns on first presentation, a closed session id is never
+/// reactivated, and a revoked device is refused at handshake
+/// admission until the process ends, even across connections.
 struct DeviceShared {
     registry: SingleUseRegistry,
     closed_sessions: HashSet<[u8; 16]>,
+    revoked_devices: HashSet<String>,
 }
 
 /// The controlled-device side of the experiment handshake.
@@ -1291,6 +1293,7 @@ impl DeviceServer {
             shared: Arc::new(Mutex::new(DeviceShared {
                 registry: SingleUseRegistry::new(),
                 closed_sessions: HashSet::new(),
+                revoked_devices: HashSet::new(),
             })),
             config,
         }
@@ -1341,6 +1344,32 @@ impl DeviceServer {
             .expect("device shared state lock")
             .closed_sessions
             .contains(session_id)
+    }
+
+    /// Record a device id as revoked (Sprint 04 L3 admission check).
+    ///
+    /// Models the arrival of a revocation notice (S-06 coordinator
+    /// channel): from this point on, no new handshake for that device
+    /// is admitted — the refusal is `DEVICE_REVOKED` and the
+    /// presented credential is NOT burned, so a notice that arrived
+    /// in error does not spend a valid credential. There is no
+    /// un-revoke in this experiment; a revoked device must be
+    /// re-registered (PROTOCOL-v1 §8).
+    pub fn revoke_device(&self, device_id: &str) {
+        self.shared
+            .lock()
+            .expect("device shared state lock")
+            .revoked_devices
+            .insert(device_id.to_string());
+    }
+
+    /// Whether a device id is revoked.
+    fn is_revoked(&self, device_id: &str) -> bool {
+        self.shared
+            .lock()
+            .expect("device shared state lock")
+            .revoked_devices
+            .contains(device_id)
     }
 
     /// Serve one connection: handshake, then the post-handshake frame
@@ -1543,6 +1572,18 @@ impl DeviceServer {
             let error = HandshakeError::new(
                 "POLICY_DENIED",
                 "credential does not bind this hello (account/device/session/generation mismatch)",
+            );
+            return Err(send_error(channel, &error));
+        }
+        // Revocation is checked BEFORE the credential is burned too:
+        // a revoked device is refused DEVICE_REVOKED (PROTOCOL-v1
+        // §8, ADR-007 §2.9) and the session never reaches Authorized.
+        // The notice itself arrives over the S-06 coordinator channel;
+        // this is only the admission-time enforcement of it.
+        if self.is_revoked(&payload.device_id) {
+            let error = HandshakeError::new(
+                "DEVICE_REVOKED",
+                "device identity has been revoked",
             );
             return Err(send_error(channel, &error));
         }
@@ -1831,6 +1872,13 @@ pub struct ControllerParams {
     /// Test-only early data attached to the hello (0-RTT probe): any
     /// non-empty value appends the same unknown-field probe.
     pub early_data: Vec<u8>,
+    /// K-01 (Sprint 04 L3): `kid` of the public key in the QUIC
+    /// endpoint certificate, when the transport supplies it. The
+    /// controller refuses the handshake unless the certificate key
+    /// is the device identity key (`tls_cert_kid` equals the proven
+    /// device `kid`). `None` on channels without a TLS certificate
+    /// (loopback TCP): the check is skipped there, not defaulted.
+    pub tls_cert_kid: Option<[u8; 32]>,
 }
 
 /// A controller session after a completed handshake.
@@ -1974,6 +2022,20 @@ pub fn run_controller_handshake(
             "POLICY_DENIED",
             "device kid does not match the registered device key",
         ));
+    }
+    // K-01 (Sprint 04 L3): when the transport supplies the QUIC
+    // endpoint certificate's key id, it must be the device identity
+    // key — the certificate public key and the proven device key are
+    // the same keypair, so a TLS channel to a different key cannot
+    // be mistaken for this device even if its certificate is
+    // trusted. Checked before any proof verification, like the kid.
+    if let Some(cert_kid) = params.tls_cert_kid {
+        if cert_kid != server_hello.kid {
+            return Err(HandshakeError::new(
+                "POLICY_DENIED",
+                "endpoint certificate key does not match the device identity key (K-01)",
+            ));
+        }
     }
     let proof_payload = DeviceProofPayloadV1 {
         purpose: DeviceProofPurpose::Connection,
