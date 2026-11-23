@@ -34,9 +34,29 @@
 //!
 //! - This is a protocol-model gate, not a hardened filesystem sandbox.
 //!   The symlink check runs at validation time; a production device
-//!   side must re-check at open time (`openat2` / `O_NOFOLLOW`) to
-//!   close the TOCTOU window. That open-time rule is **not** decided
-//!   here (see "QFCORE-ADR-027／ADR-028 decided (2026-11-23)" below).
+//!   side must re-check at open time to close the TOCTOU window.
+//!   The open-time rule is now **decided as a design principle**
+//!   (QFCORE-ADR-030 D-07, 2026-11-23, scheme A conditionally
+//!   approved; scheme B explicitly rejected): validate-then-open is
+//!   not enough — only an open-time check on a verified object
+//!   closes the window, and merely re-checking the path after the
+//!   open is not enough either, because a `CREATE_ALWAYS` open has
+//!   already created / truncated the target. The production
+//!   secure-open interface is a **contract sketch only, not
+//!   implemented** (see "QFCORE-ADR-030 decided" below). Status:
+//!   DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED
+//!   — until the Windows handle-anchored open and side-effect-free
+//!   creation scheme is verified in code and on real hardware,
+//!   production file I/O stays blocked; never downgrade to a double
+//!   `canonicalize()`.
+//! - [`validate_file_path`] is a **pre-check only**: input-format
+//!   validation, allowlist pre-check, model-layer authorization
+//!   judgement, and audit / error classification. The `PathBuf` it
+//!   returns is **not** an authorization to open the file in
+//!   production — the caller must not treat a validated path as a
+//!   durable open credential. A path that validated a moment ago can
+//!   already point somewhere else (see the negative test
+//!   `validated_path_is_not_a_durable_open_authorization`).
 //! - Paths are protocol data: both `/` and `\` count as separators for
 //!   the lexical traversal check, so `..\secret` is rejected on every
 //!   platform, not only on Windows.
@@ -68,11 +88,16 @@
 //!   nor ADR-028 ruled on the landing points themselves (review scope
 //!   was limited to the B-01 permission contract). They remain under
 //!   implementation-gate acceptance and must not be treated as decided.
-//! - The device-side open-time re-check rule (`openat2` / `O_NOFOLLOW`
-//!   semantics, TOCTOU handling): neither ADR-027 nor ADR-028 ruled on
-//!   it; still undecided, still pending design review. Review material
-//!   (status, candidate options with trade-offs, recommended option):
-//!   `docs/FILE-TRANSFER-v1.md` §14.1, D-07-TOCTOU.
+//! - The device-side open-time re-check rule: QFCORE-ADR-030 D-07
+//!   (2026-11-23) has now decided the principle (scheme A
+//!   conditionally approved, scheme B explicitly rejected, scheme
+//!   C's directory-handle anchoring kept as a required mechanism).
+//!   The design state is DESIGN_DECIDED /
+//!   WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED; the Windows
+//!   handle combination and the side-effect-free creation scheme
+//!   are still unverified in code and on real hardware. See
+//!   `docs/FILE-TRANSFER-v1.md` §9.5 and the "QFCORE-ADR-030
+//!   decided" note below.
 //! - Issuer-side rules for granting `file.read` to a shared user
 //!   (Q-2 already decides `file.write` must never be granted to a
 //!   shared user; the issuer side itself is not in this module):
@@ -94,6 +119,54 @@
 //! module changes with this note: the gate still enforces only the
 //! TH-06 / F-05 subset, and the open-time re-check rule is still not
 //! decided here.
+//!
+//! # QFCORE-ADR-030 decided (2026-11-23, 3m45s of thinking)
+//!
+//! QFCORE-ADR-030 has returned and decided all four file-transfer
+//! items. This module records only the D-07 part; D-01 / D-02 /
+//! D-04 live in `docs/FILE-TRANSFER-v1.md` and
+//! `docs/PROTOCOL-v1.md` (and, for D-02, in `lib.rs`).
+//!
+//! - D-07 scheme A is **approved with conditions**; scheme B
+//!   (re-canonicalize before landing) is **explicitly rejected** as
+//!   a final protection — it only narrows the race window, it does
+//!   not close it. Scheme C's directory-handle anchoring is kept as
+//!   a **required mechanism**, not a future performance hardening.
+//! - Production device-side file I/O must use a secure-open
+//!   interface bound to a verified object, not a validated path
+//!   string. Contract sketch (**not implemented** — there is no
+//!   such function in this module, and none must be assumed):
+//!   ```text
+//!   validate_file_path()              → pre-check only, no file I/O
+//!   secure_open_under_allowed_root()  → verified object handle /
+//!                                        restricted creation handle
+//!   read_or_write_verified_handle()   → operates only on the
+//!                                        verified object
+//!   commit_verified_temp_file()       → controlled commit inside
+//!                                        the verified target dir
+//!   ```
+//!   Validation, opening, writing and committing must keep using
+//!   the trusted handle (or an equivalent object binding) throughout
+//!   — never validate a `PathBuf` once and let the caller freely
+//!   re-open it later.
+//! - Windows minimum rules (see FILE-TRANSFER-v1 §9.5 for the full
+//!   list): trusted root handle, level-by-level verification from
+//!   the root, no unauthorized reparse points / junctions, a
+//!   side-effect-free handle first, exclusive temp-file creation
+//!   inside the protected directory, writes only through the
+//!   verified temp handle, controlled same-directory rename on a
+//!   verified handle, and fail-closed (no write / overwrite /
+//!   out-of-range delete) with audit on failure. NTFS junctions,
+//!   mount points, hard links, alternate data streams, special
+//!   file names and parent-directory replacement must all be
+//!   covered; the current string checks plus
+//!   `canonicalize_existing_prefix()` do not cover them alone.
+//! - The gate still enforces only the TH-06 / F-05 subset. Nothing
+//!   in this module implements the secure-open interface, and the
+//!   Windows open-time scheme is still
+//!   IMPLEMENTATION_NOT_VERIFIED — production file I/O stays
+//!   blocked until it is verified. Do not present this note as
+//!   proof that TOCTOU is closed in code.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -205,6 +278,16 @@ impl AllowedRoots {
 /// existing prefix canonicalized so symlink escapes are detected).
 /// The caller performs the actual I/O only after this returns `Ok`;
 /// on `Err` the caller must not touch the filesystem for this path.
+///
+/// **Pre-check only (QFCORE-ADR-030 D-07):** the returned `PathBuf`
+/// is a point-in-time verdict, not a durable open authorization.
+/// Between this call and the caller's open, the path can be swapped
+/// (symlink / directory rename / reparse point) to point outside
+/// the allowlist — production device-side I/O must open through the
+/// secure-open contract (`secure_open_under_allowed_root()` and
+/// friends, not implemented here) instead of re-opening a validated
+/// path string. See the negative test
+/// `validated_path_is_not_a_durable_open_authorization`.
 ///
 /// Rejection order (first hit wins, fail-closed):
 /// empty → NUL → too long → drive/UNC → no roots → `..` escape →
@@ -727,6 +810,42 @@ mod tests {
         // to its real location under the root.
         let resolved = validate_file_path(&roots, "alias/file.txt").unwrap();
         assert_eq!(resolved, allowed.join("real").join("file.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validated_path_is_not_a_durable_open_authorization() {
+        // QFCORE-ADR-030 D-07 negative test: a path that validated
+        // a moment ago is not a durable authorization to open it.
+        // The attacker swaps the validated file for a symlink to
+        // outside the allowlist between validation and open; only a
+        // fresh validation (or, in production, the secure-open
+        // contract) catches it. Trusting the earlier `Ok` PathBuf
+        // would open the escape target.
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new("toctou");
+        let allowed = dir.sub("allowed");
+        let other = dir.sub("other");
+        std::fs::write(other.join("secret.txt"), b"sentinel").unwrap();
+        let target = allowed.join("victim.txt");
+        std::fs::write(&target, b"benign").unwrap();
+        let roots = AllowedRoots::new(&[allowed.as_path()]).unwrap();
+        // First validation passes and returns the real path.
+        let first = validate_file_path(&roots, "victim.txt").unwrap();
+        assert_eq!(first, target);
+        // Attacker replaces the file with a symlink escaping the root.
+        std::fs::remove_file(&target).unwrap();
+        symlink(other.join("secret.txt"), &target).unwrap();
+        // The old verdict is stale: re-validation must now refuse,
+        // and the secret must be untouched by validation itself.
+        assert_eq!(
+            validate_file_path(&roots, "victim.txt"),
+            Err(FilePathError::SymlinkEscape)
+        );
+        assert_eq!(
+            std::fs::read(other.join("secret.txt")).unwrap(),
+            b"sentinel"
+        );
     }
 
     #[test]
