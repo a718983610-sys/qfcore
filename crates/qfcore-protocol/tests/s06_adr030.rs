@@ -25,33 +25,25 @@
 //! recorded in `docs/FILE-TRANSFER-v1.md` §7.4 / §8.3.
 
 use prost::Message;
-use qfcore_protocol::file_transfer::{
-    chunk_data, FileReceiver, Manifest, CHUNK_SIZE,
-};
+use qfcore_protocol::file_transfer::{chunk_data, FileReceiver, Manifest, CHUNK_SIZE};
 use qfcore_protocol::frame::{FrameError, RejectLayer};
-use qfcore_protocol::proto::generated::{
-    Envelope, Error as ProtoError, Handshake,
-};
+use qfcore_protocol::proto::generated::{Envelope, Error as ProtoError, Handshake};
 use qfcore_protocol::proto::{
-    decode_trusted_frame, encode_frame, error_code_str_to_proto,
-    proto_error_code_to_str, TrustedInner,
+    decode_trusted_frame, encode_frame, error_code_str_to_proto, proto_error_code_to_str,
+    TrustedInner,
 };
 use qfcore_protocol::resume::{ResumeError, ResumeReceiver, ResumeSender};
 
 fn data(n: usize) -> Vec<u8> {
-    (0..n).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect()
+    (0..n)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+        .collect()
 }
 
 fn manifest_for(bytes: &[u8], name: &str) -> (Vec<u8>, Manifest) {
     let (file_sha256, chunks) = chunk_data(bytes);
-    let manifest = Manifest::new(
-        [0xabu8; 16],
-        name,
-        bytes.len() as u64,
-        file_sha256,
-        chunks,
-    )
-    .unwrap();
+    let manifest =
+        Manifest::new([0xabu8; 16], name, bytes.len() as u64, file_sha256, chunks).unwrap();
     (bytes.to_vec(), manifest)
 }
 
@@ -82,9 +74,7 @@ fn d01_super_advanced_chunk_rejected_and_not_confirmed() {
     let (bytes, manifest) = manifest_for(&data(6 * CHUNK_SIZE), "six.bin");
     let mut receiver = ResumeReceiver::new(1);
     receiver.accept_manifest(manifest, 1).unwrap();
-    receiver
-        .accept_chunk(1, 0, &bytes[0..CHUNK_SIZE])
-        .unwrap();
+    receiver.accept_chunk(1, 0, &bytes[0..CHUNK_SIZE]).unwrap();
     receiver
         .accept_chunk(1, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
         .unwrap();
@@ -113,8 +103,7 @@ fn d01_duplicate_chunk_layered_semantics() {
     // Protocol layer (ResumeReceiver::accept_chunk): the same
     // duplicate is rejected (DuplicateChunk) and changes nothing.
     // Both halves of the frozen layering must hold at once.
-    let dir = std::env::temp_dir()
-        .join(format!("qfcore-s06-d01-dup-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("qfcore-s06-d01-dup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (bytes, manifest) = manifest_for(&data(70_000), "dup.bin");
@@ -126,9 +115,7 @@ fn d01_duplicate_chunk_layered_semantics() {
 
     let mut protocol = ResumeReceiver::new(1);
     protocol.accept_manifest(manifest, 1).unwrap();
-    protocol
-        .accept_chunk(1, 0, &bytes[..CHUNK_SIZE])
-        .unwrap();
+    protocol.accept_chunk(1, 0, &bytes[..CHUNK_SIZE]).unwrap();
     let err = protocol
         .accept_chunk(1, 0, &bytes[..CHUNK_SIZE])
         .expect_err("protocol layer must reject a duplicate chunk");

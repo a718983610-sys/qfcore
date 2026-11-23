@@ -1502,7 +1502,10 @@ mod tests {
         // stays non-retryable. What changed is only that no input
         // rejection produces it anymore — an old generation is not
         // a permanent refusal.
-        assert_eq!(crate::contract::error_retryable("RECOVERY_DENIED"), Some(false));
+        assert_eq!(
+            crate::contract::error_retryable("RECOVERY_DENIED"),
+            Some(false)
+        );
         assert!(crate::contract::REQUIRED_ERROR_CODES.contains(&"RECOVERY_DENIED"));
         for rejection in [
             InputRejection::SessionExpired,
