@@ -36,33 +36,50 @@
 //!   The symlink check runs at validation time; a production device
 //!   side must re-check at open time (`openat2` / `O_NOFOLLOW`) to
 //!   close the TOCTOU window. That open-time rule is **not** decided
-//!   here (see "pending ADR-027" below).
+//!   here (see "QFCORE-ADR-027／ADR-028 decided (2026-11-23)" below).
 //! - Paths are protocol data: both `/` and `\` count as separators for
 //!   the lexical traversal check, so `..\secret` is rejected on every
 //!   platform, not only on Windows.
 //! - Relative paths resolve against the **first** (primary) authorized
 //!   root. Absolute paths must fall inside some authorized root.
 //!
-//! # Pending QFCORE-ADR-027 (ADR-006 fourth-round review) — NOT frozen
+//! # QFCORE-ADR-027／ADR-028 decided (2026-11-23)
 //!
-//! ADR-006 is DRAFT / OPEN (ADR-013 / ADR-015 / ADR-017 and G2-001 all
-//! record "continues OPEN"; only the reuse verdict changed, to
-//! `REJECT_REUSE`). The fourth-round review (QFCORE-ADR-027) has not
-//! been returned. This module writes **only the already-closed parts**
-//! listed above (TH-06 `authorize_action`, F-05 `automation.execute`
-//! ban, `REJECT_REUSE` of old USH/LEA). The following are explicitly
-//! recorded as `PENDING_ADR027` and must not be treated as decided:
+//! QFCORE-ADR-027 (2026-11-23, fourth-round review of ADR-006) and
+//! QFCORE-ADR-028 (2026-11-23, 1m42s of thinking) have been returned.
+//! ADR-028 re-rules ADR-006 from DRAFT / OPEN to APPROVED (DESIGN);
+//! B-01–B-05 are all design-closed and all 11 verdicts pass (11/11).
+//! This module still writes **only the already-closed parts** listed
+//! above (TH-06 `authorize_action`, F-05 `automation.execute` ban,
+//! `REJECT_REUSE` of old USH/LEA) — unchanged. History, quoted
+//! verbatim from the pre-ruling text: "ADR-006 is DRAFT / OPEN
+//! (ADR-013 / ADR-015 / ADR-017 and G2-001 all record "continues
+//! OPEN"; only the reuse verdict changed, to `REJECT_REUSE`). The
+//! fourth-round review (QFCORE-ADR-027) has not been returned." That
+//! was true when written; it is superseded by ADR-028 (see above).
+//! The following remain **not** decided and must not be treated as
+//! decided (no longer `PENDING_ADR027` — ADR-027 has been returned;
+//! they are pending design review / implementation-gate acceptance
+//! instead):
 //!
 //! - Real Windows Agent file landing points (TH-22 cross-session file
 //!   read/write, file operations while the screen is locked) and the
-//!   IPC-B Broker signed file-operation path (TH-23).
+//!   IPC-B Broker signed file-operation path (TH-23): neither ADR-027
+//!   nor ADR-028 ruled on the landing points themselves (review scope
+//!   was limited to the B-01 permission contract). They remain under
+//!   implementation-gate acceptance and must not be treated as decided.
 //! - The device-side open-time re-check rule (`openat2` / `O_NOFOLLOW`
-//!   semantics, TOCTOU handling).
+//!   semantics, TOCTOU handling): neither ADR-027 nor ADR-028 ruled on
+//!   it; still undecided, still pending design review.
 //! - Issuer-side rules for granting `file.read` to a shared user
 //!   (Q-2 already decides `file.write` must never be granted to a
-//!   shared user; the issuer side itself is not in this module).
+//!   shared user; the issuer side itself is not in this module):
+//!   neither ADR-027 nor ADR-028 ruled on it; still undecided.
 //! - Any ADR-006 permission-matrix row beyond the closed TH-06/F-05
-//!   subset this gate enforces.
+//!   subset this gate enforces: the matrix is now APPROVED (DESIGN)
+//!   (QFCORE-ADR-028), but this module still enforces only the TH-06 /
+//!   F-05 subset; the remaining rows are enforced elsewhere — this
+//!   module does not execute the whole matrix.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
