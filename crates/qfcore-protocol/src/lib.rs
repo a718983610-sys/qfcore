@@ -262,6 +262,10 @@ pub enum InputRejection {
     /// Lease expired; the session was forced to `Closed`.
     LeaseExpired,
     /// Input carries an old session generation (stale credentials).
+    /// Maps to `SESSION_EXPIRED` (QFCORE-ADR-030 D-02): an old
+    /// generation is recoverable (re-authenticate, then resume), so
+    /// it must not use `RECOVERY_DENIED`, which is reserved for a
+    /// permanent refusal / unrecoverable security-policy denial.
     GenerationMismatch,
     /// Nonce was already seen in this generation.
     NonceReplay,
@@ -279,7 +283,7 @@ impl InputRejection {
             InputRejection::SessionExpired => "SESSION_EXPIRED",
             InputRejection::NotInputReady => "INPUT_NOT_READY",
             InputRejection::LeaseExpired => "LEASE_EXPIRED",
-            InputRejection::GenerationMismatch => "RECOVERY_DENIED",
+            InputRejection::GenerationMismatch => "SESSION_EXPIRED",
             InputRejection::NonceReplay => "NONCE_REPLAY",
             InputRejection::SequenceViolation => "SEQUENCE_VIOLATION",
             InputRejection::PolicyDenied => "POLICY_DENIED",
@@ -1424,6 +1428,101 @@ mod tests {
             .accept_input(Action::InputPointer, new_generation, 500, 1)
             .is_ok());
         assert_eq!(session.last_seq(), 1);
+    }
+
+    // --- QFCORE-ADR-030 D-02: old-generation wire code is
+    // SESSION_EXPIRED, not RECOVERY_DENIED ---
+
+    #[test]
+    fn d02_generation_mismatch_maps_to_session_expired() {
+        // Required regression (QFCORE-ADR-030 §三): an old-generation
+        // input is rejected as GenerationMismatch and its wire code
+        // is SESSION_EXPIRED. An old generation is recoverable
+        // (re-authenticate, then resume), so the permanent-refusal
+        // code RECOVERY_DENIED must not be used for it.
+        let mut session = reach_transport_lost();
+        let old_generation = session.generation();
+        recover_to_input_ready(&mut session);
+        let err = session
+            .accept_input(Action::InputPointer, old_generation, 500, 1)
+            .expect_err("old-generation input must be rejected");
+        assert_eq!(err, InputRejection::GenerationMismatch);
+        assert_eq!(err.error_code(), "SESSION_EXPIRED");
+    }
+
+    #[test]
+    fn d02_old_generation_rejection_does_not_close_new_session() {
+        // Rejecting an old-generation message must not close the
+        // session that already re-authenticated into the new
+        // generation: the current-generation input still works
+        // afterwards, and the session never leaves InputReady.
+        let mut session = reach_transport_lost();
+        let old_generation = session.generation();
+        recover_to_input_ready(&mut session);
+        let new_generation = session.generation();
+        assert_eq!(
+            session.accept_input(Action::InputPointer, old_generation, 500, 1),
+            Err(InputRejection::GenerationMismatch)
+        );
+        assert_eq!(session.state(), SessionState::InputReady);
+        assert_eq!(session.generation(), new_generation);
+        assert!(session
+            .accept_input(Action::InputPointer, new_generation, 500, 1)
+            .is_ok());
+        assert_eq!(session.state(), SessionState::InputReady);
+        // A second stale frame is rejected the same way, still
+        // without closing the session.
+        assert_eq!(
+            session.accept_input(Action::InputPointer, old_generation, 501, 2),
+            Err(InputRejection::GenerationMismatch)
+        );
+        assert_eq!(session.state(), SessionState::InputReady);
+    }
+
+    #[test]
+    fn d02_closed_session_still_returns_session_expired() {
+        // A genuinely Closed session keeps returning SESSION_EXPIRED
+        // (not RECOVERY_DENIED, not INPUT_NOT_READY): the D-02 change
+        // only moves GenerationMismatch, it does not change the
+        // Closed-session mapping.
+        let mut session = reach_input_ready();
+        session.apply(SessionEvent::ClosedByUser).unwrap();
+        assert_eq!(session.state(), SessionState::Closed);
+        let err = session
+            .accept_input(Action::InputPointer, session.generation(), 1, 1)
+            .expect_err("Closed session must reject input");
+        assert_eq!(err, InputRejection::SessionExpired);
+        assert_eq!(err.error_code(), "SESSION_EXPIRED");
+    }
+
+    #[test]
+    fn d02_permanent_refusal_code_still_defined_and_not_retryable() {
+        // The permanent-refusal code itself is untouched by D-02:
+        // RECOVERY_DENIED stays a defined PROTOCOL-v1 §8 code and
+        // stays non-retryable. What changed is only that no input
+        // rejection produces it anymore — an old generation is not
+        // a permanent refusal.
+        assert_eq!(crate::contract::error_retryable("RECOVERY_DENIED"), Some(false));
+        assert!(crate::contract::REQUIRED_ERROR_CODES.contains(&"RECOVERY_DENIED"));
+        for rejection in [
+            InputRejection::SessionExpired,
+            InputRejection::NotInputReady,
+            InputRejection::LeaseExpired,
+            InputRejection::GenerationMismatch,
+            InputRejection::NonceReplay,
+            InputRejection::SequenceViolation,
+            InputRejection::PolicyDenied,
+        ] {
+            assert_ne!(
+                rejection.error_code(),
+                "RECOVERY_DENIED",
+                "{rejection:?} must not map to the permanent-refusal code"
+            );
+        }
+        assert_eq!(
+            InputRejection::GenerationMismatch.error_code(),
+            "SESSION_EXPIRED"
+        );
     }
 
     // --- 支撑：断开释放逻辑按键、丢弃未确认输入，恢复后不重放 ---
