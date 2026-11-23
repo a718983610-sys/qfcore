@@ -106,6 +106,7 @@ pub mod nonce;
 pub mod proto;
 pub mod ratelimit;
 pub mod recovery;
+pub mod resume;
 pub mod revocation;
 pub mod signature;
 pub mod weaknet;
