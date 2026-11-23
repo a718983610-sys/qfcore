@@ -63,7 +63,7 @@
 | `request_id` | 128-bit | 请求 ID；对请求/响应类消息同时充当幂等 nonce，见 §9 |
 | `session_id` | 128-bit | 会话标识，会话代次变更时 session_id 不变、generation 递增，见 §4 |
 | `device_id` | 字符串 | 被控设备标识 |
-| `frame_seq` | u64 | 本方向、本会话代次内严格连续的**帧序号**，首帧为 0，见 §9 |
+| `frame_seq` | u64 | 本方向、本会话代次内严格连续的**帧序号**，首帧为 0，见 §9。**例外（QFCORE-ADR-030 D-01）**：`kind=FILE` 的文件块消息不适用本条连续性作为块接收条件（见 §9 文件消息接线）；`CONTROL` 仍严格连续 |
 | `input_seq` | u64 | 本方向、本会话代次内严格连续的**输入事件序号**，首条输入为 1，见 §9。`frame_seq` 与 `input_seq` 是两个独立命名空间，**不得共用一个 `last_seq` 变量，也不得用输入序号解释握手帧序号**（ADR-009 §三） |
 | `expires_at` | 单调时钟时间点 | 本帧/本凭据的本地到期点，见 §7；过期帧不得执行 |
 | `nonce` | 128-bit | 每帧唯一的随机值，随会话代次判断重放，见 §9 |
@@ -289,14 +289,16 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 |---|---|---|---|
 | `AUTH_REQUIRED` | 缺少有效会话授权凭据，或凭据未出示 | 否（须重新授权后新建会话） | 不执行操作 |
 | `DEVICE_REVOKED` | 设备身份已被撤销/吊销 | 否 | 设备须重新注册绑定 |
-| `SESSION_EXPIRED` | 会话凭据过期、会话已 `Closed`、空闲超时 | 否（须重新授权） | **Closed 会话的任何操作一律此码**；到期瞬间用 `LEASE_EXPIRED`，到期之后用 `SESSION_EXPIRED`（F-01） |
+| `SESSION_EXPIRED` | 会话凭据过期、会话已 `Closed`、空闲超时、旧代次消息（代次 ≠ 当前代次） | 否（须重新授权） | **Closed 会话的任何操作一律此码**；到期瞬间用 `LEASE_EXPIRED`，到期之后用 `SESSION_EXPIRED`（F-01）。旧代次消息同样用此码（QFCORE-ADR-030 D-02）：拒绝该消息不关闭已进入新代次的会话；审计须记内部原因 `GENERATION_MISMATCH`、接收代次、当前代次与传输 ID |
 | `INPUT_NOT_READY` | 未到 `InputReady` 即收到输入帧 | 可重试（待进入 `InputReady` 后由发送方重新发送，接收方不缓存） | 不缓存、不代执行 |
 | `TRANSPORT_LOST` | 传输意外丢失 | 可走恢复流程（§11），非原地重试 | 进 `TransportLost` |
 | `FRAME_TIMEOUT` | 连接超时或首帧超时 | 可重试（重新建连，新代次） | 见 §7 |
-| `POLICY_DENIED` | 能力未授权、未知安全授权字段、策略拒绝 | 否（能力类须重新授权） | **不再作为帧解析错误的通用码**；未知安全授权字段一律此码，且不得据未识别字段执行任何授权 |
+| `POLICY_DENIED` | 能力未授权、未知安全授权字段、策略拒绝 | 否（能力类须重新授权） | **不再作为帧解析错误的通用码**；未知安全授权字段一律此码，且不得据未识别字段执行任何授权。块哈希不符与清单冲突不再用此码（见新增两码） |
+| `MANIFEST_CONFLICT` | 同一 `transfer_id` 的不可变清单内容冲突 | 否（不得原地重试为新内容） | 拒绝新清单，不覆盖原清单；任一不可变字段不一致即冲突（QFCORE-ADR-030 D-04） |
+| `CHUNK_HASH_MISMATCH` | 分块实际内容哈希与已接受清单的预期哈希不一致 | 有界重发该块（须新消息、新 nonce；反复失败终止传输） | 拒绝此块，不写盘、不确认；已确认块收到不同内容属冲突，不得覆盖原块（QFCORE-ADR-030 D-04） |
 | `INCOMPATIBLE_VERSION` | 主版本不一致，或版本字段缺失/非法 | 否（须升级一端后重建连） | 见 §3 |
 | `NONCE_REPLAY` | 重复 nonce、复用单次凭据（注册挑战/建连凭据） | 否 | 见 §9 |
-| `SEQUENCE_VIOLATION` | 旧序号、序号不连续（控制通道） | 否（须重建连，新代次） | 见 §9 |
+| `SEQUENCE_VIOLATION` | 旧序号、序号不连续（控制通道） | 否（须重建连，新代次） | 见 §9。文件块索引超出清单范围不属此码，按 `MALFORMED_FRAME` 处理（QFCORE-ADR-030 D-04）；范围内但非下一缺失块的文件块按文件通道顺序规则拒绝，不与越界索引混为一类 |
 | `LEASE_EXPIRED` | 租约到期未续期（到期瞬间） | 否（须重新授权） | 到期强制停止，见 §7；到期之后的操作改用 `SESSION_EXPIRED` |
 | `RECOVERY_DENIED` | 恢复时遇到**永久拒绝或不可恢复的安全策略拒绝**（身份伪造、设备解绑、账号授权撤销、用户拒绝许可） | 否（须重新授权后新建会话） | 恢复终止进 `Closed`；**临时失败绝不使用本码**（见 §11） |
 | `FRAME_TOO_LARGE` | 单帧总长度超过 1 MiB，或 `message_type=CONTROL` 对应的内层 Control 消息编码后长度超过 65,536 字节（64 KiB；只约束内层 Control 消息，不约束整个 Envelope，不自动套用于 Handshake／Authorization／Error） | 否（须修正发送方后重建连） | **立即拒绝并关闭当前会话**，见 §2.2 |
@@ -314,8 +316,10 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 
 - `nonce`：每帧唯一的 128-bit 随机值。接收方在**当前会话代次内**保留已见 nonce 记录，**至少保留 300 秒**（`NONCE_RETENTION_SECS=300`）；**恰好达到 300 秒时仍不得重复使用，只有超过保留窗口（年龄 > 300 秒）才允许清理记录**；代次变更时旧记录失效（旧代次 nonce 不得在新代次复用）。旧代次消息无论 nonce 是否已清理都必须拒绝。
 - `frame_seq`：本方向、本会话代次内严格连续，**首帧为 0**，校验规则 `incoming_frame_seq == last_frame_seq + 1`（首帧 0 允许）。
+  - **例外（QFCORE-ADR-030 D-01，文件消息）**：`kind=FILE` 的文件块消息不采用控制通道的 `frame_seq` 连续性作为块接收条件。文件块的接受依据是经过鉴别的当前会话代次、有效授权、每帧 `nonce`、已冻结的清单及对应块的索引、长度、哈希与幂等状态。`FILE` 消息不得因此豁免代次校验、`nonce` 重放检查、文件操作授权或传输 ID 绑定。此例外只适用于文件消息，不得扩展至 `CONTROL`、键鼠输入或其他业务类型。
 - `input_seq`：本方向、本会话代次内严格连续，**首条输入为 1**，校验规则固定为 `incoming_input_seq == last_input_seq + 1`。因此：首条输入 1 允许（满足其他授权条件）；1 → 2 允许；1 → 5 拒绝；2 → 2 拒绝；2 → 1 拒绝；新代次重新从 1 开始。序号溢出时不得回绕继续操作，应终止相关通道并重新建连。
 - 会话代次：`generation` 不等于当前代次的帧一律拒绝；恢复后旧代次凭据失效（§11）。
+- **文件消息接线（QFCORE-ADR-030 D-01）**：v1 不新增独立的 `MESSAGE_TYPE_FILE`。文件消息以 `Control` 内层消息、`input_type=FILE_OPERATION` 为载体（`input_type` 枚举已有该值）；非输入类消息 `input_seq` 必须为 0（见 §2.1），文件消息同样如此。`Envelope.frame_seq` 字段在文件消息中仍然存在，并按本方向、本代次递增（编码不变），接收端在帧接受阶段按内层类型选择检查规则：`CONTROL` 输入类消息执行严格连续校验；文件类消息跳过 `frame_seq` 连续性检查，但仍须通过代次、`nonce`、授权与传输 ID 绑定检查。**跨协议文字及字段语义同步前，不得按新的 FILE 例外修改正式解析器**（D-01 状态：设计方向已决，同步待完成）。
 - 拒绝规则：
   - 重复 nonce → 拒绝该帧，返回 `NONCE_REPLAY`；同一会话内累计 3 次重复 nonce，关闭会话（疑似重放攻击，fail-closed）。
   - 旧序号／跳号 → 拒绝该帧，返回 `SEQUENCE_VIOLATION`；不执行、不缓存；序号违规时不得执行输入，不得更新已接受序号，也不得将非法 nonce 当作成功输入的记录；真正的网络实现必须终止违规控制通道，禁止静默跳过缺失事件继续执行。

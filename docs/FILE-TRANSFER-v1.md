@@ -1,6 +1,6 @@
 # QFCore 文件传输 v1（File Transfer v1）
 
-- **状态：DRAFT（草稿）**——本文件是 Sprint 05 P0-1 线的设计文档，**未通过设计审查，未批准，不得作为已通过的实现依据**。设计问题汇总后另发 GPT 裁决（任务书 §2 P0-6），裁决前不得据此冻结任何线缆行为。
+- **状态：DRAFT（草稿）**——本文件是 Sprint 05 P0-1 线的设计文档，**未通过设计审查，未批准，不得作为已通过的实现依据**。设计问题汇总后另发 GPT 裁决（任务书 §2 P0-6），裁决前不得据此冻结任何线缆行为。**QFCORE-ADR-030（2026-11-23，思考 3m45s）已裁决 D-01／D-02／D-04／D-07-TOCTOU 四项的技术方向**：D-01 方案 A 附条件批准、D-02 方案 A＋C 批准并 CLOSED (DESIGN)、D-04 否决 A 选 B（新增两枚线缆码）、D-07 方案 A 附条件批准；四项的正式结论已同步进本文件 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14，**本文件整体仍 DRAFT，暂不整体批准**。
 - **前置依赖**：QFCORE-ADR-027 已取回（2026-11-23；审查范围仅限 B-01 跨文件权限契约，唯一实质阻塞为 T-ISO-1 拒绝范围过宽）；QFCORE-ADR-028（2026-11-23，思考 1m42s）改判 ADR-006 APPROVED (DESIGN)，B-01～B-05 全部设计关闭，11 项 Verdict 11/11 通过。文件操作授权假设按 R-AUTH-9 特权路线（Agent → 受信任 QFCore 服务 → Broker）与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收。
 - **依据**：`docs/PROTOCOL-v1.md`（帧格式、能力模型、会话／代次、恢复）、`docs/SESSION-AUTHORIZATION-v1.md`（短期授权、租约）、`docs/TRANSPORT-QUIC-ADAPTER-v1.md`（QUIC 适配器与帧搬运）、`docs/THREAT-MODEL.md` TH-06／TH-14 行（本文件只写映射，见 §13；**不改** `THREAT-MODEL.md` 与 `RISK-REGISTER.md`，那是协调人最后一步）。
 - **范围**：只定义文件传输的协议语义与契约，不含任何实现代码、真实网络传输代码与密码学实现。实现线为 P0-2／P0-3／P0-4，按本文档实现前须先经设计审查。
@@ -72,7 +72,7 @@ chunk = {
 
 `manifest_sha256 = SHA-256(对每块按 index 升序拼接：U32_BE(index) || sha256[32] || U32_BE(len))`。
 
-空文件时拼接输入为空，`manifest_sha256 = SHA-256("")`。清单摘要只覆盖块列表，不覆盖 `file_name`／`file_len`／`file_sha256`——文件名与长度由 §2.1 自洽规则与 §3 的整文件哈希校验覆盖；块列表以外的字段被篡改时，由自洽规则或整文件哈希在提交前发现（见 §3.3）。实现不得在清单摘要通过前把任何一块标记为已确认（见 §4.2）。
+空文件时拼接输入为空，`manifest_sha256 = SHA-256("")`。清单摘要只覆盖块列表，不覆盖 `file_name`／`file_len`／`file_sha256`——文件名与长度由 §2.1 自洽规则与 §3 的整文件哈希校验覆盖；块列表以外的字段被篡改时，由自洽规则或整文件哈希在提交前发现（见 §3.3）。实现不得在清单摘要通过前把任何一块标记为已确认（见 §4.2）。**但 `manifest_sha256` 一致不得单独作为“两份清单完全相同”的判据（QFCORE-ADR-030 D-04）**：同一 `transfer_id` 收到第二份清单时，幂等判断须比较全部不可变字段（`file_name`、`file_len`、`file_sha256`、`chunk_size`、`chunk_count`、`manifest_sha256` 及已接受的块条目），任一不一致即 `MANIFEST_CONFLICT`（见 §7.1／§7.4）。本轮不重定义 `manifest_sha256` 的计算公式。
 
 ### 2.3 清单编码与分片（大文件）
 
@@ -133,12 +133,14 @@ chunk = {
 | `TransferComplete` | 接收端 → 发送端 | 提交成功，最终文件哈希与清单一致 |
 | `TransferError` | 任一端 → 对端 | 传输失败，带错误码与 `detail`（不得泄露密钥、凭据明文与内部实现细节） |
 
-### 4.3 文件通道与控制通道的序号关系（设计决定 D-01；ADR-027 未裁决，仍待设计审查）
+### 4.3 文件通道与控制通道的序号关系（设计决定 D-01；QFCORE-ADR-030 已裁决，方案 A 附条件批准）
 
-- 控制通道的 `frame_seq`／`input_seq` 严格连续规则（PROTOCOL-v1 §9）**只适用于控制通道**，不直接套用于文件通道：文件分块天然支持乱序到达与重复投递，块的顺序与去重由 `(transfer_id, index, sha256)` 决定（见 §7.1），不是由 `frame_seq` 决定。
-- 文件帧仍携带 Envelope 的 `session_id`、`generation`、`trace_id`、`nonce`（每帧唯一 128-bit，代次内保留 ≥ 300 秒，见 PROTOCOL-v1 §9）；代次不符的文件帧一律拒绝（见 §8.3）。
-- **分层说明（Sprint 05 合并时落实）**：顺序规则按层分工——存储原语（P0-2 `FileReceiver::write_chunk`）接受任何合法块（验长度＋验哈希，已确认块幂等接受、不重写）；协议层（P0-4 `ResumeReceiver::accept_chunk`）只接受下一缺失块，跳号块拒绝（任务书 P0-4 原文），重复确认拒绝。两层不冲突：乱序到达的块由存储层缓冲、由协议层按位图记账，最终组装仍要求全部块确认且整文件哈希一致。ADR-027 未就本项裁决（其审查范围仅限 B-01 跨文件权限契约，未涉及文件帧序号）；最终定论仍待设计审查决定，本文件立场维持（不套用）。
-- **D-01 为本文件的解释性决定，不是已冻结规则**：ADR-027 已取回且未就本项裁决（见 §14 D-01）；若后续设计审查裁决文件帧须服从控制通道 `frame_seq` 严格连续，则 P0-2／P0-4 须按裁决改成本文件 §4.3，文件通道改为按序投递、丢帧即重建连。
+- 控制通道的 `frame_seq`／`input_seq` 严格连续规则（PROTOCOL-v1 §9）**只适用于控制通道**，不直接套用于文件通道：文件分块天然支持乱序到达与重复投递，块的顺序与去重由 `(transfer_id, index, sha256)` 决定（见 §7.1），不是由 `frame_seq` 决定。**不新增独立诊断用 `file_seq`**（裁决明确不选方案 C）。
+- 文件帧仍携带 Envelope 的 `session_id`、`generation`、`trace_id`、`nonce`（每帧唯一 128-bit，代次内保留 ≥ 300 秒，见 PROTOCOL-v1 §9）；代次不符的文件帧一律拒绝（见 §8.3）。文件消息的接线见 PROTOCOL-v1 §9“文件消息接线”：以 `Control` 内层消息、`input_type=FILE_OPERATION` 为载体，`input_seq` 为 0，`frame_seq` 字段仍存在并递增，接收端按内层类型选择是否执行连续性检查。
+- **分层职责（已冻结，最小兼容处理）**：顺序规则按层分工——存储原语（P0-2 `FileReceiver::write_chunk`）接受任何合法块（验长度＋验哈希，已确认块幂等接受、不重写）；协议层（P0-4 `ResumeReceiver::accept_chunk`）只接受下一缺失块及符合幂等规则的已确认块，跳号块拒绝。**超前块**：在未定义有界重排缓存前，不得直接记入确认位图——即使存储原语具备按任意合法块索引写入临时文件指定偏移的能力，也不能因为存储层支持随机偏移，就宣称协议层已经支持乱序块确认。例子：已确认块 0、1，下一缺失块为 2，收到合法且哈希正确的块 5——存储原语能写块 5 的偏移，协议层仍拒绝块 5。确认位图只记录实际验证和接受的块，不根据发送顺序推测。未来要允许协议层乱序块进入缓存，须单独规定缓存容量、超时、顺序检查与确认时点，不得从方案 A 自动获得无限乱序缓存能力。
+- **重复确认**：重复 `ChunkAck` 按 §8.3 幂等处理、不重复改变位图；§4.3 此前笼统的“重复确认拒绝”已按裁决修正，不得再读成拒绝语义。
+- **续传**：跨代次续传通过重新鉴别、位图对账及新代次文件消息恢复；重新鉴别和明确的 `ResumeRequest` 是必要条件，重发未确认块必须是对同一已授权传输的受限续传（新代次、新 `nonce`），不得自动重放未确认的危险写操作，不得偷偷重新执行一次新的 `file.write`（PROTOCOL-v1 §9 禁止自动重放规则）。
+- **D-01 状态**：设计方向已决；跨协议文字及字段语义同步前，不得按新的 FILE 例外修改正式解析器。
 
 ## 5. 传输状态机
 
@@ -211,9 +213,9 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 - `transfer_id` 为 16 字节，由发起端用操作系统安全随机源生成（与生产 `session_id` 同一要求，PROTOCOL-v1 §10）；测试模型可用计数器，但不得把模型计数器当成生产生成方式。
 - **幂等规则**：
-  - 同一 `(session_id, generation, transfer_id)` 收到与已接受清单完全相同的清单（`manifest_sha256` 一致）时，幂等接受：不建重复传输上下文，返回当前状态与已确认位图。
-  - 同一 `transfer_id` 收到 `manifest_sha256` 不同的清单时，拒绝（`POLICY_DENIED`，见 §7.4），原传输状态不变；不得用后到的清单覆盖已接受的清单。
-  - 同一 `(transfer_id, index)` 收到内容完全相同的块（`len`、`sha256`、`payload` 均一致）时，幂等接受：不重复落盘（可跳过写），返回 `ChunkAck`；内容不同（同序号不同哈希或不同载荷）时，拒绝该块（`POLICY_DENIED`），传输状态不变，不得覆盖已确认的块。
+  - 同一 `(session_id, generation, transfer_id)` 收到与已接受清单**全部不可变字段均一致**的清单（`file_name`、`file_len`、`file_sha256`、`chunk_size`、`chunk_count`、`manifest_sha256` 及已接受的块条目，QFCORE-ADR-030 D-04）时，幂等接受：不建重复传输上下文，返回当前状态与已确认位图。`manifest_sha256` 一致 alone 不足以证明两份清单相同（它只覆盖块列表，见 §2.2）。
+  - 同一 `transfer_id` 收到任一不可变字段不同的清单时，拒绝（`MANIFEST_CONFLICT`，见 §7.4），原传输状态不变；不得用后到的清单覆盖已接受的清单，不得原地重试为新内容。
+  - 同一 `(transfer_id, index)` 收到内容完全相同的块（`len`、`sha256`、`payload` 均一致）时，幂等接受：不重复落盘（可跳过写），返回 `ChunkAck`；内容不同（同序号不同哈希或不同载荷）时，拒绝该块：若该块尚未确认，返回 `CHUNK_HASH_MISMATCH`（可有界重发，见 §7.4）；若该块已确认，属清单冲突，不得覆盖原块。
   - `transfer_id` 在会话代次内唯一；新代次的续传沿用同一 `transfer_id`（见 §8），不得为续传生成新 ID；全新传输必须生成新 ID，不得复用已终态传输的 ID。
 
 ### 7.2 传输结果
@@ -236,7 +238,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 ### 7.4 错误码映射
 
-传输错误复用 PROTOCOL-v1 §8 的线缆错误码，不新增线缆错误码（新增须另行审查裁决；拟议中的传输专用码见 §14 D-04）。映射如下：
+传输错误复用 PROTOCOL-v1 §8 的线缆错误码。QFCORE-ADR-030 D-04 已冻结新增两枚传输专用码（`MANIFEST_CONFLICT`、`CHUNK_HASH_MISMATCH`），编号 15／16，永不复用既有枚举值；其余未改变的安全拒绝继续使用既有码。映射如下：
 
 | 情形 | 错误码 | 是否可重试 | 备注 |
 |---|---|---|---|
@@ -244,18 +246,19 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | 凭据携带 `automation.execute` 要求文件能力 | `POLICY_DENIED` | 否 | 设备端拒绝，见 §6.4 |
 | 非法路径（§9） | `POLICY_DENIED` | 否 | 拒绝且无文件副作用，记审计 |
 | 清单自洽失败／`chunk_size ≠ 32768`／摘要不符 | `MALFORMED_FRAME` | 否 | 拒绝整份清单，不建传输上下文 |
-| 块哈希不符 | `POLICY_DENIED` | 可重发该块（新代次内除外，见 §8） | 该块不写入、不确认，其他已确认块状态不变 |
-| 块序号超出 `chunk_count`／跳号清单 | `SEQUENCE_VIOLATION` | 否（须重建连，新代次） | 不执行、不缓存；不得更新已确认位图 |
-| 旧代次块／旧代次凭据重放 | `SESSION_EXPIRED` | 否（须重新授权） | 映射决定见 §14 D-02 |
+| 同一 `transfer_id` 的不可变清单内容冲突 | `MANIFEST_CONFLICT` | 否（不得原地重试为新内容） | 拒绝新清单，不覆盖原清单；任一不可变字段不一致即冲突（见 §7.1） |
+| 块哈希不符 | `CHUNK_HASH_MISMATCH` | 可有界重发该块 | 该块不写入、不确认，其他已确认块状态不变；重发须当前会话与文件写能力仍有效、新消息与新 `nonce`、原块未确认且未产生文件副作用、同一传输 ID／块索引／清单绑定不变、重试次数有上限，反复失败终止该传输；已确认块收到不同内容属冲突，不得覆盖原块 |
+| 块序号超出 `chunk_count` | `MALFORMED_FRAME` | 否 | 视为非法文件消息，按 `MALFORMED_FRAME` 的现有安全失败语义处理（拒绝并关闭当前会话）；范围内但非下一缺失块的情况按 §4.3 协议层顺序规则拒绝，不与越界索引混为一类 |
+| 旧代次块／旧代次凭据重放 | `SESSION_EXPIRED` | 否（须重新授权） | 映射决定见 §14 D-02；拒绝该块，不写文件、不更新位图、不接受旧 `nonce` 或旧授权、不因旧消息关闭已进入新代次的会话；审计须记内部原因 `GENERATION_MISMATCH`、接收代次、当前代次与传输 ID |
 | 凭据过期／租约到期时发起文件操作 | `SESSION_EXPIRED`／`LEASE_EXPIRED` | 否（须重新授权） | 到期瞬间用 `LEASE_EXPIRED`，到期之后用 `SESSION_EXPIRED`（PROTOCOL-v1 F-01） |
 | 会话未到 `InputReady` 即收文件帧 | `INPUT_NOT_READY` | 可重试（待进入 `InputReady` 后由发送方重新发送，接收方不缓存） | 不缓存、不代执行 |
-| 恢复时身份／授权永久拒绝 | `RECOVERY_DENIED` | 否（须重新授权后新建会话） | 仅永久拒绝用本码；临时失败绝不用本码（PROTOCOL-v1 §11） |
+| 恢复时身份／授权永久拒绝 | `RECOVERY_DENIED` | 否（须重新授权后新建会话） | 仅永久拒绝用本码；临时失败绝不用本码（PROTOCOL-v1 §11）；旧代次消息不得用本码 |
 | 单帧超 1 MiB（文件帧） | `FRAME_TOO_LARGE` | 否 | 拒绝该帧；是否关闭会话由 P0-2 实现线按 PROTOCOL-v1 §2.2 落实——控制帧超限立即关会话，文件帧超限至少拒绝该传输；本文件不把“只关传输”写成已冻结的放宽 |
 | 帧结构无法解析／必填字段缺失 | `MALFORMED_FRAME` | 否 | 拒绝并关闭当前会话（PROTOCOL-v1 §2.2） |
 | 重复 nonce／复用单次凭据 | `NONCE_REPLAY` | 否 | 同一会话内累计 3 次重复 nonce，关闭会话（PROTOCOL-v1 §9） |
 | 设备身份已被撤销 | `DEVICE_REVOKED` | 否 | 设备须重新注册绑定 |
 
-错误帧只带 `trace_id`／`session_id` 与错误码，不得回显未知字段内容，不得泄露密钥、凭据明文与内部实现细节（PROTOCOL-v1 §2.4 R6、§8）。
+错误帧只带 `trace_id`／`session_id` 与错误码，不得回显未知字段内容，不得泄露密钥、凭据明文与内部实现细节（PROTOCOL-v1 §2.4 R6、§8）。**版本兼容（QFCORE-ADR-030 D-04）**：新增两枚线缆码须同步 PROTOCOL-v1 §8、协议枚举／编解码与两端契约测试；不得让不认识新码的旧客户端默认认为请求成功或可以重试；版本协商必须保证只有双方支持新语义时才启用相应文件传输消息，否则拒绝不兼容操作。
 
 ## 8. 断点续传
 
@@ -270,7 +273,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 1. 传输中断开（传输层丢失，会话进 `TransportLost`）：发送端停止发送，接收端保留临时文件与已确认位图（与会话恢复的临时状态一并保留，但**不**保留旧代次的控制帧与未确认输入，见 PROTOCOL-v1 §6.2）。
 2. 会话恢复：按 PROTOCOL-v1 §11 走完整恢复流程——新握手、新代次（`generation +1`）、重新鉴别（设备身份＋账号授权＋新短期凭据三者全部验证通过），回到 `Recovering → Authorized → Connecting → TransportReady → FirstFrame → InputReady`；`Authorized` 不许直接输入／传块。
-3. 续传握手：会话回到 `InputReady` 后，发送端发出 `ResumeRequest{transfer_id, manifest_sha256}`；接收端核对 `transfer_id` 与清单摘要一致后，回 `ResumeResponse{confirmed bitmap, generation}`；摘要不一致则拒绝（`POLICY_DENIED`），不恢复该传输。
+3. 续传握手：会话回到 `InputReady` 后，发送端发出 `ResumeRequest{transfer_id, manifest_sha256}`；接收端核对 `transfer_id` 与清单摘要一致后，回 `ResumeResponse{confirmed bitmap, generation}`；摘要不一致则拒绝（`MANIFEST_CONFLICT`），不恢复该传输。
 4. 发送端按回告的位图只补发未确认块；补发完成后走 §3.3 整体验收与 §10 提交。
 5. 续传的恢复次数与退避复用会话恢复规则（PROTOCOL-v1 §11 F-04）：每次传输中断最多 3 次恢复尝试，延迟 1 秒、2 秒、4 秒；第三次失败立即 `RecoveryAborted → Closed`；不允许同一故障反复重新开启三次计数；任意时刻租约到期、撤销或身份明确拒绝，直接停止重试。
 
@@ -280,7 +283,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 - **旧代次凭据失效**：旧代次的全部凭据、nonce 记录与未确认块立即失效；旧代次块（`generation` ≠ 当前代次）一律拒绝（§7.4），不得写入、不得标记已确认、不得复活。
 - **未确认块不复活**：只有位图为 1 的块算已确认；已发送但未收到 `ChunkAck` 的块视为未确认，续传时重发（重发时按 §7.1 幂等规则处理：接收端若实际已落盘且哈希一致，幂等接受）。
 - **断点位置覆盖**：P0-4 实测须覆盖断在清单交换前／块传输中／最后确认前三种位置（任务书 P0-4）；断在清单交换前时无已确认块，续传即重走完整清单交换；断在最后确认前时，若整体验收未完成，续传后重新做 §3.3 验收，不得跳过。
-- **重复确认、跳号块、旧代次块一律拒绝且状态不变**（任务书 P0-4）：重复确认（对已确认块的重复 `ChunkAck`）幂等接受但不改变位图；跳号块（`index ≥ chunk_count`）按 `SEQUENCE_VIOLATION` 拒绝；旧代次块按 §7.4 拒绝。
+- **重复确认、跳号块、旧代次块的处置**（任务书 P0-4）：重复确认（对已确认块的重复 `ChunkAck`）幂等接受但不改变位图（§8.1／§8.3 语义，QFCORE-ADR-030 D-01 已明确修正 §4.3 的笼统表述）；跳号块（`index ≥ chunk_count`，即超出清单范围）按 `MALFORMED_FRAME` 拒绝；范围内但非下一缺失块按 §4.3 协议层顺序规则拒绝；旧代次块按 §7.4 拒绝（`SESSION_EXPIRED`，不关闭新代次会话）。
 - **输入状态释放**：传输异常关闭时释放逻辑按键／未确认输入（复用 TH-10 语义），会话进 `Closed` 为终态，不得复活（见 §5）。
 
 ## 9. 路径安全（契约；细则由 P0-3 落实）
@@ -291,7 +294,14 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 2. **裸文件名**：`manifest.file_name` 必须是已校验、无路径的裸文件名：非空；不含任何路径分隔符（`/`、`\`）；不含 `..`；不含盘符（`C:`）与 UNC 前缀（`\\`）；不含 NUL 与控制字符；长度上限由 P0-3 定（须保证清单头单帧 ≤ 1 MiB）。
 3. **非法路径一律拒绝**：绝对路径逃逸（`..`、符号链接逃逸、盘符／UNC 越界）、空路径、超长路径；拒绝后无文件副作用（不创建、不写入、不删除任何文件），记审计。
 4. **授权目录白名单**：可写目录须显式授权，默认拒绝；不在白名单的路径即使凭据有效也拒绝；白名单的增改须所有者授权，不得由传输对端指定。
-5. **设备端落地校验**：设备端在落盘前对最终路径做规范化（canonicalization）与符号链接解析，解析后的真实路径必须仍在白名单目录内；校验与落盘之间不得留出竞态窗口（TOCTOU 由 P0-3 实现线处理并测试）。
+5. **设备端落地校验**：设备端在落盘前对最终路径做规范化（canonicalization）与符号链接解析，解析后的真实路径必须仍在白名单目录内；校验与落盘之间不得留出竞态窗口。**TOCTOU 规则（QFCORE-ADR-030 D-07，方案 A 附条件批准，方案 B 明确否决）**：强制采用实际打开时的安全对象校验，而不是单纯依赖事前 `canonicalize()`。`validate_file_path()` 只做预检查（输入格式校验、路径白名单预检、纯模型层授权判断、审计及错误分类），其返回的 `PathBuf` **不得**成为生产环境可直接执行读写的安全授权凭据——校验与打开之间攻击者替换路径组件（符号链接／目录重命名／重解析点）可使已校验路径指向白名单外目标；仅靠校验时 `canonicalize` 不能关闭该窗口。**仅打开后复查路径还不够**：攻击者可在校验后把某一级目录替换成指向白名单外的重解析点，调用方用 `CREATE_ALWAYS` 打开目标路径时文件副作用（创建／截断）已经发生，事后复核即使发现越界也无法撤销；打开后的复核只能在无副作用、尚未实际读写或提交的条件下作为安全验证环节。生产设备端必须增加与已验证文件对象绑定的安全打开接口，契约示意（**未实现，不得读成已实现**）：
+    ```
+    validate_file_path()                    → 只做预检查，不执行文件 I/O
+    secure_open_under_allowed_root()        → 取得已验证对象句柄／受限创建句柄
+    read_or_write_verified_handle()         → 仅操作已验证对象
+    commit_verified_temp_file()             → 在已验证目标目录内受控提交
+    ```
+    校验、打开、写入、提交之间应持续使用可信句柄或等效对象绑定，而不是校验一次 `PathBuf`，让调用方以后自由重新打开。**Windows 最小规则**：白名单根目录经过授权，保存可信目录句柄和对象身份；从可信根开始逐级验证，禁止未授权重解析点、`junction`、目录跳转；先以无副作用方式取得文件句柄，检查真实对象身份及路径安全；在受保护的授权目录内排他创建临时文件，不允许对端控制临时路径；只使用已经验证的临时文件句柄写块；对已验证文件句柄执行同目录受控重命名，不重新信任外部路径字符串；失败时不写入、不覆盖、不越界删除，记审计并安全停止。可采用的 Windows API 构件：`CreateFileW` 的 `FILE_FLAG_OPEN_REPARSE_POINT`（打开目录结合 `FILE_FLAG_BACKUP_SEMANTICS`）、`GetFileInformationByHandleEx` 的 `FileIdInfo`、`GetFinalPathNameByHandleW`（辅助核查）、`NtCreateFile` 的 `RootDirectory` 相对目录打开、`SetFileInformationByHandle` 配合 `FileRenameInfo`／`FileRenameInfoEx`；但不能把这些 API 名字拼在一起就宣称绝对安全，必须验证所选 Windows 版本、文件系统、目录共享模式和重解析点处理组合能否满足规则，若不能证明就应拒绝该路径上的文件操作。**除符号链接外还须覆盖**：NTFS `junction`、挂载点及其他重解析点；父目录在校验期间被重命名或替换；最终文件在打开与提交间被替换；NTFS 硬链接导致一个文件对象具有多个目录入口；备用数据流、特殊文件名及路径规范化差异；清理临时文件时错误地再次按不受信任的路径解析。Windows 文件名应对冒号、备用数据流语法、保留设备名等危险输入采取明确拒绝策略。**Linux 最小规则**：使用已打开的白名单根目录 `fd`，在该根下解析相对路径；优先采用 `openat2()` 的约束解析（`RESOLVE_BENEATH`、`RESOLVE_NO_SYMLINKS` 等）；若使用 `openat()` 与 `O_NOFOLLOW`，必须逐级打开和验证目录，不能仅在最终文件名上加 `O_NOFOLLOW`。**状态：DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED**——Windows 具体句柄打开组合及安全提交机制仍未在代码或真机中得到验证；如果实施前无法确定可执行的 Windows 句柄锚定和无副作用创建方案，设备端生产文件 I/O 仍须保持阻塞，不得降级到双重 `canonicalize()`。方案 C 的目录句柄锚定思路保留为必需机制，不是“以后有空再加”的纯性能加固。
 6. **服务端校验**：服务端在签发／转发文件操作授权前校验目标路径与白名单；服务端拒绝的传输不得下发到设备端。
 7. **错误与审计**：路径拒绝用 `POLICY_DENIED`（§7.4），记审计（含 `trace_id`、`session_id`、`transfer_id`、被拒路径的规范化形式——不得记入文件内容）。
 
@@ -331,17 +341,19 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 | 编号 | 问题 | 本文件立场 | 状态 |
 |---|---|---|---|
-| D-01 | 文件帧是否服从控制通道 `frame_seq` 严格连续 | 本文件取“不套用，块去重靠 `(transfer_id, index, sha256)`”（§4.3）；若裁决相反，文件通道改按序投递 | ADR-027 未裁决，仍待设计审查 |
-| D-02 | 旧代次块的线缆错误码 | 本文件映射为 `SESSION_EXPIRED`（§7.4）；PROTOCOL-v1 §8 无 `GENERATION_MISMATCH` 线缆码，模型层 `GenerationMismatch` 与线缆码的对应关系待确认 | ADR-027 未裁决，仍待设计审查 |
+| D-01 | 文件帧是否服从控制通道 `frame_seq` 严格连续 | QFCORE-ADR-030 方案 A 附条件批准（§4.3）：不套用，块去重靠 `(transfer_id, index, sha256)`；分层职责已冻结；跨协议同步待完成，不得先改正式解析器 | 方案 A 已决，同步待完成 |
+| D-02 | 旧代次块的线缆错误码 | QFCORE-ADR-030 方案 A＋C 批准：`SESSION_EXPIRED`（§7.4）；模型层 `GenerationMismatch` → `SESSION_EXPIRED` 已改并补回归测试；审计记 `GENERATION_MISMATCH`／接收代次／当前代次／传输 ID | **CLOSED (DESIGN)**，实施未验证 |
 | D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | Sprint 05 未实测，仍待后续 Sprint 实测后定 |
-| D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | 本文件复用现有码、不新增（§7.4）；若审查认为现有码区分度不足，另行裁决新增 | ADR-027／ADR-028 未裁决，仍待设计审查 |
+| D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | QFCORE-ADR-030 否决 A、选 B：新增 `MANIFEST_CONFLICT`（15）、`CHUNK_HASH_MISMATCH`（16）（§7.4）；清单完整幂等判断已同步（§2.2／§7.1）；越界块索引按 `MALFORMED_FRAME` 处理 | 方案 B 已决，线缆契约同步待完成 |
 | D-05 | 清单页大小与批量 `ChunkAck` 窗口 | 未定；上限 1 MiB（§2.3），具体页条目数与回告批量由 P0-2／P0-4 落实 | 清单分页未实现，仍待 P0-2／P0-4 落实（留后续 Sprint） |
 | D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 已关闭（设计）：QFCORE-ADR-028 改判 ADR-006 APPROVED (DESIGN)，B-01 CLOSED (DESIGN)，P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；文件操作授权按 R-AUTH-9 特权路线与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收 | 已关闭（设计） |
-| D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 重检规则（openat2／O_NOFOLLOW）：ADR-027／ADR-028 未裁决，仍待设计审查 |
+| D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约。TOCTOU：QFCORE-ADR-030 方案 A 附条件批准（§9.5）：`validate_file_path()` 只做预检查，生产安全打开接口四函数契约为示意、未实现；Windows 句柄锚定与无副作用创建方案未验证前，生产文件 I/O 仍阻塞 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 规则：**DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED** |
 
 ### 14.1 D-01／D-02／D-04／D-07-TOCTOU 审查材料（Sprint 06 L3，未裁决）
 
 本节只备审查材料，不作决定。以下四项的状态均为**未裁决，仍待设计审查**，不得读成已决定；推荐方案只是本线向审查方提出的建议，以裁决回文为准，裁决回完前 §4.3、§7.4、§9 的立场一字不动。
+
+**裁决已回（QFCORE-ADR-030，2026-11-23，思考 3m45s）**：四项均已裁决，正式结论已同步进本文件 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14 表，以同步后的正文为准；本节下方的候选方案与推荐意见保留为审查历史，不得再读成当前立场。裁决结果：D-01 方案 A 附条件批准（与本线推荐一致，但纠正两处：PROTOCOL-v1 正本须加 kind=FILE 限定例外；分层乱序规则须按冻结口径写，不得宣称协议层已支持乱序块确认）；D-02 方案 A＋C 批准并 CLOSED (DESIGN)（与本线推荐一致）；D-04 **否决 A、选 B**（与本线推荐不同：新增 `MANIFEST_CONFLICT`、`CHUNK_HASH_MISMATCH` 两枚线缆码；另发现清单摘要不能证明完整清单相同的漏洞，须全字段比较）；D-07 方案 A 附条件批准（与本线推荐一致，但 Windows 等价机制本次一并裁决为最小规则，方案 B 明确否决，方案 C 的目录句柄锚定保留为必需机制）。FT-R01／FT-R02／FT-R03 为四项的直接后果，随同一整改包闭合，不另立课题。本文件整体仍 DRAFT。
 
 未裁决的证据：QFCORE-ADR-027 的审查范围仅限 B-01 跨文件权限契约，其 §六执行令只要求改 Broker-isolation-design.md §6.1 的 T-ISO-1，未提及 D-01／D-02／D-04／TOCTOU；QFCORE-ADR-028 的审查范围为 T-ISO-1 是否与 R-AUTH-9 一致、ADR-006 能否改判、两项非阻塞勘误与 11 项 Verdict，其 §二～§六同样未提及上述四项。两份裁决均未就四项中的任何一项裁决。
 
@@ -413,4 +425,4 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 ---
 
-*本文件完稿于 Sprint 05 P0-1 线；ADR-027／ADR-028 已取回（D-06 已关闭）；D-01／D-02／D-04 与 D-07 的 TOCTOU 部分仍待设计审查决定，审查材料见 §14.1；状态仍 DRAFT。*
+*本文件完稿于 Sprint 05 P0-1 线；ADR-027／ADR-028 已取回（D-06 已关闭）；D-01／D-02／D-04 与 D-07 的 TOCTOU 部分已由 QFCORE-ADR-030（2026-11-23）裁决，正式结论见 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14；状态仍 DRAFT。*
