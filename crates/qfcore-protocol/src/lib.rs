@@ -98,6 +98,7 @@ pub mod clock;
 pub mod contract;
 pub mod credential;
 pub mod desktop_loop;
+pub mod file_access;
 pub mod frame;
 pub mod handshake;
 pub mod input;
@@ -112,6 +113,10 @@ pub mod weaknet;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};
 pub use credential::{CredentialError, SingleUseCredential};
+pub use file_access::{
+    AllowedRoots, FileAccessDenial, FileAccessGate, FileAuditDecision, FileAuditEntry,
+    FileOperation, FilePathError, MAX_FILE_PATH_LEN,
+};
 pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
 pub use ksp_verify::{KspError, ECC_PUBLIC_BLOB_LEN, SEC1_UNCOMPRESSED_LEN};
@@ -344,6 +349,9 @@ pub struct Session {
     /// Accepted `file.write` model operations (audit counter only; the
     /// model performs no real file I/O).
     file_writes_accepted: u64,
+    /// Accepted `file.read` model operations (audit counter only; the
+    /// model performs no real file I/O).
+    file_reads_accepted: u64,
 }
 
 impl Default for Session {
@@ -385,6 +393,7 @@ impl Session {
             sequence_violations: 0,
             frame_rejections: 0,
             file_writes_accepted: 0,
+            file_reads_accepted: 0,
         }
     }
 
@@ -467,6 +476,14 @@ impl Session {
         self.authorization.as_ref().map(|auth| auth.generation())
     }
 
+    /// Expiry (`expires_at_ms`) of the attached authorization snapshot,
+    /// if any. The file-access gate denies file operations at or after
+    /// this point (120 s connect-credential rule). `None` means no
+    /// snapshot is attached (every guarded operation is denied anyway).
+    pub fn authorization_expires_at_ms(&self) -> Option<u64> {
+        self.authorization.as_ref().map(|auth| auth.expires_at_ms())
+    }
+
     /// Recovery attempts consumed in the current interruption (F-04).
     pub const fn recovery_attempts(&self) -> u32 {
         self.recovery_attempts
@@ -491,6 +508,11 @@ impl Session {
     /// Accepted `file.write` model operations (audit counter).
     pub const fn file_writes_accepted(&self) -> u64 {
         self.file_writes_accepted
+    }
+
+    /// Accepted `file.read` model operations (audit counter).
+    pub const fn file_reads_accepted(&self) -> u64 {
+        self.file_reads_accepted
     }
 
     pub const fn logical_keys_held(&self) -> bool {
@@ -942,6 +964,23 @@ impl Session {
         self.guard_operation(Action::FileWrite)?;
         self.file_writes_accepted += 1;
         // An accepted file.write is a valid user action (F-06): it
+        // refreshes the idle clock. A denied attempt does not.
+        self.last_valid_user_action_ms = Some(self.now_ms);
+        Ok(())
+    }
+
+    /// Model `file.read` operation (Sprint 05 P0-3, mirrors `file_write`).
+    ///
+    /// Same choke point ([`authorize_action`]) and same guard
+    /// ([`guard_operation`]: state, lease, `InputReady`, idle, then
+    /// capability). This model performs no real file I/O; a successful
+    /// call only records the acceptance for audit. A missing `file.read`
+    /// capability is denied with `PolicyDenied` and the session is
+    /// unaffected.
+    pub fn file_read(&mut self) -> Result<(), InputRejection> {
+        self.guard_operation(Action::FileRead)?;
+        self.file_reads_accepted += 1;
+        // An accepted file.read is a valid user action (F-06): it
         // refreshes the idle clock. A denied attempt does not.
         self.last_valid_user_action_ms = Some(self.now_ms);
         Ok(())
