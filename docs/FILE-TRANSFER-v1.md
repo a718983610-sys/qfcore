@@ -79,11 +79,11 @@ chunk = {
 清单本身可能超过单帧上限：每块哈希条目约 40 字节，1 GiB 文件约 32,768 块，清单约 1.3 MB，**不得为此放宽帧上限**。清单分两段传输：
 
 1. **清单头（manifest header）**：`transfer_id`、`file_name`、`file_len`、`file_sha256`、`chunk_size`、`chunk_count`、`manifest_sha256`。单帧承载，同样以 Control 内层消息承载、受 65,536 字节内层上限约束（头字段固定＋文件名上限 255 字节，远在限内）；外层单帧总长仍 ≤ 1 MiB（文件名长度上限由 P0-3 落实，见 §9）。
-2. **清单页（manifest pages）**：每页携带一段连续的 `chunks` 条目（`page_index`、`start_index`、`chunks[]`）；每页编码后 ≤ 40,997 字节，同样以 Control 内层消息承载、受 65,536 字节内层上限约束（每条目 40 字节，见 §2.1 清单格式），外层单帧总长仍 ≤ 1 MiB；页可乱序到达，接收端按 `start_index` 归位；页重复到达时内容一致则幂等接受、不一致则拒绝整份清单。
+2. **清单页（manifest pages）**：每页携带一段连续的 `chunks` 条目（`page_index`、`start_index`、`chunks[]`）；每页编码后 ≤ 40,997 字节，同样以 Control 内层消息承载、受 65,536 字节内层上限约束（每条目 40 字节，见 §2.1 清单格式），外层单帧总长仍 ≤ 1 MiB；实测：满页包进真实内层 Control 后总长度 41,023 字节（页 40,997＋Control 开销 26，余量 24,513；见 §14.3，回环层实测，非真机）；页可乱序到达，接收端按 `start_index` 归位；页重复到达时内容一致则幂等接受、不一致则拒绝整份清单。
 
 接收端在收齐全部页且 `manifest_sha256` 校验通过后，才把传输置为 `ManifestReady`（见 §5）；此前收到的任何分块只可暂存于内存缓冲，**不得写入临时文件、不得标记已确认**。清单不完整或摘要不符时，传输进入 `Failed`，不建落盘上下文。
 
-**已实现（Sprint 06 P0-4，`file_transfer.rs`）**：页条目数定为 **`MANIFEST_PAGE_ENTRIES = 1,024`**——每页最多 1,024 条 chunk 条目，编码后至多 40,997 字节（37 字节页头＋1,024×40 字节条目），远低于 1 MiB 单帧上限（上限本身不变）；页边界是规范的（第 `p` 页起于 `p × 1,024`，最后一页可不满）；页自带 `transfer_id` 与总块数，页可乱序到达、内容一致的重复页幂等接受、内容冲突的重复页拒绝整份清单；组装器（`ManifestAssembler`）在收齐全部页且重算的 `manifest_sha256` 与清单头一致后才产出清单。清单头（`ManifestHeader`）编码后至多 358 字节，单帧承载。单体清单编解码（`Manifest::encode`／`decode`）格式未变：分页是搬运同一份清单列表的第二种方式，不是新清单格式。
+**已实现（Sprint 06 P0-4，`file_transfer.rs`）**：页条目数定为 **`MANIFEST_PAGE_ENTRIES = 1,024`**——每页最多 1,024 条 chunk 条目，编码后至多 40,997 字节（37 字节页头＋1,024×40 字节条目），远低于 1 MiB 单帧上限（上限本身不变）；按 QFCORE-ADR-034 §十 (a) 实测复核：满页包进真实内层 Control（`input_type=FILE_OPERATION`、`input_seq=0`、页字节放 `parameters`、`authorization_context_ref`=16 字节 session_id、`generation=1`，prost 真实编码）后序列化总长度 **41,023 字节**，≤ 65,536，余量 24,513——40,997 只是页本身，不能当生产编码保证，生产门以 41,023 为准（`tests/s06_paging.rs`，`s06_d05_full_page_control_serialized_under_64kib`；对照：空 ref＋generation=0 时 41,003、空 ref＋generation=1 时 41,005；见 §14.3）；页边界是规范的（第 `p` 页起于 `p × 1,024`，最后一页可不满）；页自带 `transfer_id` 与总块数，页可乱序到达、内容一致的重复页幂等接受、内容冲突的重复页拒绝整份清单；组装器（`ManifestAssembler`）在收齐全部页且重算的 `manifest_sha256` 与清单头一致后才产出清单。清单头（`ManifestHeader`）编码后至多 358 字节，单帧承载。单体清单编解码（`Manifest::encode`／`decode`）格式未变：分页是搬运同一份清单列表的第二种方式，不是新清单格式。
 
 ## 3. 分块与哈希
 
@@ -115,8 +115,8 @@ chunk = {
 ### 4.1 复用已冻结帧格式，不得放宽
 
 - 文件通道复用 QFCore Control Framing v1（PROTOCOL-v1 §2.2，已冻结）：`Frame := LengthPrefix[4] || EnvelopeBytes[L]`，`1 ≤ L ≤ 1,048,572`，总线缆帧 `4 + L ≤ 1,048,576`；接收顺序为先读 4 字节前缀 → 检查长度上限 → 受限读取恰好 L 字节 → 检查 Envelope → 检查内层消息 → 鉴别、验签与授权；先查长度再分配载荷缓冲。
-- **64 KiB 定读法 B**（PROTOCOL-v1 §2.2、QFCORE-G2-001 §四；QFCORE-ADR-033 FT-033-01 修正）：65,536 字节上限约束**所有** `message_type=CONTROL` 的内层 Control 消息，**含文件承载消息**——文件消息线缆上就是 Control 内层消息（`input_type=FILE_OPERATION`），不存在“文件通道的块帧与清单页帧不受该 64 KiB 子上限约束”的例外（此前写法作废）。该上限不约束整个 Envelope，不约束 Handshake／Authorization／Error。块载荷恒为 32 KiB、清单页编码 ≤ 40,997 字节，均在该上限内，实际从不超限。
-- **超大块分片**：本设计无超大块——单块载荷恒为 32 KiB，加帧头远小于上限，不存在需要分片的块；清单页按 §2.3 分页，每页编码 ≤ 40,997 字节。**任何情况下不得悄悄放宽 1 MiB 上限或 64 KiB Control 子上限**；超限帧按 PROTOCOL-v1 §2.2 拒绝：内层 Control 消息（含文件承载消息）编码超 65,536 字节或单帧总长超 1 MiB，均为 `FRAME_TOO_LARGE` 并立即关闭当前会话（控制帧与文件承载帧同理，接收方按此执行）。**1,048,576 字节是外层单帧总上限（`4+L`），不是内层上限**，不得把“每页 ≤ 1 MiB”读成内层上限。
+- **64 KiB 定读法 B**（PROTOCOL-v1 §2.2、QFCORE-G2-001 §四；QFCORE-ADR-033 FT-033-01 修正）：65,536 字节上限约束**所有** `message_type=CONTROL` 的内层 Control 消息，**含文件承载消息**——文件消息线缆上就是 Control 内层消息（`input_type=FILE_OPERATION`），不存在“文件通道的块帧与清单页帧不受该 64 KiB 子上限约束”的例外（此前写法作废）。该上限不约束整个 Envelope，不约束 Handshake／Authorization／Error。块载荷恒为 32 KiB、清单页本身 ≤ 40,997 字节；满页包进真实内层 Control 后总长度实测 41,023 字节，同样在该上限内（余量 24,513），实际从不超限。
+- **超大块分片**：本设计无超大块——单块载荷恒为 32 KiB，加帧头远小于上限，不存在需要分片的块；清单页按 §2.3 分页，每页本身 ≤ 40,997 字节、包进 Control 后实测 41,023 字节。**任何情况下不得悄悄放宽 1 MiB 上限或 64 KiB Control 子上限**；超限帧按 PROTOCOL-v1 §2.2 拒绝：内层 Control 消息（含文件承载消息）编码超 65,536 字节或单帧总长超 1 MiB，均为 `FRAME_TOO_LARGE` 并立即关闭当前会话（控制帧与文件承载帧同理，接收方按此执行）。**1,048,576 字节是外层单帧总上限（`4+L`），不是内层上限**，不得把“每页 ≤ 1 MiB”读成内层上限。
 
 ### 4.2 文件通道帧类型
 
@@ -348,7 +348,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | D-02 | 旧代次块的线缆错误码 | QFCORE-ADR-030 方案 A＋C 批准：`SESSION_EXPIRED`（§7.4）；模型层 `GenerationMismatch` → `SESSION_EXPIRED` 已改并补回归测试；审计记 `GENERATION_MISMATCH`／接收代次／当前代次／传输 ID | **CLOSED (DESIGN) / MODEL_MAPPING_VERIFIED**（QFCORE-ADR-034：FT-033-03 CLOSED，原映射残留已消除） |
 | D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | Sprint 05 未实测，仍待后续 Sprint 实测后定 |
 | D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | QFCORE-ADR-030 否决 A、选 B：新增 `MANIFEST_CONFLICT`（15）、`CHUNK_HASH_MISMATCH`（16）（§7.4）；清单完整幂等判断已同步（§2.2／§7.1）；越界块索引按 `MALFORMED_FRAME` 处理 | **DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED**（QFCORE-ADR-034：FT-033-04／05／06 CLOSED） |
-| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | **已实现并实测（Sprint 06 P0-4）**：页条目数 `MANIFEST_PAGE_ENTRIES = 1,024`（页编码 ≤ 40,997 字节，上限 1 MiB 不变，见 §2.3）；批量回告窗口 `CHUNK_ACK_BATCH_SIZE = 64`（每批 ≤ 258 字节，见 §8.1）。实现在 `file_transfer.rs`（`ManifestHeader`／`ManifestPage`／`ManifestAssembler`）与 `resume.rs`（`ChunkAckBatch`／`ChunkAckAccumulator`／`ResumeSender::apply_ack_batch`）内；`.proto` 未动，未新增协议字段，未改清单单体编解码格式。测试覆盖：空清单（0 页）、恰一页（1,024 块）、多页（1,025 块，最后一页 1 条）、乱序页、冲突重复页、满 64 批／余数 flush、接收端批量回告、双进程 127.0.0.1 回环多页＋批量回告哈希一致（见 `tests/s06_paging.rs`；回环层实测，非真机） | **已实现（Sprint 06 P0-4）** |
+| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | **已实现并实测（Sprint 06 P0-4）**：页条目数 `MANIFEST_PAGE_ENTRIES = 1,024`（页编码 ≤ 40,997 字节，满页 Control 总长度实测 41,023 字节，见 §14.3；上限 1 MiB 不变，见 §2.3）；批量回告窗口 `CHUNK_ACK_BATCH_SIZE = 64`（每批 ≤ 258 字节，见 §8.1）。实现在 `file_transfer.rs`（`ManifestHeader`／`ManifestPage`／`ManifestAssembler`）与 `resume.rs`（`ChunkAckBatch`／`ChunkAckAccumulator`／`ResumeSender::apply_ack_batch`）内；`.proto` 未动，未新增协议字段，未改清单单体编解码格式。测试覆盖：空清单（0 页）、恰一页（1,024 块）、多页（1,025 块，最后一页 1 条）、乱序页、冲突重复页、满 64 批／余数 flush、接收端批量回告、双进程 127.0.0.1 回环多页＋批量回告哈希一致（见 `tests/s06_paging.rs`；回环层实测，非真机） | **已实现并实测（Sprint 06 P0-4；回环层，非真机）** |
 | D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 已关闭（设计）：QFCORE-ADR-028 改判 ADR-006 APPROVED (DESIGN)，B-01 CLOSED (DESIGN)，P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；文件操作授权按 R-AUTH-9 特权路线与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收 | 已关闭（设计） |
 | D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约。TOCTOU：QFCORE-ADR-030 方案 A 附条件批准（§9.5）：`validate_file_path()` 只做预检查，生产安全打开接口四函数契约为示意、未实现；Windows 句柄锚定与无副作用创建方案未验证前，生产文件 I/O 仍阻塞 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 规则：**DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED** |
 
@@ -439,6 +439,23 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | 真实文件传输端到端安全验收 | NOT_PASSED |
 
 三处已知缺口 (a)(b)(c) 均不阻塞设计改判，但全部阻塞相应真实文件传输能力的端到端实施验收；后续工作（传输适配器、分页编码、真实安全校验、错误关闭接线）须分别留下实际实现与测试证据，不得沿用本次 DESIGN 结论代证。D-03／D-05 的待定参数不因本次改判而自动获得批准；真实中继、Windows 设备端安全文件 I/O 亦不因此放行。
+
+### 14.3 D-05 分页编码实测（Sprint 06，QFCORE-ADR-035 审查包）
+
+本节记录 QFCORE-ADR-034 §十 (a) 的实测闭合（回环层，非真机）。**D-05 本身是否改判 CLOSED (DESIGN) 仍待 QFCORE-ADR-035 裁决，本节不作改判**。
+
+| 实测项 | 实测值 |
+|---|---|
+| 满页清单页字节数（37 头＋1,024×40） | 40,997（断言等于 `MANIFEST_PAGE_MAX_ENCODED`） |
+| 满页包进真实内层 Control 后总长度 | **41,023**（`input_type=FILE_OPERATION`、`input_seq=0`、页字节放 `parameters`、`authorization_context_ref`=16 字节 session_id、`generation=1`；prost 真实编码，见 `tests/s06_paging.rs` 的 `s06_d05_full_page_control_serialized_under_64kib`） |
+| Control 额外开销 | 26（input_type 字段 2＋parameters 长度头 4＋16 字节 ref 字段 18＋generation 字段 2；input_seq=0 按 proto3 省略） |
+| 相对 65,536 的余量 | 24,513 |
+| 对照：空 ref＋generation=0（开销下限） | 41,003（开销 6，余量 24,533） |
+| 对照：空 ref＋generation=1 | 41,005（开销 8，余量 24,531） |
+| 满 64 批 ChunkAckBatch 编码 | 258（与 §8.1“每批 ≤ 258 字节”一致） |
+| 满页帧经真实 Envelope 调 `Session::accept_file_frame` | Ok（线缆总长含 4 字节前缀＋Envelope 为 41,075 字节） |
+
+结论：**40,997 与实测 Control 总长度不一致**——40,997 只是页本身，生产编码保证必须以实测 Control 总长度 41,023 为准；41,023 ≤ 65,536，满页帧在限内，无须拒绝或重新分页。`authorization_context_ref` 取 16 字节 session_id（与 `handshake.rs` 的 `encode_post_frame` 一致；另一候选 `credential_id` 同样 16 字节，结论不受影响）。回环 peer（`examples/s05_file_peer.rs`）用实验本地帧、不是真实 Control 载体，仓库内目前没有文件帧发送方（PROTOCOL-v1 §9 明言“模型内尚无文件帧发送方”），本次实测按冻结载体规则构造。§14.2 表中 (a) 的 NOT_VERIFIED 自本节起更新为**已实测（回环层）**；(b)(c) 与端到端验收状态不变；D-03 保持 OPEN 一字不动。
 
 ## 15. 验收追溯（对照任务书 §1）
 
