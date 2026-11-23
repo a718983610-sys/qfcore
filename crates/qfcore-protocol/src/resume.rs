@@ -471,6 +471,14 @@ impl ResumeReceiver {
     /// pending anywhere. A request with a stale generation is
     /// rejected (`WrongGeneration`) and flushes nothing; a closed
     /// receiver rejects with `SessionClosed`.
+    ///
+    /// QFCORE-ADR-036 D05-R1-F1: a valid request flushes the
+    /// current remainder out of `ack_pending` into the send queue
+    /// (`ack_ready`) at once — even when a full batch is already
+    /// queued — so the remainder is no longer stuck behind it.
+    /// The caller MUST then drain every batch the request
+    /// triggered (repeated `take_ack_batch` / `flush_ack_batch`
+    /// until `None`); see FILE-TRANSFER-v1 §8.1.
     pub fn flush_ack_on_request(
         &mut self,
         request: AckRequest,
@@ -482,6 +490,9 @@ impl ResumeReceiver {
         if request.generation != self.generation {
             self.rejected_total += 1;
             return Err(ResumeError::WrongGeneration);
+        }
+        if let Some(batch) = self.ack_pending.flush() {
+            self.ack_ready.push_back(batch);
         }
         Ok(self.flush_ack_batch())
     }
@@ -959,11 +970,20 @@ impl ResumeSender {
     /// Re-bind to the new generation after a successful re-handshake
     /// (generation + 1 only). Confirmed bitmap survives; nothing is
     /// re-sent automatically — the caller drives `next_chunk`.
+    ///
+    /// QFCORE-ADR-036 D05-R2-F1: a successful reauth clears the
+    /// per-generation send record (`sent`) — a chunk handed out in
+    /// the old generation must not be confirmable by an ordinary
+    /// ack batch in the new generation until it is re-sent there.
+    /// The confirmed bitmap is kept: chunks confirmed through the
+    /// trusted resume-restore path stay confirmed. A failed reauth
+    /// changes nothing.
     pub fn reauth(&mut self, new_generation: u64) -> Result<(), ResumeError> {
         if new_generation != self.generation + 1 {
             return Err(ResumeError::WrongGeneration);
         }
         self.generation = new_generation;
+        self.sent.fill(false);
         Ok(())
     }
 
@@ -1339,10 +1359,13 @@ mod tests {
         let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
         let piece = sender.chunk_at(0).expect("chunk 0");
         receiver.accept_chunk(1, 0, &piece).unwrap();
-        // Stale generation: rejected, nothing flushed.
-        let stale = AckRequest { generation: 2 };
+        // Future generation (2 > current 1): rejected, nothing
+        // flushed. (This is NOT a stale-generation request — the
+        // true stale case is covered by
+        // `d05_r1_f1_stale_generation_request_rejected_without_flush`.)
+        let future = AckRequest { generation: 2 };
         assert_eq!(
-            receiver.flush_ack_on_request(stale),
+            receiver.flush_ack_on_request(future),
             Err(ResumeError::WrongGeneration)
         );
         let rest = receiver.flush_ack_batch().expect("still pending");
@@ -1353,6 +1376,76 @@ mod tests {
             receiver.flush_ack_on_request(sender.ack_request()),
             Err(ResumeError::SessionClosed)
         );
+    }
+
+    #[test]
+    fn d05_r1_f1_backlogged_65_chunks_drain_both_batches_on_one_request() {
+        // QFCORE-ADR-036 D05-R1-F1: 65 chunks confirmed with the
+        // caller NEVER taking the full batch early, so the full
+        // batch (0..64) is still queued in `ack_ready` while index
+        // 64 is still pending in `ack_pending`. One valid ack
+        // request must make BOTH batches drainable — the queued
+        // full batch first, then the remainder — with no second
+        // request.
+        let bytes = data(65 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([21u8; 16], "backlog65.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        for index in 0..65u32 {
+            let piece = sender.chunk_at(index).expect("chunk");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+            // Deliberately do NOT call take_ack_batch(): the full
+            // batch must stay queued while the remainder accrues.
+        }
+        // One valid request: first return is the queued full batch.
+        let first = receiver
+            .flush_ack_on_request(sender.ack_request())
+            .expect("request accepted")
+            .expect("first batch");
+        assert_eq!(first.len(), 64);
+        assert_eq!(first.indices(), &(0..64).collect::<Vec<u32>>());
+        sender.apply_ack_batch(&first).unwrap();
+        // No second request: the remainder must already be queued.
+        let rest = receiver.take_ack_batch().expect("remainder queued");
+        assert_eq!(rest.indices(), &[64]);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert_eq!(receiver.take_ack_batch(), None);
+        assert!(sender.is_complete());
+        assert_eq!(receiver.assemble().unwrap(), bytes);
+    }
+
+    #[test]
+    fn d05_r1_f1_stale_generation_request_rejected_without_flush() {
+        // QFCORE-ADR-036 D05-R1-F1 (test precision): a request
+        // carrying the OLD generation after the receiver has
+        // re-authed to generation 2 must be rejected and must not
+        // flush the pending remainder. (The earlier test only
+        // covered a FUTURE generation request, generation 2
+        // against a generation-1 receiver.)
+        let bytes = data(2 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([22u8; 16], "stale-req.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        let piece = sender.chunk_at(0).expect("chunk 0");
+        receiver.accept_chunk(1, 0, &piece).unwrap();
+        receiver.reauth(2).unwrap();
+        // Old-generation request: rejected, remainder stays pending.
+        let stale = AckRequest { generation: 1 };
+        assert_eq!(
+            receiver.flush_ack_on_request(stale),
+            Err(ResumeError::WrongGeneration)
+        );
+        // The remainder is still there: a current-generation
+        // request flushes exactly it.
+        let current = AckRequest { generation: 2 };
+        let flushed = receiver
+            .flush_ack_on_request(current)
+            .expect("current generation accepted")
+            .expect("remainder flushed");
+        assert_eq!(flushed.indices(), &[0]);
+        assert_eq!(receiver.flush_ack_batch(), None);
     }
 
     // --- QFCORE-ADR-035 D05-R2: illegal acks must not advance ----
@@ -1446,5 +1539,54 @@ mod tests {
             Err(ResumeError::UnsentChunkAck)
         );
         assert_eq!(sender.confirmed_bitmap(), &confirmed);
+    }
+
+    #[test]
+    fn d05_r2_f1_reauth_clears_sent_but_keeps_confirmed() {
+        // QFCORE-ADR-036 D05-R2-F1: the exact counter-example
+        // from the ruling. Chunk 1 is sent in generation 1 but
+        // never acked; chunk 0 is sent AND acked. After reauth(2)
+        // the old generation's send record must be gone — an
+        // ordinary ack for chunk 1 in the new generation must be
+        // rejected until chunk 1 is re-sent — while the confirmed
+        // bit for chunk 0 survives.
+        let bytes = data(100_000);
+        let manifest = make_manifest([23u8; 16], "reauth.bin", &bytes);
+        let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        assert!(sender.chunk_at(0).is_some());
+        assert!(sender.chunk_at(1).is_some());
+        let batch = ChunkAckBatch::new(vec![0]).unwrap();
+        sender.apply_ack_batch(&batch).unwrap();
+        assert_eq!(sender.confirmed_bitmap(), &[true, false, false, false]);
+        assert_eq!(sender.sent_count(), 2);
+        // A failed reauth changes nothing (no generation bump,
+        // no send-record clear).
+        assert_eq!(sender.reauth(3), Err(ResumeError::WrongGeneration));
+        assert_eq!(sender.sent_count(), 2);
+        assert_eq!(sender.generation(), 1);
+        // Successful reauth: sent cleared, confirmed kept.
+        sender.reauth(2).unwrap();
+        assert_eq!(sender.generation(), 2);
+        assert_eq!(sender.sent_count(), 0);
+        assert_eq!(sender.confirmed_bitmap(), &[true, false, false, false]);
+        // Chunk 1 was sent in generation 1 but is unconfirmed:
+        // an ordinary ack in generation 2 must NOT confirm it
+        // before it is re-sent.
+        let batch = ChunkAckBatch::new(vec![1]).unwrap();
+        assert_eq!(
+            sender.apply_ack_batch(&batch),
+            Err(ResumeError::UnsentChunkAck)
+        );
+        assert_eq!(sender.confirmed_bitmap(), &[true, false, false, false]);
+        // Re-confirming the already-confirmed chunk 0 stays a
+        // harmless no-op success (trusted restore path).
+        let batch = ChunkAckBatch::new(vec![0]).unwrap();
+        sender.apply_ack_batch(&batch).unwrap();
+        assert_eq!(sender.confirmed_bitmap(), &[true, false, false, false]);
+        // Once chunk 1 is re-sent in generation 2 it may be acked.
+        assert!(sender.chunk_at(1).is_some());
+        let batch = ChunkAckBatch::new(vec![1]).unwrap();
+        sender.apply_ack_batch(&batch).unwrap();
+        assert_eq!(sender.confirmed_bitmap(), &[true, true, false, false]);
     }
 }
