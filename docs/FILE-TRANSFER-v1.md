@@ -83,7 +83,7 @@ chunk = {
 
 接收端在收齐全部页且 `manifest_sha256` 校验通过后，才把传输置为 `ManifestReady`（见 §5）；此前收到的任何分块只可暂存于内存缓冲，**不得写入临时文件、不得标记已确认**。清单不完整或摘要不符时，传输进入 `Failed`，不建落盘上下文。
 
-**已实现（Sprint 06 P0-4，`file_transfer.rs`）**：页条目数定为 **`MANIFEST_PAGE_ENTRIES = 1,024`**——每页最多 1,024 条 chunk 条目，编码后至多 40,997 字节（37 字节页头＋1,024×40 字节条目），远低于 1 MiB 单帧上限（上限本身不变）；按 QFCORE-ADR-034 §十 (a) 实测复核：满页包进真实内层 Control（`input_type=FILE_OPERATION`、`input_seq=0`、页字节放 `parameters`、`authorization_context_ref`=16 字节 session_id、`generation=1`，prost 真实编码）后序列化总长度 **41,023 字节**，≤ 65,536，余量 24,513——40,997 只是页本身，不能当生产编码保证，生产门以 41,023 为准（`tests/s06_paging.rs`，`s06_d05_full_page_control_serialized_under_64kib`；对照：空 ref＋generation=0 时 41,003、空 ref＋generation=1 时 41,005；见 §14.3）；页边界是规范的（第 `p` 页起于 `p × 1,024`，最后一页可不满）；页自带 `transfer_id` 与总块数，页可乱序到达、内容一致的重复页幂等接受、内容冲突的重复页拒绝整份清单；组装器（`ManifestAssembler`）在收齐全部页且重算的 `manifest_sha256` 与清单头一致后才产出清单。清单头（`ManifestHeader`）编码后至多 358 字节，单帧承载。单体清单编解码（`Manifest::encode`／`decode`）格式未变：分页是搬运同一份清单列表的第二种方式，不是新清单格式。
+**已实现（Sprint 06 P0-4，`file_transfer.rs`）**：页条目数定为 **`MANIFEST_PAGE_ENTRIES = 1,024`**——每页最多 1,024 条 chunk 条目，编码后至多 40,997 字节（37 字节页头＋1,024×40 字节条目），远低于 1 MiB 单帧上限（上限本身不变）；按 QFCORE-ADR-034 §十 (a) 实测复核：满页包进真实内层 Control（`input_type=FILE_OPERATION`、`input_seq=0`、页字节放 `parameters`、`authorization_context_ref`=16 字节 session_id、`generation=1`，prost 真实编码）后序列化总长度 **41,023 字节**，≤ 65,536，余量 24,513——40,997 只是页本身，不能当生产编码保证，生产检查仍以实际序列化 Control 长度 ≤65,536 为准（41,023 只是指定字段值下的样本，见 §14.3）（`tests/s06_paging.rs`，`s06_d05_full_page_control_serialized_under_64kib`；对照：空 ref＋generation=0 时 41,003、空 ref＋generation=1 时 41,005；见 §14.3）；页边界是规范的（第 `p` 页起于 `p × 1,024`，最后一页可不满）；页自带 `transfer_id` 与总块数，页可乱序到达、内容一致的重复页幂等接受、内容冲突的重复页拒绝整份清单；组装器（`ManifestAssembler`）在收齐全部页且重算的 `manifest_sha256` 与清单头一致后才产出清单。清单头（`ManifestHeader`）编码后至多 358 字节，单帧承载。单体清单编解码（`Manifest::encode`／`decode`）格式未变：分页是搬运同一份清单列表的第二种方式，不是新清单格式。
 
 ## 3. 分块与哈希
 
@@ -270,6 +270,8 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 - 位图编码：线缆编码为 `total u32 BE || 位图字节`，其中 `total = chunk_count`，位图字节长度为 `ceil(chunk_count / 8)`；位 i 存于第 `i / 8` 字节的第 `i % 8` 位（LSB-first）；空文件位图长度为 0（编码全长 4 字节，`total = 0`）。解码时先核对 `total` 与字节长度（`4 + ceil(total/8)`）再分配，长度不符即拒绝（复用 TH-12 先查长度再分配规则）。**编码说明**：协调人定稿只定“confirmed 为每传输的已确认分块位图”，未定线缆编码；本文件确认 P0-2 实现线已采用的 `total u32 BE` 前缀编码——自描述、可在分配前校验长度，与本文件其他定数无冲突，故采纳，不视为改动协调人格式。
 - 接收端每确认一块即更新位图，并以 `ChunkAck` 回告发送端（可逐块回告，或按实现约定的批量回告；批量回告的窗口与超时由 P0-2／P0-4 落实，**确认语义不变**：只有收到 `ChunkAck` 覆盖的块才算发送端已知的已确认块）。
 - **批量回告窗口已实现（Sprint 06 P0-4，`resume.rs`）**：批量 `ChunkAck` 定为 **`CHUNK_ACK_BATCH_SIZE = 64`**——每批至多携带 64 个新确认块序号，编码后至多 258 字节（`count u16 BE`＋64×`u32 BE`序号）；接收端用 `ChunkAckAccumulator` 累积已确认序号，满 64 即发出一批，传输结束（或调用方要求）时 `flush` 发出余数；发送端用 `apply_ack_batch` 把一批序号记入已确认位图（幂等，重复应用无状态变化）。确认语义不变：只有被一批回告覆盖的块才算发送端已知的已确认块；未覆盖的块仍视为未确认，续传时重发。
+- **非满批的前进保证（QFCORE-ADR-035 D05-R1，冻结）**：满 64 即发批、传输结束时 `flush` 发余数之外，还须保证不足 64 的确认不被无限滞留。发送端在途窗口耗尽、无新块可发、仍有未确认块时，**必须**在继续等待前发出确认请求（`ResumeSender::ack_request`）；接收端收到确认请求后**必须**立即刷新余数（`ResumeReceiver::flush_ack_on_request`），不得以“未满 64”为由保留；请求代次不符时拒绝（`SESSION_EXPIRED`），已关闭的接收端拒绝（`SESSION_EXPIRED`）。有界空闲刷新可作为适配器侧补充，但不是本轮冻结的机制；不得用“等下一块自然到达”代替上述请求——发送窗口不足 64 且对端已无在途块时，下一块永远不会来。
+- **非法确认不得推进位图（QFCORE-ADR-035 D05-R2，冻结）**：发送端维护已发送记录（本代次实际发出过的块序号）；普通 `ChunkAck` 批次先验证、再应用——批中任一序号越界（`index ≥ chunk_count`）按 `MALFORMED_FRAME` 拒绝整批，任一序号对应从未发送且未经合法续传对账确认的块按 `SEQUENCE_VIOLATION`（`UnsentChunkAck`）拒绝整批；**拒绝时整批不应用，位图一字不动，不得部分推进**。已发送块的重复批次幂等接受、不改变位图。经合法 `ResumeResponse` 恢复的已确认位图是另一条受信任对账路径：批次可重复确认其中已确认的块（无操作成功），但不得借此确认本代次未发送的块；普通批次绝不能无条件替代恢复对账。
 - **不重传已确认块**：发送端只发送位图为 0 的块；已确认块无论断线与否一律不重传。
 
 ### 8.2 续传流程
@@ -455,7 +457,9 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | 满 64 批 ChunkAckBatch 编码 | 258（与 §8.1“每批 ≤ 258 字节”一致） |
 | 满页帧经真实 Envelope 调 `Session::accept_file_frame` | Ok（线缆总长含 4 字节前缀＋Envelope 为 41,075 字节） |
 
-结论：**40,997 与实测 Control 总长度不一致**——40,997 只是页本身，生产编码保证必须以实测 Control 总长度 41,023 为准；41,023 ≤ 65,536，满页帧在限内，无须拒绝或重新分页。`authorization_context_ref` 取 16 字节 session_id（与 `handshake.rs` 的 `encode_post_frame` 一致；另一候选 `credential_id` 同样 16 字节，结论不受影响）。回环 peer（`examples/s05_file_peer.rs`）用实验本地帧、不是真实 Control 载体，仓库内目前没有文件帧发送方（PROTOCOL-v1 §9 明言“模型内尚无文件帧发送方”），本次实测按冻结载体规则构造。§14.2 表中 (a) 的 NOT_VERIFIED 自本节起更新为**已实测（回环层）**；(b)(c) 与端到端验收状态不变；D-03 保持 OPEN 一字不动。
+结论：**40,997 与实测 Control 总长度不一致**——40,997 只是页本身；**41,023 是指定字段值（16 字节授权上下文引用、generation=1）下的实测 Control 总长度，不是所有情况下的绝对编码上限**（generation 为变长编码，代次增大时长度可能变化）；**生产检查仍以实际序列化 Control 长度 ≤65,536 为准**。41,023 ≤ 65,536，满页帧在限内，无须拒绝或重新分页。`authorization_context_ref` 取 16 字节 session_id（与 `handshake.rs` 的 `encode_post_frame` 一致；另一候选 `credential_id` 同样 16 字节，结论不受影响）。回环 peer（`examples/s05_file_peer.rs`）用实验本地帧、不是真实 Control 载体，仓库内目前没有文件帧发送方（PROTOCOL-v1 §9 明言“模型内尚无文件帧发送方”），本次实测按冻结载体规则构造。§14.2 表中 (a) 的 NOT_VERIFIED 自本节起更新为**已实测（回环层）**；(b)(c) 与端到端验收状态不变；D-03 保持 OPEN 一字不动。
+
+**QFCORE-ADR-035（2026-11-23，思考 5m29s，CONDITIONAL-NO-GO）**：Q1 通过（1,024 冻结）、Q3 通过（(a) CLOSED）、Q2 数值 64 冻结但语义待通过——剩余 D05-R1（非满批前进保证）、D05-R2（非法确认不得推进位图）；D-05 保持 OPEN。本分支已实现 D05-R1／D05-R2（确认请求机制见 §8.1，`resume.rs`：`AckRequest`／`flush_ack_on_request`／已发送记录／先验证再应用；新增回归测试见 `resume.rs` 的 `d05_r1_*` 与 `d05_r2_*`），待下一轮差异复核（预期 ADR-036）确认后方可改判。
 
 ## 15. 验收追溯（对照任务书 §1）
 

@@ -71,7 +71,13 @@
 //! at the end of a transfer. Confirmation semantics are unchanged:
 //! only chunks covered by a batch the sender has applied count as
 //! sender-known confirmed; the sender applies a batch with
-//! [`ResumeSender::apply_ack_batch`] (idempotent).
+//! [`ResumeSender::apply_ack_batch`] (validate-then-apply: a batch
+//! may only confirm chunks this sender generation actually sent,
+//! or chunks already confirmed through the trusted resume-restore
+//! path — QFCORE-ADR-035 D05-R2). A partial batch must never stall
+//! the transfer: when the sender's in-flight window is exhausted
+//! it issues an [`AckRequest`] and the receiver must flush the
+//! remainder on request (QFCORE-ADR-035 D05-R1).
 //!
 //! This module performs no real file I/O and no network I/O: the
 //! transport is injected by the caller (FaultChannel in tests, real
@@ -121,6 +127,11 @@ pub enum ResumeError {
     /// the accepted manifest). Distinct from [`ResumeError::SkippedChunk`],
     /// which is an in-range gap: this is a malformed file message.
     ChunkIndexOutOfRange,
+    /// An ack batch claims a chunk this sender generation never
+    /// sent and that was not confirmed through the trusted
+    /// resume-restore path (QFCORE-ADR-035 D05-R2). The whole
+    /// batch is rejected; the confirmed bitmap is unchanged.
+    UnsentChunkAck,
     /// A chunk payload does not hash to the manifest entry.
     ChunkHashMismatch,
     /// A chunk payload length does not match the manifest entry.
@@ -174,6 +185,10 @@ impl ResumeError {
             ResumeError::ManifestConflict => "MANIFEST_CONFLICT",
             // ADR-033 FT-033-06: out of range for the manifest.
             ResumeError::ChunkIndexOutOfRange => "MALFORMED_FRAME",
+            // QFCORE-ADR-035 D05-R2: an ack for a chunk the sender
+            // never sent is a sequence violation by the peer, not a
+            // malformed frame and not a retryable fault.
+            ResumeError::UnsentChunkAck => "SEQUENCE_VIOLATION",
             ResumeError::AlreadyComplete => "SEQUENCE_VIOLATION",
             ResumeError::FileHashMismatch => "MALFORMED_FRAME",
         }
@@ -258,6 +273,32 @@ impl ChunkAckBatch {
             ));
         }
         Self::new(indices)
+    }
+}
+
+/// A sender-issued request for the receiver to flush its pending
+/// (partial) ack batch now (QFCORE-ADR-035 D05-R1).
+///
+/// Carries only the sender's current generation: the receiver
+/// validates it like any other generation-bound message
+/// (`WrongGeneration` on mismatch) and refuses on a closed
+/// receiver. The transfer / session binding of the request is the
+/// adapter's job, as with `ChunkAckBatch` itself.
+///
+/// Frozen rule (FILE-TRANSFER-v1 §8.1): when the sender's
+/// in-flight window is exhausted and it has no new chunk to send
+/// while unconfirmed chunks remain, it MUST issue an ack request
+/// before waiting further; the receiver MUST flush the remainder
+/// on request instead of holding it for a full batch of 64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckRequest {
+    generation: u64,
+}
+
+impl AckRequest {
+    /// The generation this request was issued for.
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -422,6 +463,27 @@ impl ResumeReceiver {
             return Some(batch);
         }
         self.ack_pending.flush()
+    }
+
+    /// Flush the pending ack remainder on an explicit sender
+    /// request (QFCORE-ADR-035 D05-R1). Returns a queued full
+    /// batch first if one is waiting; `Ok(None)` when nothing is
+    /// pending anywhere. A request with a stale generation is
+    /// rejected (`WrongGeneration`) and flushes nothing; a closed
+    /// receiver rejects with `SessionClosed`.
+    pub fn flush_ack_on_request(
+        &mut self,
+        request: AckRequest,
+    ) -> Result<Option<ChunkAckBatch>, ResumeError> {
+        if self.state == ReceiverState::Closed {
+            self.rejected_total += 1;
+            return Err(ResumeError::SessionClosed);
+        }
+        if request.generation != self.generation {
+            self.rejected_total += 1;
+            return Err(ResumeError::WrongGeneration);
+        }
+        Ok(self.flush_ack_batch())
     }
 
     /// Accept a manifest for the current generation. Only valid from
@@ -670,12 +732,23 @@ impl ResumeReceiver {
 /// only ever yields unconfirmed chunks, in index order, so a
 /// confirmed chunk is never re-sent by construction; the
 /// `sent_confirmed_total` counter is the auditable proof (must stay 0).
+///
+/// It also keeps a per-chunk record of what this sender generation
+/// actually handed out (`sent`): only sent chunks — or chunks
+/// already confirmed through the trusted resume-restore path —
+/// may be confirmed by an ordinary ack batch
+/// (QFCORE-ADR-035 D05-R2).
 #[derive(Debug)]
 pub struct ResumeSender {
     generation: u64,
     manifest: Manifest,
     data: Vec<u8>,
     confirmed: Vec<bool>,
+    /// Chunks handed out by this sender generation (`next_chunk` /
+    /// `chunk_at`). Starts empty on `resume()`: nothing has been
+    /// sent yet in the new generation, even though `confirmed` may
+    /// already hold chunks restored from the receiver.
+    sent: Vec<bool>,
     sent_total: u64,
     sent_confirmed_total: u64,
     sent_unconfirmed_total: u64,
@@ -716,6 +789,7 @@ impl ResumeSender {
             manifest,
             data,
             confirmed: vec![false; count],
+            sent: vec![false; count],
             sent_total: 0,
             sent_confirmed_total: 0,
             sent_unconfirmed_total: 0,
@@ -756,6 +830,12 @@ impl ResumeSender {
         self.confirmed.iter().filter(|b| **b).count()
     }
 
+    /// Number of distinct chunks this sender generation has handed
+    /// out at least once (`next_chunk` / `chunk_at`).
+    pub fn sent_count(&self) -> usize {
+        self.sent.iter().filter(|b| **b).count()
+    }
+
     /// Total chunks handed out (all generations of this sender object).
     pub const fn sent_total(&self) -> u64 {
         self.sent_total
@@ -773,19 +853,62 @@ impl ResumeSender {
 
     /// Mark a chunk confirmed (receiver ack). Out-of-range or
     /// already-confirmed indices are ignored (idempotent ack).
+    ///
+    /// Low-level unvalidated primitive: only tests and the trusted
+    /// resume-restore setup may call this directly. Wire-facing
+    /// callers MUST use [`ResumeSender::apply_ack_batch`], which
+    /// validates every index before applying anything
+    /// (QFCORE-ADR-035 D05-R2).
     pub fn mark_confirmed(&mut self, index: u32) {
         if let Some(slot) = self.confirmed.get_mut(index as usize) {
             *slot = true;
         }
     }
 
-    /// Apply one batched ack: every index in the batch is marked
-    /// confirmed (idempotent; out-of-range indices are ignored, as
-    /// in [`ResumeSender::mark_confirmed`]). Only chunks covered by
-    /// an applied batch count as sender-known confirmed.
-    pub fn apply_ack_batch(&mut self, batch: &ChunkAckBatch) {
+    /// Apply one batched ack: validate first, then apply
+    /// (QFCORE-ADR-035 D05-R2). Every index in the batch must be
+    /// in range AND either handed out by this sender generation
+    /// (`sent`) or already confirmed through the trusted
+    /// resume-restore path (`confirmed` as restored by
+    /// [`ResumeSender::resume`]). Any index that fails validation
+    /// rejects the WHOLE batch — nothing is applied, the confirmed
+    /// bitmap is unchanged (no partial application):
+    ///
+    /// * index at or beyond `chunk_count` →
+    ///   [`ResumeError::ChunkIndexOutOfRange`] (`MALFORMED_FRAME`);
+    /// * in range but never sent and not restore-confirmed →
+    ///   [`ResumeError::UnsentChunkAck`] (`SEQUENCE_VIOLATION`).
+    ///
+    /// A repeated batch for already-confirmed chunks is accepted
+    /// idempotently (no state change). The batch's transfer /
+    /// generation binding is the adapter's job; this method checks
+    /// only the per-chunk send record, which is all the model can
+    /// know.
+    pub fn apply_ack_batch(&mut self, batch: &ChunkAckBatch) -> Result<(), ResumeError> {
         for index in batch.indices() {
-            self.mark_confirmed(*index);
+            let idx = *index as usize;
+            if idx >= self.manifest.chunks.len() {
+                return Err(ResumeError::ChunkIndexOutOfRange);
+            }
+            if !self.sent[idx] && !self.confirmed[idx] {
+                return Err(ResumeError::UnsentChunkAck);
+            }
+        }
+        for index in batch.indices() {
+            self.confirmed[*index as usize] = true;
+        }
+        Ok(())
+    }
+
+    /// Issue an explicit ack request for the receiver to flush its
+    /// pending (partial) batch now (QFCORE-ADR-035 D05-R1). The
+    /// caller MUST issue one when its in-flight window is exhausted
+    /// and it has no new chunk to send while unconfirmed chunks
+    /// remain; waiting silently for a full batch of 64 would
+    /// deadlock the transfer (see FILE-TRANSFER-v1 §8.1).
+    pub const fn ack_request(&self) -> AckRequest {
+        AckRequest {
+            generation: self.generation,
         }
     }
 
@@ -797,6 +920,7 @@ impl ResumeSender {
         let chunk = self.manifest.chunks[index as usize];
         let start = index as usize * CHUNK_SIZE as usize;
         let piece = self.data[start..start + chunk.len as usize].to_vec();
+        self.sent[index as usize] = true;
         self.sent_total += 1;
         if self.confirmed[index as usize] {
             self.sent_confirmed_total += 1;
@@ -826,6 +950,7 @@ impl ResumeSender {
         let chunk = self.manifest.chunks[idx];
         let start = idx * CHUNK_SIZE as usize;
         let piece = self.data[start..start + chunk.len as usize].to_vec();
+        self.sent[idx] = true;
         self.sent_total += 1;
         self.sent_unconfirmed_total += 1;
         Some(piece)
@@ -1024,15 +1149,20 @@ mod tests {
         let bytes = data(100_000);
         let manifest = make_manifest([7u8; 16], "ack.bin", &bytes);
         let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        // QFCORE-ADR-035 D05-R2: only chunks this sender generation
+        // actually handed out may be confirmed by an ordinary batch.
+        // Send chunks 0 and 2 first, then apply the batch.
+        assert!(sender.chunk_at(0).is_some());
+        assert!(sender.chunk_at(2).is_some());
         // A batch covering chunks 0 and 2 leaves 1 and 3 unconfirmed.
         let batch = ChunkAckBatch::new(vec![0, 2]).unwrap();
-        sender.apply_ack_batch(&batch);
+        sender.apply_ack_batch(&batch).unwrap();
         assert_eq!(sender.confirmed_bitmap(), &[true, false, true, false]);
         assert_eq!(sender.confirmed_count(), 2);
         // next_chunk skips confirmed chunks; re-applying the same
         // batch changes nothing.
         assert_eq!(sender.next_chunk().unwrap().0, 1);
-        sender.apply_ack_batch(&batch);
+        sender.apply_ack_batch(&batch).unwrap();
         assert_eq!(sender.confirmed_bitmap(), &[true, false, true, false]);
         assert_eq!(sender.sent_confirmed_total(), 0);
     }
@@ -1057,7 +1187,7 @@ mod tests {
             // The sender only learns a chunk is confirmed when a
             // batch arrives — nothing is known mid-batch.
             while let Some(batch) = receiver.take_ack_batch() {
-                sender.apply_ack_batch(&batch);
+                sender.apply_ack_batch(&batch).unwrap();
                 batches.push(batch);
             }
         }
@@ -1068,11 +1198,253 @@ mod tests {
         let rest = receiver.flush_ack_batch().expect("flush returns 6");
         assert_eq!(rest.len(), 6);
         assert_eq!(rest.indices(), &(64..70).collect::<Vec<u32>>());
-        sender.apply_ack_batch(&rest);
+        sender.apply_ack_batch(&rest).unwrap();
         assert_eq!(sender.confirmed_count(), 70);
         assert!(sender.is_complete());
         assert_eq!(receiver.state(), ReceiverState::Complete);
         assert_eq!(receiver.assemble().unwrap(), bytes);
         assert_eq!(receiver.flush_ack_batch(), None);
+    }
+
+    // --- QFCORE-ADR-035 D05-R1: partial-batch progress ----------
+
+    #[test]
+    fn d05_r1_single_chunk_flushes_remainder_on_complete() {
+        // 1 chunk: no batch is emitted mid-transfer; the end-of-
+        // transfer flush returns the single confirmation.
+        let bytes = data(CHUNK_SIZE as usize);
+        let manifest = make_manifest([11u8; 16], "one.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        let piece = sender.chunk_at(0).expect("chunk 0");
+        receiver.accept_chunk(1, 0, &piece).unwrap();
+        assert_eq!(receiver.take_ack_batch(), None);
+        let rest = receiver.flush_ack_batch().expect("flush returns 1");
+        assert_eq!(rest.indices(), &[0]);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert!(sender.is_complete());
+        assert_eq!(receiver.state(), ReceiverState::Complete);
+    }
+
+    #[test]
+    fn d05_r1_63_chunks_emit_no_batch_until_flush() {
+        // 63 chunks: the accumulator never fills, so nothing is
+        // emitted until the caller flushes the remainder.
+        let bytes = data(63 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([12u8; 16], "sixtythree.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        for index in 0..63u32 {
+            let piece = sender.chunk_at(index).expect("chunk");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+            assert_eq!(receiver.take_ack_batch(), None);
+        }
+        assert_eq!(receiver.state(), ReceiverState::Complete);
+        let rest = receiver.flush_ack_batch().expect("flush returns 63");
+        assert_eq!(rest.len(), 63);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert!(sender.is_complete());
+    }
+
+    #[test]
+    fn d05_r1_65_chunks_full_batch_plus_one() {
+        // 65 chunks: one full batch of 64 at the 64th confirm, plus
+        // a flush of the final index.
+        let bytes = data(65 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([13u8; 16], "sixtyfive.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        let mut batches = 0;
+        for index in 0..65u32 {
+            let piece = sender.chunk_at(index).expect("chunk");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+            while let Some(batch) = receiver.take_ack_batch() {
+                assert_eq!(batch.len(), 64);
+                sender.apply_ack_batch(&batch).unwrap();
+                batches += 1;
+            }
+        }
+        assert_eq!(batches, 1);
+        let rest = receiver.flush_ack_batch().expect("flush returns 1");
+        assert_eq!(rest.indices(), &[64]);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert!(sender.is_complete());
+        assert_eq!(receiver.assemble().unwrap(), bytes);
+    }
+
+    #[test]
+    fn d05_r1_window_32_deadlock_resolved_by_ack_request() {
+        // ADR-035 §四.2 deadlock: sender window 32 < 64. The
+        // sender sends 32 chunks and has nothing more in flight;
+        // the receiver confirmed 32 but the accumulator holds a
+        // partial batch. WITHOUT an ack request no batch is ever
+        // emitted (the deadlock); WITH the request the receiver
+        // must flush the remainder immediately.
+        let bytes = data(70 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([14u8; 16], "window32.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        // First window: send 32, receiver confirms 32.
+        for index in 0..32u32 {
+            let piece = sender.chunk_at(index).expect("chunk");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+        }
+        // Deadlock, demonstrated: no batch without a request.
+        assert_eq!(receiver.take_ack_batch(), None);
+        assert_eq!(sender.confirmed_count(), 0);
+        // Sender's window is exhausted: it must request, and the
+        // receiver must flush the 32 pending confirmations.
+        let rest = receiver
+            .flush_ack_on_request(sender.ack_request())
+            .expect("request accepted")
+            .expect("request flushes 32");
+        assert_eq!(rest.len(), 32);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert_eq!(sender.confirmed_count(), 32);
+        // Second window: same again for chunks 32..64.
+        for index in 32..64u32 {
+            let piece = sender.chunk_at(index).expect("chunk");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+        }
+        assert_eq!(receiver.take_ack_batch(), None);
+        let rest = receiver
+            .flush_ack_on_request(sender.ack_request())
+            .expect("request accepted")
+            .expect("request flushes 32");
+        assert_eq!(rest.len(), 32);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert_eq!(sender.confirmed_count(), 64);
+        // Tail: 6 chunks, end-of-transfer flush.
+        for index in 64..70u32 {
+            let piece = sender.chunk_at(index).expect("chunk");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+        }
+        let rest = receiver.flush_ack_batch().expect("flush returns 6");
+        assert_eq!(rest.len(), 6);
+        sender.apply_ack_batch(&rest).unwrap();
+        assert!(sender.is_complete());
+        assert_eq!(receiver.assemble().unwrap(), bytes);
+    }
+
+    #[test]
+    fn d05_r1_ack_request_rejected_on_wrong_generation_and_closed() {
+        let bytes = data(2 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([15u8; 16], "req.bin", &bytes);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        let piece = sender.chunk_at(0).expect("chunk 0");
+        receiver.accept_chunk(1, 0, &piece).unwrap();
+        // Stale generation: rejected, nothing flushed.
+        let stale = AckRequest { generation: 2 };
+        assert_eq!(
+            receiver.flush_ack_on_request(stale),
+            Err(ResumeError::WrongGeneration)
+        );
+        let rest = receiver.flush_ack_batch().expect("still pending");
+        assert_eq!(rest.indices(), &[0]);
+        // Closed receiver: rejected.
+        receiver.close();
+        assert_eq!(
+            receiver.flush_ack_on_request(sender.ack_request()),
+            Err(ResumeError::SessionClosed)
+        );
+    }
+
+    // --- QFCORE-ADR-035 D05-R2: illegal acks must not advance ----
+
+    #[test]
+    fn d05_r2_batch_for_unsent_chunks_rejected_atomically() {
+        // The exact case ADR-035 §四.3 cites: a fresh sender that
+        // sent nothing must NOT confirm chunks 0 and 2 from a
+        // batch. The whole batch is rejected; the bitmap is
+        // untouched.
+        let bytes = data(100_000);
+        let manifest = make_manifest([16u8; 16], "unsent.bin", &bytes);
+        let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        let batch = ChunkAckBatch::new(vec![0, 2]).unwrap();
+        assert_eq!(
+            sender.apply_ack_batch(&batch),
+            Err(ResumeError::UnsentChunkAck)
+        );
+        assert_eq!(sender.confirmed_bitmap(), &[false, false, false, false]);
+        assert_eq!(sender.confirmed_count(), 0);
+    }
+
+    #[test]
+    fn d05_r2_batch_with_out_of_range_index_rejected() {
+        let bytes = data(100_000);
+        let manifest = make_manifest([17u8; 16], "range.bin", &bytes);
+        let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        assert!(sender.chunk_at(0).is_some());
+        // Index 99 is beyond chunk_count (4): the whole batch is
+        // rejected and even the legal index 0 stays unconfirmed.
+        let batch = ChunkAckBatch::new(vec![0, 99]).unwrap();
+        assert_eq!(
+            sender.apply_ack_batch(&batch),
+            Err(ResumeError::ChunkIndexOutOfRange)
+        );
+        assert_eq!(sender.confirmed_bitmap(), &[false, false, false, false]);
+    }
+
+    #[test]
+    fn d05_r2_mixed_legal_illegal_batch_rejected_without_partial_apply() {
+        // Only chunk 0 was sent; the batch also claims chunk 1.
+        // No partial application: chunk 0 must NOT become confirmed.
+        let bytes = data(100_000);
+        let manifest = make_manifest([18u8; 16], "mixed.bin", &bytes);
+        let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        assert!(sender.chunk_at(0).is_some());
+        let batch = ChunkAckBatch::new(vec![0, 1]).unwrap();
+        assert_eq!(
+            sender.apply_ack_batch(&batch),
+            Err(ResumeError::UnsentChunkAck)
+        );
+        assert_eq!(sender.confirmed_bitmap(), &[false, false, false, false]);
+        assert_eq!(sender.sent_count(), 1);
+    }
+
+    #[test]
+    fn d05_r2_duplicate_batch_for_sent_chunks_is_idempotent() {
+        let bytes = data(100_000);
+        let manifest = make_manifest([19u8; 16], "dup.bin", &bytes);
+        let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        assert!(sender.chunk_at(0).is_some());
+        assert!(sender.chunk_at(1).is_some());
+        let batch = ChunkAckBatch::new(vec![0, 1]).unwrap();
+        sender.apply_ack_batch(&batch).unwrap();
+        assert_eq!(sender.confirmed_bitmap(), &[true, true, false, false]);
+        sender.apply_ack_batch(&batch).unwrap();
+        assert_eq!(sender.confirmed_bitmap(), &[true, true, false, false]);
+        assert_eq!(sender.confirmed_count(), 2);
+    }
+
+    #[test]
+    fn d05_r2_restored_confirmed_bitmap_is_trusted_path() {
+        // A bitmap restored through the legal ResumeResponse path
+        // is trusted: a batch may re-confirm those indices, but it
+        // may NOT confirm chunks this generation never sent.
+        let bytes = data(100_000);
+        let manifest = make_manifest([20u8; 16], "restored.bin", &bytes);
+        let confirmed = [true, false, true, false];
+        let mut sender = ResumeSender::resume(manifest, bytes, &confirmed, 2).unwrap();
+        // Re-confirming a restore-confirmed index is a harmless
+        // no-op success.
+        let batch = ChunkAckBatch::new(vec![0]).unwrap();
+        sender.apply_ack_batch(&batch).unwrap();
+        assert_eq!(sender.confirmed_bitmap(), &confirmed);
+        // Claiming chunk 1 (never sent in this generation, not
+        // restore-confirmed) is rejected; the restored bitmap is
+        // not overwritten.
+        let batch = ChunkAckBatch::new(vec![1]).unwrap();
+        assert_eq!(
+            sender.apply_ack_batch(&batch),
+            Err(ResumeError::UnsentChunkAck)
+        );
+        assert_eq!(sender.confirmed_bitmap(), &confirmed);
     }
 }
