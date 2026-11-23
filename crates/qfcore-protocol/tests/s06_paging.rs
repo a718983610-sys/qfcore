@@ -343,7 +343,11 @@ fn full_page_bytes() -> (Vec<u8>, [u8; 16]) {
         chunks,
     )
     .expect("1,024-chunk manifest must build");
-    assert_eq!(manifest.page_count(), 1, "1,024 chunks must be exactly one page");
+    assert_eq!(
+        manifest.page_count(),
+        1,
+        "1,024 chunks must be exactly one page"
+    );
     let pages = manifest.pages();
     assert_eq!(pages.len(), 1);
     let page_bytes = pages[0].encode();
@@ -412,7 +416,11 @@ fn s06_d05_full_page_control_serialized_under_64kib() {
     };
     let wire_total = 4 + envelope.encode_to_vec().len();
     let mut session = Session::new();
-    assert_eq!(session.generation(), 1, "fresh session generation must be 1");
+    assert_eq!(
+        session.generation(),
+        1,
+        "fresh session generation must be 1"
+    );
     session
         .accept_file_frame(None, 0, wire_total, wire_total, Some(control_len))
         .expect("full-page file frame must pass accept_file_frame");
@@ -451,10 +459,24 @@ fn s06_d05_full_page_control_overhead_contrast() {
     }
     // 开销单调：空 ref + gen0 最小；gen1 只加 generation 字段；16 字
     // 节 ref 再加 ref 字段。只断言顺序，不手算具体字节数。
-    assert!(floor.len() < gen1.len(), "generation=1 must cost bytes vs 0");
-    assert!(gen1.len() < real.len(), "16-byte ref must cost bytes vs empty ref");
-    assert_eq!(real.len() - gen1.len(), 18, "16-byte ref field is tag+len+16");
-    assert_eq!(gen1.len() - floor.len(), 2, "generation=1 field is tag+varint");
+    assert!(
+        floor.len() < gen1.len(),
+        "generation=1 must cost bytes vs 0"
+    );
+    assert!(
+        gen1.len() < real.len(),
+        "16-byte ref must cost bytes vs empty ref"
+    );
+    assert_eq!(
+        real.len() - gen1.len(),
+        18,
+        "16-byte ref field is tag+len+16"
+    );
+    assert_eq!(
+        gen1.len() - floor.len(),
+        2,
+        "generation=1 field is tag+varint"
+    );
 }
 
 #[test]
