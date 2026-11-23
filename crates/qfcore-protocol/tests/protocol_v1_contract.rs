@@ -475,14 +475,14 @@ fn connect_and_registration_constants_match_ruling() {
 }
 
 #[test]
-fn error_code_table_covers_all_fourteen_required_codes() {
+fn error_code_table_covers_all_sixteen_required_codes() {
     for code in REQUIRED_ERROR_CODES {
         assert!(
             error_retryable(code).is_some(),
             "required error code {code} is missing from the table"
         );
     }
-    assert_eq!(REQUIRED_ERROR_CODES.len(), 14);
+    assert_eq!(REQUIRED_ERROR_CODES.len(), 16);
     assert_eq!(error_retryable("NOT_A_REAL_CODE"), None);
 }
 
@@ -501,6 +501,7 @@ fn error_code_retryable_flags_match_spec() {
         "RECOVERY_DENIED",
         "FRAME_TOO_LARGE",
         "MALFORMED_FRAME",
+        "MANIFEST_CONFLICT",
     ] {
         assert_eq!(
             error_retryable(code),
@@ -509,7 +510,12 @@ fn error_code_retryable_flags_match_spec() {
         );
     }
     // Retryable: re-send after InputReady, reconnect, or run §11 recovery.
-    for code in ["INPUT_NOT_READY", "TRANSPORT_LOST", "FRAME_TIMEOUT"] {
+    for code in [
+        "INPUT_NOT_READY",
+        "TRANSPORT_LOST",
+        "FRAME_TIMEOUT",
+        "CHUNK_HASH_MISMATCH",
+    ] {
         assert_eq!(
             error_retryable(code),
             Some(true),
