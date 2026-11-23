@@ -554,10 +554,7 @@ fn p04_real_loopback_tcp_drop_mid_transfer_then_resume() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(15)))
                 .expect("set timeout");
-            loop {
-                let Some((tag, payload)) = tcp_recv(&mut stream) else {
-                    break; // client dropped the socket: transport lost.
-                };
+            while let Some((tag, payload)) = tcp_recv(&mut stream) {
                 match tag {
                     b'M' => {
                         let m = FileManifest::decode(&payload).expect("manifest decodes");
@@ -647,10 +644,7 @@ fn p04_real_loopback_tcp_drop_mid_transfer_then_resume() {
     let mut resumed =
         ResumeSender::resume(manifest, bytes.clone(), sender.confirmed_bitmap(), 2).unwrap();
     let mut sent_after_resume = 0;
-    loop {
-        let Some((index, piece)) = resumed.next_chunk() else {
-            break;
-        };
+    while let Some((index, piece)) = resumed.next_chunk() {
         assert!(index >= 2, "resumed sender must not re-send chunk {index}");
         tcp_send(&mut client, b'C', &encode_chunk_frame(2, index, &piece));
         sent_after_resume += 1;
