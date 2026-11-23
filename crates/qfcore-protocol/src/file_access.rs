@@ -70,7 +70,9 @@
 //!   implementation-gate acceptance and must not be treated as decided.
 //! - The device-side open-time re-check rule (`openat2` / `O_NOFOLLOW`
 //!   semantics, TOCTOU handling): neither ADR-027 nor ADR-028 ruled on
-//!   it; still undecided, still pending design review.
+//!   it; still undecided, still pending design review. Review material
+//!   (status, candidate options with trade-offs, recommended option):
+//!   `docs/FILE-TRANSFER-v1.md` §14.1, D-07-TOCTOU.
 //! - Issuer-side rules for granting `file.read` to a shared user
 //!   (Q-2 already decides `file.write` must never be granted to a
 //!   shared user; the issuer side itself is not in this module):
@@ -80,6 +82,18 @@
 //!   (QFCORE-ADR-028), but this module still enforces only the TH-06 /
 //!   F-05 subset; the remaining rows are enforced elsewhere — this
 //!   module does not execute the whole matrix.
+//!
+//! Sprint 06 L3 (2026-11-23) adds a review note, not a ruling: the
+//! four undecided items above that belong to file transfer (D-01 file
+//! frame sequencing, D-02 old-generation chunk wire code, D-04 new
+//! transfer-specific wire codes, and the D-07 TOCTOU open-time
+//! re-check rule) are now documented with their status, candidate
+//! options and trade-offs, and a recommended option each, in
+//! `docs/FILE-TRANSFER-v1.md` §14.1. Their status is unchanged —
+//! **not decided, still pending design review** — and nothing in this
+//! module changes with this note: the gate still enforces only the
+//! TH-06 / F-05 subset, and the open-time re-check rule is still not
+//! decided here.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
