@@ -20,15 +20,28 @@
 //! * Recovery is a NEW handshake + NEW generation (+1, monotonic):
 //!   the receiver re-binds to the new generation and rejects any chunk,
 //!   manifest or credential carrying the old generation
-//!   (`RECOVERY_DENIED`). Unconfirmed chunks do NOT revive on their own
+//!   (`SESSION_EXPIRED`, QFCORE-ADR-030 D-02 / ADR-033 FT-033-03:
+//!   an old generation is recoverable by re-authentication, so it
+//!   must not use the permanent-refusal code `RECOVERY_DENIED`).
+//!   Unconfirmed chunks do NOT revive on their own
 //!   — they are re-sent only as part of an explicit resume in the new
 //!   generation.
-//! * Chunk acceptance is strictly in-order over the unconfirmed set:
-//!   a duplicate of a confirmed chunk and a chunk that skips the next
-//!   missing index are both rejected (`SEQUENCE_VIOLATION`) and leave
-//!   the receiver state, bitmap and buffer unchanged. A chunk whose
-//!   payload hash does not match the manifest is rejected
-//!   (`MALFORMED_FRAME`) and likewise changes nothing.
+//! * Chunk acceptance is strictly in-order over the unconfirmed set,
+//!   with one idempotent exception (QFCORE-ADR-033 FT-033-02): a
+//!   re-sent chunk that is already confirmed is accepted as a no-op
+//!   (`Ok(())` — no rewrite, no re-confirmation, bitmap unchanged)
+//!   only when its payload matches the manifest entry (length and
+//!   SHA-256), the generation is the current valid one, and the
+//!   caller has verified a fresh message nonce (see
+//!   [`ResumeReceiver::accept_chunk`]). The same index with
+//!   different content is rejected (`ChunkLengthMismatch` /
+//!   `ChunkHashMismatch`) and never overwrites the confirmed bytes.
+//!   A chunk that skips the next missing index is rejected
+//!   (`SEQUENCE_VIOLATION`); a chunk index at or beyond
+//!   `chunk_count` is rejected as an out-of-range frame
+//!   (`MALFORMED_FRAME`, FT-033-06). A chunk whose payload hash
+//!   does not match the manifest is rejected
+//!   (`CHUNK_HASH_MISMATCH`, FT-033-04) and likewise changes nothing.
 //! * Abnormal close releases input state (TH-10 semantics, via the
 //!   [`Session`] model): on transport loss the logical keys are
 //!   released and unconfirmed inputs are dropped, never replayed. A
@@ -43,7 +56,9 @@
 //! it builds no second manifest type.
 //! Ordering is layered: the storage primitive accepts any valid
 //! chunk idempotently, while this module's `accept_chunk` rejects
-//! skipped chunks (taskbook P0-4); see FILE-TRANSFER-v1 §4.3.
+//! skipped chunks (taskbook P0-4); see FILE-TRANSFER-v1 §4.3. It
+//! accepts a re-sent confirmed chunk idempotently only for a
+//! byte-identical payload (FT-033-02).
 //! Resume-layer bound: in-memory reassembly is capped at
 //! `MAX_FILE_LEN` (1 GiB); larger files must stream via the
 //! file-transfer receiver, not this module.
@@ -82,6 +97,10 @@ pub enum ResumeError {
     DuplicateChunk,
     /// A chunk arrived that skips the next missing index (gap).
     SkippedChunk,
+    /// A chunk index at or beyond `chunk_count` (out of range for
+    /// the accepted manifest). Distinct from [`ResumeError::SkippedChunk`],
+    /// which is an in-range gap: this is a malformed file message.
+    ChunkIndexOutOfRange,
     /// A chunk payload does not hash to the manifest entry.
     ChunkHashMismatch,
     /// A chunk payload length does not match the manifest entry.
@@ -90,6 +109,12 @@ pub enum ResumeError {
     /// chunk list inconsistent with `file_len`, bad file name, bad
     /// transfer id, oversize file, bad wire encoding).
     ManifestInvalid,
+    /// A manifest re-presented for a transfer that is already
+    /// `Receiving` carries the same `transfer_id` but differs in
+    /// at least one immutable field (full `Manifest` equality,
+    /// ADR-030 §四). The stored manifest, state and confirmed
+    /// bitmap are left untouched.
+    ManifestConflict,
     /// A chunk arrived after the transfer already completed.
     AlreadyComplete,
     /// The assembled file hash does not match the manifest.
@@ -98,15 +123,37 @@ pub enum ResumeError {
 
 impl ResumeError {
     /// PROTOCOL-v1 §8 wire error code for this rejection.
+    ///
+    /// `MALFORMED_FRAME` results require the caller to close the
+    /// session (PROTOCOL-v1 §8; cf. `frame::FrameRejection::closes_session`,
+    /// where `MALFORMED_FRAME` always closes). This module itself
+    /// performs no close, and there is currently no in-crate consumer
+    /// that maps a `ResumeError` code to a session close — the close
+    /// is the caller's duty, and the absence of a consumer must not
+    /// be read as the close being optional.
     pub const fn code(self) -> &'static str {
         match self {
-            ResumeError::WrongGeneration => "RECOVERY_DENIED",
+            // ADR-030 D-02 / ADR-033 FT-033-03: an old generation is
+            // recoverable by re-authentication, so it maps to
+            // SESSION_EXPIRED, never to the permanent-refusal code
+            // RECOVERY_DENIED. This mapping is global: `reauth()`
+            // with a non-monotonic generation reports the same code
+            // through this same variant.
+            ResumeError::WrongGeneration => "SESSION_EXPIRED",
             ResumeError::SessionClosed => "SESSION_EXPIRED",
             ResumeError::NotReady => "INPUT_NOT_READY",
             ResumeError::DuplicateChunk | ResumeError::SkippedChunk => "SEQUENCE_VIOLATION",
-            ResumeError::ChunkHashMismatch
-            | ResumeError::ChunkLengthMismatch
-            | ResumeError::ManifestInvalid => "MALFORMED_FRAME",
+            // ADR-033 FT-033-04: a hash mismatch is a bounded-retry
+            // chunk fault, not a malformed frame. Split out of the
+            // MALFORMED_FRAME group on its own; ChunkLengthMismatch
+            // and ManifestInvalid stay MALFORMED_FRAME.
+            ResumeError::ChunkHashMismatch => "CHUNK_HASH_MISMATCH",
+            ResumeError::ChunkLengthMismatch | ResumeError::ManifestInvalid => "MALFORMED_FRAME",
+            // ADR-033 FT-033-05: same transfer_id, different
+            // immutable fields.
+            ResumeError::ManifestConflict => "MANIFEST_CONFLICT",
+            // ADR-033 FT-033-06: out of range for the manifest.
+            ResumeError::ChunkIndexOutOfRange => "MALFORMED_FRAME",
             ResumeError::AlreadyComplete => "SEQUENCE_VIOLATION",
             ResumeError::FileHashMismatch => "MALFORMED_FRAME",
         }
@@ -216,6 +263,17 @@ impl ResumeReceiver {
                     if *stored == manifest {
                         return Ok(());
                     }
+                    // ADR-033 FT-033-05: same transfer_id but at
+                    // least one immutable field differs (full
+                    // `Manifest` equality, ADR-030 §四) — a manifest
+                    // conflict, not a generic not-ready. The stored
+                    // manifest, state and confirmed bitmap are left
+                    // untouched. A different transfer_id is out of
+                    // this ruling's scope and stays NotReady.
+                    if stored.transfer_id == manifest.transfer_id {
+                        self.rejected_total += 1;
+                        return Err(ResumeError::ManifestConflict);
+                    }
                 }
             }
             self.rejected_total += 1;
@@ -243,9 +301,41 @@ impl ResumeReceiver {
     }
 
     /// Accept one chunk. Strictly in-order over the unconfirmed set:
-    /// only `next_missing()` is accepted. Duplicates of confirmed
-    /// chunks, gaps, wrong-generation frames, wrong lengths and hash
+    /// only `next_missing()` is accepted — except for the idempotent
+    /// re-send of an already-confirmed chunk (QFCORE-ADR-033
+    /// FT-033-02): when `index` is already confirmed, the payload is
+    /// verified against the manifest entry (length, then SHA-256)
+    /// and, if it matches byte-for-byte, the call returns `Ok(())`
+    /// as a no-op — no rewrite of the reassembly buffer, no
+    /// re-confirmation, no bitmap change. The same index with
+    /// different content is rejected (`ChunkLengthMismatch` /
+    /// `ChunkHashMismatch`) and never overwrites the confirmed
+    /// bytes. Gaps, wrong-generation frames, wrong lengths and hash
     /// mismatches are rejected and change nothing.
+    ///
+    /// Caller responsibility — generation, authorization and nonce:
+    /// this function checks that `generation` equals the receiver's
+    /// current generation, but it takes no nonce and performs no
+    /// replay check of its own. The caller (input layer) MUST have
+    /// verified, before calling, that the message carries a fresh
+    /// nonce for this generation (PROTOCOL-v1 §9 nonce window, as
+    /// enforced for control inputs by `Session::accept_input`) and
+    /// that the sender holds a currently valid `file.write`
+    /// authorization for this transfer. The idempotent accept above
+    /// is only valid under that precondition. Verified 2026-11-23:
+    /// no in-crate production caller wires file chunks through
+    /// `Session::accept_input` into this receiver yet (only tests
+    /// call `accept_chunk`), so this is a documented precondition on
+    /// the future caller, not a guarantee about an existing call site.
+    ///
+    /// Index classification (QFCORE-ADR-033 FT-033-06): `index >=
+    /// chunk_count` is an out-of-range file message and returns
+    /// `ChunkIndexOutOfRange` (`MALFORMED_FRAME`); an in-range index
+    /// that is not the next missing chunk returns `SkippedChunk`
+    /// (`SEQUENCE_VIOLATION`). A `MALFORMED_FRAME` result requires
+    /// the caller to close the session (PROTOCOL-v1 §8); this module
+    /// performs no close itself, and there is currently no in-crate
+    /// consumer that maps a `ResumeError` code to a session close.
     pub fn accept_chunk(
         &mut self,
         generation: u64,
@@ -278,12 +368,31 @@ impl ResumeReceiver {
             .expect("manifest present in Receiving");
         let idx = index as usize;
         if idx >= manifest.chunks.len() {
+            // FT-033-06: out of range for the manifest — a malformed
+            // file message, not a sequence gap.
             self.rejected_total += 1;
-            return Err(ResumeError::SkippedChunk);
+            return Err(ResumeError::ChunkIndexOutOfRange);
         }
         if self.confirmed[idx] {
-            self.rejected_total += 1;
-            return Err(ResumeError::DuplicateChunk);
+            // FT-033-02: idempotent re-send of a confirmed chunk.
+            // Same content (length, then SHA-256, both against the
+            // manifest entry) is accepted as a no-op: no rewrite, no
+            // re-confirmation, no bitmap change, no rejection counted.
+            // Different content is rejected and never overwrites the
+            // confirmed bytes. Generation was already checked above,
+            // so this only runs under the current valid authorization;
+            // the fresh-nonce precondition is the caller's (see docs).
+            let chunk = manifest.chunks[idx];
+            if data.len() as u32 != chunk.len {
+                self.rejected_total += 1;
+                return Err(ResumeError::ChunkLengthMismatch);
+            }
+            let digest: [u8; 32] = Sha256::digest(data).into();
+            if digest != chunk.sha256 {
+                self.rejected_total += 1;
+                return Err(ResumeError::ChunkHashMismatch);
+            }
+            return Ok(());
         }
         match self.next_missing() {
             Some(next) if next == index => {}

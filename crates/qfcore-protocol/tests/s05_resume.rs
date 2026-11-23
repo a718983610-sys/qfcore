@@ -302,7 +302,7 @@ fn p04_break_before_final_confirmation() {
 // --- Rejections: duplicates, gaps, old generation, hash ------------------
 
 #[test]
-fn p04_duplicate_confirmation_rejected_state_unchanged() {
+fn p04_confirmed_chunk_resend_idempotent_same_content_rejected_if_different() {
     let (bytes, manifest) = fixture();
     let mut receiver = ResumeReceiver::new(1);
     receiver.accept_manifest(manifest.clone(), 1).unwrap();
@@ -311,19 +311,39 @@ fn p04_duplicate_confirmation_rejected_state_unchanged() {
     let bitmap_before = receiver.confirmed_bitmap().to_vec();
     let state_before = receiver.state();
     let rejected_before = receiver.rejected_total;
-    // Re-sending the confirmed chunk 0 is rejected; nothing changes.
-    let err = receiver.accept_chunk(1, 0, &chunk0).unwrap_err();
-    assert_eq!(err, ResumeError::DuplicateChunk);
-    assert_eq!(err.code(), "SEQUENCE_VIOLATION");
+    // FT-033-02: re-sending the confirmed chunk 0 with identical
+    // bytes is an idempotent accept — Ok(()), nothing changes, and
+    // no rejection is counted.
+    receiver.accept_chunk(1, 0, &chunk0).unwrap();
     assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
     assert_eq!(receiver.state(), state_before);
-    assert_eq!(receiver.rejected_total, rejected_before + 1);
-    // The transfer still completes normally afterwards.
-    let mut sender = ResumeSender::resume(manifest, bytes, receiver.confirmed_bitmap(), 1).unwrap();
+    assert_eq!(receiver.rejected_total, rejected_before);
+    // Same index, different content: hash mismatch — rejected, and
+    // the confirmed bytes are never overwritten.
+    let mut tampered = chunk0.clone();
+    tampered[0] ^= 0xFF;
+    let err = receiver.accept_chunk(1, 0, &tampered).unwrap_err();
+    assert_eq!(err, ResumeError::ChunkHashMismatch);
+    assert_eq!(err.code(), "CHUNK_HASH_MISMATCH");
+    assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
+    assert_eq!(receiver.state(), state_before);
+    // Same index, wrong length: length mismatch — rejected likewise.
+    let err = receiver
+        .accept_chunk(1, 0, &chunk0[..CHUNK_SIZE as usize - 1])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::ChunkLengthMismatch);
+    assert_eq!(err.code(), "MALFORMED_FRAME");
+    assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
+    assert_eq!(receiver.rejected_total, rejected_before + 2);
+    // The transfer still completes normally afterwards, and the
+    // assembled file is the original bytes (nothing overwritten).
+    let mut sender =
+        ResumeSender::resume(manifest, bytes.clone(), receiver.confirmed_bitmap(), 1).unwrap();
     let mut channel = FaultChannel::new(WeaknetConfig::default());
     let delivered = pump_chunks(&mut channel, &mut sender, &mut receiver, 0, 10);
     assert_eq!(delivered, 3);
     assert_eq!(receiver.state(), ReceiverState::Complete);
+    assert_eq!(receiver.assemble().unwrap(), bytes);
 }
 
 #[test]
@@ -360,7 +380,7 @@ fn p04_old_generation_chunk_rejected_after_reauth() {
     for (gen, index, piece) in [(1u64, 2u32, chunk2.clone()), (1u64, 0u32, chunk0.clone())] {
         let err = receiver.accept_chunk(gen, index, &piece).unwrap_err();
         assert_eq!(err, ResumeError::WrongGeneration);
-        assert_eq!(err.code(), "RECOVERY_DENIED");
+        assert_eq!(err.code(), "SESSION_EXPIRED");
     }
     assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
     // The same chunk under the new generation is accepted.
@@ -398,7 +418,7 @@ fn p04_hash_mismatch_chunk_rejected_state_unchanged() {
     tampered[0] ^= 0xFF;
     let err = receiver.accept_chunk(1, 0, &tampered).unwrap_err();
     assert_eq!(err, ResumeError::ChunkHashMismatch);
-    assert_eq!(err.code(), "MALFORMED_FRAME");
+    assert_eq!(err.code(), "CHUNK_HASH_MISMATCH");
     assert_eq!(receiver.confirmed_bitmap(), &[false, false, false, false]);
     assert_eq!(receiver.state(), ReceiverState::Receiving);
     // The untampered chunk is then accepted normally.

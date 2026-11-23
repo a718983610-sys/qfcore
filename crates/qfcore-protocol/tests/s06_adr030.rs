@@ -7,7 +7,11 @@
 //!   an advanced chunk is rejected and never enters the confirmed
 //!   bitmap, repeat acks are idempotent.
 //! - D-02 old-generation wire code: covered at the Session level in
-//!   `lib.rs` (`d02_*`); this file does not repeat it.
+//!   `lib.rs` (`d02_*`); this file adds the ResumeReceiver file-chunk
+//!   regression (`d02_resume_receiver_old_generation_file_chunks`,
+//!   `d02_closed_receiver_still_returns_session_expired`,
+//!   `d02_resume_error_code_table`) — real file chunks through the
+//!   receiver, not `InputPointer`.
 //! - D-04 transfer-specific wire codes (scheme B): the two new codes
 //!   round-trip through the proto maps and are accepted by the
 //!   strict scanner on both the Error and the Handshake paths; an
@@ -17,14 +21,18 @@
 //!   this file does not repeat it.
 //!
 //! What these tests deliberately do NOT cover (out of this round's
-//! scope, see the delivery report): the resume layer's
-//! `ResumeError::WrongGeneration` still maps to `RECOVERY_DENIED`,
-//! and its `ChunkHashMismatch` still maps to `MALFORMED_FRAME` —
-//! both contradict the ADR-030 design doc until a follow-up ruling
-//! or decision updates the model layer. The doc-level rules are
-//! recorded in `docs/FILE-TRANSFER-v1.md` §7.4 / §8.3.
+//! scope): the `contract.rs` retry table for the two new codes and
+//! the version-capability gate (FT-033-07, another lane), and the
+//! real-wire FILE carrier / frame_seq namespace sync (FT-033-01,
+//! docs lane). FT-033-03 / FT-033-04 closed the two resume-layer
+//! mappings this file previously recorded as open: `WrongGeneration`
+//! now maps to `SESSION_EXPIRED` and `ChunkHashMismatch` to
+//! `CHUNK_HASH_MISMATCH` (see `d02_*` / `d04_*` below). The
+//! `reauth()` non-monotonic path shares the `WrongGeneration`
+//! mapping, so it reports `SESSION_EXPIRED` too.
 
 use prost::Message;
+use qfcore_protocol::contract::{error_retryable, REQUIRED_ERROR_CODES};
 use qfcore_protocol::file_transfer::{chunk_data, FileReceiver, Manifest, CHUNK_SIZE};
 use qfcore_protocol::frame::{FrameError, RejectLayer};
 use qfcore_protocol::proto::generated::{Envelope, Error as ProtoError, Handshake};
@@ -32,7 +40,7 @@ use qfcore_protocol::proto::{
     decode_trusted_frame, encode_frame, error_code_str_to_proto, proto_error_code_to_str,
     TrustedInner,
 };
-use qfcore_protocol::resume::{ResumeError, ResumeReceiver, ResumeSender};
+use qfcore_protocol::resume::{ReceiverState, ResumeError, ResumeReceiver, ResumeSender};
 
 fn data(n: usize) -> Vec<u8> {
     (0..n)
@@ -101,7 +109,10 @@ fn d01_duplicate_chunk_layered_semantics() {
     // an already-confirmed chunk with matching bytes is accepted
     // idempotently — Ok(false), no rewrite, no state change.
     // Protocol layer (ResumeReceiver::accept_chunk): the same
-    // duplicate is rejected (DuplicateChunk) and changes nothing.
+    // duplicate is accepted idempotently (FT-033-02) — Ok(()), no
+    // rewrite, no re-confirmation, no rejection counted — but only
+    // for byte-identical content; different content is rejected and
+    // never overwrites the confirmed chunk.
     // Both halves of the frozen layering must hold at once.
     let dir = std::env::temp_dir().join(format!("qfcore-s06-d01-dup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -116,11 +127,21 @@ fn d01_duplicate_chunk_layered_semantics() {
     let mut protocol = ResumeReceiver::new(1);
     protocol.accept_manifest(manifest, 1).unwrap();
     protocol.accept_chunk(1, 0, &bytes[..CHUNK_SIZE]).unwrap();
-    let err = protocol
+    let rejected_before = protocol.rejected_total;
+    protocol
         .accept_chunk(1, 0, &bytes[..CHUNK_SIZE])
-        .expect_err("protocol layer must reject a duplicate chunk");
-    assert_eq!(err, ResumeError::DuplicateChunk);
+        .expect("identical re-send of a confirmed chunk is idempotent");
     assert_eq!(protocol.confirmed_count(), 1);
+    assert_eq!(protocol.rejected_total, rejected_before);
+    let mut tampered = bytes[..CHUNK_SIZE].to_vec();
+    tampered[0] ^= 0xFF;
+    let err = protocol
+        .accept_chunk(1, 0, &tampered)
+        .expect_err("different content for a confirmed chunk must be rejected");
+    assert_eq!(err, ResumeError::ChunkHashMismatch);
+    assert_eq!(err.code(), "CHUNK_HASH_MISMATCH");
+    assert_eq!(protocol.confirmed_count(), 1);
+    assert_eq!(protocol.rejected_total, rejected_before + 1);
 }
 
 #[test]
@@ -263,4 +284,269 @@ fn d04_manifest_identity_compares_all_immutable_fields() {
     };
     assert_eq!(base.manifest_sha256, renamed.manifest_sha256);
     assert_ne!(base, renamed);
+
+    // Receiver level (FT-033-05): re-presenting the renamed
+    // manifest while Receiving returns MANIFEST_CONFLICT and changes
+    // nothing — the stored manifest, state and confirmed bitmap all
+    // survive. The byte-identical manifest is still an idempotent
+    // no-op, and a manifest for a *different* transfer_id stays
+    // NotReady (out of this ruling's scope). A multi-chunk file is
+    // used here so the receiver is still Receiving (not Complete)
+    // after confirming chunk 0.
+    let (big_bytes, big_base) = manifest_for(&data(70_000), "report.txt");
+    let big_renamed = {
+        let (file_sha256, chunks) = chunk_data(&big_bytes);
+        Manifest::new(
+            [0xabu8; 16],
+            "other.txt",
+            big_bytes.len() as u64,
+            file_sha256,
+            chunks,
+        )
+        .unwrap()
+    };
+    assert_ne!(big_base, big_renamed);
+    let mut receiver = ResumeReceiver::new(1);
+    receiver.accept_manifest(big_base.clone(), 1).unwrap();
+    receiver
+        .accept_chunk(1, 0, &big_bytes[..CHUNK_SIZE])
+        .unwrap();
+    assert_eq!(receiver.state(), ReceiverState::Receiving);
+    let bitmap_before = receiver.confirmed_bitmap().to_vec();
+    let err = receiver
+        .accept_manifest(big_renamed, 1)
+        .expect_err("same transfer_id, different immutable fields");
+    assert_eq!(err, ResumeError::ManifestConflict);
+    assert_eq!(err.code(), "MANIFEST_CONFLICT");
+    assert_eq!(receiver.manifest(), Some(&big_base));
+    assert_eq!(receiver.state(), ReceiverState::Receiving);
+    assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
+    // Identical re-presentation is still fine afterwards.
+    receiver.accept_manifest(big_base.clone(), 1).unwrap();
+    assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
+    // A different transfer_id is not a conflict: still NotReady.
+    let other_id = {
+        let (file_sha256, chunks) = chunk_data(&big_bytes);
+        Manifest::new(
+            [0x99u8; 16],
+            "report.txt",
+            big_bytes.len() as u64,
+            file_sha256,
+            chunks,
+        )
+        .unwrap()
+    };
+    let err = receiver
+        .accept_manifest(other_id, 1)
+        .expect_err("different transfer_id while Receiving");
+    assert_eq!(err, ResumeError::NotReady);
+    assert_eq!(err.code(), "INPUT_NOT_READY");
+    assert_eq!(receiver.manifest(), Some(&big_base));
+    assert_eq!(receiver.state(), ReceiverState::Receiving);
+    assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
+}
+
+// --- D-01: idempotent re-send of a confirmed chunk (FT-033-02) ---
+
+#[test]
+fn d01_idempotent_confirmed_chunk_accepts_same_content_only() {
+    let (bytes, manifest) = manifest_for(&data(70_000), "idem.bin");
+    let mut receiver = ResumeReceiver::new(1);
+    receiver.accept_manifest(manifest.clone(), 1).unwrap();
+    receiver.accept_chunk(1, 0, &bytes[..CHUNK_SIZE]).unwrap();
+    receiver
+        .accept_chunk(1, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .unwrap();
+    assert_eq!(receiver.confirmed_bitmap(), &[true, true, false]);
+    let rejected_before = receiver.rejected_total;
+    // Identical re-send of confirmed chunk 1: Ok, a no-op.
+    receiver
+        .accept_chunk(1, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .expect("identical re-send must be idempotent");
+    assert_eq!(receiver.confirmed_bitmap(), &[true, true, false]);
+    assert_eq!(receiver.rejected_total, rejected_before);
+    assert_eq!(receiver.next_missing(), Some(2));
+    // Stale generation beats idempotency: an old-generation re-send
+    // of a confirmed chunk is WrongGeneration, not an accept.
+    let err = receiver
+        .accept_chunk(0, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::WrongGeneration);
+    assert_eq!(err.code(), "SESSION_EXPIRED");
+    // After re-auth to generation 2 the same confirmed chunk, sent
+    // under the new valid generation, is idempotent again.
+    receiver.reauth(2).unwrap();
+    receiver
+        .accept_chunk(2, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .expect("confirmed chunk re-sent under the new generation");
+    assert_eq!(receiver.confirmed_bitmap(), &[true, true, false]);
+    // Different content for a confirmed chunk: length, then hash.
+    let err = receiver
+        .accept_chunk(2, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE - 1])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::ChunkLengthMismatch);
+    assert_eq!(err.code(), "MALFORMED_FRAME");
+    let mut tampered = bytes[CHUNK_SIZE..2 * CHUNK_SIZE].to_vec();
+    tampered[5] ^= 0xFF;
+    let err = receiver.accept_chunk(2, 1, &tampered).unwrap_err();
+    assert_eq!(err, ResumeError::ChunkHashMismatch);
+    assert_eq!(err.code(), "CHUNK_HASH_MISMATCH");
+    assert_eq!(receiver.confirmed_bitmap(), &[true, true, false]);
+    // The transfer completes with the original bytes: nothing was
+    // overwritten by the rejected re-sends.
+    receiver
+        .accept_chunk(2, 2, &bytes[2 * CHUNK_SIZE..])
+        .unwrap();
+    assert_eq!(receiver.state(), ReceiverState::Complete);
+    assert_eq!(receiver.assemble().unwrap(), bytes);
+}
+
+// --- D-02: old-generation file chunks (FT-033-03) ---
+
+#[test]
+fn d02_resume_receiver_old_generation_file_chunks() {
+    // Real file chunks through ResumeReceiver — not InputPointer.
+    let (bytes, manifest) = manifest_for(&data(70_000), "gen.bin");
+    let mut receiver = ResumeReceiver::new(1);
+    receiver.accept_manifest(manifest.clone(), 1).unwrap();
+    receiver.accept_chunk(1, 0, &bytes[..CHUNK_SIZE]).unwrap();
+    receiver.reauth(2).unwrap();
+    // Old-generation chunk 1: rejected SESSION_EXPIRED, bitmap kept.
+    let bitmap_before = receiver.confirmed_bitmap().to_vec();
+    let err = receiver
+        .accept_chunk(1, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::WrongGeneration);
+    assert_eq!(err.code(), "SESSION_EXPIRED");
+    assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
+    assert_eq!(receiver.state(), ReceiverState::Receiving);
+    // The rejection did not close the new session: the same chunk
+    // under the current generation is accepted, and the transfer
+    // still completes.
+    receiver
+        .accept_chunk(2, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .unwrap();
+    assert_eq!(receiver.state(), ReceiverState::Receiving);
+    receiver
+        .accept_chunk(2, 2, &bytes[2 * CHUNK_SIZE..])
+        .unwrap();
+    assert_eq!(receiver.state(), ReceiverState::Complete);
+    assert_eq!(receiver.assemble().unwrap(), bytes);
+}
+
+#[test]
+fn d02_closed_receiver_still_returns_session_expired() {
+    let (bytes, manifest) = manifest_for(&data(70_000), "closed.bin");
+    let mut receiver = ResumeReceiver::new(1);
+    receiver.accept_manifest(manifest.clone(), 1).unwrap();
+    receiver.accept_chunk(1, 0, &bytes[..CHUNK_SIZE]).unwrap();
+    receiver.close();
+    assert_eq!(receiver.state(), ReceiverState::Closed);
+    // Every later frame — any generation — is SESSION_EXPIRED.
+    for (gen, index) in [(1u64, 1u32), (2u64, 1u32)] {
+        let err = receiver
+            .accept_chunk(gen, index, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+            .unwrap_err();
+        assert_eq!(err, ResumeError::SessionClosed);
+        assert_eq!(err.code(), "SESSION_EXPIRED");
+    }
+    assert_eq!(
+        receiver.accept_manifest(manifest, 1),
+        Err(ResumeError::SessionClosed)
+    );
+    assert_eq!(receiver.reauth(2), Err(ResumeError::SessionClosed));
+    assert_eq!(receiver.confirmed_bitmap(), &[true, false, false]);
+}
+
+#[test]
+fn d02_resume_error_code_table() {
+    // FT-033-03: the full ResumeError -> wire-code table. The old
+    // generation maps to SESSION_EXPIRED; no ResumeError variant
+    // maps to the permanent-refusal code RECOVERY_DENIED.
+    assert_eq!(ResumeError::WrongGeneration.code(), "SESSION_EXPIRED");
+    assert_eq!(ResumeError::SessionClosed.code(), "SESSION_EXPIRED");
+    assert_eq!(ResumeError::NotReady.code(), "INPUT_NOT_READY");
+    assert_eq!(ResumeError::DuplicateChunk.code(), "SEQUENCE_VIOLATION");
+    assert_eq!(ResumeError::SkippedChunk.code(), "SEQUENCE_VIOLATION");
+    assert_eq!(ResumeError::ChunkIndexOutOfRange.code(), "MALFORMED_FRAME");
+    assert_eq!(ResumeError::ChunkHashMismatch.code(), "CHUNK_HASH_MISMATCH");
+    assert_eq!(ResumeError::ChunkLengthMismatch.code(), "MALFORMED_FRAME");
+    assert_eq!(ResumeError::ManifestInvalid.code(), "MALFORMED_FRAME");
+    assert_eq!(ResumeError::ManifestConflict.code(), "MANIFEST_CONFLICT");
+    assert_eq!(ResumeError::AlreadyComplete.code(), "SEQUENCE_VIOLATION");
+    assert_eq!(ResumeError::FileHashMismatch.code(), "MALFORMED_FRAME");
+    for variant in [
+        ResumeError::WrongGeneration,
+        ResumeError::SessionClosed,
+        ResumeError::NotReady,
+        ResumeError::DuplicateChunk,
+        ResumeError::SkippedChunk,
+        ResumeError::ChunkIndexOutOfRange,
+        ResumeError::ChunkHashMismatch,
+        ResumeError::ChunkLengthMismatch,
+        ResumeError::ManifestInvalid,
+        ResumeError::ManifestConflict,
+        ResumeError::AlreadyComplete,
+        ResumeError::FileHashMismatch,
+    ] {
+        assert_ne!(
+            variant.code(),
+            "RECOVERY_DENIED",
+            "{variant:?} must not map to the permanent-refusal code"
+        );
+    }
+    // The permanent-refusal code itself is untouched: still a
+    // defined, non-retryable PROTOCOL-v1 §8 code, owned by the
+    // permanent identity-rejection path (recovery.rs
+    // `reauth_permanent_rejection`), not by stale generations.
+    assert_eq!(error_retryable("RECOVERY_DENIED"), Some(false));
+    assert!(REQUIRED_ERROR_CODES.contains(&"RECOVERY_DENIED"));
+}
+
+// --- D-04: out-of-range index vs in-range gap (FT-033-06) ---
+
+#[test]
+fn d04_chunk_index_out_of_range_vs_skipped() {
+    let (bytes, manifest) = manifest_for(&data(70_000), "range.bin");
+    assert_eq!(manifest.chunk_count(), 3);
+    let mut receiver = ResumeReceiver::new(1);
+    receiver.accept_manifest(manifest, 1).unwrap();
+    // Index == chunk_count: out of range -> MALFORMED_FRAME.
+    let err = receiver
+        .accept_chunk(1, 3, &bytes[..CHUNK_SIZE])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::ChunkIndexOutOfRange);
+    assert_eq!(err.code(), "MALFORMED_FRAME");
+    // Far beyond the manifest: the same out-of-range rejection.
+    let err = receiver
+        .accept_chunk(1, 99, &bytes[..CHUNK_SIZE])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::ChunkIndexOutOfRange);
+    assert_eq!(err.code(), "MALFORMED_FRAME");
+    assert_eq!(receiver.confirmed_bitmap(), &[false, false, false]);
+    assert_eq!(receiver.state(), ReceiverState::Receiving);
+    // In range but not the next missing chunk: still a sequence gap.
+    let err = receiver
+        .accept_chunk(1, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .unwrap_err();
+    assert_eq!(err, ResumeError::SkippedChunk);
+    assert_eq!(err.code(), "SEQUENCE_VIOLATION");
+    assert_eq!(receiver.confirmed_bitmap(), &[false, false, false]);
+    // In-order delivery still works after both rejections.
+    receiver.accept_chunk(1, 0, &bytes[..CHUNK_SIZE]).unwrap();
+    receiver
+        .accept_chunk(1, 1, &bytes[CHUNK_SIZE..2 * CHUNK_SIZE])
+        .unwrap();
+    assert_eq!(receiver.confirmed_bitmap(), &[true, true, false]);
+    // And a hash mismatch on the next missing chunk is the new
+    // CHUNK_HASH_MISMATCH code (FT-033-04), not MALFORMED_FRAME.
+    let mut tampered = bytes[2 * CHUNK_SIZE..].to_vec();
+    tampered[0] ^= 0xFF;
+    let err = receiver.accept_chunk(1, 2, &tampered).unwrap_err();
+    assert_eq!(err, ResumeError::ChunkHashMismatch);
+    assert_eq!(err.code(), "CHUNK_HASH_MISMATCH");
+    receiver
+        .accept_chunk(1, 2, &bytes[2 * CHUNK_SIZE..])
+        .unwrap();
+    assert_eq!(receiver.state(), ReceiverState::Complete);
 }
