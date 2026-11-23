@@ -275,6 +275,10 @@ pub fn error_code_str_to_proto(code: &str) -> Option<i32> {
         "RECOVERY_DENIED" => 12,
         "FRAME_TOO_LARGE" => 13,
         "MALFORMED_FRAME" => 14,
+        // QFCORE-ADR-030 D-04 (2026-11-23): transfer-specific codes.
+        // Never reuse an existing number.
+        "MANIFEST_CONFLICT" => 15,
+        "CHUNK_HASH_MISMATCH" => 16,
         _ => return None,
     })
 }
@@ -282,7 +286,7 @@ pub fn error_code_str_to_proto(code: &str) -> Option<i32> {
 /// Map a generated `ErrorCode` number back to its frozen §8 string.
 /// Unknown numbers are contained as `POLICY_DENIED` (the scanner
 /// rejects them before prost runs, so this is only reached for
-/// values 0–14).
+/// values 0–16).
 pub fn proto_error_code_to_str(value: i32) -> &'static str {
     match value {
         0 => "ERROR_CODE_UNSPECIFIED",
@@ -300,6 +304,9 @@ pub fn proto_error_code_to_str(value: i32) -> &'static str {
         12 => "RECOVERY_DENIED",
         13 => "FRAME_TOO_LARGE",
         14 => "MALFORMED_FRAME",
+        // QFCORE-ADR-030 D-04 (2026-11-23).
+        15 => "MANIFEST_CONFLICT",
+        16 => "CHUNK_HASH_MISMATCH",
         _ => "POLICY_DENIED",
     }
 }

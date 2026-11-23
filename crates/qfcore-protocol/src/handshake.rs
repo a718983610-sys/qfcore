@@ -554,7 +554,7 @@ fn send_error(channel: &mut dyn HandshakeChannel, error: &HandshakeError) -> Han
 
 /// Parse a trusted `ERROR` frame into a [`HandshakeError`].
 ///
-/// The error code arrives as a proto enum (0–14, enforced by the
+/// The error code arrives as a proto enum (0–16, enforced by the
 /// scanner); only frozen PROTOCOL-v1 §8 codes are accepted verbatim.
 /// `error_code = UNSPECIFIED` (0) is the experiment's carrier for
 /// acks (`"ACK <state>"`), closes (`"CLOSE <reason>"`) and

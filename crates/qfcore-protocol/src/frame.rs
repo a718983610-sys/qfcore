@@ -607,9 +607,11 @@ fn parse_handshake(bytes: &[u8]) -> Result<(), FrameRejection> {
     // requested_capabilities: only v1 capabilities 1–7, no repeats.
     let capabilities = repeated_enum_values(&fields, 7)?;
     validate_capabilities(&capabilities)?;
-    // error_code (field 10): 0–14, else unknown enum.
+    // error_code (field 10): 0–16, else unknown enum.
+    // (15/16 added by QFCORE-ADR-030 D-04; the bound must track the
+    // ErrorCode enum, or peers could never receive the new codes.)
     if let Some(code) = varint_field(&fields, 10) {
-        if code > 14 {
+        if code > 16 {
             return Err(FrameRejection::new(
                 FrameError::PolicyDenied,
                 RejectLayer::EnumCheck,
@@ -659,7 +661,9 @@ fn parse_control(bytes: &[u8]) -> Result<(), FrameRejection> {
 }
 
 /// `Error` fields 1–5 (§2.10.2); all should-be-unique.
-/// `error_code` must be a known value 0–14.
+/// `error_code` must be a known value 0–16.
+/// (15/16 added by QFCORE-ADR-030 D-04; the bound must track the
+/// ErrorCode enum, or peers could never receive the new codes.)
 fn parse_error(bytes: &[u8]) -> Result<(), FrameRejection> {
     let fields = validate_fields(
         bytes,
@@ -668,7 +672,7 @@ fn parse_error(bytes: &[u8]) -> Result<(), FrameRejection> {
         RejectLayer::InnerScan,
     )?;
     if let Some(code) = varint_field(&fields, 1) {
-        if code > 14 {
+        if code > 16 {
             return Err(FrameRejection::new(
                 FrameError::PolicyDenied,
                 RejectLayer::EnumCheck,

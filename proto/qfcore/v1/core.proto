@@ -89,6 +89,9 @@ enum InputType {
 }
 
 // 错误码（与 docs/PROTOCOL-v1.md §8 同名同义）。
+// 15/16 由 QFCORE-ADR-030 D-04 冻结（2026-11-23）：MANIFEST_CONFLICT
+//（清单冲突，不可重试）、CHUNK_HASH_MISMATCH（块哈希不符，有界重发）。
+// 编号永不复用；旧端收到不认识的码不得默认成功或可重试。
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_AUTH_REQUIRED = 1;
@@ -105,6 +108,8 @@ enum ErrorCode {
   ERROR_CODE_RECOVERY_DENIED = 12;
   ERROR_CODE_FRAME_TOO_LARGE = 13;
   ERROR_CODE_MALFORMED_FRAME = 14;
+  ERROR_CODE_MANIFEST_CONFLICT = 15;
+  ERROR_CODE_CHUNK_HASH_MISMATCH = 16;
 }
 
 // ---------------------------------------------------------------------------
