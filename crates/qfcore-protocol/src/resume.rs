@@ -47,7 +47,7 @@
 //! Resume-layer bound: in-memory reassembly is capped at
 //! `MAX_FILE_LEN` (1 GiB); larger files must stream via the
 //! file-transfer receiver, not this module.
-//! 
+//!
 //! This module performs no real file I/O and no network I/O: the
 //! transport is injected by the caller (FaultChannel in tests, real
 //! loopback TCP in the integration test). The `sha2` dependency is the
@@ -390,11 +390,7 @@ impl ResumeSender {
     /// New sender for generation `generation`. The data must match the
     /// manifest (length and per-chunk hashes), otherwise the sender
     /// refuses to start.
-    pub fn new(
-        manifest: Manifest,
-        data: Vec<u8>,
-        generation: u64,
-    ) -> Result<Self, ResumeError> {
+    pub fn new(manifest: Manifest, data: Vec<u8>, generation: u64) -> Result<Self, ResumeError> {
         // `Manifest` is valid by construction (`Manifest::new` /
         // `decode` validate); the resume layer only re-checks its
         // own bounds: in-memory reassembly cap and non-zero id.

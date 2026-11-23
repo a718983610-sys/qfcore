@@ -10,8 +10,8 @@
 
 use qfcore_protocol::file_transfer::{chunk_data, Manifest};
 use qfcore_protocol::resume::{
-    decode_chunk_frame, encode_chunk_frame, ReceiverState, ResumeError,
-    ResumeReceiver, ResumeSender, CHUNK_SIZE,
+    decode_chunk_frame, encode_chunk_frame, ReceiverState, ResumeError, ResumeReceiver,
+    ResumeSender, CHUNK_SIZE,
 };
 use qfcore_protocol::weaknet::{ChannelKind, FaultChannel, WeaknetConfig, WeaknetHarness};
 use qfcore_protocol::{Session, SessionEvent, SessionState};
@@ -509,10 +509,7 @@ fn p04_lease_expiry_during_recovery_closes_transfer_too() {
     receiver.close();
     assert_eq!(receiver.state(), ReceiverState::Closed);
     assert_eq!(
-        receiver.accept_manifest(
-            make_manifest([3u8; 16], "other.bin", &data(10)),
-            1
-        ),
+        receiver.accept_manifest(make_manifest([3u8; 16], "other.bin", &data(10)), 1),
         Err(ResumeError::SessionClosed)
     );
 }
