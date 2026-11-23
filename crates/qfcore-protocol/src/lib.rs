@@ -106,6 +106,7 @@ pub mod handshake;
 pub mod input;
 pub mod ksp_verify;
 pub mod nonce;
+pub mod privacy_lock;
 pub mod proto;
 pub mod ratelimit;
 pub mod recovery;
@@ -124,6 +125,12 @@ pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
 pub use ksp_verify::{KspError, ECC_PUBLIC_BLOB_LEN, SEC1_UNCOMPRESSED_LEN};
 pub use nonce::{Nonce128, PersistentNonceStore, SequenceTracker};
+pub use privacy_lock::{
+    DisplaySubstate, LockAuditEvent, LockAuditKind, LockAuthz, LockError, LockEvent,
+    LockInstanceSnapshot, LockMachine, LockOpRecord, LockOutcome, LockSessionView, LockState,
+    PanelEvidence, SafetyCloseDirective, MAX_TRANSITION_STEPS, MISSING_REPORT_THRESHOLD,
+    PASSWORD_FAILURE_THRESHOLD, RECHECK_FAILURE_THRESHOLD,
+};
 pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
 pub use recovery::{RecoveryAction, RecoveryCloseReason, RecoveryController};
 pub use revocation::{Coordinator, DeviceEndpoint, Lease, RevocationNotice, RevocationReason};
