@@ -19,6 +19,16 @@
 //! `POLICY_DENIED` is no longer the generic frame-parse error code.
 //! The receiver must check the length prefix *before* allocating a
 //! payload buffer; these functions model exactly that check.
+//!
+//! File frames (QFCORE-ADR-033 FT-033-01, D01-R1): there is no
+//! separate `MESSAGE_TYPE_FILE` on the wire — a file message is a
+//! `message_type=CONTROL` inner message with
+//! `input_type=FILE_OPERATION`. It is therefore inside the 65,536-byte
+//! inner Control limit above (a 32 KiB chunk and a ≤ 40,997-byte
+//! manifest page both fit), and it is accepted through
+//! [`crate::Session::accept_file_frame`], which applies the same
+//! length / payload checks but skips `frame_seq` continuity and
+//! never advances `last_frame_seq` (PROTOCOL-v1 §9).
 
 /// Single frame total length limit, header included (PROTOCOL-v1 §2.2).
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
@@ -927,11 +937,18 @@ impl Default for FrameParser {
 /// Hand an accepted frame to the session state machine
 /// (ADR-003 §2.10.2a step 6 — only after all parse checks passed).
 ///
-/// This is the only place where parsing meets the `Session`: it
-/// calls the existing [`crate::Session::accept_frame`] with the
-/// frame's own sequence and lengths, so frame-sequence continuity
-/// and capability authorization are enforced by the session, not
-/// re-implemented here. `accept_frame` takes TOTAL wire-frame
+/// This is the control-frame delivery path: it calls the existing
+/// [`crate::Session::accept_frame`] with the frame's own sequence
+/// and lengths, so frame-sequence continuity and capability
+/// authorization are enforced by the session, not re-implemented
+/// here. A file frame (`message_type=CONTROL` inner
+/// `input_type=FILE_OPERATION`) must NOT be delivered through this
+/// function — that would wrongly apply control `frame_seq`
+/// continuity to it. File frames go through
+/// [`crate::Session::accept_file_frame`] instead; routing a parsed
+/// frame to one or the other by inner message type is the transport
+/// adapter's job (PROTOCOL-v1 §9, QFCORE-ADR-033 FT-033-01).
+/// `accept_frame` takes TOTAL wire-frame
 /// lengths (prefix + envelope), so the envelope-only
 /// `frame.envelope_len` is passed as `envelope_len + 4`; passing
 /// the bare envelope length would let a 1,048,573–1,048,576-byte

@@ -993,30 +993,19 @@ impl Session {
         Ok(())
     }
 
-    /// Accept one frame (G-05, PROTOCOL-v1 §2.2).
-    ///
-    /// Checks, in order: session not `Closed`; lease not expired;
-    /// optional capability authorization (`required`); length prefix
-    /// *before* any payload allocation (`FRAME_TOO_LARGE` /
-    /// `MALFORMED_FRAME` — both reject and close the session at once);
-    /// control-payload limit for control frames; then `frame_seq`
-    /// strict continuity (first frame of a generation is 0, then exactly
-    /// `last_frame_seq + 1`; a violation counts toward the cumulative
-    /// U-06 close threshold).
-    ///
-    /// `control_payload_len` is `Some` ONLY for frames carrying a
-    /// `message_type=CONTROL` inner message, and `None` for every
-    /// other frame kind (QFCORE-G2-001 §四, reading B): the 64 KiB
-    /// sub-limit constrains the inner Control message's encoded
-    /// length only, never a Handshake / Authorization / Error inner
-    /// message. `declared_len` / `actual_len` are TOTAL wire-frame
-    /// lengths (4-byte prefix + envelope); see
-    /// [`crate::frame::check_frame_length`]. A policy
-    /// denial (`POLICY_DENIED`) does NOT close the session.
-    pub fn accept_frame(
+    /// Shared frame-acceptance pre-checks for [`Self::accept_frame`]
+    /// and [`Self::accept_file_frame`] (QFCORE-ADR-033 FT-033-01,
+    /// D01-R1): session not `Closed`; lease not expired; optional
+    /// capability authorization (`required`); length prefix *before*
+    /// any payload allocation; control-payload limit for control
+    /// frames. Deliberately NOT `frame_seq` continuity: control
+    /// frames check that in `accept_frame`, file frames skip it in
+    /// `accept_file_frame`. The two methods must stay in sync here —
+    /// a file frame is a `message_type=CONTROL` inner message, so it
+    /// gets exactly the same pre-checks as a control frame.
+    fn accept_frame_prechecks(
         &mut self,
         required: Option<Action>,
-        frame_seq: u64,
         declared_len: usize,
         actual_len: usize,
         control_payload_len: Option<usize>,
@@ -1054,6 +1043,40 @@ impl Session {
                 return Err(err);
             }
         }
+        Ok(())
+    }
+
+    /// Accept one frame (G-05, PROTOCOL-v1 §2.2). Control frames only —
+    /// file frames (`message_type=CONTROL` + `input_type=FILE_OPERATION`)
+    /// use [`Self::accept_file_frame`] instead.
+    ///
+    /// Checks, in order: session not `Closed`; lease not expired;
+    /// optional capability authorization (`required`); length prefix
+    /// *before* any payload allocation (`FRAME_TOO_LARGE` /
+    /// `MALFORMED_FRAME` — both reject and close the session at once);
+    /// control-payload limit for control frames; then `frame_seq`
+    /// strict continuity (first frame of a generation is 0, then exactly
+    /// `last_frame_seq + 1`; a violation counts toward the cumulative
+    /// U-06 close threshold).
+    ///
+    /// `control_payload_len` is `Some` ONLY for frames carrying a
+    /// `message_type=CONTROL` inner message, and `None` for every
+    /// other frame kind (QFCORE-G2-001 §四, reading B): the 64 KiB
+    /// sub-limit constrains the inner Control message's encoded
+    /// length only, never a Handshake / Authorization / Error inner
+    /// message. `declared_len` / `actual_len` are TOTAL wire-frame
+    /// lengths (4-byte prefix + envelope); see
+    /// [`crate::frame::check_frame_length`]. A policy
+    /// denial (`POLICY_DENIED`) does NOT close the session.
+    pub fn accept_frame(
+        &mut self,
+        required: Option<Action>,
+        frame_seq: u64,
+        declared_len: usize,
+        actual_len: usize,
+        control_payload_len: Option<usize>,
+    ) -> Result<(), FrameError> {
+        self.accept_frame_prechecks(required, declared_len, actual_len, control_payload_len)?;
         let expected = match self.last_frame_seq {
             None => Some(0),
             Some(last) => last.checked_add(1),
@@ -1068,6 +1091,61 @@ impl Session {
                 Err(FrameError::SequenceViolation)
             }
         }
+    }
+
+    /// Accept one file frame (QFCORE-ADR-033 FT-033-01, D01-R1;
+    /// PROTOCOL-v1 §9 "文件消息接线").
+    ///
+    /// A file frame is NOT a separate wire type: the `.proto`
+    /// `MessageType` has no `FILE` value, so on the wire a file
+    /// message is `message_type=CONTROL` with inner
+    /// `input_type=FILE_OPERATION` and `input_seq=0` ("kind=FILE" is
+    /// only a business-layer label). The caller must already have
+    /// established, from the inner message type, that this frame is
+    /// a file message; control frames must keep using
+    /// [`Self::accept_frame`].
+    ///
+    /// Checks shared with `accept_frame`, in the same order:
+    /// session not `Closed`; lease not expired; optional capability
+    /// authorization (`required`); length prefix *before* any payload
+    /// allocation; and the 65,536-byte inner Control limit — which
+    /// DOES apply here, because the file message is carried inside a
+    /// Control inner message (`control_payload_len` must be `Some`
+    /// with the inner message's encoded length, exactly as for a
+    /// control frame). A length / payload violation rejects and
+    /// closes the session, exactly as in `accept_frame`.
+    ///
+    /// What differs: `frame_seq` continuity is NOT checked and
+    /// `last_frame_seq` is NOT advanced — the carried `frame_seq`
+    /// (the sender's current control-counter value, i.e. the value
+    /// the next control frame will use) is accepted as carried and
+    /// ignored for continuity. A lost file frame therefore never
+    /// breaks the next control frame's continuity check, and a file
+    /// frame never counts toward the U-06 sequence-violation close
+    /// threshold. `frame_seq` is deliberately an unused parameter:
+    /// it documents that the value is carried on the wire but not
+    /// consumed as a sequence number.
+    ///
+    /// Generation, nonce and transfer-ID binding are NOT checked
+    /// here — the same split as for control inputs, where
+    /// [`Self::accept_input`] does generation / nonce: the
+    /// file-message layer enforces the current generation, per-frame
+    /// nonce, file-operation authorization and transfer binding
+    /// (PROTOCOL-v1 §9; ADR-030 D-01). A file frame must never be
+    /// exempt from those checks.
+    pub fn accept_file_frame(
+        &mut self,
+        required: Option<Action>,
+        frame_seq: u64,
+        declared_len: usize,
+        actual_len: usize,
+        control_payload_len: Option<usize>,
+    ) -> Result<(), FrameError> {
+        // Carried on the wire (= the sender's current control counter
+        // value) but not a consumed sequence number: no continuity
+        // check, no advance of `last_frame_seq`.
+        let _ = frame_seq;
+        self.accept_frame_prechecks(required, declared_len, actual_len, control_payload_len)
     }
 
     /// Submit one control input, guarded by state, lease, capability,
@@ -2004,6 +2082,105 @@ mod tests {
             Err(FrameError::SequenceViolation)
         );
         assert_eq!(session.accept_frame(None, 0, 10, 10, None), Ok(()));
+    }
+
+    #[test]
+    fn file_frame_skips_frame_seq_continuity_and_does_not_advance_it() {
+        // QFCORE-ADR-033 FT-033-01 (D01-R1): a file frame carries the
+        // sender's current control-counter value but neither consumes
+        // a sequence number nor advances `last_frame_seq`; losing one
+        // must not break the next control frame's continuity.
+        let mut session = reach_input_ready();
+        assert_eq!(session.accept_frame(None, 0, 10, 10, None), Ok(()));
+        // File frames carrying a stale, repeated or future `frame_seq`
+        // are all accepted, and `last_frame_seq` stays at 0.
+        assert_eq!(
+            session.accept_file_frame(None, 0, 10, 10, Some(100)),
+            Ok(())
+        );
+        assert_eq!(session.last_frame_seq(), Some(0));
+        assert_eq!(
+            session.accept_file_frame(None, 0, 10, 10, Some(32_768)),
+            Ok(())
+        );
+        assert_eq!(session.last_frame_seq(), Some(0));
+        // The next control frame must still be exactly 1.
+        assert_eq!(
+            session.accept_frame(None, 2, 10, 10, None),
+            Err(FrameError::SequenceViolation)
+        );
+        assert_eq!(session.accept_frame(None, 1, 10, 10, None), Ok(()));
+        assert_eq!(session.last_frame_seq(), Some(1));
+    }
+
+    #[test]
+    fn file_frame_shares_length_and_control_payload_limits() {
+        // Same 1 MiB / 64 KiB enforcement as `accept_frame`, including
+        // closing the session on violation.
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_file_frame(None, 0, 1_000, 1_000, Some(CONTROL_PAYLOAD_MAX_BYTES + 1)),
+            Err(FrameError::FrameTooLarge)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_file_frame(None, 0, MAX_MESSAGE_BYTES + 1, MAX_MESSAGE_BYTES + 1, None),
+            Err(FrameError::FrameTooLarge)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+
+        // A legal file frame (32 KiB chunk inner payload) is accepted
+        // and does not touch `last_frame_seq`.
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_file_frame(None, 0, 1_000, 1_000, Some(32_768)),
+            Ok(())
+        );
+        assert_eq!(session.last_frame_seq(), None);
+    }
+
+    #[test]
+    fn file_frame_rejected_on_closed_session_and_without_capability() {
+        // Closed session: SESSION_EXPIRED, same as `accept_frame`.
+        let mut session = reach_input_ready();
+        assert_eq!(
+            session.accept_frame(None, 0, MAX_MESSAGE_BYTES + 1, MAX_MESSAGE_BYTES + 1, None),
+            Err(FrameError::FrameTooLarge)
+        );
+        assert_eq!(session.state(), SessionState::Closed);
+        assert_eq!(
+            session.accept_file_frame(None, 0, 10, 10, Some(100)),
+            Err(FrameError::SessionExpired)
+        );
+
+        // Missing capability: POLICY_DENIED, session stays open,
+        // `last_frame_seq` not advanced — mirroring
+        // `frame_policy_denied_does_not_close_session`.
+        let mut session = Session::new();
+        let session_id = session.session_id();
+        session.attach_authorization(view_only_authorization(session_id, 1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        assert_eq!(
+            session.accept_file_frame(Some(Action::FileWrite), 0, 100, 100, Some(100)),
+            Err(FrameError::PolicyDenied)
+        );
+        assert_eq!(session.state(), SessionState::InputReady);
+        assert_eq!(session.last_frame_seq(), None);
+        assert_eq!(
+            session.accept_file_frame(None, 0, 100, 100, Some(100)),
+            Ok(())
+        );
+        assert_eq!(session.last_frame_seq(), None);
     }
 
     #[test]
