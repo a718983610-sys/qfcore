@@ -4,17 +4,10 @@
 //! 一律 NOT_EXECUTED（见 `docs/DISPLAY-COMPAT-v1.md` §8），本文件
 //! 的通过不代表任何真机多屏／DPI 行为成立。
 //!
-//! 注意：本文件用 `#[path]` 直接包含
-//! `../src/display_compat.rs`，而不走 `qfcore_protocol::display_compat`。
-//! 原因是共享工作树里的 `crates/qfcore-protocol/src/lib.rs` 当前带有
-//! 其他并行线（P0-2／P0-4）未提交的改动，P0-5 不代他人暂存或提交
-//! `lib.rs`；合线时协调人只需在 `lib.rs` 加一行
-//! `pub mod display_compat;`，本文件的 `#[path]` 行即可删去。
+//! 本文件经 `qfcore_protocol::display_compat` 引用模块（已在
+//! `crates/qfcore-protocol/src/lib.rs` 注册）。
 
-#[path = "../src/display_compat.rs"]
-mod display_compat;
-
-use display_compat::{
+use qfcore_protocol::display_compat::{
     CoordinateError, DisplayId, DisplayInfo, DisplaySet, DisplaySetError, DropResolution,
     LogicalPoint, PhysicalPoint, Scale, ScaleError,
 };

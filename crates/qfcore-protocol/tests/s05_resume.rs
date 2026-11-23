@@ -8,8 +8,9 @@
 //! format (`resume.rs` module docs); the chunk-frame codec here is a
 //! test-only transport envelope, not a frozen wire format.
 
+use qfcore_protocol::file_transfer::{chunk_data, Manifest};
 use qfcore_protocol::resume::{
-    decode_chunk_frame, encode_chunk_frame, FileManifest, ReceiverState, ResumeError,
+    decode_chunk_frame, encode_chunk_frame, ReceiverState, ResumeError,
     ResumeReceiver, ResumeSender, CHUNK_SIZE,
 };
 use qfcore_protocol::weaknet::{ChannelKind, FaultChannel, WeaknetConfig, WeaknetHarness};
@@ -33,10 +34,16 @@ fn sha_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Build a manifest for `data` via the single `Manifest` type.
+fn make_manifest(id: [u8; 16], name: &str, data: &[u8]) -> Manifest {
+    let (file_sha256, chunks) = chunk_data(data);
+    Manifest::new(id, name, data.len() as u64, file_sha256, chunks).unwrap()
+}
+
 /// Deterministic 100_000-byte file: 4 chunks (32768 x3 + 1792).
-fn fixture() -> (Vec<u8>, FileManifest) {
+fn fixture() -> (Vec<u8>, Manifest) {
     let bytes = data(100_000);
-    let manifest = FileManifest::build([0x42u8; 16], "resume.bin", &bytes).unwrap();
+    let manifest = make_manifest([0x42u8; 16], "resume.bin", &bytes);
     assert_eq!(manifest.chunk_count(), 4);
     (bytes, manifest)
 }
@@ -95,15 +102,15 @@ fn drive_session_to_input_ready(session: &mut Session) {
 #[test]
 fn p04_manifest_boundaries_empty_one_cross_last_short() {
     // Empty file: zero chunks.
-    let m = FileManifest::build([1u8; 16], "empty.bin", &[]).unwrap();
+    let m = make_manifest([1u8; 16], "empty.bin", &[]);
     assert_eq!(m.chunk_count(), 0);
     assert_eq!(m.file_len, 0);
     // Exactly one chunk.
-    let m = FileManifest::build([1u8; 16], "one.bin", &data(32_768)).unwrap();
+    let m = make_manifest([1u8; 16], "one.bin", &data(32_768));
     assert_eq!(m.chunk_count(), 1);
     assert_eq!(m.chunks[0].len, CHUNK_SIZE);
     // Cross-boundary: 32769 bytes -> 32768 + 1.
-    let m = FileManifest::build([1u8; 16], "two.bin", &data(32_769)).unwrap();
+    let m = make_manifest([1u8; 16], "two.bin", &data(32_769));
     assert_eq!(m.chunk_count(), 2);
     assert_eq!(m.chunks[1].len, 1);
     // Last chunk short.
@@ -125,31 +132,28 @@ fn p04_manifest_boundaries_empty_one_cross_last_short() {
 fn p04_manifest_encode_decode_round_trip() {
     let (_, manifest) = fixture();
     let bytes = manifest.encode();
-    let back = FileManifest::decode(&bytes).unwrap();
+    let back = Manifest::decode(&bytes).unwrap();
     assert_eq!(manifest, back);
     // Wrong chunk size on the wire is rejected.
     let mut bad = bytes.clone();
     let size_off = 4 + 1 + 16 + 2 + "resume.bin".len() + 8 + 32;
     bad[size_off..size_off + 4].copy_from_slice(&16u32.to_be_bytes());
-    assert_eq!(
-        FileManifest::decode(&bad),
-        Err(ResumeError::ManifestInvalid)
-    );
+    assert!(Manifest::decode(&bad).is_err());
     // A chunk entry whose index is out of order is rejected.
     let mut bad = bytes;
     let first_chunk_off = size_off + 4 + 4;
     bad[first_chunk_off..first_chunk_off + 4].copy_from_slice(&7u32.to_be_bytes());
-    assert_eq!(
-        FileManifest::decode(&bad),
-        Err(ResumeError::ManifestInvalid)
-    );
+    assert!(Manifest::decode(&bad).is_err());
 }
 
 #[test]
 fn p04_manifest_rejects_path_names() {
     for bad in ["", "../evil", "/abs", "a/b", "a\\b", "..", "C:\\x"] {
         assert!(
-            FileManifest::build([1u8; 16], bad, &data(10)).is_err(),
+            {
+                let (sha, chunks) = chunk_data(&data(10));
+                Manifest::new([1u8; 16], bad, 10, sha, chunks).is_err()
+            },
             "must reject {bad:?}"
         );
     }
@@ -506,7 +510,7 @@ fn p04_lease_expiry_during_recovery_closes_transfer_too() {
     assert_eq!(receiver.state(), ReceiverState::Closed);
     assert_eq!(
         receiver.accept_manifest(
-            FileManifest::build([3u8; 16], "other.bin", &data(10)).unwrap(),
+            make_manifest([3u8; 16], "other.bin", &data(10)),
             1
         ),
         Err(ResumeError::SessionClosed)
@@ -557,7 +561,7 @@ fn p04_real_loopback_tcp_drop_mid_transfer_then_resume() {
             while let Some((tag, payload)) = tcp_recv(&mut stream) {
                 match tag {
                     b'M' => {
-                        let m = FileManifest::decode(&payload).expect("manifest decodes");
+                        let m = Manifest::decode(&payload).expect("manifest decodes");
                         assert_eq!(m, server_manifest);
                         if conn_no == 1 {
                             receiver.accept_manifest(m, 1).expect("manifest gen 1");
