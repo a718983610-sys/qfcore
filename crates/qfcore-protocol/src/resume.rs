@@ -48,17 +48,37 @@
 //! `MAX_FILE_LEN` (1 GiB); larger files must stream via the
 //! file-transfer receiver, not this module.
 //!
+//! Batched `ChunkAck` (Sprint 06 P0-4, FILE-TRANSFER-v1 §8.1 /
+//! §14 D-05): instead of one ack frame per confirmed chunk, the
+//! receiver accumulates newly confirmed chunk indices in a
+//! [`ChunkAckAccumulator`] and emits one [`ChunkAckBatch`] per
+//! [`CHUNK_ACK_BATCH_SIZE`] (64) indices, flushing the remainder
+//! at the end of a transfer. Confirmation semantics are unchanged:
+//! only chunks covered by a batch the sender has applied count as
+//! sender-known confirmed; the sender applies a batch with
+//! [`ResumeSender::apply_ack_batch`] (idempotent).
+//!
 //! This module performs no real file I/O and no network I/O: the
 //! transport is injected by the caller (FaultChannel in tests, real
 //! loopback TCP in the integration test). The `sha2` dependency is the
 //! one already used for the device-key fingerprint.
 
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 
 use crate::file_transfer::Manifest;
 
 /// Fixed chunk payload size: 32 KiB (32768 bytes).
 pub const CHUNK_SIZE: u32 = 32_768;
+
+/// Maximum newly confirmed chunk indices carried in one batched
+/// `ChunkAck` (Sprint 06 P0-4, FILE-TRANSFER-v1 §8.1 / §14 D-05).
+/// A full batch encodes to 258 bytes (`count u16 BE` + 64 indices
+/// of `u32 BE`), so batched acks stay tiny while cutting ack frames
+/// 64:1 versus one ack per chunk. The sender's confirmed view lags
+/// by at most 63 chunks between batches; the receiver flushes the
+/// remainder at the end of a transfer, so no confirmation is lost.
+pub const CHUNK_ACK_BATCH_SIZE: usize = 64;
 
 /// Maximum file length accepted in one transfer (1 GiB). Bounds the
 /// receiver's reassembly buffer: the length prefix is checked before
@@ -113,6 +133,145 @@ impl ResumeError {
     }
 }
 
+/// One batched `ChunkAck`: the sorted, de-duplicated indices of
+/// newly confirmed chunks, 1..=[`CHUNK_ACK_BATCH_SIZE`] of them.
+/// The transfer/session binding is the caller's job (as with
+/// `encode_chunk_frame`); a batch carries only the indices.
+///
+/// Wire encoding: `count u16 BE || indices u32 BE each`, so a full
+/// batch is 258 bytes. Decoding rejects an empty batch, a batch
+/// over the window, a length that does not match `count`, and
+/// indices that are not strictly ascending (which also rejects
+/// duplicates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkAckBatch {
+    indices: Vec<u32>,
+}
+
+impl ChunkAckBatch {
+    /// Build a batch from `indices`. The indices must be non-empty,
+    /// at most [`CHUNK_ACK_BATCH_SIZE`], and strictly ascending.
+    pub fn new(indices: Vec<u32>) -> Result<Self, ResumeError> {
+        if indices.is_empty() || indices.len() > CHUNK_ACK_BATCH_SIZE {
+            return Err(ResumeError::ManifestInvalid);
+        }
+        if !indices.windows(2).all(|w| w[0] < w[1]) {
+            return Err(ResumeError::ManifestInvalid);
+        }
+        Ok(Self { indices })
+    }
+
+    /// Confirmed chunk indices in this batch, ascending.
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
+    }
+
+    /// Number of indices in this batch.
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Whether the batch is empty (never true for a validated batch).
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// Whether `index` is covered by this batch.
+    pub fn contains(&self, index: u32) -> bool {
+        self.indices.binary_search(&index).is_ok()
+    }
+
+    /// Encode as `count u16 BE || indices u32 BE each`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + self.indices.len() * 4);
+        out.extend_from_slice(&(self.indices.len() as u16).to_be_bytes());
+        for index in &self.indices {
+            out.extend_from_slice(&index.to_be_bytes());
+        }
+        out
+    }
+
+    /// Decode a batch, checking the declared `count` against the
+    /// byte length and the window before accepting any index.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ResumeError> {
+        if bytes.len() < 2 || !(bytes.len() - 2).is_multiple_of(4) {
+            return Err(ResumeError::ManifestInvalid);
+        }
+        let count = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+        if count == 0 || count > CHUNK_ACK_BATCH_SIZE || bytes.len() != 2 + count * 4 {
+            return Err(ResumeError::ManifestInvalid);
+        }
+        let mut indices = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 2 + i * 4;
+            indices.push(u32::from_be_bytes(
+                bytes[off..off + 4]
+                    .try_into()
+                    .map_err(|_| ResumeError::ManifestInvalid)?,
+            ));
+        }
+        Self::new(indices)
+    }
+}
+
+/// Receiver-side accumulator for batched `ChunkAck`s: collects
+/// newly confirmed chunk indices and emits a full batch exactly
+/// when [`CHUNK_ACK_BATCH_SIZE`] indices are pending; the remainder
+/// is emitted by [`ChunkAckAccumulator::flush`] at the end of a
+/// transfer. Duplicate indices are ignored (idempotent push), so a
+/// re-confirmed chunk never appears twice in a batch.
+#[derive(Debug, Default)]
+pub struct ChunkAckAccumulator {
+    pending: Vec<u32>,
+}
+
+impl ChunkAckAccumulator {
+    /// Empty accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Indices waiting for a batch.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether anything is waiting for a batch.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Record one newly confirmed chunk. Returns `Some(batch)` the
+    /// moment the pending set reaches [`CHUNK_ACK_BATCH_SIZE`]
+    /// (the batch is drained); otherwise `None`. Pushing an index
+    /// that is already pending is a no-op returning `None`.
+    pub fn push(&mut self, index: u32) -> Option<ChunkAckBatch> {
+        match self.pending.binary_search(&index) {
+            Ok(_) => None,
+            Err(pos) => {
+                self.pending.insert(pos, index);
+                if self.pending.len() == CHUNK_ACK_BATCH_SIZE {
+                    let indices = std::mem::take(&mut self.pending);
+                    Some(ChunkAckBatch::new(indices).expect("accumulator batch is valid"))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Drain whatever is pending as a final (possibly partial)
+    /// batch. Returns `None` when nothing is pending.
+    pub fn flush(&mut self) -> Option<ChunkAckBatch> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            let indices = std::mem::take(&mut self.pending);
+            Some(ChunkAckBatch::new(indices).expect("accumulator batch is valid"))
+        }
+    }
+}
+
 /// Receiver state. `Closed` is terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiverState {
@@ -139,6 +298,11 @@ pub struct ResumeReceiver {
     received: Vec<u8>,
     /// Rejected-chunk audit counters (rejections change nothing else).
     pub rejected_total: u64,
+    /// Batched-ack accumulator: every newly confirmed chunk is
+    /// pushed here; full batches queue up in `ack_ready`.
+    ack_pending: ChunkAckAccumulator,
+    /// Full batches waiting to be collected by the caller.
+    ack_ready: VecDeque<ChunkAckBatch>,
 }
 
 impl ResumeReceiver {
@@ -150,6 +314,8 @@ impl ResumeReceiver {
             confirmed: Vec::new(),
             received: Vec::new(),
             rejected_total: 0,
+            ack_pending: ChunkAckAccumulator::new(),
+            ack_ready: VecDeque::new(),
         }
     }
 
@@ -189,6 +355,26 @@ impl ResumeReceiver {
     /// nothing is missing (complete, or no manifest yet).
     pub fn next_missing(&self) -> Option<u32> {
         self.missing_indices().into_iter().next()
+    }
+
+    /// Take one full batched ack (`CHUNK_ACK_BATCH_SIZE` indices),
+    /// if one has filled since the last call. Returns `None` while
+    /// the pending batch is still partial — use
+    /// [`ResumeReceiver::flush_ack_batch`] at the end of a transfer
+    /// to collect the remainder. Batches are returned in the order
+    /// their indices were confirmed.
+    pub fn take_ack_batch(&mut self) -> Option<ChunkAckBatch> {
+        self.ack_ready.pop_front()
+    }
+
+    /// Drain the remainder of the pending ack batch as one final
+    /// (possibly partial) batch. Returns a queued full batch first
+    /// if one is waiting; `None` when nothing is pending anywhere.
+    pub fn flush_ack_batch(&mut self) -> Option<ChunkAckBatch> {
+        if let Some(batch) = self.ack_ready.pop_front() {
+            return Some(batch);
+        }
+        self.ack_pending.flush()
     }
 
     /// Accept a manifest for the current generation. Only valid from
@@ -309,6 +495,11 @@ impl ResumeReceiver {
         let start = idx * CHUNK_SIZE as usize;
         self.received[start..start + data.len()].copy_from_slice(data);
         self.confirmed[idx] = true;
+        // Batched ack: the newly confirmed index joins the pending
+        // batch; a full batch queues up for the caller to collect.
+        if let Some(batch) = self.ack_pending.push(index) {
+            self.ack_ready.push_back(batch);
+        }
         if self.confirmed.iter().all(|b| *b) {
             self.state = ReceiverState::Complete;
         }
@@ -479,6 +670,16 @@ impl ResumeSender {
         }
     }
 
+    /// Apply one batched ack: every index in the batch is marked
+    /// confirmed (idempotent; out-of-range indices are ignored, as
+    /// in [`ResumeSender::mark_confirmed`]). Only chunks covered by
+    /// an applied batch count as sender-known confirmed.
+    pub fn apply_ack_batch(&mut self, batch: &ChunkAckBatch) {
+        for index in batch.indices() {
+            self.mark_confirmed(*index);
+        }
+    }
+
     /// Next unconfirmed chunk, in index order, with its payload.
     /// Returns `None` when everything is confirmed. Calling this
     /// records the send; a confirmed chunk is never returned here.
@@ -494,6 +695,31 @@ impl ResumeSender {
             self.sent_unconfirmed_total += 1;
         }
         Some((index, piece))
+    }
+
+    /// Payload for chunk `index`, driven by the caller's own send
+    /// cursor rather than by the ack bitmap. Returns `None` when the
+    /// index is out of range or already confirmed.
+    ///
+    /// This is the send primitive for batched acks: with acks
+    /// arriving in batches of up to [`CHUNK_ACK_BATCH_SIZE`], the
+    /// sender's confirmed bitmap lags behind the receiver by up to
+    /// 63 chunks, so [`ResumeSender::next_chunk`] — which yields the
+    /// first chunk the sender does not yet know is confirmed — would
+    /// re-offer the same chunk until a batch lands. A batched-ack
+    /// sender instead walks its own in-order cursor with this
+    /// method and applies batches as they arrive.
+    pub fn chunk_at(&mut self, index: u32) -> Option<Vec<u8>> {
+        let idx = index as usize;
+        if idx >= self.manifest.chunks.len() || self.confirmed[idx] {
+            return None;
+        }
+        let chunk = self.manifest.chunks[idx];
+        let start = idx * CHUNK_SIZE as usize;
+        let piece = self.data[start..start + chunk.len as usize].to_vec();
+        self.sent_total += 1;
+        self.sent_unconfirmed_total += 1;
+        Some(piece)
     }
 
     /// Re-bind to the new generation after a successful re-handshake
@@ -619,5 +845,125 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(Manifest::decode(&trailing).is_err());
+    }
+
+    // --- Sprint 06 P0-4: batched ChunkAck ---------------------------
+
+    #[test]
+    fn chunk_ack_batch_window_size_is_64() {
+        assert_eq!(CHUNK_ACK_BATCH_SIZE, 64);
+        // A full batch encodes to 258 bytes (count + 64 indices).
+        let full = ChunkAckBatch::new((0..64).collect()).unwrap();
+        assert_eq!(full.len(), 64);
+        assert_eq!(full.encode().len(), 2 + 64 * 4);
+        assert_eq!(ChunkAckBatch::decode(&full.encode()).unwrap(), full);
+        assert!(full.contains(0));
+        assert!(full.contains(63));
+        assert!(!full.contains(64));
+        // Empty, over-window, unsorted and duplicate batches are
+        // rejected both at construction and on the wire.
+        assert!(ChunkAckBatch::new(vec![]).is_err());
+        assert!(ChunkAckBatch::new((0..65).collect()).is_err());
+        assert!(ChunkAckBatch::new(vec![1, 0]).is_err());
+        assert!(ChunkAckBatch::new(vec![0, 0]).is_err());
+        let mut over = vec![0u8; 2 + 65 * 4];
+        over[0..2].copy_from_slice(&65u16.to_be_bytes());
+        assert!(ChunkAckBatch::decode(&over).is_err());
+        assert!(ChunkAckBatch::decode(&[0, 1, 0]).is_err());
+        assert!(ChunkAckBatch::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn chunk_ack_accumulator_emits_full_batch_at_64_and_flushes_remainder() {
+        let mut acc = ChunkAckAccumulator::new();
+        assert!(acc.is_empty());
+        // First 63 pushes: no batch yet.
+        for index in 0..63 {
+            assert_eq!(acc.push(index), None, "index {index} must not emit");
+        }
+        assert_eq!(acc.pending_count(), 63);
+        // The 64th push emits the full batch 0..64.
+        let batch = acc.push(63).expect("64th push emits a batch");
+        assert_eq!(batch.indices(), &(0..64).collect::<Vec<u32>>());
+        assert!(acc.is_empty());
+        // Duplicate pushes are ignored, not double-counted.
+        assert_eq!(acc.push(100), None);
+        assert_eq!(acc.push(100), None);
+        assert_eq!(acc.pending_count(), 1);
+        // Flush returns the remainder as one partial batch.
+        let rest = acc.flush().expect("flush returns the remainder");
+        assert_eq!(rest.indices(), &[100]);
+        assert!(acc.is_empty());
+        assert_eq!(acc.flush(), None, "flush of an empty accumulator");
+        // 129 indices: two full batches + a flush of one.
+        let mut acc = ChunkAckAccumulator::new();
+        let mut emitted = Vec::new();
+        for index in 0..129 {
+            if let Some(batch) = acc.push(index) {
+                emitted.push(batch);
+            }
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].indices(), &(0..64).collect::<Vec<u32>>());
+        assert_eq!(emitted[1].indices(), &(64..128).collect::<Vec<u32>>());
+        let rest = acc.flush().unwrap();
+        assert_eq!(rest.indices(), &[128]);
+    }
+
+    #[test]
+    fn chunk_ack_batch_applies_to_sender_idempotently() {
+        let bytes = data(100_000);
+        let manifest = make_manifest([7u8; 16], "ack.bin", &bytes);
+        let mut sender = ResumeSender::new(manifest, bytes, 1).unwrap();
+        // A batch covering chunks 0 and 2 leaves 1 and 3 unconfirmed.
+        let batch = ChunkAckBatch::new(vec![0, 2]).unwrap();
+        sender.apply_ack_batch(&batch);
+        assert_eq!(sender.confirmed_bitmap(), &[true, false, true, false]);
+        assert_eq!(sender.confirmed_count(), 2);
+        // next_chunk skips confirmed chunks; re-applying the same
+        // batch changes nothing.
+        assert_eq!(sender.next_chunk().unwrap().0, 1);
+        sender.apply_ack_batch(&batch);
+        assert_eq!(sender.confirmed_bitmap(), &[true, false, true, false]);
+        assert_eq!(sender.sent_confirmed_total(), 0);
+    }
+
+    #[test]
+    fn receiver_emits_batched_acks_across_70_chunks() {
+        // 70 chunks: one full batch of 64 + a flush of 6.
+        let bytes = data(70 * CHUNK_SIZE as usize);
+        let manifest = make_manifest([8u8; 16], "seventy.bin", &bytes);
+        assert_eq!(manifest.chunk_count(), 70);
+        let mut receiver = ResumeReceiver::new(1);
+        receiver.accept_manifest(manifest.clone(), 1).unwrap();
+        let mut sender = ResumeSender::new(manifest, bytes.clone(), 1).unwrap();
+        let mut batches = Vec::new();
+        // The sender walks its own in-order cursor (`chunk_at`):
+        // with batched acks its confirmed bitmap lags the receiver
+        // by up to 63 chunks, so `next_chunk` would re-offer the
+        // same chunk until a batch lands.
+        for index in 0..70u32 {
+            let piece = sender.chunk_at(index).expect("chunk not yet confirmed");
+            receiver.accept_chunk(1, index, &piece).unwrap();
+            // The sender only learns a chunk is confirmed when a
+            // batch arrives — nothing is known mid-batch.
+            while let Some(batch) = receiver.take_ack_batch() {
+                sender.apply_ack_batch(&batch);
+                batches.push(batch);
+            }
+        }
+        assert_eq!(batches.len(), 1, "one full batch of 64 mid-transfer");
+        assert_eq!(batches[0].len(), 64);
+        assert_eq!(sender.confirmed_count(), 64);
+        // End of transfer: flush the remaining 6.
+        let rest = receiver.flush_ack_batch().expect("flush returns 6");
+        assert_eq!(rest.len(), 6);
+        assert_eq!(rest.indices(), &(64..70).collect::<Vec<u32>>());
+        sender.apply_ack_batch(&rest);
+        assert_eq!(sender.confirmed_count(), 70);
+        assert!(sender.is_complete());
+        assert_eq!(receiver.state(), ReceiverState::Complete);
+        assert_eq!(receiver.assemble().unwrap(), bytes);
+        assert_eq!(receiver.flush_ack_batch(), None);
     }
 }
