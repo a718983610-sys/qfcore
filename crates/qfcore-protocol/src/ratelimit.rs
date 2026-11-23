@@ -395,6 +395,11 @@ impl IpcCallerId {
 ///   explicit — see [`IpcRateLimitStore::check_emergency_action`] —
 ///   so a test can pin it, rather than relying on "no code path
 ///   happens to call the limiter".
+///
+/// * QFCORE-ADR-021 同步：B-04（紧急操作授权与限流豁免）设计已关——本模型层实现与测试
+///   （`t_ag_ipc_rl_01`／`02`／`03`）即裁决 §二 B-04 的工程证据；限流允许 ≠ 身份鉴别通过 ≠ 业务授权通过。
+///   真实 Windows IPC 实现与负向测试仍属实施门禁，不得把模型通过冒充真机已验证。
+///   B-01 实例鉴别仍 OPEN，与本限流器无关。
 #[derive(Debug, Default)]
 pub struct IpcRateLimitStore {
     /// Per-caller buckets, keyed by (channel, caller).
@@ -496,6 +501,21 @@ impl IpcRateLimitStore {
     /// testable decision instead of an implicit absence of a call.
     /// `now_ms` is accepted for call-site symmetry with the other
     /// checks and is intentionally unused.
+    ///
+    /// This method answers only one question — "is this call refused
+    /// by rate limiting?" — and provides no business authorization
+    /// (B-04-R3). A return of `Allowed` does **not** mean the caller
+    /// has passed identity verification or business authorization:
+    /// bypassing the A / C tiers is not bypassing authentication,
+    /// authorization, scope limits, or audit (B-04-R1). The caller
+    /// must already hold a verified emergency prerequisite — an
+    /// `AuthorizedEmergencyContext`-style context, i.e. either an
+    /// authenticated emergency-management revocation context or a
+    /// legitimate local safety stop-loss context (B-04-R2) — before
+    /// calling this method; anonymous / unauthenticated requests
+    /// must never enter through this entry point. See
+    /// `docs/QFCORE-IPC-SECURITY-v1.md` §5 / §7 and appendix
+    /// T-AG-24～T-AG-26 (QFCORE-ADR-019 B-04).
     pub fn check_emergency_action(&self, _now_ms: u64) -> RateLimitDecision {
         RateLimitDecision::Allowed { alert: false }
     }

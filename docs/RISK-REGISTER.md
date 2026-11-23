@@ -319,7 +319,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 | 11 | AUTH-REVOCATION-TEST-PLAN | APPROVED | Muse／测试与安全；11/23 补计划，11/26 检查 | APPROVED（见 8.3） |
 | 12 | THREAT-MODEL | APPROVED | Muse／安全负责人；11/23 文字修订，G2 持续验收 | APPROVED（见 8.3） |
 
-### 8.2 七项 OPEN（逐项登记：问题编号、来源、影响范围、缓解措施、负责人、完成时间；历史记述：ADR-013 当时的七项，其中 01、02、03、06、10 已由 ADR-014／ADR-015／ADR-016 关闭设计，05 已由 QFCORE-ADR-028 关闭设计，见 8.5；仅 04 仍 OPEN）
+### 8.2 七项 OPEN（历史记述：ADR-013 当时（2026-11-22）的七项逐项登记，问题编号、来源、影响范围、缓解措施、负责人、完成时间如当时所记；其中 01、02、03、06、10 已由 ADR-014／ADR-015／ADR-016 关闭设计，05 已由 QFCORE-ADR-028 关闭设计，04 已由 QFCORE-ADR-026 关闭设计，见 §8.5；当前 12 项设计审查已全部关闭，见 §8.1）
 
 #### ADR013-01 — PROTOCOL-v1：未知安全字段解析行为未硬性限定，缺可强制执行的协议版本升级策略；§6.2 与 Rust 对 `ReauthenticationRejected` 源状态不一致，§8 的 `RECOVERY_DENIED` 仍混淆临时与永久失败
 
@@ -360,6 +360,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **负责人：** Muse／传输负责人。
 - **完成时间：** 证据满足即提交针对性复核，不排期（站长 2026-11-22 取消一切按期；原 11/26 初稿、12/03 选型门禁日期作废）。
 - **更新（QFCORE-ADR-018，2026-11-22，基线 73f1dac）：** ADR-005 继续 OPEN（DESIGN_REWORK_REQUIRED），不批准 APPROVED (DESIGN)，不判 REJECTED；五项阻塞 B-01 CID 路由歧义、B-02 STUN／TURN 标准兼容、B-03 撤销后刷新可无限续期、B-04 TLS Broker 签名接口、B-05 单向断流与 RSS 硬约束。差异修订已按裁决 §五最小证据清单交付（契约 §一～§八、选型文件、PROTOCOL-v1 ALPN 冻结、ADR-005 状态页）：新增规则 C-09、C-10、D-09、K-06，新增设计测试 N12～N16；ALPN `qfcore/1` 已冻结；Broker 侧 TLS 签名接口在 ADR-004 §2.7 暂无对应条目、状态 OPEN。补齐后立即针对性复核，不重审已成立方向；复核前真实中继安全验收与 S-08B 继续 BLOCKED。**更新（QFCORE-ADR-020，2026-11-22，基线 9ff582c）：** ADR-005 继续 OPEN（DESIGN_REWORK_REQUIRED），五项 1 CLOSED（B-01）／4 OPEN（B-02～B-05）／0 REJECTED；B-02～B-05 差异修订已交付（A-05 按用途分类放行 IPv6 邻居发现、D-07 公式修正为 T_allocation_end ≤ T_created+3600s、T-07 选定 TURN 服务端鉴权钩子路径 (a)、D-09 补签名覆盖／受众绑定／ES256／信任根、K-06 补 Broker 可信上下文来源并新建 docs/Broker-tls-cert-verify-interface.md、X-12 冻结心跳载体、R-06 原子预留与运行期分级策略、CPU 70% 方向订正、N9／N10／N13～N18 已补），待第二轮针对性复核；真实中继安全验收与 S-08B 继续 BLOCKED。
+- **关闭登记：** 已由 QFCORE-ADR-026（2026-11-23，第四轮针对性复核，思考 2m38s，基线 e5c2cd8）改判 APPROVED (DESIGN)，五项设计阻塞全部关闭（B-01 ADR-020、B-02／B-03／B-05 ADR-024、B-04 ADR-026），N12～N18 设计测试全部 PASS（DESIGN）；设计已关闭，见 §8.5 04 关闭登记；真实中继安全验收与 S-08B 仍 BLOCKED，须独立实验审批；中继服务端实现、Windows CNG／KSP TLS 签名真机互通未验证。
 
 #### ADR013-05 — ADR-006 LEA/USH：USH E-1～E-5 尚未审计，IPC 限流已定数待落地
 
@@ -415,7 +416,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **QFC-KSP-TOOL-001**（原生 `NCryptExportKey` 探针缺陷）：继续 OPEN；修复前不得复用其导出测试作为验收依据；工具修复不作为 ADR-004 设计批准的前置条件。
 - **QFC-KSP-ADMIN-001**（软件 KSP 管理员级剩余风险，L2）：继续 OPEN（剩余风险，已识别并登记；不是待修复的缺陷项）；随 L2 方案一直保留，任何情况下不得把 L2 写成硬件保护。
 
-### 8.5 针对性再审关闭登记（ADR-014／ADR-015／ADR-016／ADR-028）
+### 8.5 针对性再审关闭登记（ADR-014／ADR-015／ADR-016／ADR-026／ADR-028）
 
 本节登记针对性再审关闭设计的七项（01、02、03、04、05、06、10）；05 由第五轮针对性复核 QFCORE-ADR-028 关闭设计，见下；12 项设计审查至此全部关闭设计，见 8.1／8.3。设计关闭不等于 G2 已验证：真实解析器、真实 ACL 配置、真实恢复鉴别与跨语言互通仍由 12 月 3 日 G2 检查验收。
 
@@ -520,7 +521,7 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **描述：** 路线 B 本线只交付设计，以下防护与验证均未实现，不得虚报完成：
   1. 真实 Windows 新 Agent 实现未开始；IPC 负向测试（T-AG-01～T-AG-15）只交付测试设计，真机执行属实施门禁（G2），在非生产 Windows 环境执行。
   2. IPC 三档限流模型层已交付、真实实现仍缺：模型层三档限流桶与测试（T-AG-IPC-RL-01～03）已于 Sprint 04 L6 交付并通过（`crates/qfcore-protocol/src/ratelimit.rs` 的 `IpcRateLimitStore`，ADR-013 冻结定数 60 秒窗口、120／60 秒冷却；`ipc` 字串在 `crates/` 内不再零命中）；TH-19 的 11 项模型测试针对 Q-1，不覆盖 IPC 定数。真实 Windows IPC 实现与负向测试（T-AG-01～T-AG-15）仍未执行，属实施门禁，不得把模型通过冒充真机已验证。
-  3. QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限尚未单独建档，须在实现前补齐（不得与 Broker、LEA／USH 身份重叠），否则 Agent 启动机制（`CreateProcessAsUser`＋`WTSQueryUserToken`）不可执行。
+  3. QFCore 服务（新 Agent 启动方）的服务身份、专用 SID 与启动权限已按 ADR-019 B-02 建档（见 `docs/QFCORE-USER-SESSION-AGENT-v1.md` §3A 启动服务权限模型；运行账户、服务 SID、令牌权限与最小化方案已冻结，不得与 Broker、LEA／USH 身份重叠），但真实 `CreateProcessAsUser` 启动验证仍属实施门禁（须在非生产 Windows 环境执行 `WTSQueryUserToken`→`CreateProcessAsUser` 真机验证），未验证前不得把设计建档读成启动已验证。（QFCORE-ADR-021 同步：本项所涉 B-02 设计部分已关，残余 P1；建档不等于真机验证一句仍有效，真机验证仍属实施门禁。）
   4. Agent 退出时的逻辑按键释放与危险操作不重放，真实层未单独实测（TH-10 残余风险）；模型层已覆盖，真实桌面输入通道待实施门禁验证。
   5. USH 复用安全审计 QFC-USH-AUDIT-001 继续走到 2026-12-10 交付正式结论作证据收口（E-1～E-5、E-SB-02～E-SB-07），结论不改变 REJECT_REUSE 改判、不阻塞路线 B；但 12/10 前不得以审计未完成为名拖延路线 B 设计审查。
 - **严重度：** 高（任一未实现防护被虚报为已实现，即等于 P0 安全缺口未交代）。
@@ -528,6 +529,45 @@ QFCORE-ADR-013 于 2026-11-22 提前完成原定 11/24 的正式复核（思考 
 - **关联：** ADR-006 §六第 2／7 项；`docs/QFCORE-IPC-SECURITY-v1.md` 附录（T-AG-IPC-RL-01～03 已于 Sprint 04 L6 改为 MODEL-COVERED，模型层）；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §9；TH-22／TH-23（NOT_IMPLEMENTED）。
 - **关闭条件：** 上述 5 项逐项在实施门禁验收通过并留证据；任一项未通过即本项继续 OPEN，不得关闭。
 - **Owner：** Muse／Windows 安全负责人。
+
+### QFC-ADR006-ROUTEB-003 — 路线 B 两项潜在 P0 设计风险（ADR-019 §六，2026-11-22）
+
+- **描述：** ADR-019 针对性安全审查识别的两项潜在设计级安全风险，**不是已证实的生产漏洞**（当前无生产实现、无真机证据证明已发生；也不得反向读成“已证明不存在”）：
+  1. IPC 主体与 Agent 实例鉴别风险：已连接 IPC 句柄可转交，`GetNamedPipeClientProcessId` 不能证明实际逐消息写入主体；当前 token 失窃、管道句柄转交与旧实例退出检测仍可能使 Broker 错误信任请求（QFCORE-ADR-023 §六）。同用户、同登录会话内的其他进程可能具有与 Agent 相同的相关 SID，仅凭用户 SID／登录 ID／会话 ID 的 ACL 不足以鉴别唯一 Agent 进程；合法 Agent 存活时其已连接管道句柄被复制给同用户恶意进程后，Broker 仍可能看到原始合法 Agent 的 PID 与创建时间；实例退出后 `OpenProcess` 成功＋进程创建时间相符也不能证明进程仍存活。现有设计未证明该身份边界如何由 Windows 强制建立。（旧表述“token 可能存入同用户可读文件”已删除，不再作为本项主要风险：初次 token 交付问题已有设计解决方案——R-ST-3 受限继承句柄交付，见 QFCORE-ADR-023 §六。）
+  2. 紧急操作错误接线风险：如果实施方把 `check_emergency_action() == Allowed` 当作业务授权通过，未经授权的请求可能借紧急通道绕过普通访问控制。限流决策仅决定是否执行限流拒绝，不提供业务授权；绕过 A／C 限流 ≠ 绕过操作主体身份验证、业务授权、范围限制及审计。模型本身没有该问题实际发生的证据，但设计须明确阻止这种调用方式。
+- **严重度：** 潜在 P0（设计级；第 1 项设计已关（DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）、残余风险仍须真机验证，第 2 项设计已关、残余 P1，见 ADR-021 分项登记）。
+- **状态：** DESIGN_CLOSED（仅设计维度；两项设计均已关闭，真机验证仍在实施门禁单独验收，不得读成已验证）。
+- **QFCORE-ADR-021 分项登记（L2 线）**：第 1 项 IPC 主体与 Agent 实例鉴别风险（B-01，P0-A）仍为潜在 P0／DESIGN_OPEN（裁决 §三 B-01-C、§六 P0-A，仓内自建整改映射别名 R-003／R-007）；第 2 项紧急操作错误接线风险（B-04，P0-B）设计已关（DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）、残余 P1（裁决 §二 B-04 CLOSED，仓内自建整改映射别名 R-009；紧急通道授权前提 B-04-R1～R3 已冻结，见 IPC 安全文件 §5／§7）。条目整体仍 DESIGN_OPEN，不得写成已关闭；两项均不是已证实的生产漏洞（当前无生产实现、无真机证据证明已发生，也不得反向读成“已证明不存在”）。
+- **QFCORE-ADR-023 同步（L3 线）**：第 1 项（B-01，P0-A）仍为潜在 P0／DESIGN_OPEN，风险描述已按裁决 §六更新（见上：已连接 IPC 句柄可转交、`GetNamedPipeClientProcessId` 不能证明实际逐消息写入主体、当前 token 失窃／管道句柄转交／旧实例退出检测仍可能使 Broker 错误信任请求）；第 2 项（B-04，P0-B）设计已关（DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）、残余 P1；条目整体仍 DESIGN_OPEN。T-AG-18(c)／(d) 与 T-AG-21(b) 的测试设计已按裁决 §四／§五增强（见 IPC 安全文件附录），状态仍为 DESIGN，未执行、未做 Windows 真机测试。
+- **QFCORE-ADR-025 同步（L4 线，登记号 QFCORE-ADR-025，思考 3m25s，2026-11-23）**：第 1 项（B-01，P0-A）仍为潜在 P0／DESIGN_OPEN——B-01 核心技术设计已闭合（R-AUTH-9、R-ST-7／R-AUTH-8、R-AUTH-6、T-AG-18／21 均通过，裁决 §二／§七），唯一剩余阻塞为 B-01 跨文件权限契约 OPEN（新服务特权授权路线与旧 Broker／ADR-004／TRUST-MODEL 有效权限声明未同步，本轮已做限制性同步，待第四轮复核确认）；一旦同步经第四轮复核通过，P0-A 才可改 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED，在此之前不得改判。第 2 项（B-04，P0-B）设计已关（DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）、残余 P1；条目整体仍 DESIGN_OPEN。真实 Windows IPC 实现与负向测试仍属实施门禁，不得把设计状态读成真机已验证。
+- **QFCORE-ADR-027 同步（L3 线，登记号 QFCORE-ADR-027，思考 2m41s，2026-11-23）**：第 1 项（B-01，P0-A）仍为潜在 P0／DESIGN_OPEN——B-01 核心机制维持 CLOSED，唯一剩余阻塞为 T-ISO-1 拒绝范围与 R-AUTH-9 矛盾，本轮已按裁决 §三改写，待第五轮复核确认；T-ISO-1 修订经针对性复核关闭后，P0-A 方可改 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED，ROUTEB-003 方可关闭设计维度，在此之前不得改判。第 2 项（B-04，P0-B）仍 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED、残余 P1；条目整体仍 DESIGN_OPEN。
+- **QFCORE-ADR-028 同步（L2 线，登记号 QFCORE-ADR-028，思考 1m42s，2026-11-23）**：第 1 项（B-01，P0-A）已改 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED——T-ISO-1 与 R-AUTH-9 一致经第五轮复核确认（QFCORE-ADR-028，思考 1m42s，2026-11-23）；第 2 项（B-04，P0-B）仍 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED、残余 P1；条目整体改 DESIGN_CLOSED（仅设计维度）。
+- **状态词说明：** DESIGN_OPEN ≠ NOT_VERIFIED。DESIGN_OPEN＝设计规则未冻结（本项两项风险须先在 ADR-019 B-01／B-04 设计修订中闭合：冻结实例鉴别与紧急通道授权前提）；NOT_VERIFIED＝设计已冻结、规则已定，但真机验证尚未执行（属实施门禁）。本项关闭只解决设计层，关闭后真机验证仍须在实施门禁单独验收，不得混写。
+- **关联：** ADR-019 §三 B-01／B-04、§六；ADR-006 §2.10；`docs/QFCORE-IPC-SECURITY-v1.md` R-AUTH-5／R-AUTH-6／附录 T-AG-01～T-AG-27；`docs/QFCORE-USER-SESSION-AGENT-v1.md` §2 R-ID-3／R-ID-5、§3 R-ST-3；TH-22／TH-23。
+- **关闭条件：** B-04 部分已满足（紧急通道授权前提已冻结并通过针对性复核，设计已关）；B-01 部分已满足（T-ISO-1 拒绝范围与 R-AUTH-9 一致经 QFCORE-ADR-028 确认，P0-A 已改 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）；真机验证（同用户恶意进程冒用、旧 token 重用、未授权紧急操作等负向测试执行）另属实施门禁，不属于本项设计关闭条件。QFCORE-ADR-025 同步：B-01 核心机制已闭合，剩余关闭动作改为裁决 §四第 1～5 项限制性同步经第四轮针对性复核通过；复核通过后 P0-A 方可改 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED。
+- **Owner：** Muse／Windows 安全负责人。
+
+### QFC-ADR006-REVIEW-MAP — 仓内自建整改映射（ADR-021／ADR-023／ADR-025 同步；原名 QFC-ADR006-ADR021-SYNC）
+
+- **说明：** 下表所用 R-002、R-003、R-004、R-007、R-008、R-009 是**仓内自建的整改映射别名，不是 GPT 裁决原始编号**——按 QFCORE-ADR-023 §七核对，这六个编号并未出现在本次上传的 ADR-021 复读版裁决正文中，不得作为 GPT 裁决原始编号引用；原表名 QFC-ADR006-ADR021-SYNC 易误读为裁决侧标签，已按裁决 §七改称仓内自建的整改映射别名（原名保留于本行备查）。下表逐项把映射别名对应到本仓实际条目并登记状态，保留现有 B 项与正式风险 ID 的对应关系；映射本身待复核。降级只解决设计层残余风险等级，真实 Windows 实现与负向测试仍属实施门禁，不得把设计关闭读成真机已验证。
+
+| 映射别名（仓内自建，非裁决原文编号） | 对应 B 项 | 本仓实际条目 | 裁决结论 | 状态 |
+|---|---|---|---|---|
+| R-002 | B-02 启动服务权限模型 | Agent 文件 §3A（运行账户 LocalSystem、独立服务 SID、SeTcb／SeIncreaseQuota／SeAssignPrimaryToken 前置条件、提权入口阻断、目标会话与完整性限制、可执行文件核验、失败重拉 fail-closed）与 ADR-006 §2.9.1；负向测试 T-AG-19 | CLOSED | 残余 P1（设计已关；首次注册组件身份与目标令牌受限核验等实施前置仍待实现门禁） |
+| R-003 | B-01 实例鉴别（TH-22／23 相关） | 本文件 QFC-ADR006-ROUTEB-003 第 1 项；TH-22／TH-23 | CLOSED (DESIGN) | 潜在 P0（P0-A）DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED（QFCORE-ADR-028）；真实验证另验，不得降级为已验证 |
+| R-004 | B-03 窗口能力授权映射 | ADR-006 §2.5 第 6／7 行冻结映射（B-03-R1 只读枚举须 `view.desktop`、B-03-R2 窗口切换须 `input.pointer`＋InputReady、B-03-R3 冻结映射不得自行解释）与 Agent 文件 §6、IPC 附录 T-AG-22／T-AG-23 | CLOSED | 残余 P1（设计已关；真实设备端未验证） |
+| R-007 | B-01 实例鉴别（Agent R-ST-3／R-ST-7 相关） | 本文件 QFC-ADR006-ROUTEB-003 第 1 项；Agent 文件 §3 R-ST-3／R-ST-7（已按裁决 §七第 1 项修订） | CLOSED (DESIGN) | 潜在 P0（P0-A）DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED（QFCORE-ADR-028）；真实验证另验，不得降级为已验证 |
+| R-008 | B-05 威胁、测试与风险交叉闭环 | TH-22／TH-23 四条攻击路径与 T-AG-01～27／T-AG-IPC-RL-01～03 交叉核对、T-AG-11 内外错误码区分、ROUTEB-003 登记（裁决 §五）；ADR-006 §2.5 引言与 §2.10 表格的 T-AG 引用范围已更新为 01～27 | CLOSED | 残余 P1（证据与登记层已关；B-01 设计已关（QFCORE-ADR-028），真实执行另验） |
+| R-009 | B-04 紧急操作授权与限流豁免 | 本文件 QFC-ADR006-ROUTEB-003 第 2 项；IPC 安全文件 §5／§7（B-04-R1～R3）；`crates/qfcore-protocol/src/ratelimit.rs`（`IpcRateLimitStore`，模型层） | CLOSED | 残余 P1（设计已关，对应 §六 P0-B DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；真实 Windows IPC 实现与负向测试仍属实施门禁） |
+
+- **Owner：** Muse／Windows 安全负责人。
+
+- **QFCORE-ADR-023 同步（L3 线，登记号 QFCORE-ADR-023，思考 2m47s）**：本表已按裁决 §七改称仓内自建的整改映射别名（见上）；B 项与正式风险 ID 的对应关系不变——R-003／R-007 仍对应 B-01（P0-A，DESIGN_OPEN），R-009 仍对应 B-04（P0-B，DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）；ROUTEB-003 第 1 项风险描述已按裁决 §六更新；T-AG-18(c)／(d) 与 T-AG-21(b) 的测试设计已增强（见 IPC 安全文件附录），状态仍为 DESIGN，未执行、未做 Windows 真机测试。
+
+- **QFCORE-ADR-025 同步（L4 线，登记号 QFCORE-ADR-025，思考 3m25s，2026-11-23）**：B 项与正式风险 ID 的对应关系不变——R-003／R-007 仍对应 B-01（P0-A，DESIGN_OPEN；B-01 核心机制已闭合，跨文件权限契约 OPEN，一旦同步经第四轮复核通过才可改 DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED），R-009 仍对应 B-04（P0-B，DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）；R-002／R-004／R-008 维持 CLOSED；ROUTEB-003 条目整体仍 DESIGN_OPEN。
+
+- **QFCORE-ADR-027 同步（L3 线，登记号 QFCORE-ADR-027，思考 2m41s，2026-11-23）**：B 项与正式风险 ID 的对应关系不变——R-003／R-007 仍对应 B-01（P0-A，DESIGN_OPEN；T-ISO-1 拒绝范围已按裁决 §三改写，待第五轮复核确认），R-009 仍对应 B-04（P0-B，DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）；R-002／R-004／R-008 维持 CLOSED；ROUTEB-003 条目整体仍 DESIGN_OPEN。
+- **QFCORE-ADR-028 同步（L2 线，登记号 QFCORE-ADR-028，思考 1m42s，2026-11-23）**：R-003／R-007 已改 CLOSED (DESIGN)（P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED）；R-002／R-004／R-008／R-009 维持 CLOSED；ROUTEB-003 条目整体改 DESIGN_CLOSED（仅设计维度）。
 
 ## 12. Sprint 05 文件传输风险（2026-11-23）
 
