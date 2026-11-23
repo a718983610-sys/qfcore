@@ -65,8 +65,8 @@
 //! renewal cadence, at most 3 recovery attempts, backoff 1 s / 2 s /
 //! 4 s, recovery path `TransportLost → Recovering → Authorized →
 //! Connecting → TransportReady → FirstFrame → InputReady`);
-//! PROTOCOL-v1 §8 (wire codes `RECOVERY_DENIED` / `INPUT_NOT_READY` /
-//! `SESSION_EXPIRED` / `LEASE_EXPIRED` / `SEQUENCE_VIOLATION`);
+//! PROTOCOL-v1 §8 (wire codes `SESSION_EXPIRED` / `INPUT_NOT_READY` /
+//! `LEASE_EXPIRED` / `SEQUENCE_VIOLATION`);
 //! PROTOCOL-v1 §2.2 (1 MiB wire frame); TRANSPORT-QUIC-ADAPTER-v1
 //! X-12 (`max_idle_timeout` 15 s default) and R-0 (0-RTT disabled).
 //! Liveness under bad networks (smooth video) is explicitly NOT
@@ -814,7 +814,7 @@ fn e8q_w8_short_blackout_5s_quic_idle_timeout_kills_connection_then_reauth() {
     let _ = drive_quic(&mut harness, &mut wire_for(&mut conn2), 3, 100, 5);
     assert_eq!(&harness.executed[5..], &[1, 2, 3]);
     // The old-generation frame is now rejected as stale, not executed.
-    assert_eq!(harness.submit_raw(&during), Err("RECOVERY_DENIED"));
+    assert_eq!(harness.submit_raw(&during), Err("SESSION_EXPIRED"));
     assert_eq!(harness.executed.len(), 8);
     server.close();
 }
@@ -1160,7 +1160,7 @@ fn e8q_w11_interface_switch_new_quic_connection_requires_reauth() {
     assert_eq!(harness.generation(), 2);
     assert_eq!(
         harness.submit_raw(&encode_input(1, 6, 31337)),
-        Err("RECOVERY_DENIED")
+        Err("SESSION_EXPIRED")
     );
     // The new path works with the new generation, over the new QUIC
     // connection.
@@ -1224,7 +1224,7 @@ fn e8q_w12_connection_migration_same_quic_connection_survives_rebind() {
     assert_eq!(harness.generation(), 2);
     // The migrated-away frame arrives late on the old path: rejected.
     let late = old_path.into_iter().next().expect("one old-path frame");
-    assert_eq!(harness.submit_raw(&late), Err("RECOVERY_DENIED"));
+    assert_eq!(harness.submit_raw(&late), Err("SESSION_EXPIRED"));
     assert_eq!(harness.executed.len(), 5);
     // The new path works with the new generation, sequences from 1 —
     // over the SAME (migrated) QUIC connection, no reconnect.
@@ -1257,7 +1257,7 @@ fn e8q_stale_input_after_loss_is_never_executed() {
     assert_eq!(harness.submit_raw(&stale), Err("INPUT_NOT_READY"));
     harness.recover_to_input_ready();
     // Same stale frame after recovery: wrong generation now.
-    assert_eq!(harness.submit_raw(&stale), Err("RECOVERY_DENIED"));
+    assert_eq!(harness.submit_raw(&stale), Err("SESSION_EXPIRED"));
     assert_eq!(harness.executed, vec![1, 2, 3]);
     let _ = drive_quic(&mut harness, &mut wire_for(&mut conn), 2, 10, 5);
     assert_eq!(&harness.executed[3..], &[1, 2]);
