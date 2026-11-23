@@ -350,7 +350,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | D-02 | 旧代次块的线缆错误码 | QFCORE-ADR-030 方案 A＋C 批准：`SESSION_EXPIRED`（§7.4）；模型层 `GenerationMismatch` → `SESSION_EXPIRED` 已改并补回归测试；审计记 `GENERATION_MISMATCH`／接收代次／当前代次／传输 ID | **CLOSED (DESIGN) / MODEL_MAPPING_VERIFIED**（QFCORE-ADR-034：FT-033-03 CLOSED，原映射残留已消除） |
 | D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | Sprint 05 未实测，仍待后续 Sprint 实测后定 |
 | D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | QFCORE-ADR-030 否决 A、选 B：新增 `MANIFEST_CONFLICT`（15）、`CHUNK_HASH_MISMATCH`（16）（§7.4）；清单完整幂等判断已同步（§2.2／§7.1）；越界块索引按 `MALFORMED_FRAME` 处理 | **DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED**（QFCORE-ADR-034：FT-033-04／05／06 CLOSED） |
-| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | **已实现并实测（Sprint 06 P0-4）**：页条目数 `MANIFEST_PAGE_ENTRIES = 1,024`（页编码 ≤ 40,997 字节，满页 Control 总长度实测 41,023 字节，见 §14.3；上限 1 MiB 不变，见 §2.3）；批量回告窗口 `CHUNK_ACK_BATCH_SIZE = 64`（每批 ≤ 258 字节，见 §8.1）。实现在 `file_transfer.rs`（`ManifestHeader`／`ManifestPage`／`ManifestAssembler`）与 `resume.rs`（`ChunkAckBatch`／`ChunkAckAccumulator`／`ResumeSender::apply_ack_batch`）内；`.proto` 未动，未新增协议字段，未改清单单体编解码格式。测试覆盖：空清单（0 页）、恰一页（1,024 块）、多页（1,025 块，最后一页 1 条）、乱序页、冲突重复页、满 64 批／余数 flush、接收端批量回告、双进程 127.0.0.1 回环多页＋批量回告哈希一致（见 `tests/s06_paging.rs`；回环层实测，非真机） | **已实现并实测（Sprint 06 P0-4；回环层，非真机）** |
+| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | **已实现并实测（Sprint 06 P0-4）**：页条目数 `MANIFEST_PAGE_ENTRIES = 1,024`（页编码 ≤ 40,997 字节，满页 Control 总长度实测 41,023 字节，见 §14.3；上限 1 MiB 不变，见 §2.3）；批量回告窗口 `CHUNK_ACK_BATCH_SIZE = 64`（每批 ≤ 258 字节，见 §8.1）。实现在 `file_transfer.rs`（`ManifestHeader`／`ManifestPage`／`ManifestAssembler`）与 `resume.rs`（`ChunkAckBatch`／`ChunkAckAccumulator`／`ResumeSender::apply_ack_batch`）内；`.proto` 未动，未新增协议字段，未改清单单体编解码格式。测试覆盖：空清单（0 页）、恰一页（1,024 块）、多页（1,025 块，最后一页 1 条）、乱序页、冲突重复页、满 64 批／余数 flush、接收端批量回告、双进程 127.0.0.1 回环多页＋批量回告哈希一致（见 `tests/s06_paging.rs`；回环层实测，非真机） | **CLOSED (DESIGN)**（QFCORE-ADR-037，2026-11-23，思考 2m26s；D05-R1／D05-R2／D05-R1-F1／D05-R2-F1 全部 CLOSED；已实现并实测，Sprint 06 P0-4；回环层，非真机） |
 | D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 已关闭（设计）：QFCORE-ADR-028 改判 ADR-006 APPROVED (DESIGN)，B-01 CLOSED (DESIGN)，P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；文件操作授权按 R-AUTH-9 特权路线与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收 | 已关闭（设计） |
 | D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约。TOCTOU：QFCORE-ADR-030 方案 A 附条件批准（§9.5）：`validate_file_path()` 只做预检查，生产安全打开接口四函数契约为示意、未实现；Windows 句柄锚定与无副作用创建方案未验证前，生产文件 I/O 仍阻塞 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 规则：**DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED** |
 
@@ -433,7 +433,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | D-04 | DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED |
 | D-07-TOCTOU | DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED（保持不变） |
 | D-03 | OPEN（保持不变） |
-| D-05 | OPEN（保持不变） |
+| D-05 | **CLOSED (DESIGN)**（QFCORE-ADR-037，2026-11-23 改判；ADR-034 登记时为 OPEN） |
 | D-06 | CLOSED (DESIGN)（保持不变） |
 | 清单页真实编码验证（a） | NOT_VERIFIED |
 | 文件帧 nonce／授权接线（b） | NOT_IMPLEMENTED |
@@ -460,6 +460,8 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 结论：**40,997 与实测 Control 总长度不一致**——40,997 只是页本身；**41,023 是指定字段值（16 字节授权上下文引用、generation=1）下的实测 Control 总长度，不是所有情况下的绝对编码上限**（generation 为变长编码，代次增大时长度可能变化）；**生产检查仍以实际序列化 Control 长度 ≤65,536 为准**。41,023 ≤ 65,536，满页帧在限内，无须拒绝或重新分页。`authorization_context_ref` 取 16 字节 session_id（与 `handshake.rs` 的 `encode_post_frame` 一致；另一候选 `credential_id` 同样 16 字节，结论不受影响）。回环 peer（`examples/s05_file_peer.rs`）用实验本地帧、不是真实 Control 载体，仓库内目前没有文件帧发送方（PROTOCOL-v1 §9 明言“模型内尚无文件帧发送方”），本次实测按冻结载体规则构造。§14.2 表中 (a) 的 NOT_VERIFIED 自本节起更新为**已实测（回环层）**；(b)(c) 与端到端验收状态不变；D-03 保持 OPEN 一字不动。
 
 **QFCORE-ADR-035（2026-11-23，思考 5m29s，CONDITIONAL-NO-GO）**：Q1 通过（1,024 冻结）、Q3 通过（(a) CLOSED）、Q2 数值 64 冻结但语义待通过——剩余 D05-R1（非满批前进保证）、D05-R2（非法确认不得推进位图）；D-05 保持 OPEN。本分支已实现 D05-R1／D05-R2（确认请求机制见 §8.1，`resume.rs`：`AckRequest`／`flush_ack_on_request`／已发送记录／先验证再应用；新增回归测试见 `resume.rs` 的 `d05_r1_*` 与 `d05_r2_*`），待下一轮差异复核（预期 ADR-036）确认后方可改判。
+
+**QFCORE-ADR-037（2026-11-23，思考 2m26s，APPROVED）**：Q1～Q4 全部通过——D05-R1-F1（请求后刷新并排空 ACK）CLOSED、D05-R2-F1（跨代次清空 sent）CLOSED、§8.1 两处契约句通过；**D-05 正式改判 CLOSED (DESIGN)**（审查基线 feat/s06-paging-fix2 HEAD 96d1814；D05-R1／D05-R2 全部 CLOSED）。§14 表与 §14.2 表中 D-05 的状态已同步改判；ADR-035／036 的历史记录原貌保留。D-03 保持 OPEN；真实传输适配器、ACK 消息绑定、授权与 nonce、错误消费和实际文件 I/O 等实施门禁未因本次设计改判而验收，须分别验证。
 
 ## 15. 验收追溯（对照任务书 §1）
 
