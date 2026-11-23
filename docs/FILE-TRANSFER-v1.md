@@ -1,6 +1,6 @@
 # QFCore 文件传输 v1（File Transfer v1）
 
-- **状态：DRAFT（草稿）**——本文件是 Sprint 05 P0-1 线的设计文档，**未通过设计审查，未批准，不得作为已通过的实现依据**。设计问题汇总后另发 GPT 裁决（任务书 §2 P0-6），裁决前不得据此冻结任何线缆行为。**QFCORE-ADR-030（2026-11-23，思考 3m45s）已裁决 D-01／D-02／D-04／D-07-TOCTOU 四项的技术方向**：D-01 方案 A 附条件批准、D-02 方案 A＋C 批准并 CLOSED (DESIGN)、D-04 否决 A 选 B（新增两枚线缆码）、D-07 方案 A 附条件批准；四项的正式结论已同步进本文件 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14，**本文件整体仍 DRAFT，暂不整体批准**。**QFCORE-ADR-033（2026-11-23，针对性复核，最终裁决 LIMITED REWORK）**：D-01／D-02／D-04 实施落实待通过，D-07 通过；本线只落实 FT-033-01（接线契约，§2.3／§4.1／§4.3）与 FT-033-07（重试／版本门禁，见 PROTOCOL-v1 §3.1／§8），本文件整体仍 DRAFT，不改判。
+- **状态：APPROVED (DESIGN)**——本文件是 Sprint 05 P0-1 线的设计文档。**QFCORE-ADR-030（2026-11-23，思考 3m45s）已裁决 D-01／D-02／D-04／D-07-TOCTOU 四项的技术方向**：D-01 方案 A 附条件批准、D-02 方案 A＋C 批准并 CLOSED (DESIGN)、D-04 否决 A 选 B（新增两枚线缆码）、D-07 方案 A 附条件批准；四项的正式结论已同步进本文件 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14，**本文件整体仍 DRAFT，暂不整体批准**。**QFCORE-ADR-033（2026-11-23，针对性复核，最终裁决 LIMITED REWORK）**：D-01／D-02／D-04 实施落实待通过，D-07 通过；本线只落实 FT-033-01（接线契约，§2.3／§4.1／§4.3）与 FT-033-07（重试／版本门禁，见 PROTOCOL-v1 §3.1／§8），本文件整体仍 DRAFT，不改判。**QFCORE-ADR-034（2026-11-23，思考 3m16s，七项修正差异复核，Q1～Q8 全部通过）**：FT-033-01～FT-033-07 全部 CLOSED；本文件由 DRAFT 改判 **APPROVED (DESIGN)**（审查基线 feat/s06-filefix2 HEAD cfe644b）；D-01 DESIGN_CLOSED / ADAPTER_NOT_VERIFIED、D-02 CLOSED (DESIGN) / MODEL_MAPPING_VERIFIED、D-04 DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED；D-03／D-05 仍 OPEN，D-06 仍 CLOSED (DESIGN)，D-07 仍 DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED；(a) 清单页编码验证 NOT_VERIFIED、(b) nonce／授权接线 NOT_IMPLEMENTED、(c) MALFORMED_FRAME 会话关闭消费点 NOT_IMPLEMENTED、真实端到端安全验收 NOT_PASSED——三处缺口阻塞真实文件传输端到端验收，不阻塞本次设计改判。
 - **前置依赖**：QFCORE-ADR-027 已取回（2026-11-23；审查范围仅限 B-01 跨文件权限契约，唯一实质阻塞为 T-ISO-1 拒绝范围过宽）；QFCORE-ADR-028（2026-11-23，思考 1m42s）改判 ADR-006 APPROVED (DESIGN)，B-01～B-05 全部设计关闭，11 项 Verdict 11/11 通过。文件操作授权假设按 R-AUTH-9 特权路线（Agent → 受信任 QFCore 服务 → Broker）与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收。
 - **依据**：`docs/PROTOCOL-v1.md`（帧格式、能力模型、会话／代次、恢复）、`docs/SESSION-AUTHORIZATION-v1.md`（短期授权、租约）、`docs/TRANSPORT-QUIC-ADAPTER-v1.md`（QUIC 适配器与帧搬运）、`docs/THREAT-MODEL.md` TH-06／TH-14 行（本文件只写映射，见 §13；**不改** `THREAT-MODEL.md` 与 `RISK-REGISTER.md`，那是协调人最后一步）。
 - **范围**：只定义文件传输的协议语义与契约，不含任何实现代码、真实网络传输代码与密码学实现。实现线为 P0-2／P0-3／P0-4，按本文档实现前须先经设计审查。
@@ -140,7 +140,7 @@ chunk = {
 - **分层职责（已冻结，最小兼容处理）**：顺序规则按层分工——存储原语（P0-2 `FileReceiver::write_chunk`）接受任何合法块（验长度＋验哈希，已确认块幂等接受、不重写）；协议层（P0-4 `ResumeReceiver::accept_chunk`）只接受下一缺失块及符合幂等规则的已确认块，跳号块拒绝。**超前块**：在未定义有界重排缓存前，不得直接记入确认位图——即使存储原语具备按任意合法块索引写入临时文件指定偏移的能力，也不能因为存储层支持随机偏移，就宣称协议层已经支持乱序块确认。例子：已确认块 0、1，下一缺失块为 2，收到合法且哈希正确的块 5——存储原语能写块 5 的偏移，协议层仍拒绝块 5。确认位图只记录实际验证和接受的块，不根据发送顺序推测。未来要允许协议层乱序块进入缓存，须单独规定缓存容量、超时、顺序检查与确认时点，不得从方案 A 自动获得无限乱序缓存能力。
 - **重复确认**：重复 `ChunkAck` 按 §8.3 幂等处理、不重复改变位图；§4.3 此前笼统的“重复确认拒绝”已按裁决修正，不得再读成拒绝语义。
 - **续传**：跨代次续传通过重新鉴别、位图对账及新代次文件消息恢复；重新鉴别和明确的 `ResumeRequest` 是必要条件，重发未确认块必须是对同一已授权传输的受限续传（新代次、新 `nonce`），不得自动重放未确认的危险写操作，不得偷偷重新执行一次新的 `file.write`（PROTOCOL-v1 §9 禁止自动重放规则）。
-- **D-01 状态（QFCORE-ADR-033 FT-033-01）**：接线契约已同步完成——PROTOCOL-v1 §2.1／§2.2／§9 与本文件 §2.3／§4.1／§4.3 口径一致，接收方 `Session::accept_file_frame` 已实现；“同步前不得改正式解析器”的冻结句已删除。发送方仍为传输适配器待落实的契约。本文件整体仍 DRAFT（QFCORE-ADR-033 整体不改判）。
+- **D-01 状态（QFCORE-ADR-033 FT-033-01）**：接线契约已同步完成——PROTOCOL-v1 §2.1／§2.2／§9 与本文件 §2.3／§4.1／§4.3 口径一致，接收方 `Session::accept_file_frame` 已实现；“同步前不得改正式解析器”的冻结句已删除。发送方仍为传输适配器待落实的契约。QFCORE-ADR-034：FT-033-01 CLOSED，D-01 DESIGN_CLOSED / ADAPTER_NOT_VERIFIED；本文件已改判 APPROVED (DESIGN)。
 
 ## 5. 传输状态机
 
@@ -341,10 +341,10 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 | 编号 | 问题 | 本文件立场 | 状态 |
 |---|---|---|---|
-| D-01 | 文件帧是否服从控制通道 `frame_seq` 严格连续 | QFCORE-ADR-030 方案 A 附条件批准（§4.3）：不套用，块去重靠 `(transfer_id, index, sha256)`；分层职责已冻结；QFCORE-ADR-033 FT-033-01 已完成接线契约同步（PROTOCOL-v1 §2.1／§2.2／§9、本文件 §2.3／§4.1／§4.3 口径一致，接收方 `Session::accept_file_frame` 已实现，发送方为适配器契约待落实） | 方案 A 已决，接线契约已同步（FT-033-01）；本文件整体仍 DRAFT |
-| D-02 | 旧代次块的线缆错误码 | QFCORE-ADR-030 方案 A＋C 批准：`SESSION_EXPIRED`（§7.4）；模型层 `GenerationMismatch` → `SESSION_EXPIRED` 已改并补回归测试；审计记 `GENERATION_MISMATCH`／接收代次／当前代次／传输 ID | **CLOSED (DESIGN)**，实施未验证 |
+| D-01 | 文件帧是否服从控制通道 `frame_seq` 严格连续 | QFCORE-ADR-030 方案 A 附条件批准（§4.3）：不套用，块去重靠 `(transfer_id, index, sha256)`；分层职责已冻结；QFCORE-ADR-033 FT-033-01 已完成接线契约同步（PROTOCOL-v1 §2.1／§2.2／§9、本文件 §2.3／§4.1／§4.3 口径一致，接收方 `Session::accept_file_frame` 已实现，发送方为适配器契约待落实） | 方案 A 已决，接线契约已同步（FT-033-01）；QFCORE-ADR-034：FT-033-01 CLOSED | DESIGN_CLOSED / ADAPTER_NOT_VERIFIED（QFCORE-ADR-034；发送方仍为适配器契约待落实） |
+| D-02 | 旧代次块的线缆错误码 | QFCORE-ADR-030 方案 A＋C 批准：`SESSION_EXPIRED`（§7.4）；模型层 `GenerationMismatch` → `SESSION_EXPIRED` 已改并补回归测试；审计记 `GENERATION_MISMATCH`／接收代次／当前代次／传输 ID | **CLOSED (DESIGN) / MODEL_MAPPING_VERIFIED**（QFCORE-ADR-034：FT-033-03 CLOSED，原映射残留已消除） |
 | D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | Sprint 05 未实测，仍待后续 Sprint 实测后定 |
-| D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | QFCORE-ADR-030 否决 A、选 B：新增 `MANIFEST_CONFLICT`（15）、`CHUNK_HASH_MISMATCH`（16）（§7.4）；清单完整幂等判断已同步（§2.2／§7.1）；越界块索引按 `MALFORMED_FRAME` 处理 | 方案 B 已决，线缆契约同步待完成 |
+| D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | QFCORE-ADR-030 否决 A、选 B：新增 `MANIFEST_CONFLICT`（15）、`CHUNK_HASH_MISMATCH`（16）（§7.4）；清单完整幂等判断已同步（§2.2／§7.1）；越界块索引按 `MALFORMED_FRAME` 处理 | **DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED**（QFCORE-ADR-034：FT-033-04／05／06 CLOSED） |
 | D-05 | 清单页大小与批量 `ChunkAck` 窗口 | 未定；上限 1 MiB（§2.3），具体页条目数与回告批量由 P0-2／P0-4 落实 | 清单分页未实现，仍待 P0-2／P0-4 落实（留后续 Sprint） |
 | D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 已关闭（设计）：QFCORE-ADR-028 改判 ADR-006 APPROVED (DESIGN)，B-01 CLOSED (DESIGN)，P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；文件操作授权按 R-AUTH-9 特权路线与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收 | 已关闭（设计） |
 | D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约。TOCTOU：QFCORE-ADR-030 方案 A 附条件批准（§9.5）：`validate_file_path()` 只做预检查，生产安全打开接口四函数契约为示意、未实现；Windows 句柄锚定与无副作用创建方案未验证前，生产文件 I/O 仍阻塞 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 规则：**DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED** |
@@ -415,6 +415,28 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 **提请裁决的问题**：方案 A 是否可决；Windows 等价机制是本次一并裁决，还是另立待决项（若另立，设备端 open-time 规则是否仍算未关闭）；方案 B 是否明确不接受为最终方案；方案 C 是否列为后续加固方向。
 
+### 14.2 QFCORE-ADR-034 批准后状态登记（2026-11-23）
+
+**裁决已回（QFCORE-ADR-034，2026-11-23，思考 3m16s；七项修正差异复核）**：Q1～Q8 全部通过；FT-033-01～FT-033-07 全部 CLOSED；本文件由 DRAFT 改判 **APPROVED (DESIGN)**（审查基线 feat/s06-filefix2 HEAD cfe644b）。本节记录裁决 §十一的正式状态登记：
+
+| 项目 | QFCORE-ADR-034 后状态 |
+|---|---|
+| FILE-TRANSFER-v1.md | APPROVED (DESIGN) |
+| FT-033-01～FT-033-07 | 7/7 CLOSED |
+| D-01 | DESIGN_CLOSED / ADAPTER_NOT_VERIFIED |
+| D-02 | CLOSED (DESIGN) / MODEL_MAPPING_VERIFIED |
+| D-04 | DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED |
+| D-07-TOCTOU | DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED（保持不变） |
+| D-03 | OPEN（保持不变） |
+| D-05 | OPEN（保持不变） |
+| D-06 | CLOSED (DESIGN)（保持不变） |
+| 清单页真实编码验证（a） | NOT_VERIFIED |
+| 文件帧 nonce／授权接线（b） | NOT_IMPLEMENTED |
+| MALFORMED_FRAME 会话关闭消费点（c） | NOT_IMPLEMENTED |
+| 真实文件传输端到端安全验收 | NOT_PASSED |
+
+三处已知缺口 (a)(b)(c) 均不阻塞设计改判，但全部阻塞相应真实文件传输能力的端到端实施验收；后续工作（传输适配器、分页编码、真实安全校验、错误关闭接线）须分别留下实际实现与测试证据，不得沿用本次 DESIGN 结论代证。D-03／D-05 的待定参数不因本次改判而自动获得批准；真实中继、Windows 设备端安全文件 I/O 亦不因此放行。
+
 ## 15. 验收追溯（对照任务书 §1）
 
 | 验收项 | 本文件对应 | 实现线 |
@@ -425,4 +447,4 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 ---
 
-*本文件完稿于 Sprint 05 P0-1 线；ADR-027／ADR-028 已取回（D-06 已关闭）；D-01／D-02／D-04 与 D-07 的 TOCTOU 部分已由 QFCORE-ADR-030（2026-11-23）裁决，正式结论见 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14；状态仍 DRAFT。*
+*本文件完稿于 Sprint 05 P0-1 线；ADR-027／ADR-028 已取回（D-06 已关闭）；D-01／D-02／D-04 与 D-07 的 TOCTOU 部分已由 QFCORE-ADR-030（2026-11-23）裁决，正式结论见 §2.2／§4.3／§7.1／§7.4／§8.2／§8.3／§9 与 §14；状态已改判 APPROVED (DESIGN)（QFCORE-ADR-034，2026-11-23；FT-033-01～07 全部 CLOSED）。*
