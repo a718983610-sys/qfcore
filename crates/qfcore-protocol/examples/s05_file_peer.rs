@@ -17,17 +17,31 @@
 //! `frame::check_frame_prefix` before any allocation — the TH-12
 //! rule). Payload kinds: `0x01` manifest (manifest bytes),
 //! `0x02` chunk (index `u32` BE, len `u32` BE, data), `0x03` DONE,
-//! `0x04` CANCEL. This framing is experiment-local: it is NOT a
-//! frozen protocol frame and must not be read as one.
+//! `0x04` CANCEL, `0x05` manifest header (Sprint 06 P0-4 paged
+//! mode), `0x06` manifest page (paged mode), `0x07` batched
+//! `ChunkAck` (receiver -> sender, paged mode only). This framing is
+//! experiment-local: it is NOT a frozen protocol frame and must not
+//! be read as one.
+//!
+//! Paged mode (`send --paged`): the sender transmits the manifest
+//! header (`0x05`) followed by the manifest pages (`0x06`) in
+//! reverse page order — the receiver must reassemble out-of-order
+//! pages via `ManifestAssembler` — then the chunks as usual. The
+//! receiver sends one batched ack (`0x07`) per 64 newly confirmed
+//! chunks and flushes the remainder at DONE; the sender drains those
+//! batches after DONE and prints `ACK_BATCHES`. In non-paged mode
+//! the receiver sends no acks, exactly as in Sprint 05.
 
 use qfcore_protocol::file_transfer::{
-    read_chunk_at, sha256_hex, FileReceiver, FileTransferError, Manifest,
+    read_chunk_at, sha256_hex, FileReceiver, FileTransferError, Manifest, ManifestAssembler,
+    ManifestHeader, ManifestPage,
 };
 use qfcore_protocol::frame::{check_frame_prefix, MAX_ENVELOPE_BYTES};
+use qfcore_protocol::resume::{ChunkAckAccumulator, ChunkAckBatch, CHUNK_ACK_BATCH_SIZE};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     assert!(payload.len() <= MAX_ENVELOPE_BYTES);
@@ -54,6 +68,38 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
+fn transfer_id_hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Finish a paged manifest assembler once it holds every page:
+/// prints `MANIFEST_PAGED` and builds the `FileReceiver`.
+/// Returns `Ok(None)` while pages are still missing.
+fn try_finish_assembler(
+    assembler: &mut Option<ManifestAssembler>,
+    dir: &Path,
+) -> Result<Option<FileReceiver>, FileTransferError> {
+    let Some(inner) = assembler.as_mut() else {
+        return Ok(None);
+    };
+    if !inner.is_complete() {
+        return Ok(None);
+    }
+    let pages = inner.page_count();
+    let owned = assembler.take().unwrap();
+    let manifest = owned.finish()?;
+    println!(
+        "MANIFEST_PAGED transfer={} name={} len={} chunks={} pages={}",
+        transfer_id_hex(&manifest.transfer_id),
+        manifest.file_name,
+        manifest.file_len,
+        manifest.chunk_count(),
+        pages
+    );
+    let _ = std::io::stdout().flush();
+    Ok(Some(FileReceiver::new(manifest, dir)?))
+}
+
 fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -63,6 +109,11 @@ fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
         let (mut stream, _) = listener.accept()?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         let mut receiver: Option<FileReceiver> = None;
+        let mut assembler: Option<ManifestAssembler> = None;
+        let mut paged = false;
+        let mut ack_acc = ChunkAckAccumulator::new();
+        let mut ack_batches_sent: u64 = 0;
+        let mut ack_total: u64 = 0;
         let mut name = String::new();
         while let Some(frame) = read_frame(&mut stream)? {
             if frame.is_empty() {
@@ -83,6 +134,43 @@ fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
                     let _ = std::io::stdout().flush();
                     receiver = Some(FileReceiver::new(manifest, &dir)?);
                 }
+                0x05 => {
+                    let header = ManifestHeader::decode(&frame[1..])?;
+                    name = header.file_name.clone();
+                    println!(
+                        "MANIFEST_HEADER transfer={} name={} len={} chunks={} pages={} sha256={}",
+                        transfer_id_hex(&header.transfer_id),
+                        header.file_name,
+                        header.file_len,
+                        header.chunk_count,
+                        ManifestPage::page_count_for(header.chunk_count),
+                        sha256_hex(&header.file_sha256)
+                    );
+                    let _ = std::io::stdout().flush();
+                    paged = true;
+                    assembler = Some(ManifestAssembler::new(header));
+                    if let Some(recv) = try_finish_assembler(&mut assembler, &dir)? {
+                        receiver = Some(recv);
+                    }
+                }
+                0x06 => {
+                    let Some(asm) = assembler.as_mut() else {
+                        println!("RECEIVE_ERROR page before header");
+                        break;
+                    };
+                    let page = ManifestPage::decode(&frame[1..])?;
+                    let page_index = page.page_index;
+                    let complete = asm.add_page(page)?;
+                    println!(
+                        "MANIFEST_PAGE page={page_index} complete={complete} received={}/{}",
+                        asm.received_page_count(),
+                        asm.page_count()
+                    );
+                    let _ = std::io::stdout().flush();
+                    if let Some(recv) = try_finish_assembler(&mut assembler, &dir)? {
+                        receiver = Some(recv);
+                    }
+                }
                 0x02 => {
                     let Some(recv) = receiver.as_mut() else {
                         println!("RECEIVE_ERROR no manifest before chunk");
@@ -99,11 +187,24 @@ fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
                         break;
                     }
                     match recv.write_chunk(index, &frame[9..]) {
-                        Ok(newly) => println!(
-                            "CHUNK index={index} newly={newly} confirmed={}/{}",
-                            recv.confirmed().confirmed_count(),
-                            recv.manifest().chunk_count()
-                        ),
+                        Ok(newly) => {
+                            println!(
+                                "CHUNK index={index} newly={newly} confirmed={}/{}",
+                                recv.confirmed().confirmed_count(),
+                                recv.manifest().chunk_count()
+                            );
+                            // Paged mode only: batched acks back to
+                            // the sender, one batch per 64 chunks.
+                            if paged && newly {
+                                if let Some(batch) = ack_acc.push(index) {
+                                    let mut payload = vec![0x07u8];
+                                    payload.extend_from_slice(&batch.encode());
+                                    write_frame(&mut stream, &payload)?;
+                                    ack_batches_sent += 1;
+                                    ack_total += batch.len() as u64;
+                                }
+                            }
+                        }
                         Err(e) => println!("CHUNK_REJECTED index={index} error={e}"),
                     }
                     let _ = std::io::stdout().flush();
@@ -113,6 +214,18 @@ fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
                         println!("RECEIVE_ERROR no manifest before done");
                         break;
                     };
+                    // Paged mode only: flush the remaining batched
+                    // acks before finishing, so the sender learns
+                    // every confirmation.
+                    if paged {
+                        if let Some(batch) = ack_acc.flush() {
+                            let mut payload = vec![0x07u8];
+                            payload.extend_from_slice(&batch.encode());
+                            write_frame(&mut stream, &payload)?;
+                            ack_batches_sent += 1;
+                            ack_total += batch.len() as u64;
+                        }
+                    }
                     match recv.finish() {
                         Ok(digest) => {
                             println!(
@@ -124,6 +237,11 @@ fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
                                 recv.confirmed().confirmed_count()
                             );
                             println!("DONE name={}", recv.manifest().file_name);
+                            if paged {
+                                println!(
+                                    "ACK_BATCHES sent={ack_batches_sent} total_acked={ack_total}"
+                                );
+                            }
                         }
                         Err(e) => println!("RECEIVE_ERROR name={name} error={e}"),
                     }
@@ -175,13 +293,35 @@ fn run_send(
     file_path: PathBuf,
     name: &str,
     cancel_after: Option<u32>,
+    paged: bool,
 ) -> Result<(), FileTransferError> {
     let manifest = Manifest::from_file(&file_path, name)?;
     let mut file = File::open(&file_path)?;
     let mut stream = TcpStream::connect(addr)?;
-    let mut payload = vec![0x01u8];
-    payload.extend_from_slice(&manifest.encode());
-    write_frame(&mut stream, &payload)?;
+    if paged {
+        // Paged mode (Sprint 06 P0-4): header first, then pages in
+        // reverse order so the receiver must reassemble out-of-order
+        // pages; chunks follow exactly as in non-paged mode.
+        let header = manifest.header();
+        let mut payload = vec![0x05u8];
+        payload.extend_from_slice(&header.encode());
+        write_frame(&mut stream, &payload)?;
+        for page in manifest.pages().into_iter().rev() {
+            let mut payload = vec![0x06u8];
+            payload.extend_from_slice(&page.encode());
+            write_frame(&mut stream, &payload)?;
+        }
+        println!(
+            "SENT_PAGED name={name} pages={} chunks={}",
+            manifest.page_count(),
+            manifest.chunk_count()
+        );
+        let _ = std::io::stdout().flush();
+    } else {
+        let mut payload = vec![0x01u8];
+        payload.extend_from_slice(&manifest.encode());
+        write_frame(&mut stream, &payload)?;
+    }
     let total = manifest.chunk_count();
     let to_send = match cancel_after {
         Some(k) => k.min(total),
@@ -204,6 +344,32 @@ fn run_send(
         return Ok(());
     }
     write_frame(&mut stream, &[0x03u8])?;
+    if paged {
+        // Drain the batched acks the receiver sent back: one batch
+        // per 64 chunks, plus a flush of the remainder at DONE.
+        let expected_batches = (total as usize).div_ceil(CHUNK_ACK_BATCH_SIZE) as u64;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
+        let mut batches: u64 = 0;
+        let mut acked: u64 = 0;
+        while batches < expected_batches {
+            match read_frame(&mut stream) {
+                Ok(Some(frame)) if !frame.is_empty() && frame[0] == 0x07 => {
+                    let batch = ChunkAckBatch::decode(&frame[1..]).map_err(|e| {
+                        FileTransferError::InvalidManifest(format!(
+                            "ack batch decode failed: {e:?}"
+                        ))
+                    })?;
+                    acked += batch.len() as u64;
+                    batches += 1;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        println!("ACK_BATCHES received={batches} total_acked={acked}");
+        let _ = std::io::stdout().flush();
+    }
     println!(
         "SENT name={name} sha256={} chunks={total}",
         sha256_hex(&manifest.file_sha256)
@@ -234,10 +400,11 @@ fn main() {
                 .unwrap_or_default();
             let name = arg_value(&args, "--name").unwrap_or_default();
             let cancel_after = arg_value(&args, "--cancel-after").and_then(|v| v.parse().ok());
-            run_send(&addr, file_path, &name, cancel_after)
+            let paged = args.iter().any(|a| a == "--paged");
+            run_send(&addr, file_path, &name, cancel_after, paged)
         }
         _ => {
-            eprintln!("usage: s05_file_peer recv --dir DIR --files N | send --addr ADDR --file PATH --name NAME [--cancel-after K]");
+            eprintln!("usage: s05_file_peer recv --dir DIR --files N | send --addr ADDR --file PATH --name NAME [--cancel-after K] [--paged]");
             std::process::exit(2);
         }
     };

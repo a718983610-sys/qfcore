@@ -83,6 +83,8 @@ chunk = {
 
 接收端在收齐全部页且 `manifest_sha256` 校验通过后，才把传输置为 `ManifestReady`（见 §5）；此前收到的任何分块只可暂存于内存缓冲，**不得写入临时文件、不得标记已确认**。清单不完整或摘要不符时，传输进入 `Failed`，不建落盘上下文。
 
+**已实现（Sprint 06 P0-4，`file_transfer.rs`）**：页条目数定为 **`MANIFEST_PAGE_ENTRIES = 1,024`**——每页最多 1,024 条 chunk 条目，编码后至多 40,997 字节（37 字节页头＋1,024×40 字节条目），远低于 1 MiB 单帧上限（上限本身不变）；页边界是规范的（第 `p` 页起于 `p × 1,024`，最后一页可不满）；页自带 `transfer_id` 与总块数，页可乱序到达、内容一致的重复页幂等接受、内容冲突的重复页拒绝整份清单；组装器（`ManifestAssembler`）在收齐全部页且重算的 `manifest_sha256` 与清单头一致后才产出清单。清单头（`ManifestHeader`）编码后至多 358 字节，单帧承载。单体清单编解码（`Manifest::encode`／`decode`）格式未变：分页是搬运同一份清单列表的第二种方式，不是新清单格式。
+
 ## 3. 分块与哈希
 
 ### 3.1 分块规则
@@ -267,6 +269,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 - 接收端为每传输维护一份已确认位图：位 i = 1 当且仅当第 i 块已收到、哈希校验通过、已落盘（写入临时文件对应偏移）。
 - 位图编码：线缆编码为 `total u32 BE || 位图字节`，其中 `total = chunk_count`，位图字节长度为 `ceil(chunk_count / 8)`；位 i 存于第 `i / 8` 字节的第 `i % 8` 位（LSB-first）；空文件位图长度为 0（编码全长 4 字节，`total = 0`）。解码时先核对 `total` 与字节长度（`4 + ceil(total/8)`）再分配，长度不符即拒绝（复用 TH-12 先查长度再分配规则）。**编码说明**：协调人定稿只定“confirmed 为每传输的已确认分块位图”，未定线缆编码；本文件确认 P0-2 实现线已采用的 `total u32 BE` 前缀编码——自描述、可在分配前校验长度，与本文件其他定数无冲突，故采纳，不视为改动协调人格式。
 - 接收端每确认一块即更新位图，并以 `ChunkAck` 回告发送端（可逐块回告，或按实现约定的批量回告；批量回告的窗口与超时由 P0-2／P0-4 落实，**确认语义不变**：只有收到 `ChunkAck` 覆盖的块才算发送端已知的已确认块）。
+- **批量回告窗口已实现（Sprint 06 P0-4，`resume.rs`）**：批量 `ChunkAck` 定为 **`CHUNK_ACK_BATCH_SIZE = 64`**——每批至多携带 64 个新确认块序号，编码后至多 258 字节（`count u16 BE`＋64×`u32 BE`序号）；接收端用 `ChunkAckAccumulator` 累积已确认序号，满 64 即发出一批，传输结束（或调用方要求）时 `flush` 发出余数；发送端用 `apply_ack_batch` 把一批序号记入已确认位图（幂等，重复应用无状态变化）。确认语义不变：只有被一批回告覆盖的块才算发送端已知的已确认块；未覆盖的块仍视为未确认，续传时重发。
 - **不重传已确认块**：发送端只发送位图为 0 的块；已确认块无论断线与否一律不重传。
 
 ### 8.2 续传流程
@@ -345,7 +348,7 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | D-02 | 旧代次块的线缆错误码 | QFCORE-ADR-030 方案 A＋C 批准：`SESSION_EXPIRED`（§7.4）；模型层 `GenerationMismatch` → `SESSION_EXPIRED` 已改并补回归测试；审计记 `GENERATION_MISMATCH`／接收代次／当前代次／传输 ID | **CLOSED (DESIGN) / MODEL_MAPPING_VERIFIED**（QFCORE-ADR-034：FT-033-03 CLOSED，原映射残留已消除） |
 | D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | Sprint 05 未实测，仍待后续 Sprint 实测后定 |
 | D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | QFCORE-ADR-030 否决 A、选 B：新增 `MANIFEST_CONFLICT`（15）、`CHUNK_HASH_MISMATCH`（16）（§7.4）；清单完整幂等判断已同步（§2.2／§7.1）；越界块索引按 `MALFORMED_FRAME` 处理 | **DESIGN_CLOSED / WIRE_MODEL_SYNCED / ADAPTER_NOT_VERIFIED**（QFCORE-ADR-034：FT-033-04／05／06 CLOSED） |
-| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | 未定；上限 1 MiB（§2.3），具体页条目数与回告批量由 P0-2／P0-4 落实 | 清单分页未实现，仍待 P0-2／P0-4 落实（留后续 Sprint） |
+| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | **已实现并实测（Sprint 06 P0-4）**：页条目数 `MANIFEST_PAGE_ENTRIES = 1,024`（页编码 ≤ 40,997 字节，上限 1 MiB 不变，见 §2.3）；批量回告窗口 `CHUNK_ACK_BATCH_SIZE = 64`（每批 ≤ 258 字节，见 §8.1）。实现在 `file_transfer.rs`（`ManifestHeader`／`ManifestPage`／`ManifestAssembler`）与 `resume.rs`（`ChunkAckBatch`／`ChunkAckAccumulator`／`ResumeSender::apply_ack_batch`）内；`.proto` 未动，未新增协议字段，未改清单单体编解码格式。测试覆盖：空清单（0 页）、恰一页（1,024 块）、多页（1,025 块，最后一页 1 条）、乱序页、冲突重复页、满 64 批／余数 flush、接收端批量回告、双进程 127.0.0.1 回环多页＋批量回告哈希一致（见 `tests/s06_paging.rs`；回环层实测，非真机） | **已实现（Sprint 06 P0-4）** |
 | D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 已关闭（设计）：QFCORE-ADR-028 改判 ADR-006 APPROVED (DESIGN)，B-01 CLOSED (DESIGN)，P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；文件操作授权按 R-AUTH-9 特权路线与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收 | 已关闭（设计） |
 | D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约。TOCTOU：QFCORE-ADR-030 方案 A 附条件批准（§9.5）：`validate_file_path()` 只做预检查，生产安全打开接口四函数契约为示意、未实现；Windows 句柄锚定与无副作用创建方案未验证前，生产文件 I/O 仍阻塞 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 规则：**DESIGN_DECIDED / WINDOWS_OPEN_TIME_IMPLEMENTATION_NOT_VERIFIED** |
 
