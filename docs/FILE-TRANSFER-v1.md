@@ -1,7 +1,7 @@
 # QFCore 文件传输 v1（File Transfer v1）
 
 - **状态：DRAFT（草稿）**——本文件是 Sprint 05 P0-1 线的设计文档，**未通过设计审查，未批准，不得作为已通过的实现依据**。设计问题汇总后另发 GPT 裁决（任务书 §2 P0-6），裁决前不得据此冻结任何线缆行为。
-- **前置依赖**：QFCORE-ADR-027（ADR-006 第四轮复核）尚未取回；ADR-006 仍 OPEN。文件操作授权假设只按 ADR-006 已关闭部分写，OPEN 部分登记在 §14 待复核，**不得凭旧假设冻结**（任务书 §0、§2 P0-3）。
+- **前置依赖**：QFCORE-ADR-027 已取回（2026-11-23；审查范围仅限 B-01 跨文件权限契约，唯一实质阻塞为 T-ISO-1 拒绝范围过宽）；QFCORE-ADR-028（2026-11-23，思考 1m42s）改判 ADR-006 APPROVED (DESIGN)，B-01～B-05 全部设计关闭，11 项 Verdict 11/11 通过。文件操作授权假设按 R-AUTH-9 特权路线（Agent → 受信任 QFCore 服务 → Broker）与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收。
 - **依据**：`docs/PROTOCOL-v1.md`（帧格式、能力模型、会话／代次、恢复）、`docs/SESSION-AUTHORIZATION-v1.md`（短期授权、租约）、`docs/TRANSPORT-QUIC-ADAPTER-v1.md`（QUIC 适配器与帧搬运）、`docs/THREAT-MODEL.md` TH-06／TH-14 行（本文件只写映射，见 §13；**不改** `THREAT-MODEL.md` 与 `RISK-REGISTER.md`，那是协调人最后一步）。
 - **范围**：只定义文件传输的协议语义与契约，不含任何实现代码、真实网络传输代码与密码学实现。实现线为 P0-2／P0-3／P0-4，按本文档实现前须先经设计审查。
 - **非目标**：真实桌面控制（Sprint 04 G3，仍 BLOCKED）；透明中继真实 A↔R↔B 文件传输（BLOCKED，等 ADR-005 真实中继实验放行）；`automation.execute`（v1 永久禁止，见 §6.4）；隐私锁（Sprint 06）；AI Bridge／Operator 运行时（Sprint 09+）；多屏／DPI 真机实测（BLOCKED，只做设计，见任务书 P0-5）。
@@ -133,11 +133,11 @@ chunk = {
 | `TransferComplete` | 接收端 → 发送端 | 提交成功，最终文件哈希与清单一致 |
 | `TransferError` | 任一端 → 对端 | 传输失败，带错误码与 `detail`（不得泄露密钥、凭据明文与内部实现细节） |
 
-### 4.3 文件通道与控制通道的序号关系（设计决定 D-01，待 ADR-027 确认）
+### 4.3 文件通道与控制通道的序号关系（设计决定 D-01；ADR-027 未裁决，仍待设计审查）
 
 - 控制通道的 `frame_seq`／`input_seq` 严格连续规则（PROTOCOL-v1 §9）**只适用于控制通道**，不直接套用于文件通道：文件分块天然支持乱序到达与重复投递，块的顺序与去重由 `(transfer_id, index, sha256)` 决定（见 §7.1），不是由 `frame_seq` 决定。
 - 文件帧仍携带 Envelope 的 `session_id`、`generation`、`trace_id`、`nonce`（每帧唯一 128-bit，代次内保留 ≥ 300 秒，见 PROTOCOL-v1 §9）；代次不符的文件帧一律拒绝（见 §8.3）。
-- **分层说明（Sprint 05 合并时落实）**：顺序规则按层分工——存储原语（P0-2 `FileReceiver::write_chunk`）接受任何合法块（验长度＋验哈希，已确认块幂等接受、不重写）；协议层（P0-4 `ResumeReceiver::accept_chunk`）只接受下一缺失块，跳号块拒绝（任务书 P0-4 原文），重复确认拒绝。两层不冲突：乱序到达的块由存储层缓冲、由协议层按位图记账，最终组装仍要求全部块确认且整文件哈希一致。D-01 的最终定论仍待 ADR-027。
+- **分层说明（Sprint 05 合并时落实）**：顺序规则按层分工——存储原语（P0-2 `FileReceiver::write_chunk`）接受任何合法块（验长度＋验哈希，已确认块幂等接受、不重写）；协议层（P0-4 `ResumeReceiver::accept_chunk`）只接受下一缺失块，跳号块拒绝（任务书 P0-4 原文），重复确认拒绝。两层不冲突：乱序到达的块由存储层缓冲、由协议层按位图记账，最终组装仍要求全部块确认且整文件哈希一致。ADR-027 未就本项裁决（其审查范围仅限 B-01 跨文件权限契约，未涉及文件帧序号）；最终定论仍待设计审查决定，本文件立场维持（不套用）。
 - **D-01 为本文件的解释性决定，不是已冻结规则**：若 ADR-027 裁决文件帧也须服从控制通道 `frame_seq` 严格连续，则 P0-2／P0-4 须按裁决改成本文件 §4.3，文件通道改为按序投递、丢帧即重建连。本文件在裁决前不把任一读法写成定论。
 
 ## 5. 传输状态机
@@ -325,19 +325,19 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 | TH-06 越权操作：凭据无 `file.write`／`automation.execute` 却发起该操作；被共享人越权解绑／轮换密钥 | 文件传输分项：无 `file.read` 读文件、无 `file.write` 写文件、`automation.execute` 凭据要求文件能力、被共享人要求 `file.write` | §6.2 逐项授权（`file.write` 默认不授予、被共享人禁授 `file.write`）；§6.3 每次操作前统一 `authorize_action` 校验；§6.4 `automation.execute` 一律禁止且不得扩大为文件能力；§7.4 越权一律 `POLICY_DENIED`、无文件副作用、记审计 |
 | TH-14 高权限本地代理滥用：普通远控权限映射到 SYSTEM 脚本执行（LEA／USH） | 文件传输分项：文件写能力不得被解释为脚本执行／SYSTEM 操作能力；文件传输不得成为 LEA／USH 高权限链路的入口 | §6.4 `automation.execute` v1 永久禁止；文件写只产生文件，不产生执行语义——接收端落盘的文件不得被传输流程自动执行；旧 USH／LEA 不复用（REJECT_REUSE，QFCORE-G2-001 §六）；新 Agent 自研等效能力另行设计，不在本文件内 |
 
-**实现状态声明**：本文件为设计文档，上述控制的实现状态均为 **NOT_IMPLEMENTED**（设计起步），不得填 PASS。THREAT-MODEL.md 的 TH-06／TH-14 行由协调人在最后一步同步（任务书 §2 P0-1），本线不改该文件。
+**实现状态声明**：本文件为设计文档，上述控制的实现状态均为 **NOT_IMPLEMENTED**（设计起步），不得填 PASS。TH-06／TH-14 行已由本轮文档同步一并更新（见 THREAT-MODEL.md Sprint 05 同步行；本线仍不改该文件）。
 
 ## 14. 未关闭项与待裁决决定（ADR-027／设计审查）
 
 | 编号 | 问题 | 本文件立场 | 状态 |
 |---|---|---|---|
-| D-01 | 文件帧是否服从控制通道 `frame_seq` 严格连续 | 本文件取“不套用，块去重靠 `(transfer_id, index, sha256)`”（§4.3）；若裁决相反，文件通道改按序投递 | 待 ADR-027 确认 |
-| D-02 | 旧代次块的线缆错误码 | 本文件映射为 `SESSION_EXPIRED`（§7.4）；PROTOCOL-v1 §8 无 `GENERATION_MISMATCH` 线缆码，模型层 `GenerationMismatch` 与线缆码的对应关系待确认 | 待 ADR-027 确认 |
-| D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | 待 P0-2／P0-4 实测 |
-| D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | 本文件复用现有码、不新增（§7.4）；若审查认为现有码区分度不足，另行裁决新增 | 待设计审查 |
-| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | 未定；上限 1 MiB（§2.3），具体页条目数与回告批量由 P0-2／P0-4 落实 | 待 P0-2／P0-4 落实 |
-| D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 本文件只按已关闭部分写；OPEN 部分（文件操作授权路径的未关闭项）不得先写死，须按 QFCORE-ADR-027 裁决修订本文件 | 待 ADR-027 取回 |
-| D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约 | 待 P0-3 落实 |
+| D-01 | 文件帧是否服从控制通道 `frame_seq` 严格连续 | 本文件取“不套用，块去重靠 `(transfer_id, index, sha256)`”（§4.3）；若裁决相反，文件通道改按序投递 | ADR-027 未裁决，仍待设计审查 |
+| D-02 | 旧代次块的线缆错误码 | 本文件映射为 `SESSION_EXPIRED`（§7.4）；PROTOCOL-v1 §8 无 `GENERATION_MISMATCH` 线缆码，模型层 `GenerationMismatch` 与线缆码的对应关系待确认 | ADR-027 未裁决，仍待设计审查 |
+| D-03 | 单传输文件大小上限 | 未定；须 P0-2／P0-4 实测后定，不得据 u32 上限宣称 | Sprint 05 未实测，仍待后续 Sprint 实测后定 |
+| D-04 | 是否新增传输专用线缆错误码（如清单冲突、块哈希不符的专用码） | 本文件复用现有码、不新增（§7.4）；若审查认为现有码区分度不足，另行裁决新增 | ADR-027／ADR-028 未裁决，仍待设计审查 |
+| D-05 | 清单页大小与批量 `ChunkAck` 窗口 | 未定；上限 1 MiB（§2.3），具体页条目数与回告批量由 P0-2／P0-4 落实 | 清单分页未实现，仍待 P0-2／P0-4 落实（留后续 Sprint） |
+| D-06 | ADR-006 OPEN 部分的文件操作授权假设 | 已关闭（设计）：QFCORE-ADR-028 改判 ADR-006 APPROVED (DESIGN)，B-01 CLOSED (DESIGN)，P0-A DESIGN_CLOSED／IMPLEMENTATION_NOT_VERIFIED；文件操作授权按 R-AUTH-9 特权路线与 ADR-006 §2.5 矩阵；真实 Windows Agent 文件落点与负向测试仍在实施门禁验收 | 已关闭（设计） |
+| D-07 | 最终文件权限 mode 值、临时文件命名细则、白名单数据结构、TOCTOU 处理 | 由 P0-3 落实（§9、§10）；本文件只写契约 | 路径校验与白名单数据结构：已实现并实测（P0-3：26 项集成＋11 项单元）<br>临时文件命名细则：已实现（§10：临时文件名含 transfer_id 不可预测成分）<br>最终文件权限 mode 值：本文件不定（§10：按平台默认安全值，不得放宽为全局可写）<br>TOCTOU 设备端 open-time 重检规则（openat2／O_NOFOLLOW）：ADR-027／ADR-028 未裁决，仍待设计审查 |
 
 ## 15. 验收追溯（对照任务书 §1）
 
@@ -349,4 +349,4 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 ---
 
-*本文件完稿于 Sprint 05 P0-1 线；状态 DRAFT；实现前须经设计审查与 QFCORE-ADR-027 裁决修订。*
+*本文件完稿于 Sprint 05 P0-1 线；ADR-027／ADR-028 已取回（D-06 已关闭）；D-01／D-02／D-04 与 D-07 的 TOCTOU 部分仍待设计审查决定；状态仍 DRAFT。*
