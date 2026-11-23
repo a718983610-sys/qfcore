@@ -60,15 +60,10 @@ use crate::file_transfer::Manifest;
 /// Fixed chunk payload size: 32 KiB (32768 bytes).
 pub const CHUNK_SIZE: u32 = 32_768;
 
-/// Maximum file name length in bytes (validated, no path).
-
 /// Maximum file length accepted in one transfer (1 GiB). Bounds the
 /// receiver's reassembly buffer: the length prefix is checked before
 /// any allocation, reusing the TH-12 framing rule.
 pub const MAX_FILE_LEN: u64 = 1 << 30;
-
-/// Manifest wire format version (single byte after the magic).
-/// Manifest wire magic.
 
 /// Why a resume operation was rejected. Every variant maps to a
 /// PROTOCOL-v1 §8 wire error code via [`ResumeError::code`]; a
