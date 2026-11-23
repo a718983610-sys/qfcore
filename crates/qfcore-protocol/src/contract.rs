@@ -540,6 +540,14 @@ pub const RATE_LIMIT_IPC_BROKER_GLOBAL: RateLimitRule = RateLimitRule {
 /// Retryability per PROTOCOL-v1 §8. `None` means "not a defined code".
 /// `TRANSPORT_LOST` is retryable only via the §11 recovery flow with a new
 /// generation, never by re-sending on the dead channel.
+///
+/// QFCORE-ADR-033 FT-033-07 (D-04 R4): `Some(true)` here means ONLY a
+/// bounded resend under the stated conditions — a new message with a
+/// new nonce, within a retry cap, with the transfer terminated on
+/// repeated failure. It must never be read as unlimited automatic
+/// retry. `CHUNK_HASH_MISMATCH` is the only new code that allows such
+/// a bounded resend; `MANIFEST_CONFLICT` must not be retried as new
+/// content in place.
 pub fn error_retryable(code: &str) -> Option<bool> {
     match code {
         "AUTH_REQUIRED" => Some(false),
@@ -549,6 +557,8 @@ pub fn error_retryable(code: &str) -> Option<bool> {
         "TRANSPORT_LOST" => Some(true),
         "FRAME_TIMEOUT" => Some(true),
         "POLICY_DENIED" => Some(false),
+        "MANIFEST_CONFLICT" => Some(false),
+        "CHUNK_HASH_MISMATCH" => Some(true),
         "FRAME_TOO_LARGE" => Some(false),
         "MALFORMED_FRAME" => Some(false),
         "INCOMPATIBLE_VERSION" => Some(false),
@@ -560,9 +570,12 @@ pub fn error_retryable(code: &str) -> Option<bool> {
     }
 }
 
-/// The fourteen mandatory error codes from PROTOCOL-v1 §8
-/// (twelve original + FRAME_TOO_LARGE + MALFORMED_FRAME).
-pub const REQUIRED_ERROR_CODES: [&str; 14] = [
+/// The sixteen mandatory error codes from PROTOCOL-v1 §8
+/// (twelve original + FRAME_TOO_LARGE + MALFORMED_FRAME +
+/// MANIFEST_CONFLICT + CHUNK_HASH_MISMATCH, QFCORE-ADR-030 D-04 /
+/// QFCORE-ADR-033 FT-033-07). Order follows the PROTOCOL-v1 §8 table:
+/// the two file-transfer codes sit directly after `POLICY_DENIED`.
+pub const REQUIRED_ERROR_CODES: [&str; 16] = [
     "AUTH_REQUIRED",
     "DEVICE_REVOKED",
     "SESSION_EXPIRED",
@@ -570,6 +583,8 @@ pub const REQUIRED_ERROR_CODES: [&str; 14] = [
     "TRANSPORT_LOST",
     "FRAME_TIMEOUT",
     "POLICY_DENIED",
+    "MANIFEST_CONFLICT",
+    "CHUNK_HASH_MISMATCH",
     "INCOMPATIBLE_VERSION",
     "NONCE_REPLAY",
     "SEQUENCE_VIOLATION",

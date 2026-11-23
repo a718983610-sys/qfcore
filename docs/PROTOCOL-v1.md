@@ -10,6 +10,7 @@
 - **QFCORE-ADR-016 修订（2026-11-22，第三轮针对性再审，基线 19ac28d；裁决全文 SHA-256 前 8 位 38f60919）**：本文件按 GPT 正式裁决 QFCORE-ADR-016 同步状态登记：**02 ADR-003、03 ADR-004 已 APPROVED (DESIGN)**，累计 **10 项 APPROVED／2 项 OPEN**（只剩 04 ADR-005、05 ADR-006）；不需要第四轮审 02／03；G1 11 月 26 日按期，当前结论仍为 PARTIAL DESIGN GO / FULL G1 NO-GO。本次只同步状态登记，不改 01／02／03 的结论本身；真实生成代码、恶意字节测试、ACL 配置与跨语言互通继续列 G2，12 月 3 日检查。
 - **QFCORE-G2-001 修订（2026-11-22，Sprint 03 Q3，读法 B）**：本文件按 G2 正式裁决 QFCORE-G2-001 §四修订 §2.2 与 §8：64 KiB 子上限只约束 `message_type=CONTROL` 对应的内层 Protobuf Control 消息编码后长度（≤ 65,536 字节），不约束整个 Envelope，不约束 Handshake／Authorization／Error，不约束文件和视频数据块；外层仍为总线缆帧 `4 + L ≤ 1,048,576`。本次只改 §2.2／§8 的表述以写清该边界，不改数值、不改 01 的结论本身、不放宽任何已实现限制。
 - **QFCORE-ADR-018 修订（2026-11-22，针对性审查，基线 73f1dac）**：本文件按 GPT 正式裁决 QFCORE-ADR-018 §三 Q3 项 1 同步 ALPN 冻结条目（见 §0.1）：ALPN `qfcore/1` 冻结为端点 QUIC 的 ALPN 设计标识，与实验值 `qfcore-test-v1` 分开。本次只加 ALPN 冻结条目，不改本文件其他结论与 verdict。
+- **QFCORE-ADR-033 修订（2026-11-23，针对性复核，FT-033-01／FT-033-07；最终裁决 LIMITED REWORK）**：按裁决 §三 D01-R1 与 §五 D04-R4 落实接线契约——§2.1／§2.2／§9 冻结文件消息的真实载体（线缆上无独立 `MESSAGE_TYPE_FILE`，文件消息即 `message_type=CONTROL`＋内层 `input_type=FILE_OPERATION`）、`frame_seq` 命名空间与基线更新规则（每方向每代次一个计数器，仅由控制帧递增；文件帧携带当前控制计数器的值，不递增、不消耗序号；接收方 `last_frame_seq` 只由控制帧推进）及 64 KiB／1 MiB 实际边界，并删除“同步前不得改正式解析器”的冻结句（同步至此完成，接收方 `Session::accept_file_frame` 已实现）；同时修正 QFCORE-G2-001 §四读法 B 的旧说法——“不约束文件数据块”不再成立，文件承载消息同样受 65,536 字节内层上限约束（块 32 KiB、清单页 ≤ 40,997 字节，均在限内）。§3.1 增加文件新语义准入门禁，§8 码表与 `contract.rs` 的重试属性已核对一致。接收方已实现，发送方为传输适配器须遵守的契约（模型内尚无文件帧发送方，见 §9）。
 - 依据：GPT 裁决 QFCORE-ADR-002（2026-11-20 21:27），`PROTOCOL-v0.md` 为历史草案，本文档为其继任者。
 - 范围：本规范只定义协议语义与契约，不包含任何真实网络实现、密码学实现与传输代码。
 
@@ -58,12 +59,12 @@
 | 字段 | 类型 | 语义 |
 |---|---|---|
 | `version` | (major: u16, minor: u16) | 线缆协议版本，见 §3。线缆编码为 proto3 `optional uint32 protocol_major/minor`（ADR-003 §2.4）：显式 0 合法、字段缺失非法；接收方须用存在性（`has_protocol_major`／`has_protocol_minor`）判断，不得用“值是否为 0”代替存在性判断 |
-| `kind` | 枚举 | 帧种类：握手 / 授权 / 控制 / 视频 / 文件 / 心跳 / 错误 / 关闭 |
+| `kind` | 枚举 | 帧种类：握手 / 授权 / 控制 / 视频 / 文件 / 心跳 / 错误 / 关闭。其中的“文件”只是业务层称谓，线缆上无独立 `MESSAGE_TYPE_FILE`：文件消息以 `message_type=CONTROL`＋内层 `input_type=FILE_OPERATION` 承载，见 §9 文件消息接线 |
 | `trace_id` | 128-bit | 全链路追踪 ID，同一会话内保持不变 |
 | `request_id` | 128-bit | 请求 ID；对请求/响应类消息同时充当幂等 nonce，见 §9 |
 | `session_id` | 128-bit | 会话标识，会话代次变更时 session_id 不变、generation 递增，见 §4 |
 | `device_id` | 字符串 | 被控设备标识 |
-| `frame_seq` | u64 | 本方向、本会话代次内严格连续的**帧序号**，首帧为 0，见 §9。**例外（QFCORE-ADR-030 D-01）**：`kind=FILE` 的文件块消息不适用本条连续性作为块接收条件（见 §9 文件消息接线）；`CONTROL` 仍严格连续 |
+| `frame_seq` | u64 | 本方向、本会话代次内严格连续的**帧序号**，首帧为 0，见 §9。**例外（QFCORE-ADR-030 D-01；QFCORE-ADR-033 FT-033-01 冻结接线）**：文件消息不适用本条连续性作为块接收条件（见 §9 文件消息接线）。`frame_seq` 计数器每方向每代次只有一个，仅由控制帧递增；文件帧携带的 `frame_seq`＝当前控制计数器的值（即下一控制帧将使用的值），不递增、不消耗序号；接收方 `last_frame_seq` 只由控制帧推进，文件帧不执行连续性检查、也不推进。`CONTROL` 仍严格连续 |
 | `input_seq` | u64 | 本方向、本会话代次内严格连续的**输入事件序号**，首条输入为 1，见 §9。`frame_seq` 与 `input_seq` 是两个独立命名空间，**不得共用一个 `last_seq` 变量，也不得用输入序号解释握手帧序号**（ADR-009 §三） |
 | `expires_at` | 单调时钟时间点 | 本帧/本凭据的本地到期点，见 §7；过期帧不得执行 |
 | `nonce` | 128-bit | 每帧唯一的随机值，随会话代次判断重放，见 §9 |
@@ -99,11 +100,11 @@ LengthPrefix：uint32，大端
 - 单帧总长度（含帧头）不得超过 `MAX_MESSAGE_BYTES`（1 MiB）。超过即为非法帧。
 - 接收方必须**先读长度前缀、校验长度、再分配载荷缓冲**：长度前缀声明值 `L = 0`、截断或非法编码、或与实际到达字节数不符时，拒绝该帧，不分配对应大小的缓冲；`L > 1,048,572`（总帧 `4+L > 1,048,576`）时同样不分配缓冲。
 - 拒绝规则（QFCORE-ADR-009 §三，错误码分工已冻结；64 KiB 子上限的适用对象按 QFCORE-G2-001 §四读法 B 定稿）：
-  - 单帧总长度超过 1 MiB，或 `message_type=CONTROL` 对应的内层 Control 消息编码后长度超过 65,536 字节（64 KiB）：`FRAME_TOO_LARGE`，**立即拒绝并关闭当前会话**。该 65,536 字节是内层 Control 消息的完整 Protobuf 编码长度（含字段 tag、长度 varint 与其他 Control 字段，不只是 `parameters`），不是整个 Envelope 的长度，也不是文件和视频数据块的长度；Handshake／Authorization／Error 不自动套用该子上限，仍受外层 1 MiB 及各自字段限制约束。
+  - 单帧总长度超过 1 MiB，或 `message_type=CONTROL` 对应的内层 Control 消息编码后长度超过 65,536 字节（64 KiB）：`FRAME_TOO_LARGE`，**立即拒绝并关闭当前会话**。该 65,536 字节是内层 Control 消息的完整 Protobuf 编码长度（含字段 tag、长度 varint 与其他 Control 字段，不只是 `parameters`），不是整个 Envelope 的长度；Handshake／Authorization／Error 不自动套用该子上限，仍受外层 1 MiB 及各自字段限制约束。**文件消息同样受该子上限约束**（QFCORE-ADR-033 FT-033-01）：文件消息线缆上就是 Control 内层消息（`input_type=FILE_OPERATION`），其编码长度同样不得超过 65,536 字节；块载荷 32 KiB、清单页编码 ≤ 40,997 字节，均在限内，实际从不超限。视频帧走独立媒体通道，不受该子上限约束。
   - 长度为零、非法前缀、声明长度与实际消息不一致：`MALFORMED_FRAME`，**拒绝并关闭当前会话**。
   - 有效帧但权限不足：`POLICY_DENIED`。**`POLICY_DENIED` 不再作为帧解析错误的通用错误码**，不得用于长度非法或结构非法情形。
   - 对未知安全授权字段：`POLICY_DENIED`，且不得根据未识别的字段执行任何授权。
-- 视频帧与文件块不在本条控制帧上限内：视频走独立媒体通道（可控延迟、可丢帧），文件走独立数据通道（完整性校验＋断点续传），两者各自由 ADR-003/ADR-005 规定分片上限；但任何分片仍受 1 MiB 单帧上限约束。
+- 视频帧不在本条控制帧上限内：视频走独立媒体通道（可控延迟、可丢帧），由 ADR-003/ADR-005 规定分片上限。文件块与清单页虽走文件通道（完整性校验＋断点续传），但线缆上仍以 Control 内层消息承载，故同样受 65,536 字节内层上限约束（块 32 KiB、清单页 ≤ 40,997 字节，均在限内）；任何分片仍受 1 MiB 单帧总上限约束。**1,048,576 字节是外层单帧总上限（`4+L`），不是内层上限**，不得把“每页 ≤ 1 MiB”读成内层上限（QFCORE-ADR-033 FT-033-01）。
 
 ### 2.3 通道划分
 
@@ -153,6 +154,7 @@ LengthPrefix：uint32，大端
   | 其他主版本 | 不兼容 | 一律拒绝 `INCOMPATIBLE_VERSION` |
 
 - **版本策略已在 Rust 契约模型中实现并测试；实际 Envelope／Handshake 接收入口的强制检查留 G2，未实现前不得声称真实网络版本门禁已生效。**Rust 模型 `crates/qfcore-protocol/src/contract.rs` 的 `validate_wire_version`（:140）与 `negotiate_version`（:65）已实现本策略的机械判定逻辑——字段缺失 → `INCOMPATIBLE_VERSION`；主版本 ≠ 0 → 拒绝；同主版本取 `minor` 的较小值；模型测试（G-09）已覆盖。上述两个函数只判定登记表已准入版本之间的协商规则，准入本身（某次版本是否经过兼容性审查、是否记入登记表）由登记表决定，不由这两个函数判定；测试 `negotiate_version(0, 9) → (0, 1)` 验证的是取较小值的机械规则，不构成“0.9 未经审查即可互通”的准入结论。真实网络上，**信封与握手两处均须校验版本**（`Envelope` 与 `Handshake` 各自携带），只验一处不得放行；但该接收入口检查尚未实现，留 G2（12/03）。未通过协商不得进入 `TransportReady` 是模型层的不变量，不是已生效的网络门禁。
+- **文件传输新语义准入门禁（QFCORE-ADR-033 FT-033-07，D-04 R4）**：当前唯一实验准入版本仍为 0.1；单凭版本号不能保证双方均支持 `MANIFEST_CONFLICT`（15）／`CHUNK_HASH_MISMATCH`（16）——新旧实现若都声称 0.1，版本协商本身区分不了。真实文件线缆启用前，必须通过经批准的版本登记（将支持新语义的版本记入 §3.1 登记表）或明确的扩展能力协商区分新旧端；无法确认对端支持时，拒绝启用新语义，不得静默降级（不得把新码按旧码回退发送，也不得把收到的未知码当成功或可重试）。
 - **兼容／拒绝用例（QFCORE-ADR-014 01 关闭条件；模型层已覆盖的用例见 G-09，登记表准入与真实解析器用例待 G2）**：
 
   | 用例 | 条件 | 结果 |
@@ -304,6 +306,8 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 | `FRAME_TOO_LARGE` | 单帧总长度超过 1 MiB，或 `message_type=CONTROL` 对应的内层 Control 消息编码后长度超过 65,536 字节（64 KiB；只约束内层 Control 消息，不约束整个 Envelope，不自动套用于 Handshake／Authorization／Error） | 否（须修正发送方后重建连） | **立即拒绝并关闭当前会话**，见 §2.2 |
 | `MALFORMED_FRAME` | 长度为零、非法前缀、声明长度与实际消息不一致、帧结构无法解析、必填字段缺失 | 否 | **拒绝并关闭当前会话**，见 §2.2 |
 
+**机器可读重试属性**：`crates/qfcore-protocol/src/contract.rs` 的 `error_retryable()` 须与本表“是否可重试”列逐码一致（QFCORE-ADR-033 FT-033-07）：`MANIFEST_CONFLICT` → `Some(false)`（不得原地重试为新内容）；`CHUNK_HASH_MISMATCH` → `Some(true)`，其中 `true` 只表示符合条件的有界重发（新消息、新 nonce、有上限、反复失败终止传输），不是无限自动重试。
+
 错误码使用规则：错误帧本身必须携带 `trace_id` 与 `session_id`（若有）；错误不得泄露密钥、凭据明文与内部实现细节；客户端收到不可重试错误后不得静默循环重试。
 
 **模型错误映射（QFCORE-ADR-009 §八 U-14 完整版，文档侧冻结、模型实现由第二阶段完成，`e769bd0` 截止）**：`InputRejection` 枚举完整七项为 `SessionExpired`、`NotInputReady`、`LeaseExpired`、`GenerationMismatch`、`NonceReplay`、`SequenceViolation`、`PolicyDenied`。`accept_input()` 前置检查顺序固定为：**先判 Closed → `SessionExpired`；再判租约过期 → 进入 Closed → `LeaseExpired`；再判非 `InputReady` → `NotInputReady`**。`apply()` 事件入口也要有可明确映射为 `SESSION_EXPIRED` 的错误结果，不能只修 `accept_input()` 而留下另一条通道语义不一致。
@@ -315,11 +319,15 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 三重判断，缺一不可：**nonce ＋ 序号 ＋ 会话代次**。序号分两个独立命名空间（QFCORE-ADR-009 §三）：
 
 - `nonce`：每帧唯一的 128-bit 随机值。接收方在**当前会话代次内**保留已见 nonce 记录，**至少保留 300 秒**（`NONCE_RETENTION_SECS=300`）；**恰好达到 300 秒时仍不得重复使用，只有超过保留窗口（年龄 > 300 秒）才允许清理记录**；代次变更时旧记录失效（旧代次 nonce 不得在新代次复用）。旧代次消息无论 nonce 是否已清理都必须拒绝。
-- `frame_seq`：本方向、本会话代次内严格连续，**首帧为 0**，校验规则 `incoming_frame_seq == last_frame_seq + 1`（首帧 0 允许）。
-  - **例外（QFCORE-ADR-030 D-01，文件消息）**：`kind=FILE` 的文件块消息不采用控制通道的 `frame_seq` 连续性作为块接收条件。文件块的接受依据是经过鉴别的当前会话代次、有效授权、每帧 `nonce`、已冻结的清单及对应块的索引、长度、哈希与幂等状态。`FILE` 消息不得因此豁免代次校验、`nonce` 重放检查、文件操作授权或传输 ID 绑定。此例外只适用于文件消息，不得扩展至 `CONTROL`、键鼠输入或其他业务类型。
+- `frame_seq`：本方向、本会话代次内严格连续，**首帧为 0**，校验规则 `incoming_frame_seq == last_frame_seq + 1`（首帧 0 允许）。该规则只约束控制帧，见下条文件消息例外。
+  - **例外（QFCORE-ADR-030 D-01，文件消息；QFCORE-ADR-033 FT-033-01 冻结接线）**：文件消息不采用控制通道的 `frame_seq` 连续性作为块接收条件。线缆上无独立 `MESSAGE_TYPE_FILE`：文件消息就是 `message_type=CONTROL`＋内层 `input_type=FILE_OPERATION`、`input_seq=0`，“kind=FILE”只是业务层称谓，不是线缆字段。文件块的接受依据是经过鉴别的当前会话代次、有效授权、每帧 `nonce`、已冻结的清单及对应块的索引、长度、哈希与幂等状态。文件消息不得因此豁免代次校验、`nonce` 重放检查、文件操作授权或传输 ID 绑定。此例外只适用于文件消息，不得扩展至 `CONTROL`、键鼠输入或其他业务类型。
 - `input_seq`：本方向、本会话代次内严格连续，**首条输入为 1**，校验规则固定为 `incoming_input_seq == last_input_seq + 1`。因此：首条输入 1 允许（满足其他授权条件）；1 → 2 允许；1 → 5 拒绝；2 → 2 拒绝；2 → 1 拒绝；新代次重新从 1 开始。序号溢出时不得回绕继续操作，应终止相关通道并重新建连。
 - 会话代次：`generation` 不等于当前代次的帧一律拒绝；恢复后旧代次凭据失效（§11）。
-- **文件消息接线（QFCORE-ADR-030 D-01）**：v1 不新增独立的 `MESSAGE_TYPE_FILE`。文件消息以 `Control` 内层消息、`input_type=FILE_OPERATION` 为载体（`input_type` 枚举已有该值）；非输入类消息 `input_seq` 必须为 0（见 §2.1），文件消息同样如此。`Envelope.frame_seq` 字段在文件消息中仍然存在，并按本方向、本代次递增（编码不变），接收端在帧接受阶段按内层类型选择检查规则：`CONTROL` 输入类消息执行严格连续校验；文件类消息跳过 `frame_seq` 连续性检查，但仍须通过代次、`nonce`、授权与传输 ID 绑定检查。**跨协议文字及字段语义同步前，不得按新的 FILE 例外修改正式解析器**（D-01 状态：设计方向已决，同步待完成）。
+- **文件消息接线（QFCORE-ADR-030 D-01；QFCORE-ADR-033 FT-033-01 冻结，同步至此完成）**：
+  - **真实消息分类**：v1 不新增独立的 `MESSAGE_TYPE_FILE`（`.proto` 的 `MessageType` 只有 HANDSHAKE／AUTHORIZATION／CONTROL／ERROR）。文件消息以 `Control` 内层消息、`input_type=FILE_OPERATION` 为载体（`input_type` 枚举已有该值）；非输入类消息 `input_seq` 必须为 0（见 §2.1），文件消息同样如此。所谓 kind=FILE 只是业务层称谓，不是线缆字段；接收端按内层类型选择检查规则，不得依据不存在的线缆 kind=FILE 跳过检查。
+  - **`frame_seq` 命名空间与基线更新规则（写死）**：发送方每方向每代次只有一个 `frame_seq` 计数器，仅由控制帧递增；文件帧携带的 `frame_seq`＝当前控制计数器的值（即下一控制帧将使用的值），不递增、不消耗序号。接收方 `last_frame_seq` 只由控制帧推进；文件帧不执行连续性检查、也不推进 `last_frame_seq`；控制帧仍严格连续（`incoming == last_control_frame_seq + 1`）。文件帧丢失不影响后续控制帧的连续性判定——这正是方案 A 要求的“丢一帧不触发重建连”。
+  - **接收方实现**：`Session::accept_file_frame`（与 `accept_frame` 共享会话未 Closed、租约、能力授权、长度前缀与 65,536 字节内层上限检查，跳过 `frame_seq` 连续性检查且不推进 `last_frame_seq`）。控制帧仍走 `Session::accept_frame`。解析器按内层类型分流到二者，是传输适配器的职责。
+  - **发送方**：模型内尚无文件帧发送方（只存在握手／控制帧的发送计数器，文件帧发送方为传输适配器待落实），故发送方规则在此写为发送方契约——传输适配器发文件帧时必须遵守上述计数器规则（携带当前控制计数器的值，不递增、不消耗序号），不得为文件帧另设递增计数器，不得写成发送方已实现。代次、`nonce`、授权与传输 ID 绑定检查仍由文件消息层执行，文件帧不得豁免。
 - 拒绝规则：
   - 重复 nonce → 拒绝该帧，返回 `NONCE_REPLAY`；同一会话内累计 3 次重复 nonce，关闭会话（疑似重放攻击，fail-closed）。
   - 旧序号／跳号 → 拒绝该帧，返回 `SEQUENCE_VIOLATION`；不执行、不缓存；序号违规时不得执行输入，不得更新已接受序号，也不得将非法 nonce 当作成功输入的记录；真正的网络实现必须终止违规控制通道，禁止静默跳过缺失事件继续执行。

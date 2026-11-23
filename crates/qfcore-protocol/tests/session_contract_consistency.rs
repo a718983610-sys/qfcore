@@ -255,6 +255,13 @@ fn error_code_contract_and_session_agree() {
     assert_eq!(error_retryable("FRAME_TOO_LARGE"), Some(false));
     assert_eq!(error_retryable("MALFORMED_FRAME"), Some(false));
     assert_eq!(error_retryable("INPUT_NOT_READY"), Some(true));
+    // QFCORE-ADR-033 FT-033-07 (D-04 R4): the two file-transfer codes
+    // added by ADR-030 D-04. `Some(true)` for CHUNK_HASH_MISMATCH is
+    // a bounded resend only (new message, new nonce, capped retries,
+    // transfer terminated on repeated failure) — never unlimited
+    // automatic retry; MANIFEST_CONFLICT must not be retried.
+    assert_eq!(error_retryable("MANIFEST_CONFLICT"), Some(false));
+    assert_eq!(error_retryable("CHUNK_HASH_MISMATCH"), Some(true));
 }
 
 // --- G-10 (ADR-010 §二 C): recovery failure classification -----------------
