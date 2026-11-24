@@ -39,7 +39,11 @@
 //! 10. Dispatch by kind into the resume layer. A resume-layer
 //!     rejection maps through `ResumeError::code()`; a
 //!     `MALFORMED_FRAME` result closes the session first, via
-//!     `Session::close_for_malformed_frame`.
+//!     `Session::close_for_malformed_frame`. A `ResumeResponse`
+//!     is accepted only while a `ResumeRequest` built by
+//!     `resume_request_frame` is still pending in this generation
+//!     (Q1-F2 / Q3-F1): an unsolicited response is `POLICY_DENIED`,
+//!     never a trusted restore.
 //!
 //! # `close_for_malformed_frame` covers two codes
 //!
@@ -365,6 +369,14 @@ pub struct FileTransferAdapter {
     /// `flush_ack_on_request`) but not yet framed. `next_ack_batch_frame`
     /// drains these before taking fresh batches from the receiver.
     pending_ack_batches: VecDeque<ChunkAckBatch>,
+    /// Whether this sender has an outstanding `ResumeRequest`
+    /// awaiting its `ResumeResponse` (Q1-F2 / Q3-F1: a response
+    /// is only trusted when it answers a request this instance
+    /// actually sent, in the current generation). Set when
+    /// `resume_request_frame` successfully builds a frame,
+    /// consumed when one `ResumeResponse` is accepted, cleared
+    /// by `reauth` (a new generation voids the old request).
+    pending_resume_request: bool,
 }
 
 impl FileTransferAdapter {
@@ -377,6 +389,7 @@ impl FileTransferAdapter {
             sender_data: None,
             assembler: None,
             pending_ack_batches: VecDeque::new(),
+            pending_resume_request: false,
         }
     }
 
@@ -399,6 +412,7 @@ impl FileTransferAdapter {
             sender_data: Some(data),
             assembler: None,
             pending_ack_batches: VecDeque::new(),
+            pending_resume_request: false,
         })
     }
 
@@ -425,12 +439,38 @@ impl FileTransferAdapter {
             .unwrap_or(0)
     }
 
+    /// Receiver-side confirmed bitmap, bit-for-bit (empty for a
+    /// sender, or before any manifest is accepted). Tests use
+    /// this — not just the count — so a rejection that swaps
+    /// confirmed bits without changing the count is still caught.
+    pub fn receiver_confirmed_bitmap(&self) -> Vec<bool> {
+        self.receiver
+            .as_ref()
+            .map(|r| r.confirmed_bitmap().to_vec())
+            .unwrap_or_default()
+    }
+
     /// Confirmed chunks on the sender side (0 for a receiver).
     pub fn sender_confirmed_count(&self) -> usize {
         self.sender
             .as_ref()
             .map(ResumeSender::confirmed_count)
             .unwrap_or(0)
+    }
+
+    /// Sender-side confirmed bitmap, bit-for-bit (empty for a
+    /// receiver). See `receiver_confirmed_bitmap`.
+    pub fn sender_confirmed_bitmap(&self) -> Vec<bool> {
+        self.sender
+            .as_ref()
+            .map(|s| s.confirmed_bitmap().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Whether a `ResumeRequest` built by `resume_request_frame`
+    /// is still awaiting its `ResumeResponse` in this generation.
+    pub const fn has_pending_resume_request(&self) -> bool {
+        self.pending_resume_request
     }
 
     /// Whether the receiver has the whole file (false for a sender).
@@ -476,6 +516,10 @@ impl FileTransferAdapter {
             sender.reauth(new_generation)?;
         }
         self.pending_ack_batches.clear();
+        // A request from the old generation is void in the new
+        // one: the peer must ask again before any response may
+        // be trusted (Q1-F2 / Q3-F1).
+        self.pending_resume_request = false;
         Ok(())
     }
 
@@ -677,19 +721,24 @@ impl FileTransferAdapter {
                         closed: false,
                     });
                 }
-                // An empty manifest has no pages: the header alone
-                // completes it. A re-presented header for a manifest
-                // already accepted is an idempotent no-op (the
-                // adapter serves one transfer, so a stored manifest
-                // is always this transfer's).
-                if self
+                // A manifest already accepted: a re-presented
+                // header is idempotent ONLY when it matches the
+                // stored manifest's header field-for-field
+                // (FILE-TRANSFER-v1 §2.2/§7.1). Any difference in
+                // an immutable field is a conflict, not a no-op.
+                if let Some(stored) = self
                     .receiver
                     .as_ref()
                     .expect("receiver instance")
                     .manifest()
-                    .is_some()
                 {
-                    return Ok(FileReceiveOutcome::AcceptedManifestHeader { assembled: false });
+                    if header == ManifestHeader::from_manifest(stored) {
+                        return Ok(FileReceiveOutcome::AcceptedManifestHeader { assembled: false });
+                    }
+                    return Err(FileAdapterError::Wire {
+                        code: "MANIFEST_CONFLICT",
+                        closed: false,
+                    });
                 }
                 if let Some(assembler) = self.assembler.as_ref() {
                     if assembler.header() == &header {
@@ -737,6 +786,31 @@ impl FileTransferAdapter {
                     });
                 }
                 let Some(assembler) = self.assembler.as_mut() else {
+                    // No assembler: either no header has arrived
+                    // yet (INPUT_NOT_READY), or the manifest was
+                    // already assembled and the assembler taken
+                    // (FILE-TRANSFER-v1 §2.3). In the latter case
+                    // regenerate the expected page from the stored
+                    // manifest: an identical page is an idempotent
+                    // repeat, anything else conflicts with the
+                    // accepted manifest — never INPUT_NOT_READY.
+                    if let Some(stored) = self
+                        .receiver
+                        .as_ref()
+                        .expect("receiver instance")
+                        .manifest()
+                    {
+                        let expected = ManifestPage::from_manifest(stored, page.page_index);
+                        if expected.as_ref() == Some(&page) {
+                            return Ok(FileReceiveOutcome::AcceptedManifestPage {
+                                assembled: true,
+                            });
+                        }
+                        return Err(FileAdapterError::Wire {
+                            code: "MANIFEST_CONFLICT",
+                            closed: false,
+                        });
+                    }
                     return Err(FileAdapterError::Wire {
                         code: "INPUT_NOT_READY",
                         closed: false,
@@ -871,6 +945,19 @@ impl FileTransferAdapter {
                 if bitmap.total() != sender.manifest().chunk_count() {
                     return Err(Self::malformed(session, was_closed));
                 }
+                // Q1-F2 / Q3-F1: a ResumeResponse is trusted only
+                // as the answer to a ResumeRequest this instance
+                // actually sent in the current generation. An
+                // unsolicited response — however well-formed — is
+                // refused (POLICY_DENIED, no close): the frame is
+                // legal, it just was never asked for. The pending
+                // request is consumed only by an accepted response.
+                if !self.pending_resume_request {
+                    return Err(FileAdapterError::Wire {
+                        code: "POLICY_DENIED",
+                        closed: false,
+                    });
+                }
                 let confirmed: Vec<bool> = (0..bitmap.total())
                     .map(|index| bitmap.is_confirmed(index))
                     .collect();
@@ -882,6 +969,7 @@ impl FileTransferAdapter {
                 match rebuilt {
                     Ok(new_sender) => {
                         self.sender = Some(new_sender);
+                        self.pending_resume_request = false;
                         Ok(FileReceiveOutcome::AcceptedResumeResponse {
                             restored_confirmed: restored,
                         })
@@ -1169,9 +1257,12 @@ impl FileTransferAdapter {
 
     /// Build a resume-request frame: this transfer's id plus the
     /// manifest digest, so the receiver can prove it holds the
-    /// same manifest before answering with its bitmap.
+    /// same manifest before answering with its bitmap. A
+    /// successfully built frame registers one pending request in
+    /// this generation (Q1-F2 / Q3-F1): only the response to it
+    /// may restore the sender. A refused build registers nothing.
     pub fn resume_request_frame(
-        &self,
+        &mut self,
         session: &Session,
         nonce: [u8; 16],
     ) -> Result<Vec<u8>, FileAdapterError> {
@@ -1182,7 +1273,9 @@ impl FileTransferAdapter {
         let mut body = Vec::with_capacity(RESUME_REQUEST_BODY_LEN);
         body.extend_from_slice(&self.transfer_id);
         body.extend_from_slice(&sender.manifest().manifest_sha256);
-        self.build_file_frame(session, FileMessageKind::ResumeRequest, &body, nonce)
+        let frame = self.build_file_frame(session, FileMessageKind::ResumeRequest, &body, nonce)?;
+        self.pending_resume_request = true;
+        Ok(frame)
     }
 
     /// Build a resume-response frame carrying the receiver's

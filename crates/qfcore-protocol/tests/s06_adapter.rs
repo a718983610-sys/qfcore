@@ -22,7 +22,9 @@ use qfcore_protocol::file_adapter::{
     next_file_frame_seq, FileAdapterError, FileMessageKind, FileReceiveOutcome,
     FileTransferAdapter, KIND_CHUNK,
 };
-use qfcore_protocol::file_transfer::{chunk_data, Manifest};
+use qfcore_protocol::file_transfer::{
+    chunk_data, ConfirmedBitmap, Manifest, ManifestHeader, ManifestPage,
+};
 use qfcore_protocol::proto::{
     decode_trusted_frame, encode_frame, Control, Envelope, ProtoInputType, ProtoMessageType,
     TrustedInner,
@@ -168,6 +170,32 @@ fn raw_file_frame(
     let mut parameters = Vec::with_capacity(1 + body.len());
     parameters.push(kind);
     parameters.extend_from_slice(body);
+    raw_file_frame_raw(
+        &session_id,
+        generation,
+        control_generation,
+        frame_seq,
+        envelope_input_seq,
+        control_input_seq,
+        request_id,
+        parameters,
+    )
+}
+
+/// Like `raw_file_frame` but with an arbitrary-length session id
+/// (for the under-16-bytes case) and arbitrary `parameters` bytes
+/// (for the empty-parameters case).
+#[allow(clippy::too_many_arguments)]
+fn raw_file_frame_raw(
+    session_id: &[u8],
+    generation: u64,
+    control_generation: u64,
+    frame_seq: u64,
+    envelope_input_seq: u64,
+    control_input_seq: u64,
+    request_id: Vec<u8>,
+    parameters: Vec<u8>,
+) -> Vec<u8> {
     let control = Control {
         input_type: ProtoInputType::FileOperation as i32,
         input_seq: control_input_seq,
@@ -313,14 +341,28 @@ fn drain_acks(
     }
 }
 
+/// Decode an adapter-built ack-batch frame and return its indices.
+fn decode_ack_batch_indices(wire: &[u8]) -> Vec<u32> {
+    let frame = decode_trusted_frame(wire).expect("ack frame must decode");
+    let TrustedInner::Control(control) = frame.inner else {
+        panic!("ack frame must carry a Control inner message");
+    };
+    assert_eq!(control.parameters[0], FileMessageKind::ChunkAckBatch.byte());
+    ChunkAckBatch::decode(&control.parameters[1..])
+        .expect("ack batch body must decode")
+        .indices()
+        .to_vec()
+}
+
 /// Assert a rejection's three-part contract: wire code, whether
-/// the session closed, and the receiver bitmap staying put.
+/// the session closed, and that the receiver state (confirmed
+/// bitmap, bit-for-bit — not just its count) is unchanged.
 fn assert_rejected(
     err: &FileAdapterError,
     code: &str,
     closed: bool,
     session: &Session,
-    receiver_confirmed_before: usize,
+    receiver_confirmed_before: &[bool],
     receiver: &FileTransferAdapter,
 ) {
     assert_eq!(err.wire_code(), code, "wire code for {err:?}");
@@ -331,9 +373,33 @@ fn assert_rejected(
         "session state for {err:?}"
     );
     assert_eq!(
-        receiver.receiver_confirmed_count(),
+        receiver.receiver_confirmed_bitmap(),
         receiver_confirmed_before,
-        "receiver bitmap must be unchanged after {code}"
+        "receiver bitmap must be unchanged bit-for-bit after {code}"
+    );
+}
+
+/// The sender-side mirror of `assert_rejected`: wire code, close
+/// flag, and the sender's confirmed bitmap bit-for-bit unchanged.
+fn assert_rejected_sender(
+    err: &FileAdapterError,
+    code: &str,
+    closed: bool,
+    session: &Session,
+    sender_confirmed_before: &[bool],
+    sender: &FileTransferAdapter,
+) {
+    assert_eq!(err.wire_code(), code, "wire code for {err:?}");
+    assert_eq!(err.session_closed(), closed, "session_closed for {err:?}");
+    assert_eq!(
+        session.state() == SessionState::Closed,
+        closed,
+        "session state for {err:?}"
+    );
+    assert_eq!(
+        sender.sender_confirmed_bitmap(),
+        sender_confirmed_before,
+        "sender bitmap must be unchanged bit-for-bit after {code}"
     );
 }
 
@@ -510,7 +576,14 @@ fn s06_adapter_replay_nonce_rejected_without_close() {
     let err = receiver
         .receive_wire_frame(&mut session, &chunk0)
         .unwrap_err();
-    assert_rejected(&err, "NONCE_REPLAY", false, &session, 1, &receiver);
+    assert_rejected(
+        &err,
+        "NONCE_REPLAY",
+        false,
+        &session,
+        &[true, false, false, false],
+        &receiver,
+    );
     // The session is still alive. The sender re-offers chunk 0
     // (its confirmed bitmap lags the receiver): same content, fresh
     // nonce, accepted idempotently without re-confirming.
@@ -572,7 +645,14 @@ fn s06_adapter_old_generation_frame_rejected_session_survives() {
     let err = receiver
         .receive_wire_frame(&mut session, &stale)
         .unwrap_err();
-    assert_rejected(&err, "SESSION_EXPIRED", false, &session, 0, &receiver);
+    assert_rejected(
+        &err,
+        "SESSION_EXPIRED",
+        false,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
     // The current-generation frame is still accepted afterwards.
     let fresh = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
     assert!(matches!(
@@ -605,7 +685,7 @@ fn s06_adapter_read_only_session_chunk_denied() {
     let err = receiver
         .receive_wire_frame(&mut session, &frame)
         .unwrap_err();
-    assert_rejected(&err, "POLICY_DENIED", false, &session, 0, &receiver);
+    assert_rejected(&err, "POLICY_DENIED", false, &session, &[], &receiver);
     assert_eq!(session.state(), SessionState::InputReady);
 }
 
@@ -631,7 +711,7 @@ fn s06_adapter_no_authorization_snapshot_denied() {
     let err = receiver
         .receive_wire_frame(&mut session, &frame)
         .unwrap_err();
-    assert_rejected(&err, "POLICY_DENIED", false, &session, 0, &receiver);
+    assert_rejected(&err, "POLICY_DENIED", false, &session, &[], &receiver);
 }
 
 #[test]
@@ -651,7 +731,7 @@ fn s06_adapter_wrong_transfer_id_denied() {
     let err = receiver
         .receive_wire_frame(&mut session, &frame)
         .unwrap_err();
-    assert_rejected(&err, "POLICY_DENIED", false, &session, 0, &receiver);
+    assert_rejected(&err, "POLICY_DENIED", false, &session, &[], &receiver);
 
     // Right manifest, then a wrong-transfer chunk.
     let sender = FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
@@ -664,7 +744,14 @@ fn s06_adapter_wrong_transfer_id_denied() {
     let err = receiver
         .receive_wire_frame(&mut session, &wrong_chunk)
         .unwrap_err();
-    assert_rejected(&err, "POLICY_DENIED", false, &session, 0, &receiver);
+    assert_rejected(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
 }
 
 #[test]
@@ -693,7 +780,7 @@ fn s06_adapter_wrong_direction_kind_denied() {
     let err = receiver
         .receive_wire_frame(&mut session, &ack_frame)
         .unwrap_err();
-    assert_rejected(&err, "POLICY_DENIED", false, &session, 0, &receiver);
+    assert_rejected(&err, "POLICY_DENIED", false, &session, &[], &receiver);
 
     // A Chunk arriving at the sender instance.
     let frame = sender.manifest_frame(&session, nonce()).unwrap();
@@ -744,13 +831,23 @@ fn s06_adapter_out_of_range_index_closes_session() {
         &body,
     );
     let err = receiver.receive_wire_frame(&mut session, &oor).unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 1, &receiver);
+    assert_rejected(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[true, false, false, false],
+        &receiver,
+    );
     // Every later file operation is refused as expired.
     let err = receiver
         .receive_wire_frame(&mut session, &later_chunk)
         .unwrap_err();
     assert_eq!(err.wire_code(), "SESSION_EXPIRED");
-    assert_eq!(receiver.receiver_confirmed_count(), 1);
+    assert_eq!(
+        receiver.receiver_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
 }
 
 #[test]
@@ -783,7 +880,14 @@ fn s06_adapter_chunk_length_mismatch_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &short)
         .unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 0, &receiver);
+    assert_rejected(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
 }
 
 #[test]
@@ -815,7 +919,14 @@ fn s06_adapter_chunk_hash_mismatch_is_retryable() {
         &body,
     );
     let err = receiver.receive_wire_frame(&mut session, &bad).unwrap_err();
-    assert_rejected(&err, "CHUNK_HASH_MISMATCH", false, &session, 0, &receiver);
+    assert_rejected(
+        &err,
+        "CHUNK_HASH_MISMATCH",
+        false,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
     // Retry with the correct bytes and a fresh nonce: accepted.
     let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
     assert!(matches!(
@@ -860,7 +971,14 @@ fn s06_adapter_tampered_confirmed_chunk_never_overwrites() {
     let err = receiver
         .receive_wire_frame(&mut session, &tampered)
         .unwrap_err();
-    assert_rejected(&err, "CHUNK_HASH_MISMATCH", false, &session, 1, &receiver);
+    assert_rejected(
+        &err,
+        "CHUNK_HASH_MISMATCH",
+        false,
+        &session,
+        &[true, false, false, false],
+        &receiver,
+    );
     // The transfer still completes with the ORIGINAL bytes.
     let stats = pump_to_complete(&mut session, &mut sender, &mut receiver);
     assert_eq!(receiver.receiver_assemble().unwrap(), data);
@@ -896,7 +1014,14 @@ fn s06_adapter_manifest_conflict_keeps_original() {
     let err = receiver
         .receive_wire_frame(&mut session, &conflict_frame)
         .unwrap_err();
-    assert_rejected(&err, "MANIFEST_CONFLICT", false, &session, 0, &receiver);
+    assert_rejected(
+        &err,
+        "MANIFEST_CONFLICT",
+        false,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
     // The original manifest is intact: its chunk 0 is accepted.
     let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
     assert!(matches!(
@@ -925,7 +1050,14 @@ fn s06_adapter_nonzero_input_seq_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &bad_seq)
         .unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 0, &receiver);
+    assert_rejected(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
 }
 
 #[test]
@@ -951,7 +1083,7 @@ fn s06_adapter_short_request_id_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &frame)
         .unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 0, &receiver);
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
 }
 
 #[test]
@@ -976,7 +1108,7 @@ fn s06_adapter_missing_request_id_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &frame)
         .unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 0, &receiver);
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
 }
 
 #[test]
@@ -995,7 +1127,7 @@ fn s06_adapter_unknown_kind_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &unknown)
         .unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 0, &receiver);
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
 }
 
 #[test]
@@ -1014,7 +1146,7 @@ fn s06_adapter_generation_mismatch_between_layers_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &mismatched)
         .unwrap_err();
-    assert_rejected(&err, "MALFORMED_FRAME", true, &session, 0, &receiver);
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
 }
 
 #[test]
@@ -1033,7 +1165,7 @@ fn s06_adapter_session_id_mismatch_denied_without_close() {
     let err = receiver
         .receive_wire_frame(&mut session_b, &frame)
         .unwrap_err();
-    assert_rejected(&err, "POLICY_DENIED", false, &session_b, 0, &receiver);
+    assert_rejected(&err, "POLICY_DENIED", false, &session_b, &[], &receiver);
     assert_eq!(session_b.state(), SessionState::InputReady);
 }
 
@@ -1091,9 +1223,7 @@ fn s06_adapter_garbage_wire_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &[0u8; 10])
         .unwrap_err();
-    assert_eq!(err.wire_code(), "MALFORMED_FRAME");
-    assert!(err.session_closed());
-    assert_eq!(session.state(), SessionState::Closed);
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
 }
 
 #[test]
@@ -1108,9 +1238,7 @@ fn s06_adapter_oversize_length_prefix_closes_session() {
     let err = receiver
         .receive_wire_frame(&mut session, &wire)
         .unwrap_err();
-    assert_eq!(err.wire_code(), "FRAME_TOO_LARGE");
-    assert!(err.session_closed());
-    assert_eq!(session.state(), SessionState::Closed);
+    assert_rejected(&err, "FRAME_TOO_LARGE", true, &session, &[], &receiver);
 }
 
 #[test]
@@ -1138,9 +1266,14 @@ fn s06_adapter_unsent_and_cross_generation_ack_rejected() {
     let err = sender
         .receive_wire_frame(&mut session, &ack_frame)
         .unwrap_err();
-    assert_eq!(err.wire_code(), "SEQUENCE_VIOLATION");
-    assert!(!err.session_closed());
-    assert_eq!(sender.sender_confirmed_count(), 0);
+    assert_rejected_sender(
+        &err,
+        "SEQUENCE_VIOLATION",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
 
     // Generation 1 sends chunk 0, then both ends move to 2.
     // The gen-1 send must not be confirmable in gen 2.
@@ -1162,9 +1295,14 @@ fn s06_adapter_unsent_and_cross_generation_ack_rejected() {
     let err = sender
         .receive_wire_frame(&mut session, &ack_frame)
         .unwrap_err();
-    assert_eq!(err.wire_code(), "SEQUENCE_VIOLATION");
-    assert!(!err.session_closed());
-    assert_eq!(sender.sender_confirmed_count(), 0);
+    assert_rejected_sender(
+        &err,
+        "SEQUENCE_VIOLATION",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
 }
 
 // --- Send side ----------------------------------------------------------
@@ -1300,4 +1438,896 @@ fn s06_adapter_frame_seq_overflow_is_a_derivation_boundary() {
         FileMessageKind::ChunkAckBatch.required_action(),
         Action::FileRead
     );
+}
+
+// --- Lane A fixes (2026-11-24 re-verification ruling) ----------------
+
+/// Gen-1 partial transfer shared by the resume-binding tests:
+/// manifest accepted, chunk 0 confirmed on both ends, chunk 1
+/// confirmed on the receiver only.
+fn resume_partial_setup() -> (Session, FileTransferAdapter, FileTransferAdapter) {
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_id = [0x44u8; 16];
+    let manifest = make_manifest(transfer_id, "resume.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = sender.manifest_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    receiver.receive_wire_frame(&mut session, &chunk0).unwrap();
+    let request = sender.ack_request_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &request).unwrap();
+    let mut stats = PumpStats {
+        chunks_sent: 0,
+        ack_requests: 0,
+        ack_batches_applied: 0,
+        flushed_batches: Vec::new(),
+    };
+    drain_acks(&mut session, &mut sender, &mut receiver, &mut stats);
+    assert_eq!(sender.sender_confirmed_count(), 1);
+    let chunk1 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    receiver.receive_wire_frame(&mut session, &chunk1).unwrap();
+    assert_eq!(receiver.receiver_confirmed_count(), 2);
+    assert_eq!(sender.sender_confirmed_count(), 1);
+    (session, sender, receiver)
+}
+
+#[test]
+fn s06_adapter_manifest_header_conflict_after_manifest_accepted() {
+    let data = pattern_bytes(100_000);
+    let transfer_id = [0xA1u8; 16];
+    let manifest = make_manifest(transfer_id, "first.bin", &data);
+    let conflicting = make_manifest(transfer_id, "other.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = sender.manifest_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &frame).unwrap();
+    // The identical header is an idempotent re-presentation.
+    let header = sender.manifest_header_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &header),
+        Ok(FileReceiveOutcome::AcceptedManifestHeader { assembled: false })
+    );
+    // Same transfer id, different file_name: a conflict, not a no-op.
+    // (The old code returned success here without comparing fields.)
+    let conflict_header = ManifestHeader::from_manifest(&conflicting);
+    let conflict_frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ManifestHeader.byte(),
+        &conflict_header.encode(),
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &conflict_frame)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "MANIFEST_CONFLICT",
+        false,
+        &session,
+        &[false, false, false, false],
+        &receiver,
+    );
+    // The original manifest is intact: its chunk 0 is accepted.
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    assert!(matches!(
+        receiver.receive_wire_frame(&mut session, &chunk0),
+        Ok(FileReceiveOutcome::AcceptedChunk { index: 0, .. })
+    ));
+}
+
+#[test]
+fn s06_adapter_manifest_header_conflict_before_pages_complete() {
+    let data = pattern_bytes(1_025 * 32_768);
+    let transfer_id = [0xA2u8; 16];
+    let manifest = make_manifest(transfer_id, "paged.bin", &data);
+    let conflicting = make_manifest(transfer_id, "renamed.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let header = sender.manifest_header_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &header),
+        Ok(FileReceiveOutcome::AcceptedManifestHeader { assembled: false })
+    );
+    // Identical header again: idempotent.
+    let header_again = sender.manifest_header_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &header_again),
+        Ok(FileReceiveOutcome::AcceptedManifestHeader { assembled: false })
+    );
+    // Conflicting header while pages are still missing.
+    let conflict_header = ManifestHeader::from_manifest(&conflicting);
+    let conflict_frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ManifestHeader.byte(),
+        &conflict_header.encode(),
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &conflict_frame)
+        .unwrap_err();
+    assert_rejected(&err, "MANIFEST_CONFLICT", false, &session, &[], &receiver);
+    // The original header survives: its pages still complete it.
+    let page1 = sender.manifest_page_frame(&session, 1, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &page1),
+        Ok(FileReceiveOutcome::AcceptedManifestPage { assembled: false })
+    );
+    let page0 = sender.manifest_page_frame(&session, 0, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &page0),
+        Ok(FileReceiveOutcome::AcceptedManifestPage { assembled: true })
+    );
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    assert!(matches!(
+        receiver.receive_wire_frame(&mut session, &chunk0),
+        Ok(FileReceiveOutcome::AcceptedChunk { index: 0, .. })
+    ));
+}
+
+#[test]
+fn s06_adapter_manifest_page_after_assembly_idempotent_and_conflict() {
+    let data = pattern_bytes(1_025 * 32_768);
+    let transfer_id = [0xA3u8; 16];
+    let manifest = make_manifest(transfer_id, "paged.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest.clone(), data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let header = sender.manifest_header_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &header).unwrap();
+    let page1 = sender.manifest_page_frame(&session, 1, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &page1).unwrap();
+    let page0 = sender.manifest_page_frame(&session, 0, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &page0),
+        Ok(FileReceiveOutcome::AcceptedManifestPage { assembled: true })
+    );
+    let before = receiver.receiver_confirmed_bitmap();
+    assert_eq!(before.len(), 1_025);
+    // The identical page 0 again: an idempotent repeat, not an error.
+    let page0_again = sender.manifest_page_frame(&session, 0, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &page0_again),
+        Ok(FileReceiveOutcome::AcceptedManifestPage { assembled: true })
+    );
+    assert_eq!(receiver.receiver_confirmed_bitmap(), before);
+    // Same page index, one flipped hash byte: a conflict.
+    let mut tampered = ManifestPage::from_manifest(&manifest, 0).expect("page 0 exists");
+    tampered.chunks[0].sha256[0] ^= 0xFF;
+    let tampered_frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ManifestPage.byte(),
+        &tampered.encode(),
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &tampered_frame)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "MANIFEST_CONFLICT",
+        false,
+        &session,
+        &before,
+        &receiver,
+    );
+    // The accepted manifest is intact: chunk 0 flows.
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    assert!(matches!(
+        receiver.receive_wire_frame(&mut session, &chunk0),
+        Ok(FileReceiveOutcome::AcceptedChunk { index: 0, .. })
+    ));
+}
+
+#[test]
+fn s06_adapter_manifest_page_before_header_not_ready() {
+    let data = pattern_bytes(1_025 * 32_768);
+    let transfer_id = [0xA4u8; 16];
+    let manifest = make_manifest(transfer_id, "paged.bin", &data);
+    let mut session = input_ready_session();
+    let sender = FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    // No header yet, no manifest assembled: still INPUT_NOT_READY.
+    let page0 = sender.manifest_page_frame(&session, 0, nonce()).unwrap();
+    let err = receiver
+        .receive_wire_frame(&mut session, &page0)
+        .unwrap_err();
+    assert_rejected(&err, "INPUT_NOT_READY", false, &session, &[], &receiver);
+    // The session survives: the header is still accepted afterwards.
+    let header = sender.manifest_header_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &header),
+        Ok(FileReceiveOutcome::AcceptedManifestHeader { assembled: false })
+    );
+}
+
+#[test]
+fn s06_adapter_unsolicited_resume_response_denied() {
+    // Q3-F1 counter-example, verbatim: a legal sender that has
+    // sent no chunk and no ResumeRequest receives a well-formed
+    // ResumeResponse (current generation, fresh nonce, matching
+    // chunk count, every bit confirmed). It must be refused.
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_id = [0xA0u8; 16];
+    let manifest = make_manifest(transfer_id, "unsolicited.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    assert!(!sender.has_pending_resume_request());
+
+    let mut bitmap = ConfirmedBitmap::new(4);
+    for index in 0..4 {
+        bitmap.set(index);
+    }
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &bitmap.encode(),
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+    assert_eq!(sender.sender_confirmed_count(), 0);
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn s06_adapter_resume_response_consumed_after_one_accept() {
+    let (mut session, mut sender, mut receiver) = resume_partial_setup();
+    recover_session(&mut session);
+    sender.reauth(2).unwrap();
+    receiver.reauth(2).unwrap();
+
+    let request = sender.resume_request_frame(&session, nonce()).unwrap();
+    assert!(sender.has_pending_resume_request());
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &request),
+        Ok(FileReceiveOutcome::AcceptedResumeRequest)
+    );
+    let response = receiver.resume_response_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &response),
+        Ok(FileReceiveOutcome::AcceptedResumeResponse {
+            restored_confirmed: 2
+        })
+    );
+    assert!(!sender.has_pending_resume_request());
+    assert_eq!(
+        sender.sender_confirmed_bitmap(),
+        vec![true, true, false, false]
+    );
+    // A second response to the same (already answered) request is
+    // unsolicited now: denied, bitmap untouched.
+    let second = receiver.resume_response_frame(&session, nonce()).unwrap();
+    let err = sender
+        .receive_wire_frame(&mut session, &second)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, true, false, false],
+        &sender,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn s06_adapter_resume_request_void_after_reauth() {
+    let (mut session, mut sender, mut receiver) = resume_partial_setup();
+    let _request = sender.resume_request_frame(&session, nonce()).unwrap();
+    assert!(sender.has_pending_resume_request());
+    recover_session(&mut session);
+    sender.reauth(2).unwrap();
+    receiver.reauth(2).unwrap();
+
+    // The generation-1 request is void in generation 2.
+    assert!(!sender.has_pending_resume_request());
+    let response = receiver.resume_response_frame(&session, nonce()).unwrap();
+    let err = sender
+        .receive_wire_frame(&mut session, &response)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, false, false, false],
+        &sender,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
+    // Q1-F1 (b): B's genuine ack batch [0, 1, 2] is delivered to A
+    // by mistake. Index 0 is in A's sent set, but 1 and 2 are not,
+    // so the whole batch must be rejected and A's bitmap untouched.
+    // The same batch is valid for B — proving the batch itself is
+    // well-formed and only the misrouting is at fault.
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_a = [0xA5u8; 16];
+    let transfer_b = [0xA6u8; 16];
+    let manifest_a = make_manifest(transfer_a, "a.bin", &data);
+    let manifest_b = make_manifest(transfer_b, "b.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender_a =
+        FileTransferAdapter::new_sender(transfer_a, manifest_a, data.clone(), 1).unwrap();
+    let mut sender_b =
+        FileTransferAdapter::new_sender(transfer_b, manifest_b, data.clone(), 1).unwrap();
+    let mut receiver_a = FileTransferAdapter::new_receiver(transfer_a, 1);
+    let mut receiver_b = FileTransferAdapter::new_receiver(transfer_b, 1);
+
+    // B sends chunks 0, 1, 2 (each acked by hand so its cursor
+    // advances; the receiver's ack queue is never drained here).
+    let frame = sender_b.manifest_frame(&session, nonce()).unwrap();
+    receiver_b.receive_wire_frame(&mut session, &frame).unwrap();
+    for index in 0..3u32 {
+        let chunk = sender_b
+            .next_chunk_frame(&session, nonce())
+            .unwrap()
+            .unwrap();
+        assert_eq!(decode_chunk_index(&chunk), index);
+        receiver_b.receive_wire_frame(&mut session, &chunk).unwrap();
+        let ack = ChunkAckBatch::new(vec![index]).unwrap();
+        let ack_frame = raw_file_frame(
+            session.session_id(),
+            1,
+            1,
+            0,
+            0,
+            0,
+            nonce().to_vec(),
+            FileMessageKind::ChunkAckBatch.byte(),
+            &ack.encode(),
+        );
+        assert_eq!(
+            sender_b.receive_wire_frame(&mut session, &ack_frame),
+            Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+        );
+    }
+    assert_eq!(
+        sender_b.sender_confirmed_bitmap(),
+        vec![true, true, true, false]
+    );
+
+    // A sends only chunk 0.
+    let frame = sender_a.manifest_frame(&session, nonce()).unwrap();
+    receiver_a.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender_a
+        .next_chunk_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    receiver_a
+        .receive_wire_frame(&mut session, &chunk0)
+        .unwrap();
+
+    // B's batch, misdelivered to A.
+    let batch_b = ChunkAckBatch::new(vec![0, 1, 2]).unwrap();
+    let misrouted = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &batch_b.encode(),
+    );
+    let err = sender_a
+        .receive_wire_frame(&mut session, &misrouted)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "SEQUENCE_VIOLATION",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender_a,
+    );
+
+    // The same batch, correctly delivered to B, applies cleanly.
+    let correct = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &batch_b.encode(),
+    );
+    assert_eq!(
+        sender_b.receive_wire_frame(&mut session, &correct),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 3 })
+    );
+    assert_eq!(
+        sender_b.sender_confirmed_bitmap(),
+        vec![true, true, true, false]
+    );
+
+    // A still works: its own ack for chunk 0 applies.
+    let ack_a = ChunkAckBatch::new(vec![0]).unwrap();
+    let ack_frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &ack_a.encode(),
+    );
+    assert_eq!(
+        sender_a.receive_wire_frame(&mut session, &ack_frame),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    assert_eq!(
+        sender_a.sender_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+}
+
+#[test]
+fn s06_adapter_short_session_id_closes_session() {
+    let data = pattern_bytes(100_000);
+    let transfer_id = [0xB0u8; 16];
+    let manifest = make_manifest(transfer_id, "shortsid.bin", &data);
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    // 15-byte session_id: one byte short of the 16-byte binding.
+    let mut parameters = vec![FileMessageKind::Manifest.byte()];
+    parameters.extend_from_slice(&manifest.encode());
+    let frame = raw_file_frame_raw(&[0x11u8; 15], 1, 1, 0, 0, 0, nonce().to_vec(), parameters);
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_long_request_id_closes_session() {
+    let data = pattern_bytes(100_000);
+    let transfer_id = [0xB1u8; 16];
+    let manifest = make_manifest(transfer_id, "longnonce.bin", &data);
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    // 17-byte request_id: one byte over the 16-byte nonce.
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        vec![0xABu8; 17],
+        FileMessageKind::Manifest.byte(),
+        &manifest.encode(),
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_empty_parameters_closes_session() {
+    let transfer_id = [0xB2u8; 16];
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = raw_file_frame_raw(
+        &session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        vec![],
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_malformed_manifest_body_closes_session() {
+    let transfer_id = [0xB3u8; 16];
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::Manifest.byte(),
+        b"not-a-manifest",
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_malformed_manifest_header_body_closes_session() {
+    let transfer_id = [0xB4u8; 16];
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ManifestHeader.byte(),
+        b"not-a-header",
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_malformed_manifest_page_body_closes_session() {
+    let transfer_id = [0xB5u8; 16];
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ManifestPage.byte(),
+        b"not-a-page",
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "MALFORMED_FRAME", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_malformed_chunk_ack_batch_body_closes_session() {
+    let data = pattern_bytes(100_000);
+    let transfer_id = [0xB6u8; 16];
+    let manifest = make_manifest(transfer_id, "ackbody.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &[0xFF; 10],
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+}
+
+#[test]
+fn s06_adapter_malformed_resume_response_body_closes_session() {
+    let data = pattern_bytes(100_000);
+    let transfer_id = [0xB7u8; 16];
+    let manifest = make_manifest(transfer_id, "respbody.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &[0xFF; 3],
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+}
+
+#[test]
+fn s06_adapter_oversize_control_on_receive_closes_session() {
+    // Receive side of the 65,536-byte Control limit (the send side
+    // is covered by s06_adapter_oversize_control_refused_before_emit):
+    // a Control of ~70 KiB must be refused and close the session.
+    let transfer_id = [0xB8u8; 16];
+    let mut session = input_ready_session();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::Manifest.byte(),
+        &vec![0xAB; 70_000],
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(&err, "FRAME_TOO_LARGE", true, &session, &[], &receiver);
+}
+
+#[test]
+fn s06_adapter_illegal_ack_leaves_bitmap_bitwise_unchanged() {
+    // Sender bitmap starts [true, false]: chunk 0 confirmed, chunk
+    // 1 never sent. An ack claiming chunk 1 must be rejected and
+    // the bitmap must stay exactly [true, false] — a count-only
+    // assertion could not prove the bits did not move.
+    let data = pattern_bytes(40_000); // 2 chunks
+    let transfer_id = [0xB9u8; 16];
+    let manifest = make_manifest(transfer_id, "two.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = sender.manifest_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    receiver.receive_wire_frame(&mut session, &chunk0).unwrap();
+    let ack0 = ChunkAckBatch::new(vec![0]).unwrap();
+    let ack_frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &ack0.encode(),
+    );
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &ack_frame),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    assert_eq!(sender.sender_confirmed_bitmap(), vec![true, false]);
+
+    // Chunk 1 was never sent by this generation: unsent ack.
+    let illegal = ChunkAckBatch::new(vec![1]).unwrap();
+    let illegal_frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &illegal.encode(),
+    );
+    let err = sender
+        .receive_wire_frame(&mut session, &illegal_frame)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "SEQUENCE_VIOLATION",
+        false,
+        &session,
+        &[true, false],
+        &sender,
+    );
+    assert_eq!(sender.sender_confirmed_count(), 1);
+}
+
+#[test]
+#[should_panic(expected = "bit-for-bit")]
+fn s06_adapter_assert_rejected_detects_bitmap_swap() {
+    // Proof that the upgraded assert_rejected is not count-only:
+    // the receiver really holds [true, false] (chunk 0 confirmed,
+    // chunk 1 not), so demanding the contract against the swapped
+    // bitmap [false, true] — same count, different bits — must fail.
+    let data = pattern_bytes(40_000); // 2 chunks
+    let transfer_id = [0xBAu8; 16];
+    let manifest = make_manifest(transfer_id, "two.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = sender.manifest_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    receiver.receive_wire_frame(&mut session, &chunk0).unwrap();
+    assert_eq!(receiver.receiver_confirmed_bitmap(), vec![true, false]);
+
+    // A genuine rejection (tampered re-send of chunk 0), checked
+    // against the swapped bitmap: the helper must panic.
+    let mut body = Vec::with_capacity(20 + 32_768);
+    body.extend_from_slice(&transfer_id);
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&[0xFFu8; 32_768]);
+    let tampered = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::Chunk.byte(),
+        &body,
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &tampered)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "CHUNK_HASH_MISMATCH",
+        false,
+        &session,
+        &[false, true],
+        &receiver,
+    );
+}
+
+#[test]
+fn s06_adapter_ack_request_flushes_full_batch_and_remainder() {
+    // Q3-F2 / ADR-036: 65 chunks. The receiver's ack queue must
+    // hold a full batch of 64 AND a pending remainder of 1 at the
+    // moment of the AckRequest, and that single request must flush
+    // both batches out. The chunk loop never drains the receiver's
+    // ack queue (no drain_acks, no next_ack_batch_frame): the
+    // sender's cursor advances only on hand-built single-chunk
+    // acks, so the queue genuinely accumulates.
+    let data = pattern_bytes(65 * 32_768);
+    let transfer_id = [0xBB; 16];
+    let manifest = make_manifest(transfer_id, "sixtyfive.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+
+    let frame = sender.manifest_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &frame).unwrap();
+    for index in 0..65u32 {
+        let chunk = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+        assert_eq!(
+            decode_chunk_index(&chunk),
+            index,
+            "sender must offer chunk {index} next"
+        );
+        assert!(matches!(
+            receiver.receive_wire_frame(&mut session, &chunk),
+            Ok(FileReceiveOutcome::AcceptedChunk { index: got, .. }) if got == index
+        ));
+        let ack = ChunkAckBatch::new(vec![index]).unwrap();
+        let ack_frame = raw_file_frame(
+            session.session_id(),
+            1,
+            1,
+            0,
+            0,
+            0,
+            nonce().to_vec(),
+            FileMessageKind::ChunkAckBatch.byte(),
+            &ack.encode(),
+        );
+        assert_eq!(
+            sender.receive_wire_frame(&mut session, &ack_frame),
+            Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+        );
+    }
+    assert!(sender.sender_complete());
+    assert!(receiver.receiver_complete());
+
+    // One AckRequest: the flushed batch must be the full 64.
+    let request = sender.ack_request_frame(&session, nonce()).unwrap();
+    let flushed = match receiver
+        .receive_wire_frame(&mut session, &request)
+        .expect("ack request accepted")
+    {
+        FileReceiveOutcome::AcceptedAckRequest { flushed } => flushed,
+        other => panic!("ack request gave unexpected outcome: {other:?}"),
+    };
+    assert_eq!(
+        flushed.as_ref().map(|b| b.indices().to_vec()),
+        Some((0..64).collect::<Vec<u32>>())
+    );
+
+    // Draining now yields exactly two batches: the full 64, then [64].
+    let mut drained: Vec<Vec<u32>> = Vec::new();
+    while let Some(frame) = receiver
+        .next_ack_batch_frame(&session, nonce())
+        .expect("ack batch frame builds")
+    {
+        let indices = decode_ack_batch_indices(&frame);
+        assert_eq!(
+            sender.receive_wire_frame(&mut session, &frame),
+            Ok(FileReceiveOutcome::AcceptedAckBatch {
+                applied: indices.len()
+            })
+        );
+        drained.push(indices);
+    }
+    assert_eq!(drained, vec![(0..64).collect::<Vec<u32>>(), vec![64]]);
+    assert!(sender.sender_complete());
+    assert_eq!(receiver.receiver_assemble().unwrap(), data);
 }
