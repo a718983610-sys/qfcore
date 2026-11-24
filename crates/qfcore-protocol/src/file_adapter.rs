@@ -43,7 +43,15 @@
 //!     is accepted only while a `ResumeRequest` built by
 //!     `resume_request_frame` is still pending in this generation
 //!     (Q1-F2 / Q3-F1): an unsolicited response is `POLICY_DENIED`,
-//!     never a trusted restore.
+//!     never a trusted restore. For the three v2 kinds
+//!     (`ChunkAckBatch`, `AckRequest`, `ResumeResponse`), the
+//!     body binding is checked in this order (QFCORE-ADR-041):
+//!     body shorter than 16 bytes → `MALFORMED_FRAME` (close);
+//!     `transfer_id` mismatch → `POLICY_DENIED` (no close);
+//!     bad ACK / bitmap remainder → `MALFORMED_FRAME` (close);
+//!     `AckRequest` body longer than 16 bytes → `MALFORMED_FRAME`
+//!     (close); only then the pending check and
+//!     `ResumeSender::resume()`.
 //!
 //! # `close_for_malformed_frame` covers two codes
 //!
@@ -78,13 +86,37 @@
 //! | 0x02 | ManifestHeader | `ManifestHeader::encode()` |
 /// | 0x03 | ManifestPage | `ManifestPage::encode()` |
 /// | 0x04 | Chunk | `transfer_id[16] \|\| index u32 BE \|\| data` |
-/// | 0x05 | ChunkAckBatch | `ChunkAckBatch::encode()` |
-/// | 0x06 | AckRequest | empty (generation rides in the Envelope/Control) |
+/// | 0x05 | ChunkAckBatch | `transfer_id[16] \|\| ChunkAckBatch::encode()` (body v2) |
+/// | 0x06 | AckRequest | `transfer_id[16]` (body v2; generation still rides in the Envelope/Control) |
 /// | 0x07 | ResumeRequest | `transfer_id[16] \|\| manifest_sha256[32]` |
-/// | 0x08 | ResumeResponse | `ConfirmedBitmap::encode()` |
+/// | 0x08 | ResumeResponse | `transfer_id[16] \|\| ConfirmedBitmap::encode()` (body v2) |
 ///
 /// An unknown kind is `MALFORMED_FRAME` and closes the session.
 /// Lengths are always checked before any allocation (TH-12).
+///
+/// # Body v2 (QFCORE-ADR-041, Q1-F1)
+///
+/// The three kinds above carry the file-message body v2 encoding:
+/// their body starts with this adapter's 16-byte `transfer_id`,
+/// raw, with no length prefix and no string encoding. The
+/// receiver checks the binding itself — it never trusts an
+/// external router to have done it. A body shorter than 16 bytes
+/// is `MALFORMED_FRAME` and closes the session; a `transfer_id`
+/// that is not this instance's is `POLICY_DENIED` (no close, no
+/// state change); an `AckRequest` body longer than 16 bytes is
+/// `MALFORMED_FRAME` and closes; a bad ACK / bitmap remainder
+/// after the prefix is `MALFORMED_FRAME` and closes. The
+/// remainder is decoded only after the binding check, so a
+/// v1-format body (no prefix) is never re-interpreted as v2: a
+/// short v1 body closes as malformed, a v1 body of 16 bytes or
+/// more is refused as `POLICY_DENIED` on its first 16 bytes.
+/// There is no length-guessing of the format version and no
+/// fallback to v1 on a v2 validation failure. This crate's two
+/// ends are both this adapter, so v2 is the only version this
+/// adapter sends or accepts (v2-only enforcement); how two
+/// different implementations negotiate the body version before
+/// opening a file channel is an open question for a later
+/// ruling, not decided here.
 ///
 /// The §4.2 messages not listed here (ManifestAck / Reject,
 /// ChunkReject, TransferCancel / Complete / Error) have NO kind
@@ -118,7 +150,8 @@ pub const KIND_MANIFEST_PAGE: u8 = 0x03;
 pub const KIND_CHUNK: u8 = 0x04;
 /// `parameters` kind byte for a ChunkAckBatch body.
 pub const KIND_CHUNK_ACK_BATCH: u8 = 0x05;
-/// `parameters` kind byte for an AckRequest body (empty).
+/// `parameters` kind byte for an AckRequest body (`transfer_id[16]`,
+/// body v2 — QFCORE-ADR-041).
 pub const KIND_ACK_REQUEST: u8 = 0x06;
 /// `parameters` kind byte for a ResumeRequest body.
 pub const KIND_RESUME_REQUEST: u8 = 0x07;
@@ -132,6 +165,18 @@ pub const KIND_RESUME_RESPONSE: u8 = 0x08;
 const CHUNK_BODY_HEADER_LEN: usize = 16 + 4;
 /// ResumeRequest body layout: `transfer_id[16] || manifest_sha256[32]`.
 const RESUME_REQUEST_BODY_LEN: usize = 16 + 32;
+/// Length of the raw `transfer_id` prefix on every v2 body
+/// (QFCORE-ADR-041): 16 bytes, no length prefix, no string
+/// encoding.
+const TRANSFER_ID_LEN: usize = 16;
+/// `ChunkAckBatch::encode()` body maximum, unchanged by v2: a
+/// full 64-index batch is `count u16 BE` + 64 x `u32 BE` = 258
+/// bytes. This is the ENCODE maximum, not the v2 body maximum.
+const CHUNK_ACK_BATCH_ENCODE_MAX: usize = 258;
+/// v2 `ChunkAckBatch` body maximum: prefix + encode maximum =
+/// 16 + 258 = 274 bytes. The two maxima must not be confused
+/// with each other.
+const CHUNK_ACK_BATCH_BODY_V2_MAX: usize = TRANSFER_ID_LEN + CHUNK_ACK_BATCH_ENCODE_MAX;
 
 /// One file message kind on the wire (`parameters[0]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,9 +921,13 @@ impl FileTransferAdapter {
                 })
             }
             FileMessageKind::AckRequest => {
-                if !body.is_empty() {
+                // Body v2: exactly the 16-byte transfer_id. A
+                // short or overlong body is MALFORMED_FRAME and
+                // closes; a wrong transfer_id is POLICY_DENIED.
+                if body.len() != TRANSFER_ID_LEN {
                     return Err(Self::malformed(session, was_closed));
                 }
+                self.check_bound_transfer_id(session, was_closed, body)?;
                 let receiver = self.receiver.as_mut().expect("receiver instance");
                 let flushed = Self::map_resume(
                     receiver.flush_ack_on_request(AckRequest::new(frame.envelope.generation)),
@@ -891,7 +940,12 @@ impl FileTransferAdapter {
                 Ok(FileReceiveOutcome::AcceptedAckRequest { flushed })
             }
             FileMessageKind::ChunkAckBatch => {
-                let batch = match ChunkAckBatch::decode(body) {
+                // Body v2: transfer_id[16] || ChunkAckBatch::encode().
+                // Binding first (short body closes, wrong id is
+                // denied), then the remainder decodes — a bad
+                // remainder is MALFORMED_FRAME and closes.
+                self.check_bound_transfer_id(session, was_closed, body)?;
+                let batch = match ChunkAckBatch::decode(&body[TRANSFER_ID_LEN..]) {
                     Ok(batch) => batch,
                     Err(_) => {
                         return Err(Self::malformed(session, was_closed));
@@ -935,7 +989,13 @@ impl FileTransferAdapter {
                 Ok(FileReceiveOutcome::AcceptedResumeRequest)
             }
             FileMessageKind::ResumeResponse => {
-                let bitmap = match ConfirmedBitmap::decode(body) {
+                // Body v2: transfer_id[16] || ConfirmedBitmap::encode().
+                // Binding first (short body closes, wrong id is
+                // denied), then the bitmap remainder decodes — a
+                // bad remainder is MALFORMED_FRAME and closes,
+                // even when no request is pending (Q1-F2 order).
+                self.check_bound_transfer_id(session, was_closed, body)?;
+                let bitmap = match ConfirmedBitmap::decode(&body[TRANSFER_ID_LEN..]) {
                     Ok(bitmap) => bitmap,
                     Err(_) => {
                         return Err(Self::malformed(session, was_closed));
@@ -978,6 +1038,40 @@ impl FileTransferAdapter {
                 }
             }
         }
+    }
+
+    /// Check the v2 transfer binding on a `ChunkAckBatch` /
+    /// `AckRequest` / `ResumeResponse` body (QFCORE-ADR-041):
+    /// the first 16 bytes must be this adapter's `transfer_id`.
+    /// A body shorter than 16 bytes is `MALFORMED_FRAME` and
+    /// closes the session (the caller closes through
+    /// `malformed`); a different `transfer_id` is
+    /// `POLICY_DENIED` (no close, no state change). The caller
+    /// decodes the remainder only after this check passes, so a
+    /// v1-format body is never re-interpreted as v2 and a
+    /// malformed remainder is still `MALFORMED_FRAME` even when
+    /// no `ResumeResponse` is pending (the Q1-F2 ordering
+    /// precedent: a broken encoding is malformed, not
+    /// downgraded to `POLICY_DENIED` by a missing pending
+    /// request).
+    fn check_bound_transfer_id(
+        &self,
+        session: &mut Session,
+        was_closed: bool,
+        body: &[u8],
+    ) -> Result<(), FileAdapterError> {
+        if body.len() < TRANSFER_ID_LEN {
+            return Err(Self::malformed(session, was_closed));
+        }
+        let mut bound = [0u8; TRANSFER_ID_LEN];
+        bound.copy_from_slice(&body[..TRANSFER_ID_LEN]);
+        if bound != self.transfer_id {
+            return Err(FileAdapterError::Wire {
+                code: "POLICY_DENIED",
+                closed: false,
+            });
+        }
+        Ok(())
     }
 
     /// Close the session for a malformed file message and return
@@ -1206,7 +1300,8 @@ impl FileTransferAdapter {
     }
 
     /// Build an ack-request frame for the receiver to flush its
-    /// pending (partial) ack batch now.
+    /// pending (partial) ack batch now. Body v2 (QFCORE-ADR-041):
+    /// exactly this transfer's 16-byte `transfer_id`.
     pub fn ack_request_frame(
         &self,
         session: &Session,
@@ -1215,7 +1310,12 @@ impl FileTransferAdapter {
         if self.sender.is_none() {
             return Err(FileAdapterError::WrongDirection);
         }
-        self.build_file_frame(session, FileMessageKind::AckRequest, &[], nonce)
+        self.build_file_frame(
+            session,
+            FileMessageKind::AckRequest,
+            &self.transfer_id,
+            nonce,
+        )
     }
 
     /// Take one pending ACK batch and frame it; `Ok(None)` when
@@ -1246,7 +1346,18 @@ impl FileTransferAdapter {
         let Some(batch) = batch else {
             return Ok(None);
         };
-        let body = batch.encode();
+        // Body v2: transfer_id[16] || ChunkAckBatch::encode().
+        // Encode maximum 258 bytes, v2 body maximum 274 bytes
+        // (CHUNK_ACK_BATCH_BODY_V2_MAX); both still far inside
+        // the Control 65,536-byte limit checked by
+        // build_file_frame.
+        let encoded = batch.encode();
+        debug_assert_eq!(encoded.len(), 2 + batch.len() * 4);
+        debug_assert!(encoded.len() <= CHUNK_ACK_BATCH_ENCODE_MAX);
+        debug_assert!(TRANSFER_ID_LEN + encoded.len() <= CHUNK_ACK_BATCH_BODY_V2_MAX);
+        let mut body = Vec::with_capacity(TRANSFER_ID_LEN + encoded.len());
+        body.extend_from_slice(&self.transfer_id);
+        body.extend_from_slice(&encoded);
         Ok(Some(self.build_file_frame(
             session,
             FileMessageKind::ChunkAckBatch,
@@ -1280,6 +1391,7 @@ impl FileTransferAdapter {
 
     /// Build a resume-response frame carrying the receiver's
     /// current confirmed bitmap (`receiver.confirmed_bitmap()`).
+    /// Body v2 (QFCORE-ADR-041): `transfer_id[16] || bitmap`.
     /// The receiver must already hold a manifest; otherwise there
     /// is no bitmap to answer with.
     pub fn resume_response_frame(
@@ -1303,7 +1415,10 @@ impl FileTransferAdapter {
                 bitmap.set(index as u32);
             }
         }
-        let body = bitmap.encode();
+        // Body v2: transfer_id[16] || ConfirmedBitmap::encode().
+        let mut body = Vec::with_capacity(TRANSFER_ID_LEN + bitmap.encode().len());
+        body.extend_from_slice(&self.transfer_id);
+        body.extend_from_slice(&bitmap.encode());
         self.build_file_frame(session, FileMessageKind::ResumeResponse, &body, nonce)
     }
 }

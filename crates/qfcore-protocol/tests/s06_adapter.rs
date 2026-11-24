@@ -217,6 +217,17 @@ fn raw_file_frame_raw(
     encode_frame(&envelope)
 }
 
+/// Build a v2 body for the three bound kinds
+/// (`ChunkAckBatch` / `AckRequest` / `ResumeResponse`):
+/// this transfer's 16-byte id + the encoded remainder. Used
+/// wherever a test must put a hand-built body on the wire.
+fn v2_body(transfer_id: [u8; 16], rest: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(16 + rest.len());
+    body.extend_from_slice(&transfer_id);
+    body.extend_from_slice(rest);
+    body
+}
+
 /// Rebuild an adapter-built wire frame after mutating its decoded
 /// Envelope / Control. Used for tamper tests.
 fn rebuild_wire(wire: &[u8], mutate: impl FnOnce(&mut Envelope, &mut Control)) -> Vec<u8> {
@@ -342,13 +353,19 @@ fn drain_acks(
 }
 
 /// Decode an adapter-built ack-batch frame and return its indices.
+/// The v2 body starts with the 16-byte transfer_id prefix, so the
+/// batch itself decodes from offset 17.
 fn decode_ack_batch_indices(wire: &[u8]) -> Vec<u32> {
     let frame = decode_trusted_frame(wire).expect("ack frame must decode");
     let TrustedInner::Control(control) = frame.inner else {
         panic!("ack frame must carry a Control inner message");
     };
     assert_eq!(control.parameters[0], FileMessageKind::ChunkAckBatch.byte());
-    ChunkAckBatch::decode(&control.parameters[1..])
+    assert!(
+        control.parameters.len() >= 17,
+        "v2 ack body carries a 16-byte transfer_id prefix"
+    );
+    ChunkAckBatch::decode(&control.parameters[17..])
         .expect("ack batch body must decode")
         .indices()
         .to_vec()
@@ -1261,7 +1278,7 @@ fn s06_adapter_unsent_and_cross_generation_ack_rejected() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &batch.encode(),
+        &v2_body(transfer_id, &batch.encode()),
     );
     let err = sender
         .receive_wire_frame(&mut session, &ack_frame)
@@ -1290,7 +1307,7 @@ fn s06_adapter_unsent_and_cross_generation_ack_rejected() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &batch.encode(),
+        &v2_body(transfer_id, &batch.encode()),
     );
     let err = sender
         .receive_wire_frame(&mut session, &ack_frame)
@@ -1695,7 +1712,7 @@ fn s06_adapter_unsolicited_resume_response_denied() {
         0,
         nonce().to_vec(),
         FileMessageKind::ResumeResponse.byte(),
-        &bitmap.encode(),
+        &v2_body(transfer_id, &bitmap.encode()),
     );
     let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
     assert_rejected_sender(
@@ -1781,10 +1798,15 @@ fn s06_adapter_resume_request_void_after_reauth() {
 #[test]
 fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
     // Q1-F1 (b): B's genuine ack batch [0, 1, 2] is delivered to A
-    // by mistake. Index 0 is in A's sent set, but 1 and 2 are not,
-    // so the whole batch must be rejected and A's bitmap untouched.
-    // The same batch is valid for B — proving the batch itself is
-    // well-formed and only the misrouting is at fault.
+    // by mistake. Under body v2 the batch carries B's
+    // transfer_id, so A refuses it on the binding
+    // (POLICY_DENIED) before any sent-set check, and A's bitmap
+    // is untouched. The same batch is valid for B — proving the
+    // batch itself is well-formed and only the misrouting is at
+    // fault. (Before v2 this test relied on indices 1 and 2
+    // being outside A's sent set; the ruling's [0]-only
+    // counter-example is covered by
+    // s06_adapter_cross_instance_ack_batch_bound_to_transfer.)
     let data = pattern_bytes(100_000); // 4 chunks
     let transfer_a = [0xA5u8; 16];
     let transfer_b = [0xA6u8; 16];
@@ -1819,7 +1841,7 @@ fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
             0,
             nonce().to_vec(),
             FileMessageKind::ChunkAckBatch.byte(),
-            &ack.encode(),
+            &v2_body(transfer_b, &ack.encode()),
         );
         assert_eq!(
             sender_b.receive_wire_frame(&mut session, &ack_frame),
@@ -1842,7 +1864,9 @@ fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
         .receive_wire_frame(&mut session, &chunk0)
         .unwrap();
 
-    // B's batch, misdelivered to A.
+    // B's batch, misdelivered to A. Under body v2 the batch
+    // carries B's transfer_id, so A refuses it on the binding
+    // itself (POLICY_DENIED) — before any sent-set check.
     let batch_b = ChunkAckBatch::new(vec![0, 1, 2]).unwrap();
     let misrouted = raw_file_frame(
         session.session_id(),
@@ -1853,14 +1877,14 @@ fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &batch_b.encode(),
+        &v2_body(transfer_b, &batch_b.encode()),
     );
     let err = sender_a
         .receive_wire_frame(&mut session, &misrouted)
         .unwrap_err();
     assert_rejected_sender(
         &err,
-        "SEQUENCE_VIOLATION",
+        "POLICY_DENIED",
         false,
         &session,
         &[false, false, false, false],
@@ -1877,7 +1901,7 @@ fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &batch_b.encode(),
+        &v2_body(transfer_b, &batch_b.encode()),
     );
     assert_eq!(
         sender_b.receive_wire_frame(&mut session, &correct),
@@ -1899,7 +1923,7 @@ fn s06_adapter_cross_instance_ack_batch_rejected_when_index_unsent() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &ack_a.encode(),
+        &v2_body(transfer_a, &ack_a.encode()),
     );
     assert_eq!(
         sender_a.receive_wire_frame(&mut session, &ack_frame),
@@ -2162,7 +2186,7 @@ fn s06_adapter_illegal_ack_leaves_bitmap_bitwise_unchanged() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &ack0.encode(),
+        &v2_body(transfer_id, &ack0.encode()),
     );
     assert_eq!(
         sender.receive_wire_frame(&mut session, &ack_frame),
@@ -2181,7 +2205,7 @@ fn s06_adapter_illegal_ack_leaves_bitmap_bitwise_unchanged() {
         0,
         nonce().to_vec(),
         FileMessageKind::ChunkAckBatch.byte(),
-        &illegal.encode(),
+        &v2_body(transfer_id, &illegal.encode()),
     );
     let err = sender
         .receive_wire_frame(&mut session, &illegal_frame)
@@ -2288,7 +2312,7 @@ fn s06_adapter_ack_request_flushes_full_batch_and_remainder() {
             0,
             nonce().to_vec(),
             FileMessageKind::ChunkAckBatch.byte(),
-            &ack.encode(),
+            &v2_body(transfer_id, &ack.encode()),
         );
         assert_eq!(
             sender.receive_wire_frame(&mut session, &ack_frame),
@@ -2330,4 +2354,750 @@ fn s06_adapter_ack_request_flushes_full_batch_and_remainder() {
     assert_eq!(drained, vec![(0..64).collect::<Vec<u32>>(), vec![64]]);
     assert!(sender.sender_complete());
     assert_eq!(receiver.receiver_assemble().unwrap(), data);
+}
+
+// --- Body v2 transfer binding (QFCORE-ADR-041, Q1-F1) ----------------
+
+/// Decode an adapter-built file frame into (kind, transfer_id
+/// prefix, remainder). Every v2 body is `kind || transfer_id[16]
+/// || remainder`.
+fn decode_v2_body(wire: &[u8]) -> (u8, [u8; 16], Vec<u8>) {
+    let frame = decode_trusted_frame(wire).expect("adapter frame must decode");
+    let TrustedInner::Control(control) = frame.inner else {
+        panic!("adapter frame must carry a Control inner message");
+    };
+    assert!(
+        control.parameters.len() >= 17,
+        "v2 body carries kind + 16-byte transfer_id"
+    );
+    let kind = control.parameters[0];
+    let mut tid = [0u8; 16];
+    tid.copy_from_slice(&control.parameters[1..17]);
+    (kind, tid, control.parameters[17..].to_vec())
+}
+
+/// One transfer with chunk 0 sent and confirmed on the receiver:
+/// sender bitmap all false (no ack delivered yet), receiver
+/// bitmap [true, false, false, false] with one unflushed batch.
+fn bound_transfer_setup() -> (Session, FileTransferAdapter, FileTransferAdapter) {
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_id = [0xC0u8; 16];
+    let manifest = make_manifest(transfer_id, "bound.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut receiver = FileTransferAdapter::new_receiver(transfer_id, 1);
+    let frame = sender.manifest_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+    receiver.receive_wire_frame(&mut session, &chunk0).unwrap();
+    assert_eq!(
+        receiver.receiver_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+    assert_eq!(
+        sender.sender_confirmed_bitmap(),
+        vec![false, false, false, false]
+    );
+    (session, sender, receiver)
+}
+
+#[test]
+fn s06_adapter_v2_ack_batch_wire_shape_and_apply() {
+    // Positive 0x05: the receiver's ack frame carries
+    // transfer_id[16] || ChunkAckBatch::encode(), and the sender
+    // applies it.
+    let transfer_id = [0xC0u8; 16];
+    let (mut session, mut sender, mut receiver) = bound_transfer_setup();
+    // A partial batch is only queued for sending after a flush:
+    // ask for it, then take the framed batch.
+    let request = sender.ack_request_frame(&session, nonce()).unwrap();
+    receiver.receive_wire_frame(&mut session, &request).unwrap();
+    let frame = receiver
+        .next_ack_batch_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    let (kind, tid, rest) = decode_v2_body(&frame);
+    assert_eq!(kind, FileMessageKind::ChunkAckBatch.byte());
+    assert_eq!(tid, transfer_id);
+    assert_eq!(ChunkAckBatch::decode(&rest).unwrap().indices(), &[0]);
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &frame),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    assert_eq!(
+        sender.sender_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+}
+
+#[test]
+fn s06_adapter_v2_ack_request_wire_shape_and_flush() {
+    // Positive 0x06: the sender's ack-request frame carries
+    // exactly transfer_id[16] as its body, and the receiver
+    // flushes the pending batch on it.
+    let transfer_id = [0xC0u8; 16];
+    let (mut session, mut sender, mut receiver) = bound_transfer_setup();
+    let request = sender.ack_request_frame(&session, nonce()).unwrap();
+    let (kind, tid, rest) = decode_v2_body(&request);
+    assert_eq!(kind, FileMessageKind::AckRequest.byte());
+    assert_eq!(tid, transfer_id);
+    assert!(
+        rest.is_empty(),
+        "v2 AckRequest body is exactly the transfer_id"
+    );
+    let flushed = match receiver
+        .receive_wire_frame(&mut session, &request)
+        .expect("ack request accepted")
+    {
+        FileReceiveOutcome::AcceptedAckRequest { flushed } => flushed,
+        other => panic!("ack request gave unexpected outcome: {other:?}"),
+    };
+    assert_eq!(
+        flushed.as_ref().map(|b| b.indices().to_vec()),
+        Some(vec![0])
+    );
+    // The flushed batch is still delivered as a v2 frame.
+    let batch_frame = receiver
+        .next_ack_batch_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    let (kind, tid, rest) = decode_v2_body(&batch_frame);
+    assert_eq!(kind, FileMessageKind::ChunkAckBatch.byte());
+    assert_eq!(tid, transfer_id);
+    assert_eq!(ChunkAckBatch::decode(&rest).unwrap().indices(), &[0]);
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &batch_frame),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    assert_eq!(
+        receiver.next_ack_batch_frame(&session, nonce()).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn s06_adapter_v2_resume_response_wire_shape_and_restore() {
+    // Positive 0x08: the receiver's resume-response frame carries
+    // transfer_id[16] || ConfirmedBitmap::encode(), and the
+    // sender restores from it.
+    let transfer_id = [0x44u8; 16];
+    let (mut session, mut sender, mut receiver) = resume_partial_setup();
+    recover_session(&mut session);
+    sender.reauth(2).unwrap();
+    receiver.reauth(2).unwrap();
+    let request = sender.resume_request_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &request),
+        Ok(FileReceiveOutcome::AcceptedResumeRequest)
+    );
+    let response = receiver.resume_response_frame(&session, nonce()).unwrap();
+    let (kind, tid, rest) = decode_v2_body(&response);
+    assert_eq!(kind, FileMessageKind::ResumeResponse.byte());
+    assert_eq!(tid, transfer_id);
+    let bitmap = ConfirmedBitmap::decode(&rest).unwrap();
+    assert_eq!(bitmap.total(), 4);
+    assert!(bitmap.is_confirmed(0) && bitmap.is_confirmed(1));
+    assert!(!bitmap.is_confirmed(2) && !bitmap.is_confirmed(3));
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &response),
+        Ok(FileReceiveOutcome::AcceptedResumeResponse {
+            restored_confirmed: 2
+        })
+    );
+    assert_eq!(
+        sender.sender_confirmed_bitmap(),
+        vec![true, true, false, false]
+    );
+}
+
+#[test]
+fn s06_adapter_v2_short_ack_batch_body_closes_session() {
+    // A ChunkAckBatch body 1 byte short of the 16-byte prefix
+    // is MALFORMED_FRAME and closes the session.
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &[0xFF; 15],
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+}
+
+#[test]
+fn s06_adapter_v2_short_ack_request_body_closes_session() {
+    // An AckRequest body shorter than 16 bytes — the empty v1
+    // body and a 15-byte body — is MALFORMED_FRAME and closes.
+    for body in [Vec::new(), vec![0xFF; 15]] {
+        let (mut session, _sender, mut receiver) = bound_transfer_setup();
+        let frame = raw_file_frame(
+            session.session_id(),
+            1,
+            1,
+            0,
+            0,
+            0,
+            nonce().to_vec(),
+            FileMessageKind::AckRequest.byte(),
+            &body,
+        );
+        let err = receiver
+            .receive_wire_frame(&mut session, &frame)
+            .unwrap_err();
+        assert_rejected(
+            &err,
+            "MALFORMED_FRAME",
+            true,
+            &session,
+            &[true, false, false, false],
+            &receiver,
+        );
+    }
+}
+
+#[test]
+fn s06_adapter_v2_short_resume_response_body_closes_session() {
+    // A ResumeResponse body 1 byte short of the 16-byte prefix
+    // is MALFORMED_FRAME and closes the session.
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &[0xFF; 15],
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+}
+
+#[test]
+fn s06_adapter_v2_wrong_transfer_ack_batch_denied() {
+    // A well-formed v2 batch for another transfer is
+    // POLICY_DENIED: no close, sender bitmap unchanged.
+    let other_id = [0xC1u8; 16];
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    let batch = ChunkAckBatch::new(vec![0]).unwrap();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &v2_body(other_id, &batch.encode()),
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn s06_adapter_v2_wrong_transfer_ack_request_denied() {
+    // An AckRequest carrying another transfer's id is
+    // POLICY_DENIED: no close, receiver bitmap unchanged, and
+    // the pending batch is still there to drain afterwards.
+    let other_id = [0xC1u8; 16];
+    let (mut session, sender, mut receiver) = bound_transfer_setup();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::AckRequest.byte(),
+        &other_id,
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, false, false, false],
+        &receiver,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    // The refused request consumed nothing: the pending [0]
+    // batch still flushes on a correct request.
+    let request = sender.ack_request_frame(&session, nonce()).unwrap();
+    match receiver
+        .receive_wire_frame(&mut session, &request)
+        .expect("correct ack request accepted")
+    {
+        FileReceiveOutcome::AcceptedAckRequest { flushed } => {
+            assert_eq!(
+                flushed.as_ref().map(|b| b.indices().to_vec()),
+                Some(vec![0])
+            );
+        }
+        other => panic!("ack request gave unexpected outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn s06_adapter_v2_wrong_transfer_resume_response_denied() {
+    // A well-formed v2 ResumeResponse for another transfer is
+    // POLICY_DENIED even while a request IS pending for this
+    // transfer: no close, sender bitmap unchanged, and the
+    // pending request is NOT consumed — the correct response
+    // still restores afterwards. (Without a pending request the
+    // pending check alone would also yield POLICY_DENIED, so
+    // this test is only meaningful with one outstanding.)
+    let other_id = [0xC1u8; 16];
+    let (mut session, mut sender, mut receiver) = resume_partial_setup();
+    recover_session(&mut session);
+    sender.reauth(2).unwrap();
+    receiver.reauth(2).unwrap();
+    let request = sender.resume_request_frame(&session, nonce()).unwrap();
+    assert!(sender.has_pending_resume_request());
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &request),
+        Ok(FileReceiveOutcome::AcceptedResumeRequest)
+    );
+    let mut bitmap = ConfirmedBitmap::new(4);
+    for index in 0..4 {
+        bitmap.set(index);
+    }
+    let frame = raw_file_frame(
+        session.session_id(),
+        2,
+        2,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &v2_body(other_id, &bitmap.encode()),
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, false, false, false],
+        &sender,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert!(sender.has_pending_resume_request());
+    // The correct response still restores afterwards.
+    let response = receiver.resume_response_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &response),
+        Ok(FileReceiveOutcome::AcceptedResumeResponse {
+            restored_confirmed: 2
+        })
+    );
+    assert_eq!(
+        sender.sender_confirmed_bitmap(),
+        vec![true, true, false, false]
+    );
+}
+
+#[test]
+fn s06_adapter_v2_overlong_ack_request_closes_session() {
+    // An AckRequest body of 17 bytes (transfer_id + 1 trailing
+    // byte) is MALFORMED_FRAME and closes the session.
+    let transfer_id = [0xC0u8; 16];
+    let (mut session, _sender, mut receiver) = bound_transfer_setup();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::AckRequest.byte(),
+        &v2_body(transfer_id, &[0x00]),
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[true, false, false, false],
+        &receiver,
+    );
+}
+
+#[test]
+fn s06_adapter_v2_bad_ack_remainder_closes_session() {
+    // Right transfer_id, broken ACK remainder: two encodings,
+    // each MALFORMED_FRAME and closing. A length that is not
+    // 2 + 4*count, and a declared count the bytes cannot hold.
+    let transfer_id = [0xC0u8; 16];
+    for rest in [
+        vec![0x00, 0x01, 0x00],
+        vec![0x00, 0x02, 0x00, 0x00, 0x00, 0x00],
+    ] {
+        let (mut session, mut sender, _receiver) = bound_transfer_setup();
+        let frame = raw_file_frame(
+            session.session_id(),
+            1,
+            1,
+            0,
+            0,
+            0,
+            nonce().to_vec(),
+            FileMessageKind::ChunkAckBatch.byte(),
+            &v2_body(transfer_id, &rest),
+        );
+        let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+        assert_rejected_sender(
+            &err,
+            "MALFORMED_FRAME",
+            true,
+            &session,
+            &[false, false, false, false],
+            &sender,
+        );
+    }
+}
+
+#[test]
+fn s06_adapter_v2_bad_bitmap_remainder_closes_session() {
+    // Right transfer_id, broken bitmap remainder — and a request
+    // IS pending, so this also proves a malformed remainder is
+    // still MALFORMED_FRAME (close) rather than being downgraded
+    // to POLICY_DENIED by the pending check (Q1-F2 order).
+    let transfer_id = [0x44u8; 16];
+    let (mut session, mut sender, mut receiver) = resume_partial_setup();
+    recover_session(&mut session);
+    sender.reauth(2).unwrap();
+    receiver.reauth(2).unwrap();
+    let request = sender.resume_request_frame(&session, nonce()).unwrap();
+    assert!(sender.has_pending_resume_request());
+    assert_eq!(
+        receiver.receive_wire_frame(&mut session, &request),
+        Ok(FileReceiveOutcome::AcceptedResumeRequest)
+    );
+    let frame = raw_file_frame(
+        session.session_id(),
+        2,
+        2,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &v2_body(transfer_id, &[0xFF; 3]),
+    );
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[true, false, false, false],
+        &sender,
+    );
+}
+
+#[test]
+fn s06_adapter_cross_instance_ack_batch_bound_to_transfer() {
+    // QFCORE-ADR-041 Q5 counter-example, verbatim: A and B have
+    // both sent chunk 0, so the old sent-set check cannot tell
+    // them apart. B's genuine [0] batch, delivered to A, must be
+    // refused on the transfer binding alone — POLICY_DENIED,
+    // A's bitmap unchanged — while the same frame applies
+    // cleanly to B and A's own batch still applies to A.
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_a = [0xC5u8; 16];
+    let transfer_b = [0xC6u8; 16];
+    let manifest_a = make_manifest(transfer_a, "a.bin", &data);
+    let manifest_b = make_manifest(transfer_b, "b.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender_a =
+        FileTransferAdapter::new_sender(transfer_a, manifest_a, data.clone(), 1).unwrap();
+    let mut sender_b =
+        FileTransferAdapter::new_sender(transfer_b, manifest_b, data.clone(), 1).unwrap();
+    let mut receiver_a = FileTransferAdapter::new_receiver(transfer_a, 1);
+    let mut receiver_b = FileTransferAdapter::new_receiver(transfer_b, 1);
+
+    // Both transfers send chunk 0.
+    let frame = sender_a.manifest_frame(&session, nonce()).unwrap();
+    receiver_a.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender_a
+        .next_chunk_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    receiver_a
+        .receive_wire_frame(&mut session, &chunk0)
+        .unwrap();
+    let frame = sender_b.manifest_frame(&session, nonce()).unwrap();
+    receiver_b.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender_b
+        .next_chunk_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    receiver_b
+        .receive_wire_frame(&mut session, &chunk0)
+        .unwrap();
+    assert_eq!(sender_a.sender_confirmed_bitmap(), vec![false; 4]);
+    assert_eq!(sender_b.sender_confirmed_bitmap(), vec![false; 4]);
+
+    // B's real adapter-built [0] batch, misdelivered to A. A
+    // partial batch is only queued for sending after a flush.
+    let request_b = sender_b.ack_request_frame(&session, nonce()).unwrap();
+    receiver_b
+        .receive_wire_frame(&mut session, &request_b)
+        .unwrap();
+    let batch_b = receiver_b
+        .next_ack_batch_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    let (kind, tid, rest) = decode_v2_body(&batch_b);
+    assert_eq!(kind, FileMessageKind::ChunkAckBatch.byte());
+    assert_eq!(tid, transfer_b);
+    assert_eq!(ChunkAckBatch::decode(&rest).unwrap().indices(), &[0]);
+    let err = sender_a
+        .receive_wire_frame(&mut session, &batch_b)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender_a,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+
+    // The same batch applies cleanly to B — rebuilt with a
+    // fresh nonce, since the misdelivered frame's nonce was
+    // already consumed by the shared session's choke point.
+    let batch_b_again = ChunkAckBatch::new(vec![0]).unwrap();
+    let frame_b = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &v2_body(transfer_b, &batch_b_again.encode()),
+    );
+    assert_eq!(
+        sender_b.receive_wire_frame(&mut session, &frame_b),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    assert_eq!(
+        sender_b.sender_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+
+    // A still works: its own [0] batch applies.
+    let request_a = sender_a.ack_request_frame(&session, nonce()).unwrap();
+    receiver_a
+        .receive_wire_frame(&mut session, &request_a)
+        .unwrap();
+    let batch_a = receiver_a
+        .next_ack_batch_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sender_a.receive_wire_frame(&mut session, &batch_a),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    assert_eq!(
+        sender_a.sender_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+}
+
+#[test]
+fn s06_adapter_old_format_ack_batch_rejected_without_fallback() {
+    // A v1-format ChunkAckBatch body (no transfer_id prefix) is
+    // never re-interpreted as v2 and never falls back: the short
+    // [0] body (< 16 bytes) closes as MALFORMED_FRAME, while a
+    // 4-index body (>= 16 bytes) is refused as POLICY_DENIED on
+    // its first 16 bytes.
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    let short = ChunkAckBatch::new(vec![0]).unwrap();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &short.encode(),
+    );
+    assert_eq!(short.encode().len(), 6);
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    let long = ChunkAckBatch::new(vec![0, 1, 2, 3]).unwrap();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &long.encode(),
+    );
+    assert_eq!(long.encode().len(), 18);
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn s06_adapter_old_format_resume_response_rejected_without_fallback() {
+    // A v1-format ResumeResponse body (bare ConfirmedBitmap,
+    // no prefix) is never re-interpreted as v2: the 5-byte
+    // bitmap of a 4-chunk transfer closes as MALFORMED_FRAME,
+    // while the 20-byte bitmap of a 128-chunk transfer is
+    // refused as POLICY_DENIED on its first 16 bytes.
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    let mut bitmap = ConfirmedBitmap::new(4);
+    bitmap.set(0);
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &bitmap.encode(),
+    );
+    assert_eq!(bitmap.encode().len(), 5);
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[false, false, false, false],
+        &sender,
+    );
+
+    // 128-chunk transfer: old bitmap body is 4 + 16 = 20 bytes.
+    let data = pattern_bytes(128 * 32_768);
+    let transfer_id = [0xC7u8; 16];
+    let manifest = make_manifest(transfer_id, "wide.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data.clone(), 1).unwrap();
+    let mut bitmap = ConfirmedBitmap::new(128);
+    bitmap.set(0);
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ResumeResponse.byte(),
+        &bitmap.encode(),
+    );
+    assert_eq!(bitmap.encode().len(), 20);
+    let err = sender.receive_wire_frame(&mut session, &frame).unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[false; 128],
+        &sender,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn s06_adapter_old_format_ack_request_rejected_without_fallback() {
+    // A v1-format AckRequest body is empty (generation rode in
+    // the Envelope/Control). The v2 receiver reads that as a
+    // body shorter than 16 bytes: MALFORMED_FRAME, close. No
+    // length-guessing, no fallback to the empty form.
+    let (mut session, _sender, mut receiver) = bound_transfer_setup();
+    let frame = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::AckRequest.byte(),
+        &[],
+    );
+    let err = receiver
+        .receive_wire_frame(&mut session, &frame)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "MALFORMED_FRAME",
+        true,
+        &session,
+        &[true, false, false, false],
+        &receiver,
+    );
 }
