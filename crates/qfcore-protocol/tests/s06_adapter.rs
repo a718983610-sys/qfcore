@@ -31,7 +31,8 @@ use qfcore_protocol::proto::{
 };
 use qfcore_protocol::resume::ChunkAckBatch;
 use qfcore_protocol::{
-    Action, AuthorizationSnapshot, Capability, Session, SessionEvent, SessionState,
+    Action, AuthorizationSnapshot, Capability, Session, SessionEvent, SessionState, TimeoutKind,
+    IDLE_TIMEOUT_MS,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2906,23 +2907,12 @@ fn s06_adapter_cross_instance_ack_batch_bound_to_transfer() {
     );
     assert_eq!(session.state(), SessionState::InputReady);
 
-    // The same batch applies cleanly to B — rebuilt with a
-    // fresh nonce, since the misdelivered frame's nonce was
-    // already consumed by the shared session's choke point.
-    let batch_b_again = ChunkAckBatch::new(vec![0]).unwrap();
-    let frame_b = raw_file_frame(
-        session.session_id(),
-        1,
-        1,
-        0,
-        0,
-        0,
-        nonce().to_vec(),
-        FileMessageKind::ChunkAckBatch.byte(),
-        &v2_body(transfer_b, &batch_b_again.encode()),
-    );
+    // The SAME raw frame applies cleanly to B (QFCORE-ADR-042):
+    // the binding refusal above runs before the choke point, so
+    // it consumed neither the frame's nonce nor the idle clock —
+    // no rebuild with a fresh nonce is needed.
     assert_eq!(
-        sender_b.receive_wire_frame(&mut session, &frame_b),
+        sender_b.receive_wire_frame(&mut session, &batch_b),
         Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
     );
     assert_eq!(
@@ -2947,6 +2937,312 @@ fn s06_adapter_cross_instance_ack_batch_bound_to_transfer() {
         sender_a.sender_confirmed_bitmap(),
         vec![true, false, false, false]
     );
+}
+
+#[test]
+fn s06_adapter_bound_rejection_reusable_ack_request() {
+    // QFCORE-ADR-042: an AckRequest for B, misdelivered to A, is
+    // refused on the binding BEFORE the choke point records the
+    // nonce — so the very same raw frame (same nonce) is still
+    // accepted by B and flushes B's pending [0] batch. The
+    // refusal consumes no nonce: the session's seen-nonce count
+    // is unchanged across it, and A's own pending batch is
+    // untouched afterwards.
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_a = [0xC5u8; 16];
+    let transfer_b = [0xC6u8; 16];
+    let manifest_a = make_manifest(transfer_a, "a.bin", &data);
+    let manifest_b = make_manifest(transfer_b, "b.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender_a =
+        FileTransferAdapter::new_sender(transfer_a, manifest_a, data.clone(), 1).unwrap();
+    let mut sender_b =
+        FileTransferAdapter::new_sender(transfer_b, manifest_b, data.clone(), 1).unwrap();
+    let mut receiver_a = FileTransferAdapter::new_receiver(transfer_a, 1);
+    let mut receiver_b = FileTransferAdapter::new_receiver(transfer_b, 1);
+
+    // Both transfers send chunk 0; each receiver holds one
+    // unflushed [0] batch.
+    let frame = sender_a.manifest_frame(&session, nonce()).unwrap();
+    receiver_a.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender_a
+        .next_chunk_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    receiver_a
+        .receive_wire_frame(&mut session, &chunk0)
+        .unwrap();
+    let frame = sender_b.manifest_frame(&session, nonce()).unwrap();
+    receiver_b.receive_wire_frame(&mut session, &frame).unwrap();
+    let chunk0 = sender_b
+        .next_chunk_frame(&session, nonce())
+        .unwrap()
+        .unwrap();
+    receiver_b
+        .receive_wire_frame(&mut session, &chunk0)
+        .unwrap();
+    assert_eq!(
+        receiver_a.receiver_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+    assert_eq!(
+        receiver_b.receiver_confirmed_bitmap(),
+        vec![true, false, false, false]
+    );
+
+    // One raw AckRequest frame for B, built by hand so the exact
+    // bytes can be delivered twice.
+    let nonces_before = session.seen_nonce_count();
+    let request_b = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::AckRequest.byte(),
+        &transfer_b,
+    );
+    let err = receiver_a
+        .receive_wire_frame(&mut session, &request_b)
+        .unwrap_err();
+    assert_rejected(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, false, false, false],
+        &receiver_a,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert_eq!(
+        session.seen_nonce_count(),
+        nonces_before,
+        "a binding refusal must not consume the frame's nonce"
+    );
+
+    // The same bytes, delivered to B, flush B's [0] batch.
+    match receiver_b
+        .receive_wire_frame(&mut session, &request_b)
+        .expect("same AckRequest frame accepted by B")
+    {
+        FileReceiveOutcome::AcceptedAckRequest { flushed } => {
+            assert_eq!(
+                flushed.as_ref().map(|b| b.indices().to_vec()),
+                Some(vec![0])
+            );
+        }
+        other => panic!("ack request gave unexpected outcome: {other:?}"),
+    }
+
+    // A is untouched: its own request still flushes its [0] batch.
+    let request_a = sender_a.ack_request_frame(&session, nonce()).unwrap();
+    match receiver_a
+        .receive_wire_frame(&mut session, &request_a)
+        .expect("A's own ack request accepted")
+    {
+        FileReceiveOutcome::AcceptedAckRequest { flushed } => {
+            assert_eq!(
+                flushed.as_ref().map(|b| b.indices().to_vec()),
+                Some(vec![0])
+            );
+        }
+        other => panic!("ack request gave unexpected outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn s06_adapter_bound_rejection_reusable_resume_response() {
+    // QFCORE-ADR-042: a ResumeResponse for B, misdelivered to A,
+    // is refused on the binding BEFORE the choke point records
+    // the nonce — so the very same raw frame (same nonce) still
+    // restores B afterwards, and A's pending request is not
+    // consumed by the refusal. The refusal consumes no nonce:
+    // the session's seen-nonce count is unchanged across it.
+    let data = pattern_bytes(100_000); // 4 chunks
+    let transfer_a = [0x44u8; 16];
+    let transfer_b = [0x45u8; 16];
+    let manifest_a = make_manifest(transfer_a, "resume-a.bin", &data);
+    let manifest_b = make_manifest(transfer_b, "resume-b.bin", &data);
+    let mut session = input_ready_session();
+    let mut sender_a =
+        FileTransferAdapter::new_sender(transfer_a, manifest_a, data.clone(), 1).unwrap();
+    let mut sender_b =
+        FileTransferAdapter::new_sender(transfer_b, manifest_b, data.clone(), 1).unwrap();
+    let mut receiver_a = FileTransferAdapter::new_receiver(transfer_a, 1);
+    let mut receiver_b = FileTransferAdapter::new_receiver(transfer_b, 1);
+
+    // Both transfers reach the same partial state: chunk 0 sent
+    // and confirmed on the sender, chunk 1 received but not yet
+    // confirmed (receiver bitmap [true, true, false, false],
+    // sender bitmap [true, false, false, false]).
+    let mut stats = PumpStats {
+        chunks_sent: 0,
+        ack_requests: 0,
+        ack_batches_applied: 0,
+        flushed_batches: Vec::new(),
+    };
+    for (sender, receiver) in [
+        (&mut sender_a, &mut receiver_a),
+        (&mut sender_b, &mut receiver_b),
+    ] {
+        let frame = sender.manifest_frame(&session, nonce()).unwrap();
+        receiver.receive_wire_frame(&mut session, &frame).unwrap();
+        let chunk0 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+        receiver.receive_wire_frame(&mut session, &chunk0).unwrap();
+        let request = sender.ack_request_frame(&session, nonce()).unwrap();
+        receiver.receive_wire_frame(&mut session, &request).unwrap();
+        drain_acks(&mut session, sender, receiver, &mut stats);
+        assert_eq!(sender.sender_confirmed_count(), 1);
+        let chunk1 = sender.next_chunk_frame(&session, nonce()).unwrap().unwrap();
+        receiver.receive_wire_frame(&mut session, &chunk1).unwrap();
+        assert_eq!(receiver.receiver_confirmed_count(), 2);
+        assert_eq!(sender.sender_confirmed_count(), 1);
+    }
+
+    // New generation: both ends re-bind, then each side asks for
+    // its resume bitmap.
+    recover_session(&mut session);
+    sender_a.reauth(2).unwrap();
+    receiver_a.reauth(2).unwrap();
+    sender_b.reauth(2).unwrap();
+    receiver_b.reauth(2).unwrap();
+    let request_a = sender_a.resume_request_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver_a.receive_wire_frame(&mut session, &request_a),
+        Ok(FileReceiveOutcome::AcceptedResumeRequest)
+    );
+    let request_b = sender_b.resume_request_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        receiver_b.receive_wire_frame(&mut session, &request_b),
+        Ok(FileReceiveOutcome::AcceptedResumeRequest)
+    );
+    assert!(sender_a.has_pending_resume_request());
+    assert!(sender_b.has_pending_resume_request());
+
+    // B's genuine response, misdelivered to A first.
+    let response_b = receiver_b.resume_response_frame(&session, nonce()).unwrap();
+    let nonces_before = session.seen_nonce_count();
+    let err = sender_a
+        .receive_wire_frame(&mut session, &response_b)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, false, false, false],
+        &sender_a,
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert!(sender_a.has_pending_resume_request());
+    assert_eq!(
+        session.seen_nonce_count(),
+        nonces_before,
+        "a binding refusal must not consume the frame's nonce"
+    );
+
+    // The same bytes restore B.
+    assert_eq!(
+        sender_b.receive_wire_frame(&mut session, &response_b),
+        Ok(FileReceiveOutcome::AcceptedResumeResponse {
+            restored_confirmed: 2
+        })
+    );
+    assert_eq!(
+        sender_b.sender_confirmed_bitmap(),
+        vec![true, true, false, false]
+    );
+    // A's own response still restores A afterwards.
+    let response_a = receiver_a.resume_response_frame(&session, nonce()).unwrap();
+    assert_eq!(
+        sender_a.receive_wire_frame(&mut session, &response_a),
+        Ok(FileReceiveOutcome::AcceptedResumeResponse {
+            restored_confirmed: 2
+        })
+    );
+    assert_eq!(
+        sender_a.sender_confirmed_bitmap(),
+        vec![true, true, false, false]
+    );
+}
+
+#[test]
+fn s06_adapter_bound_rejection_does_not_refresh_idle_clock() {
+    // QFCORE-ADR-042: a binding refusal must not refresh
+    // `last_valid_user_action_ms`. That field has no public read
+    // (deliberately — no production visibility was widened for
+    // this test), so it is observed through behaviour: the idle
+    // timeout must fire IDLE_TIMEOUT_MS after the last VALID
+    // action, not after the refused frame. Under the old order
+    // (refusal after the choke point) the clock would be pushed
+    // to the refusal time and this test would fail at the
+    // deadline assertion.
+    let (mut session, mut sender, _receiver) = bound_transfer_setup();
+    // bound_transfer_setup accepted its frames at now_ms == 0;
+    // pin the idle clock to a known valid action at t = 1_000 by
+    // accepting this transfer's own [0] batch.
+    session.advance_clock(1_000);
+    let batch = ChunkAckBatch::new(vec![0]).unwrap();
+    let own = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &v2_body([0xC0u8; 16], &batch.encode()),
+    );
+    assert_eq!(
+        sender.receive_wire_frame(&mut session, &own),
+        Ok(FileReceiveOutcome::AcceptedAckBatch { applied: 1 })
+    );
+    let nonces_after_valid = session.seen_nonce_count();
+
+    // 1_000 ms later the refused frame arrives: another
+    // transfer's batch, misdelivered here.
+    session.advance_clock(1_000);
+    let refused = raw_file_frame(
+        session.session_id(),
+        1,
+        1,
+        0,
+        0,
+        0,
+        nonce().to_vec(),
+        FileMessageKind::ChunkAckBatch.byte(),
+        &v2_body([0xC1u8; 16], &batch.encode()),
+    );
+    let err = sender
+        .receive_wire_frame(&mut session, &refused)
+        .unwrap_err();
+    assert_rejected_sender(
+        &err,
+        "POLICY_DENIED",
+        false,
+        &session,
+        &[true, false, false, false],
+        &sender,
+    );
+    assert_eq!(
+        session.seen_nonce_count(),
+        nonces_after_valid,
+        "a binding refusal must not consume the frame's nonce"
+    );
+
+    // 1 ms before the idle deadline measured from the last valid
+    // action (1_000 + IDLE_TIMEOUT_MS): no timeout fires.
+    session.advance_clock(IDLE_TIMEOUT_MS - 1_000 - 1);
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert!(session.check_timeouts().is_empty());
+    // At exactly the deadline the idle timeout fires — 1_000 ms
+    // earlier than it would had the refusal refreshed the clock.
+    session.advance_clock(1);
+    assert_eq!(session.check_timeouts(), vec![TimeoutKind::Idle]);
+    assert_eq!(session.state(), SessionState::Closed);
 }
 
 #[test]

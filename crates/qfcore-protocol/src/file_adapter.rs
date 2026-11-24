@@ -31,12 +31,21 @@
 //!    `FileRead`; a kind arriving at the wrong-direction instance
 //!    is `POLICY_DENIED` (no close).
 //! 8. `session.accept_file_frame` (length / lease / capability).
-//! 9. `session.accept_file_message` — the choke point: guard,
-//!    generation, fresh nonce. A failure here records nothing and
-//!    executes nothing. A replayed nonce is counted by the session
-//!    itself (U-06 cumulative close); the adapter never closes on
-//!    a choke-point rejection.
-//! 10. Dispatch by kind into the resume layer. A resume-layer
+//! 9. For the three v2 kinds (`ChunkAckBatch`, `AckRequest`,
+//!    `ResumeResponse`), the body binding is pre-checked BEFORE
+//!    the choke point (QFCORE-ADR-042): a body shorter than 16
+//!    bytes is `MALFORMED_FRAME` (close); a `transfer_id`
+//!    mismatch is `POLICY_DENIED` (no close) — and neither
+//!    consumes the nonce nor refreshes the idle clock, so the
+//!    same raw frame stays deliverable to the correct instance.
+//!    Other kinds keep their transfer binding in dispatch
+//!    (step 11); only the three v2 kinds get this pre-check.
+//! 10. `session.accept_file_message` — the choke point: guard,
+//!     generation, fresh nonce. A failure here records nothing and
+//!     executes nothing. A replayed nonce is counted by the session
+//!     itself (U-06 cumulative close); the adapter never closes on
+//!     a choke-point rejection.
+//! 11. Dispatch by kind into the resume layer. A resume-layer
 //!     rejection maps through `ResumeError::code()`; a
 //!     `MALFORMED_FRAME` result closes the session first, via
 //!     `Session::close_for_malformed_frame`. A `ResumeResponse`
@@ -45,7 +54,8 @@
 //!     (Q1-F2 / Q3-F1): an unsolicited response is `POLICY_DENIED`,
 //!     never a trusted restore. For the three v2 kinds
 //!     (`ChunkAckBatch`, `AckRequest`, `ResumeResponse`), the
-//!     body binding is checked in this order (QFCORE-ADR-041):
+//!     body binding is checked in this order (QFCORE-ADR-041,
+//!     pre-check moved before the choke point by QFCORE-ADR-042):
 //!     body shorter than 16 bytes → `MALFORMED_FRAME` (close);
 //!     `transfer_id` mismatch → `POLICY_DENIED` (no close);
 //!     bad ACK / bitmap remainder → `MALFORMED_FRAME` (close);
@@ -106,6 +116,10 @@
 /// state change); an `AckRequest` body longer than 16 bytes is
 /// `MALFORMED_FRAME` and closes; a bad ACK / bitmap remainder
 /// after the prefix is `MALFORMED_FRAME` and closes. The
+/// binding is checked before the session choke point records
+/// the nonce (QFCORE-ADR-042), so a binding refusal consumes
+/// neither the nonce nor the idle clock: the same raw frame can
+/// still be delivered to the correct instance afterwards. The
 /// remainder is decoded only after the binding check, so a
 /// v1-format body (no prefix) is never re-interpreted as v2: a
 /// short v1 body closes as malformed, a v1 body of 16 bytes or
@@ -713,7 +727,27 @@ impl FileTransferAdapter {
             });
         }
 
-        // Step 9: the file-message choke point (guard / generation
+        // Step 9 (QFCORE-ADR-042): for the three v2 kinds the
+        // transfer binding is checked BEFORE the choke point
+        // records the nonce or refreshes the idle clock. A
+        // binding refusal (`POLICY_DENIED`, no close) therefore
+        // consumes nothing: the same raw frame can still be
+        // delivered to the correct instance, and
+        // `last_valid_user_action_ms` is untouched. A body
+        // shorter than 16 bytes is `MALFORMED_FRAME` and closes,
+        // exactly as in dispatch — the session is closing
+        // anyway, so no usable nonce state is lost. Other kinds
+        // keep their transfer binding in dispatch (step 11).
+        if matches!(
+            kind,
+            FileMessageKind::ChunkAckBatch
+                | FileMessageKind::AckRequest
+                | FileMessageKind::ResumeResponse
+        ) {
+            self.check_bound_transfer_id(session, was_closed, body)?;
+        }
+
+        // Step 10: the file-message choke point (guard / generation
         // / fresh nonce). A failure records nothing and executes
         // nothing; a U-06 cumulative close is the session's own
         // doing, reflected in `closed` via the state check.
@@ -727,7 +761,7 @@ impl FileTransferAdapter {
             ));
         }
 
-        // Step 10: dispatch by kind. Body decode failures are
+        // Step 11: dispatch by kind. Body decode failures are
         // MALFORMED_FRAME and close; resume-layer rejections map
         // through ResumeError::code(), closing only on
         // MALFORMED_FRAME.
@@ -923,7 +957,10 @@ impl FileTransferAdapter {
             FileMessageKind::AckRequest => {
                 // Body v2: exactly the 16-byte transfer_id. A
                 // short or overlong body is MALFORMED_FRAME and
-                // closes; a wrong transfer_id is POLICY_DENIED.
+                // closes; a wrong transfer_id is POLICY_DENIED
+                // (already refused by the step-9 pre-check, before
+                // the nonce was recorded — this call re-verifies
+                // the binding before the batch is flushed).
                 if body.len() != TRANSFER_ID_LEN {
                     return Err(Self::malformed(session, was_closed));
                 }
@@ -942,8 +979,10 @@ impl FileTransferAdapter {
             FileMessageKind::ChunkAckBatch => {
                 // Body v2: transfer_id[16] || ChunkAckBatch::encode().
                 // Binding first (short body closes, wrong id is
-                // denied), then the remainder decodes — a bad
-                // remainder is MALFORMED_FRAME and closes.
+                // denied — already refused by the step-9 pre-check,
+                // before the nonce was recorded; this call
+                // re-verifies it), then the remainder decodes — a
+                // bad remainder is MALFORMED_FRAME and closes.
                 self.check_bound_transfer_id(session, was_closed, body)?;
                 let batch = match ChunkAckBatch::decode(&body[TRANSFER_ID_LEN..]) {
                     Ok(batch) => batch,
@@ -991,9 +1030,12 @@ impl FileTransferAdapter {
             FileMessageKind::ResumeResponse => {
                 // Body v2: transfer_id[16] || ConfirmedBitmap::encode().
                 // Binding first (short body closes, wrong id is
-                // denied), then the bitmap remainder decodes — a
-                // bad remainder is MALFORMED_FRAME and closes,
-                // even when no request is pending (Q1-F2 order).
+                // denied — already refused by the step-9 pre-check,
+                // before the nonce was recorded; this call
+                // re-verifies it), then the bitmap remainder
+                // decodes — a bad remainder is MALFORMED_FRAME
+                // and closes, even when no request is pending
+                // (Q1-F2 order).
                 self.check_bound_transfer_id(session, was_closed, body)?;
                 let bitmap = match ConfirmedBitmap::decode(&body[TRANSFER_ID_LEN..]) {
                     Ok(bitmap) => bitmap,
@@ -1053,7 +1095,12 @@ impl FileTransferAdapter {
     /// no `ResumeResponse` is pending (the Q1-F2 ordering
     /// precedent: a broken encoding is malformed, not
     /// downgraded to `POLICY_DENIED` by a missing pending
-    /// request).
+    /// request). Called twice for the same frame: once as the
+    /// pre-choke-point check in `receive_wire_frame`
+    /// (QFCORE-ADR-042 — a refusal there consumes no nonce and
+    /// refreshes no idle clock) and once in dispatch before the
+    /// remainder is decoded; the second call always passes when
+    /// the first did.
     fn check_bound_transfer_id(
         &self,
         session: &mut Session,
