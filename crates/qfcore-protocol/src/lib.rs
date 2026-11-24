@@ -100,6 +100,7 @@ pub mod credential;
 pub mod desktop_loop;
 pub mod display_compat;
 pub mod file_access;
+pub mod file_adapter;
 pub mod file_transfer;
 pub mod frame;
 pub mod handshake;
