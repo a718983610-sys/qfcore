@@ -884,3 +884,63 @@ QFCORE-ADR-043 §五明确否决“直接向未知版本端发送新 FILE_OPERAT
 - QFCORE-ADR-049（2026-11-24，思考 4m 3s，LIMITED REWORK）登记：总裁决 LIMITED REWORK，§6 仍未批准 APPROVED (WIRE DESIGN)，不放行协商协议编码；FCN-048-01 PARTIAL / DESIGN_CONTRACT_OPEN、FCN-048-02 CLOSED (DESIGN CONTRACT)、FCN-048-03 PARTIAL / REWORK_REQUIRED、FCN-048-04 CONDITIONAL DESIGN ACCEPTED / DEPENDENCY_OPEN、FCN-048-05 CLOSED (DESIGN CORRECTION)、FCN-048-06 CLOSED (DESIGN CONTRACT)；FCN-B01-R1 OPEN，FCN-B03-R1 OPEN；协商架构方向 APPROVED (DESIGN DIRECTION) 不变；协商线缆设计 NOT_APPROVED / DRAFT；协商实现 NOT_IMPLEMENTED；§8 十二问：1 条件通过、2 条件通过、3 待通过、4 通过（设计）、5 待通过、6 通过（设计）、7 待通过、8 通过（协商设计）、9 待通过、10 通过（设计）、11 通过（设计）、12 通过（设计）。本次阶段七修订只落实 ADR-049 §十仅剩三项限定整改（FCN-049-01～FCN-049-03），其中 FCN-B01-R1 与 FCN-B03-R1 经核查仍 OPEN（见 §6.1.6／§6.1.8／§6.3.6），DEP-FCN-047-04 仍为独立实施依赖，§6.1.8 实施验收与生产 TLS 实测仍 OPEN，其余各项的候选答案只等 GPT 裁决；以上状态本稿一律不改判。
 - QFCORE-ADR-050（2026-11-24，思考 2m48s，LIMITED REWORK）登记：总裁决 LIMITED REWORK，§6 仍未批准 APPROVED (WIRE DESIGN)，不放行协商协议编码；FCN-049-01 PARTIAL / REVOCATION_CONTRACT_OPEN、FCN-049-02 CONDITIONAL PASS / REPLAY_ORDER_OPEN、FCN-049-03 CLOSED (DESIGN CONTRACT)；FCN-B01-R1 OPEN，FCN-B03-R1 OPEN；协商架构方向 APPROVED (DESIGN DIRECTION) 不变；协商线缆设计 NOT_APPROVED / DRAFT；协商实现 NOT_IMPLEMENTED；§8 十二问：1 条件通过、2 待通过、3 通过（设计）、4 通过（设计）、5 待通过、6 通过（设计）、7 条件通过、8 通过（设计）、9 待通过、10 通过（设计）、11 通过（设计）、12 通过（设计）。本次阶段八修订只落实 ADR-050 §七仅剩两项限定整改（FCN-050-01～FCN-050-02），其中 FCN-B01-R1 与 FCN-B03-R1 经核查仍 OPEN（见 §6.1.8／§6.3.6），DEP-FCN-047-04 仍为独立实施依赖，§6.1.8 实施验收与生产 TLS 实测仍 OPEN，其余各项的候选答案只等 GPT 裁决；以上状态本稿一律不改判。
 - QFCORE-ADR-051（2026-11-24，思考 2m43s，APPROVED (WIRE DESIGN)）登记：总裁决 APPROVED (WIRE DESIGN)，§6 批准为线缆设计（仅针对 feat/s06-negotiation-fix8 HEAD edbf695 所提交的 §6 协商设计）；FCN-050-01 CLOSED (WIRE DESIGN CONTRACT)，FCN-050-02 CLOSED (DESIGN CONTRACT)；FCN-B01-R1 OPEN，FCN-B03-R1 OPEN；kind／子类型编号 NOT_ALLOCATED，候选常量 NOT_FROZEN；协商实现 NOT_IMPLEMENTED；§8 十二问：1 条件通过、2 通过（设计）、3 通过（设计）、4 通过（设计）、5 条件通过、6 通过（设计）、7 通过（设计）、8 通过（设计）、9 通过（设计）、10 通过（设计）、11 通过（设计）、12 通过（设计）。本轮不再生成 FCN-051 整改清单；后续工作按裁决 §六五步顺序组织（线缆分配与基线登记、会话级协商实现、签名能力发现源、生产 TLS 端点身份绑定、跨实现与真实文件传输验收），须按现有项目门禁申请，本裁决不直接授权修改代码或部署生产；以上状态本稿一律不改判（除本段登记与文件头状态同步外）。
+
+## 附录 C. 线缆分配与冻结候选（提议待批草稿，待 QFCORE-ADR-052 裁决）
+
+**本附录性质**：本附录为阶段九（分支 `feat/s06-negotiation-fix9`，自阶段一登记提交 `c85b73f`）起草的分配与冻结候选草稿，全部标“提议待批”，只备 QFCORE-ADR-052 差异复核，不作任何分配或冻结决定；kind／子类型编号仍为 NOT_ALLOCATED，候选常量仍为 NOT_FROZEN；协商实现仍为 NOT_IMPLEMENTED。本附录一字不改 §6 正文，不改任何已登记状态，不得据此写代码、不得占用新 kind、不得改 `.proto` 或全局握手。
+
+**编号说明（诚实登记）**：任务书称本草稿为“新 §6.4 候选”，但 §6.4 已有“失败终态与重协商边界”（§3 R9 落点，§6.2.10／§6.3.4／§8 Q7 与附录 A 多处交叉引用），重排既有编号将牵动全稿引用；为避免重排，本稿暂置附录 C，最终章节编号由 QFCORE-ADR-052 裁决。
+
+### C.1 拟分配项总表（提议待批）
+
+| # | 分配项 | 拟分配值 | 现状（ADR-051 后） | 候选出处 |
+|---|---|---|---|---|
+| A-1 | 协商 kind | `0x09` | 候选，未批准分配、未冻结 | §6.2.1；ADR-051 §四 Q1 条件通过 |
+| A-2 | OpenConfirm 子类型 | `0x04` | 候选，未批准分配、未冻结 | §6.2.1／§6.2.2；ADR-051 §四 Q1 条件通过 |
+| A-3 | protocol_id | `0x0001` | 候选，未冻结 | §6.2.2；ADR-051 §四 Q2 通过（设计） |
+| A-4 | 能力证明有效期上限 | 300 秒 | 暂定设计上限、不冻结 | §6.1.7 P-4／§6.1.8：`0 < not_after − not_before ≤ 300 s` |
+| A-5 | 协商等待／重传间隔 T | 2,000 ms | 候选数值、未冻结 | §6.2.6：`T_proposal = T_select_wait = T_openconfirm_wait = 2,000 ms` |
+| A-6 | 每消息每交换重发上限 | 3 次 | 候选数值、未冻结 | §6.2.6：每消息最多发送 3 次（1 次初发＋2 次重发） |
+| A-7 | 协商 body 长度上限 | 256 字节 | 候选数值、未冻结 | §6.2.2：body 总长度上限 256 字节 |
+
+**区分登记**：A-4 的 300 秒是发行方签名能力证明的有效期上限（`not_after − not_before`），与 §6.3.1 L3 行的帧 nonce 保留期 `NONCE_RETENTION_MS = 300,000`（300,000 毫秒）是两个不同的常量，不得混用；A-4 冻结与否不影响 `NONCE_RETENTION_MS`。
+
+### C.2 逐项冻结影响与回退代价（提议待批）
+
+**A-1 kind `0x09`——冻结后不可变的影响面**：`0x09` 一旦冻结即成为文件通道协商消息的永久线缆标识；全部实现（本仓库与跨实现）须按单 kind＋子类型分发，会话级协商分发器（§6.2.11）按 kind=`0x09` 分流的前提即此分配；旧端遇未知 kind `0x09` 按既有规则报 `MALFORMED_FRAME` 并关闭整个 Session（ADR-043 N-01），冻结后 `0x09` 不得再分配给其他用途；须与 `file_adapter.rs` 的 kind 表（`0x01`～`0x08` 已占用，见 FILE-TRANSFER-v1.md §14.4）逐项核对无冲突。**回退代价**：冻结后若发现 `0x09` 与他处冲突或须更换，须走线缆版本修订：已部署实现须同步升级，否则新旧 kind 互不识别、协商恒失败（文件通道不开放，不自动回退 v1）；已冻结的 kind 值写入线缆即不可单方更改，须另行裁决并安排过渡期；回退成本高，故本次只提议、不冻结。
+
+**A-2 OpenConfirm 子类型 `0x04`——冻结后不可变的影响面**：`0x04` 为单 kind `0x09` 内的第四子类型，与 Proposal `0x01`／Select `0x02`／Ack `0x03` 共同构成四消息方案 B；OpenConfirm 字段（公共头＋`selected_version`＋`transcript_hash`，body 77 字节、parameters 78 字节）与 `0x04` 绑定；分发器按（子类型，角色）分流（§6.2.11）；`OPEN_PENDING_PEER` 态的开放确认门槛依赖此子类型。**回退代价**：子类型值一旦冻结即进入线缆；更换须同步改四消息状态机、统一错误×状态表（E-OPENCONFIRM 行）与 77／78 字节定长校验；已部署实现须同步升级，否则 OpenConfirm 无法识别、发起方恒停在 `OPEN_PENDING_PEER`、本代次无文件业务。
+
+**A-3 protocol_id `0x0001`——冻结后不可变的影响面**：`protocol_id` 为协商协议的版本标识，与 body 版本独立（§6.2.2）；它进入 transcript 规范化输入（`domain_separator` `QFCORE-FCN-V1`＋`protocol_id`＋`request_id`＋`session_id`＋`generation`＋双角色＋双方规范化版本列表＋`selected_version`＋`negotiation_outcome`），任何一端 `protocol_id` 不一致即 transcript 校验失败、协商拒绝；`0x0001` 一旦冻结即为本协议第一版的永久标识，后续协议版本须递增分配新值、不得复用。**回退代价**：`protocol_id` 参与 transcript 绑定，更换即改变全部已签 transcript 的校验结果；已部署实现须同步升级；误冻结后回退须另行裁决并处理已签发 transcript 的兼容窗口，成本高。
+
+**A-4 300 秒（能力证明有效期上限）——冻结后不可变的影响面**：`0 < not_after − not_before ≤ 300 s` 为发行方签名能力证明的暂定有效期上限（§6.1.7／§6.1.8）；冻结后发行方签发的证明有效期不得超过 300 秒，超限证明接收端须拒绝；该上限与撤销传播时限挂钩，但裁决已明确“撤销传播时限不得批准为‘只要不超过 300 秒就合格’”（ADR-047／048／049／050），300 秒只是上限、不是合格线。**回退代价**：放宽上限须重新评估撤销传播与重放窗口（证明有效期越长，旧证明被重放的风险窗口越大）；收紧上限须发行方缩短签发周期、增加签发频率；任一方向调整都须另行裁决并同步发行方与接收端，运行中调整会造成新旧证明有效期判定不一致。
+
+**A-5 2,000 ms（T）——冻结后不可变的影响面**：`T = 2,000 ms` 为协商消息的单步等待与重传间隔（§6.2.6），与 3 次预算共同决定单阶段 6,000 ms 上界与四消息发起方最坏约 12,000 ms 候选算术；定时器调度顺序（接收处理主动检查 `now >= deadline`）与之绑定；冻结后全部实现须用同一 T，否则双方超时判定不一致——一端已终态而另一端仍在等待。**回退代价**：改 T 须同步改全部负向测试（N-T1～N-T5、N-C1～N-C9）的时序断言与 6,000 ms／12,000 ms 上界算术；已部署实现须同步升级，否则超时终态不一致；弱网环境下 T 过小会增加误终态，T 过大延长协商失败发现时间。
+
+**A-6 3 次（每消息每交换重发上限）——冻结后不可变的影响面**：每消息每交换最多 3 次（含主动重发与响应式重发同计，Ack／OpenConfirm 各有独立计数器，§6.2.6）；预算耗尽即终态（发起方已拒绝／响应方保持已开放＋审计“对端开放状态未获本端确认”）；与 2,000 ms 共同决定重发总时长；冻结后发送预算须每交换每子类型独立计数、并发原子更新（N-C7）。**回退代价**：改次数须同步改 N-C5a／N-C5b、N-C9a／N-C9b 等预算耗尽测试与终态审计措辞；次数增加延长弱网下的恢复机会但也延长失败发现时间与重放面，次数减少则反之；已部署实现须同步升级。
+
+**A-7 256 字节（协商 body 长度上限）——冻结后不可变的影响面**：body 上限候选 256 字节（§6.2.2）；Proposal／Select 为变长（版本列表 count 1..=8），Ack／OpenConfirm 为 77 字节定长；超长 body 一律拒绝；冻结后任何新字段或版本列表扩展都不得突破此上限，否则须另行裁决扩容。**回退代价**：扩容须同步改全部长度校验与尾随字节拒绝规则及定长断言（77／78 字节）；缩小则可能使合法 Proposal（满 8 版本列表）超限；线缆长度是接收端分配与拒绝逻辑的硬边界，改动须全实现同步。
+
+**冻结顺序建议（提议待批）**：建议 QFCORE-ADR-052 按以下顺序裁决冻结——先 A-1／A-2（线缆标识层），再 A-3（协议版本层），再 A-7（编码边界层），最后 A-4／A-5／A-6（时间与预算层，运行测试未执行前可维持候选）；全部七项在 ADR-052 裁决前一律不得据此写代码、不得占用 kind、不得改 `.proto` 或全局握手。
+
+### C.3 规范版本基线登记表（草稿，提议待批）
+
+**基线定义**：本基线 = `feat/s06-negotiation-fix8` HEAD `edbf695`（§6 协商设计，QFCORE-ADR-051 审查基线）＋ ADR-051 登记提交 `c85b73f`（FILE-TRANSFER-v1.md §14／§14.2／§14.4 与 FILE-CHANNEL-NEGOTIATION-v1.md 文件头／§8／附录 B 的状态登记）。本表为草稿，能否批准为规范版本基线由 QFCORE-ADR-052 裁决。
+
+**表 C-1：ADR-051 审查基线四份附件（edbf695 时点，裁决 §一核验值）**
+
+| 文档 | 字节数 | SHA-256 | Git blob（edbf695） |
+|---|---|---|---|
+| FILE-TRANSFER-v1.md | 189,165 | `f821d70dd43497989f5406ad2a67d52bc0053ee66901c8c252cca4fe9fc06c15` | `586eb2aedcd72afbfaab4055063a9280a75a09d9` |
+| FILE-CHANNEL-NEGOTIATION-v1.md | 289,761 | `923e32349181c7972e07d032756ebbd2d6464210a68c6431c66df3887d8019ff` | `75d0521e2b08ef42e94101083036e748cfc486a0` |
+| code-excerpt-negotiation-fix8-20261124.txt | 407,534 | `9728af97ed2c9a69aaaae0b3fcbfa7e22b752d5b73a82236c68f5c3f11afe43c` | —（审查包附件，不在仓库内） |
+| gpt-adr-050-ruling-20261124-full.md | 21,347 | `4aa683d290bc35006a4b811318899f7631b4b7396ffd0c54c47187a27f9e1309` | —（审查包附件，不在仓库内） |
+
+**表 C-2：登记后两份规范文档（c85b73f 时点，本线实测）**
+
+| 文档 | 字节数 | SHA-256 | Git blob（c85b73f） |
+|---|---|---|---|
+| FILE-TRANSFER-v1.md | 200,488 | `38d88281b78ec75357cc6d5168dc3e2880451c9c53c6ffdb2ff96ab5d3f9eaf4` | `32524c7ff5d509dc88535e2eb1c416c735b5f6bb` |
+| FILE-CHANNEL-NEGOTIATION-v1.md | 291,514 | `09d8a7df68b06cc4763eeac0d54d4995875230f75d5d045d54718c1b4073d0d2` | `c26d17b7ea550e7310a609d957c8d1832421fed4` |
+
+**其余基线要素**：QFCORE-ADR-051 裁决全文 `gpt-adr-051-ruling-20261124-full.md`，15,267 字节，SHA-256 `3a13d9a5c61ef7618f1ccfcf64e1eefedc1fdb49a8e04f202ab186340e8a7d0c`；审查基线 Actions 45483126924 completed／success（head_sha `edbf695`）；登记提交 Actions 45490198754 completed／success（head_sha `c85b73f`）；main `f429bf9f5cbf6297b5fd7fc08f6c6d59f6d5c5f0`，未变。code-excerpt 与 ADR-050 裁决全文在登记提交中未改动，仍为表 C-1 所列值。
