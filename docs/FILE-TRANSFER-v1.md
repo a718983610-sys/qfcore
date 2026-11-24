@@ -480,6 +480,8 @@ Proposed → ManifestSent → ManifestReady → Transferring → Verifying → C
 
 **2026-11-24 差异复核（未编号，思考 3m48s）**：提问附件 FILE-TRANSFER-v1.md、QFCORE-ADR-037 裁决全文、code-excerpt-adapter-20261124.txt；审查基线 feat/s06-adapter HEAD 9db48d4；CI（GitHub Actions 45347356226，completed／success）与 30 项集成测试为有效实施证据，但不足以覆盖以下确定性反例。本节主体准确，但状态结论过早：Q1 不通过（(b) OPEN，Q1-F1／Q1-F2 见 §14.2）、Q2 有条件通过（(c) 验收仍 OPEN，Q2-F1 见 §14.2）、Q3 不通过（D-05 适配器实施 IMPLEMENTATION_NOT_FULLY_VERIFIED；D-05 设计 CLOSED (DESIGN) 不变）、Q4 不通过（PARTIAL ACCEPTED）；最终裁决：本包不予整体实施验收通过；已有设计裁决不撤销，未涉及的模块不重审。上述 (b)(c) 与 D-04 的回滚已同步进 §14／§14.2；整改实施中，待 GPT 差异复核裁决后登记。
 
+**2026-11-24 整改实施登记（未裁决，仅记实施事实）**：针对上述复核的五项整改（Header 全字段比对、组装后重复页区分幂等／冲突、ResumeResponse 绑定待应答请求、Q2-F1 三件套补齐、65 块积压边界）已在分支 `feat/s06-adapter-fix` 落地（代码 HEAD `e11eddc`，`s06_adapter` 50/50、全量 653/653、质量门 6/6、Actions 45355389952 success；Q1-F1 剩余边界——B 的有效 ACK 索引恰好也在 A 已发送集合内时帧内无字段可区分——仍 OPEN，待设计裁决）。(b)(c) 与 D-04 是否改判，一律以 GPT 差异复核裁决为准，本段不作改判。
+
 未宣称、仍未验收（不得读成本节已通过）：真实文件 I/O（落盘提交）仍为独立门禁（D-07），未验收；真实文件传输端到端安全验收仍 `NOT_PASSED`；D-03 仍 OPEN（本节不定值）；`frame_seq` 溢出边界只覆盖了 `build_file_frame` 的计数器推导逻辑（`next_file_frame_seq(Some(u64::MAX)) == None`），未以 2^64 个控制帧实测——公有 API 无法把计数器推到该值，见测试文件头注。
 
 后续同步提示（已同步，本线，2026-11-24）：§14.3 中“仓库内目前没有文件帧发送方”一句与 §4.3 D-01 状态行中“发送方仍为传输适配器契约待落实”一句已按本线同步改写（发送方现为本适配器）；§14.3 的 41,023 表述核对无误——指定字段值下的实测样本值，生产检查仍以实际序列化 Control ≤65,536 为准，原句保留。
