@@ -296,6 +296,13 @@ pub struct AckRequest {
 }
 
 impl AckRequest {
+    /// Build a request for `generation` (Sprint 06 file-transfer
+    /// adapter: the wire `AckRequest` message carries only the
+    /// generation).
+    pub const fn new(generation: u64) -> Self {
+        Self { generation }
+    }
+
     /// The generation this request was issued for.
     pub const fn generation(&self) -> u64 {
         self.generation

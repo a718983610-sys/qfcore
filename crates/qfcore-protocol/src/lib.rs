@@ -1194,6 +1194,82 @@ impl Session {
         self.last_valid_user_action_ms = Some(self.now_ms);
         Ok(())
     }
+
+    /// Accept one file message's session-level checks — the
+    /// file-message choke point (QFCORE-ADR-034 §十 (b);
+    /// PROTOCOL-v1 §9 "文件消息接线"; Sprint 06 file-transfer
+    /// adapter). The transport adapter MUST call this before any
+    /// state-changing receiver operation (`ResumeReceiver::
+    /// accept_chunk` / `accept_manifest`); a file message must
+    /// never reach those operations on the strength of
+    /// `accept_file_frame` alone, and never with `required=None`.
+    ///
+    /// Mirrors [`Self::accept_input`] minus `input_seq` continuity:
+    /// file messages all carry `input_seq=0` by frozen design
+    /// (D-01: no independent `file_seq`, no control `frame_seq`
+    /// continuity for file frames), so strict input-sequence
+    /// continuity is meaningless for them; the anti-replay
+    /// mechanism for file messages is the per-frame 128-bit nonce
+    /// (`Envelope.request_id`), checked here exactly as
+    /// `accept_input` checks control-input nonces.
+    ///
+    /// Checks, in order: state / lease / `InputReady` / idle,
+    /// then capability ([`Self::authorize_action`]), then
+    /// generation, then nonce freshness. On success the nonce is
+    /// recorded (retained ≥ 300 s, `NONCE_RETENTION_MS`) and the
+    /// idle clock is refreshed. On any failure nothing is recorded
+    /// and nothing is executed. A replayed nonce is recorded via
+    /// `note_replay` (U-06 cumulative close, same as control
+    /// inputs). A nonce rejected for the wrong generation is NOT
+    /// recorded, so it stays usable under the correct generation.
+    ///
+    /// The nonce is recorded before the caller dispatches to the
+    /// resume layer: a later resume-layer rejection (e.g. a chunk
+    /// hash mismatch) consumes the nonce, and any retry must carry
+    /// a fresh nonce — each wire message is a distinct message.
+    pub fn accept_file_message(
+        &mut self,
+        action: Action,
+        generation: u64,
+        nonce: u128,
+    ) -> Result<(), InputRejection> {
+        self.guard_operation(action)?;
+        if generation != self.generation {
+            return Err(InputRejection::GenerationMismatch);
+        }
+        self.prune_nonces();
+        if self.seen_nonces.iter().any(|&(n, _)| n == nonce) {
+            self.note_replay();
+            return Err(InputRejection::NonceReplay);
+        }
+        self.seen_nonces.push((nonce, self.now_ms));
+        // An accepted file message is a valid user action (F-06):
+        // it refreshes the idle clock.
+        self.last_valid_user_action_ms = Some(self.now_ms);
+        Ok(())
+    }
+
+    /// Close the session after a malformed file message
+    /// (PROTOCOL-v1 §8: `MALFORMED_FRAME` rejects AND closes the
+    /// session; QFCORE-ADR-034 §十 (c)). This is the consumer-side
+    /// close hook for message-layer malformed file messages — bad
+    /// inner shape, `input_seq != 0`, a missing or short nonce, an
+    /// out-of-range chunk index, a chunk length mismatch. Frame-layer
+    /// length violations already close inside
+    /// `accept_frame_prechecks`; this hook covers the cases that
+    /// only the file-message layer can see.
+    ///
+    /// Callers must invoke this ONLY when the wire error code is
+    /// `MALFORMED_FRAME`. Other resume-layer rejections
+    /// (`CHUNK_HASH_MISMATCH`, `MANIFEST_CONFLICT`,
+    /// `SEQUENCE_VIOLATION`, `SESSION_EXPIRED`) must NOT close the
+    /// session. Idempotent on an already-`Closed` session. This is
+    /// not a state-machine event: no new `SessionEvent` variant is
+    /// added (the nine-state enum is frozen); the close itself is
+    /// the same terminal transition `enter_closed` performs.
+    pub fn close_for_malformed_frame(&mut self) {
+        self.enter_closed();
+    }
 }
 
 #[cfg(test)]
@@ -1392,6 +1468,123 @@ mod tests {
         );
         assert_eq!(session.last_seq(), 1);
         assert_eq!(session.replay_detections(), 1);
+    }
+
+    // --- 2b. 文件消息 choke point（Sprint 06 适配器，ADR-034 (b)）---
+
+    #[test]
+    fn file_message_choke_point_accepts_fresh_nonce_and_rejects_replay() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        assert!(session
+            .accept_file_message(Action::FileWrite, generation, 0xA1)
+            .is_ok());
+        // A fresh nonce is accepted; the same nonce is a replay.
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation, 0xA1),
+            Err(InputRejection::NonceReplay)
+        );
+        assert_eq!(session.replay_detections(), 1);
+        // The file choke point does not consume input_seq: the next
+        // control input is still seq 1.
+        assert!(session
+            .accept_input(Action::InputPointer, generation, 0xB2, 1)
+            .is_ok());
+        assert_eq!(session.last_seq(), 1);
+    }
+
+    #[test]
+    fn file_message_wrong_generation_does_not_consume_nonce() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation + 1, 0xC3),
+            Err(InputRejection::GenerationMismatch)
+        );
+        // The rejected nonce was not recorded: it works under the
+        // correct generation.
+        assert!(session
+            .accept_file_message(Action::FileWrite, generation, 0xC3)
+            .is_ok());
+    }
+
+    #[test]
+    fn file_message_requires_file_capability() {
+        // View-only snapshot: neither file.read nor file.write.
+        let mut session = Session::new();
+        let session_id = session.session_id();
+        session.attach_authorization(view_only_authorization(session_id, 1));
+        for event in [
+            SessionEvent::AuthorizationApproved,
+            SessionEvent::ConnectRequested,
+            SessionEvent::TransportEstablished,
+            SessionEvent::FrameDecoded,
+            SessionEvent::InputChannelReady,
+        ] {
+            session.apply(event).unwrap();
+        }
+        let generation = session.generation();
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation, 1),
+            Err(InputRejection::PolicyDenied)
+        );
+        assert_eq!(
+            session.accept_file_message(Action::FileRead, generation, 2),
+            Err(InputRejection::PolicyDenied)
+        );
+        // A snapshot bound to another generation grants nothing.
+        session.attach_authorization(full_authorization(session_id, generation + 1));
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation, 3),
+            Err(InputRejection::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn file_message_rejected_when_not_input_ready() {
+        let mut session = reach_transport_lost();
+        let generation = session.generation();
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation, 1),
+            Err(InputRejection::NotInputReady)
+        );
+    }
+
+    #[test]
+    fn file_message_replay_threshold_closes_session() {
+        let mut session = reach_input_ready();
+        let generation = session.generation();
+        session
+            .accept_file_message(Action::FileWrite, generation, 0xD4)
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                session.accept_file_message(Action::FileWrite, generation, 0xD4),
+                Err(InputRejection::NonceReplay)
+            );
+        }
+        assert_eq!(session.replay_detections(), 3);
+        assert_eq!(session.state(), SessionState::Closed);
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation, 0xE5),
+            Err(InputRejection::SessionExpired)
+        );
+    }
+
+    #[test]
+    fn close_for_malformed_frame_is_terminal_and_idempotent() {
+        let mut session = reach_input_ready();
+        session.close_for_malformed_frame();
+        assert_eq!(session.state(), SessionState::Closed);
+        // Idempotent: closing again changes nothing.
+        session.close_for_malformed_frame();
+        assert_eq!(session.state(), SessionState::Closed);
+        let generation = session.generation();
+        assert_eq!(
+            session.accept_file_message(Action::FileWrite, generation, 1),
+            Err(InputRejection::SessionExpired)
+        );
+        assert!(session.apply(SessionEvent::InputChannelReady).is_err());
     }
 
     // --- 3. 旧序号：seq 小于等于 last_seq 拒绝 ---
