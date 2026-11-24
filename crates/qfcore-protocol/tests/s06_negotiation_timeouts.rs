@@ -42,6 +42,8 @@ use std::sync::{Arc, Barrier, Mutex};
 const T_MS: u64 = 2_000;
 /// Candidate per-subtype send cap from §6.2.6: 1 initial + at most 2 resends.
 const MAX_SENDS: u32 = 3;
+/// Single request id for the modelled exchange (E-DUP key component).
+const REQUEST_ID: u64 = 0xA11CE;
 /// Single-stage candidate retry bound: 3 sends x 2,000 ms.
 const STAGE_BUDGET_MS: u64 = MAX_SENDS as u64 * T_MS;
 /// Initiator worst-case candidate arithmetic for the four-message flow:
@@ -184,7 +186,9 @@ impl Endpoint {
     /// Attempt to send one message of `subtype`. Returns `None` exactly
     /// when that subtype's budget is exhausted; exhaustion never changes
     /// the endpoint state and never blocks other subtypes (N-C9a rule 1).
-    fn send(&mut self, subtype: Subtype, now: u64) -> Option<Msg> {
+    // The model sets deadlines at the call sites; send time itself
+    // is not consulted here, hence `_now`.
+    fn send(&mut self, subtype: Subtype, _now: u64) -> Option<Msg> {
         if self.sent[subtype.idx()] >= MAX_SENDS {
             return None;
         }
@@ -195,7 +199,7 @@ impl Endpoint {
             subtype,
             from: self.role,
             nonce,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: self.generation,
         })
     }
@@ -286,6 +290,9 @@ impl Endpoint {
         }
         if msg.generation != self.generation {
             return (Rx::RejectedGeneration, None);
+        }
+        if msg.request_id != REQUEST_ID {
+            return (Rx::RejectedPolicy, None);
         }
         if self.seen_nonces.contains(&msg.nonce) {
             return (Rx::RejectedReplay, None);
@@ -474,14 +481,12 @@ struct World {
     rng: Rng,
     profile: NetProfile,
     consec_drops: u32,
-    sent_total: [u32; 4],
     now_ms: u64,
 }
 
 struct WorldOutcome {
     completed: bool,
     time_to_terminal_ms: u64,
-    total_sends: u32,
 }
 
 impl World {
@@ -493,13 +498,11 @@ impl World {
             rng: Rng(seed),
             profile,
             consec_drops: 0,
-            sent_total: [0; 4],
             now_ms: 0,
         }
     }
 
     fn inject(&mut self, msg: Msg) {
-        self.sent_total[msg.subtype.idx()] += 1;
         if self.consec_drops < self.profile.max_consec_loss
             && self.rng.permille() < self.profile.loss_permille
         {
@@ -565,7 +568,6 @@ impl World {
         WorldOutcome {
             completed: self.controller.state == State::Open && self.device.state == State::Open,
             time_to_terminal_ms: self.now_ms,
-            total_sends: self.sent_total.iter().sum(),
         }
     }
 }
@@ -967,7 +969,7 @@ mod tests {
             subtype: Subtype::OpenConfirm,
             from: Role::Device,
             nonce: 2,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.d2c(replay);
@@ -993,7 +995,7 @@ mod tests {
             subtype: Subtype::OpenConfirm,
             from: Role::Device,
             nonce: 99,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.d2c(fresh);
@@ -1005,7 +1007,7 @@ mod tests {
             subtype: Subtype::OpenConfirm,
             from: Role::Device,
             nonce: 100,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.d2c(fresh2);
@@ -1039,7 +1041,7 @@ mod tests {
             subtype: Subtype::OpenConfirm,
             from: Role::Device,
             nonce: 77,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.d2c(late);
@@ -1063,7 +1065,7 @@ mod tests {
             subtype: Subtype::OpenConfirm,
             from: Role::Device,
             nonce: 5,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.d2c(stale);
@@ -1146,7 +1148,7 @@ mod tests {
             subtype: Subtype::Ack,
             from: Role::Controller,
             nonce: 4242,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.c2d(dup_ack);
@@ -1246,6 +1248,7 @@ mod tests {
         let (rx, ack) = h.d2c(select);
         assert_eq!(rx, Rx::Accepted);
         // Ack lost once. At 6,000 ms the device timer fires first
+        let _lost = ack.expect("Ack lost");
         // (Select resend, deadline extended to 8,000 ms); only then does
         // the controller Ack resend arrive inside the window.
         h.at(6_000);
@@ -1360,7 +1363,7 @@ mod tests {
             subtype: Subtype::Select,
             from: Role::Device,
             nonce: 5150,
-            request_id: 0xA11C_E,
+            request_id: REQUEST_ID,
             generation: 1,
         };
         let (rx, reply) = h.d2c(dup_select);
