@@ -72,6 +72,15 @@ enum Role {
     Device,
 }
 
+impl Role {
+    fn idx(self) -> usize {
+        match self {
+            Role::Controller => 0,
+            Role::Device => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Subtype {
     Proposal,
@@ -474,6 +483,26 @@ struct NetProfile {
 /// Discrete-event world: two endpoints + a lossy / delayed / reordering
 /// link. At equal timestamps timers fire before message delivery, matching
 /// the §6.2.6 receive-side rule (`now >= deadline` refuses).
+///
+/// Strict paired comparison (FCN-053-01, QFCORE-ADR-053 §三 Q2.3 discovery
+/// three): the same initial RNG seed does NOT make two `T` values consume
+/// the same per-message disturbances, because `T` changes retransmission
+/// timing and message counts, so the RNG draw order diverges. A
+/// [`Trajectory`] fixes that: one pre-generated disturbance per logical
+/// message, keyed by (subtype, sender role, send ordinal of that subtype
+/// from that role), generated once per exchange independently of `T`.
+/// Every `T` candidate then consumes the identical disturbance for the
+/// same logical send — a strictly paired comparison.
+///
+/// Honest boundary of the keyed trajectory: the profile's consecutive-loss
+/// cap (`max_consec_loss`) is a property of the link's send order, which
+/// itself depends on `T`. It cannot be applied in send order while staying
+/// `T`-independent, so generation applies the cap once, in the fixed
+/// canonical key order (subtype, role, ordinal). The paired runs therefore
+/// share the cap's effect on the same keys, but the cap does not mean
+/// "at most N consecutive drops in wall-clock send order" inside a paired
+/// run. The unpaired `simulate_many` runs keep the original sequential
+/// cap and remain the reference for the published completion table.
 struct World {
     controller: Endpoint,
     device: Endpoint,
@@ -482,6 +511,62 @@ struct World {
     profile: NetProfile,
     consec_drops: u32,
     now_ms: u64,
+    trajectory: Option<Trajectory>,
+    trajectory_ordinals: [[u32; 2]; 4],
+}
+
+/// One pre-generated network disturbance per logical send, keyed by
+/// (subtype index, sender-role index, send ordinal of that subtype from
+/// that role). `entries[s][r][k] = (dropped, one-way delay ms)`.
+/// `TRAJECTORY_MAX_ORDINAL` is 8: the model caps sends at 3 per subtype
+/// per exchange, so ordinals 0..=2 occur; 8 leaves headroom and any
+/// lookup past it falls back to the sequential RNG (never expected —
+/// see `World::inject`).
+const TRAJECTORY_MAX_ORDINAL: usize = 8;
+
+#[derive(Clone)]
+struct Trajectory {
+    entries: [[[(bool, u64); TRAJECTORY_MAX_ORDINAL]; 2]; 4],
+}
+
+fn generate_trajectory(profile: NetProfile, seed: u64) -> Trajectory {
+    let mut rng = Rng(seed);
+    let mut entries = [[[(false, 0u64); TRAJECTORY_MAX_ORDINAL]; 2]; 4];
+    // Canonical key order, independent of T and of send interleaving.
+    // Draw order mirrors World::inject exactly: loss check first (and
+    // a dropped message draws nothing further), then jitter, then the
+    // reorder check. The consecutive-loss cap is applied in this same
+    // canonical order.
+    let mut consec_drops: u32 = 0;
+    for by_subtype in entries.iter_mut() {
+        for by_role in by_subtype.iter_mut() {
+            for slot in by_role.iter_mut() {
+                if consec_drops < profile.max_consec_loss && rng.permille() < profile.loss_permille
+                {
+                    consec_drops += 1;
+                    *slot = (true, 0);
+                    continue;
+                }
+                consec_drops = 0;
+                let mut delay = profile.base_one_way_ms + rng.below(profile.jitter_ms + 1);
+                if rng.permille() < profile.reorder_permille {
+                    delay += profile.reorder_extra_ms;
+                }
+                *slot = (false, delay);
+            }
+        }
+    }
+    Trajectory { entries }
+}
+
+impl Trajectory {
+    fn disturbance(&self, subtype: Subtype, from: Role, ordinal: u32) -> Option<(bool, u64)> {
+        self.entries
+            .get(subtype.idx())
+            .and_then(|by_role| by_role.get(from.idx()))
+            .and_then(|by_ordinal| by_ordinal.get(ordinal as usize))
+            .copied()
+    }
 }
 
 struct WorldOutcome {
@@ -499,10 +584,45 @@ impl World {
             profile,
             consec_drops: 0,
             now_ms: 0,
+            trajectory: None,
+            trajectory_ordinals: [[0; 2]; 4],
         }
     }
 
+    /// Paired-mode constructor: every send consumes the pre-generated
+    /// disturbance for its (subtype, sender, send ordinal) key instead
+    /// of drawing from the sequential RNG. The sequential RNG is kept
+    /// only as the documented fallback for ordinals past
+    /// `TRAJECTORY_MAX_ORDINAL` (not expected: the model caps sends at
+    /// 3 per subtype per exchange).
+    fn with_trajectory(t_ms: u64, profile: NetProfile, trajectory: Trajectory) -> Self {
+        let mut world = Self::new(t_ms, profile, 0);
+        world.trajectory = Some(trajectory);
+        world
+    }
+
     fn inject(&mut self, msg: Msg) {
+        if let Some(trajectory) = &self.trajectory {
+            let ordinal = self.trajectory_ordinals[msg.subtype.idx()][msg.from.idx()];
+            self.trajectory_ordinals[msg.subtype.idx()][msg.from.idx()] += 1;
+            if let Some((dropped, delay)) = trajectory.disturbance(msg.subtype, msg.from, ordinal) {
+                if dropped {
+                    return;
+                }
+                let at = self.now_ms + delay;
+                self.inflight.entry(at).or_default().push(msg);
+                return;
+            }
+            // Ordinal past the pre-generated range: fall back to the
+            // sequential RNG draws. Not expected for this model (3 sends
+            // per subtype per exchange); the fallback keeps the run
+            // total instead of silently dropping the message.
+            debug_assert!(
+                false,
+                "trajectory ordinal {ordinal} past pre-generated range for {:?}/{:?}",
+                msg.subtype, msg.from
+            );
+        }
         if self.consec_drops < self.profile.max_consec_loss
             && self.rng.permille() < self.profile.loss_permille
         {
@@ -585,6 +705,28 @@ fn simulate_many(t_ms: u64, profile: NetProfile, n: usize, seed_base: u64) -> (u
         }
     }
     (completed, total_time)
+}
+
+/// Strictly paired run: every `T` candidate consumes the same
+/// pre-generated trajectories (one per exchange index). The caller
+/// generates the trajectories once from `seed_base` and passes the same
+/// slice to each `T`; the returned completion count is then a comparison
+/// under identical per-message disturbances, not merely the same seed.
+fn simulate_paired_many(t_ms: u64, profile: NetProfile, trajectories: &[Trajectory]) -> usize {
+    let mut completed = 0usize;
+    for trajectory in trajectories {
+        let mut world = World::with_trajectory(t_ms, profile, trajectory.clone());
+        if world.run().completed {
+            completed += 1;
+        }
+    }
+    completed
+}
+
+fn paired_trajectories(profile: NetProfile, n: usize, seed_base: u64) -> Vec<Trajectory> {
+    (0..n)
+        .map(|i| generate_trajectory(profile, seed_base + i as u64 * 0x9E37_79B9))
+        .collect()
 }
 
 /// Direct-drive harness for the deterministic N-* tests: the test decides
@@ -1499,17 +1641,28 @@ mod tests {
 
     #[test]
     fn net_harsh_candidate_table_reports_measured_rates() {
-        // Evidence table for the A-5 choice (same seeds for every T, so
-        // the comparison is paired). Measured 2026-11-25 in this file's
-        // own run (n=200 each, harsh profile: one-way 1,200 ms +
-        // jitter 800 ms, loss 50 permille, bursts <= 2, reorder 100
-        // permille + 500 ms): T=500: 0/200, T=1,000: 0/200,
-        // T=2,000: 175/200, T=4,000: 200/200, T=8,000: 200/200.
-        // T=500/1,000 complete nothing here because the harsh profile's
-        // minimum round trip (2 x 1,200 ms) already exceeds their whole
-        // 3-send stage budget (1,500 / 3,000 ms). The table is printed
-        // so a reviewer can see the numbers without re-running; the
-        // ordering assertions below are what the test enforces.
+        // Evidence table for the A-5 choice. Same seed base for every T,
+        // so the comparison is a reproducible controlled Monte Carlo
+        // comparison — NOT a strictly paired per-message comparison
+        // (the same initial seed does not guarantee the same logical
+        // message sees the same delay / loss / reorder once T changes
+        // retransmission timing and message counts; see
+        // net_harsh_paired_trajectory_t4000_ge_t2000 for the strictly
+        // paired check with a common pre-generated trajectory).
+        // Measured 2026-11-25 in this file's own run (n=200 each, harsh
+        // profile: one-way 1,200 ms + jitter 800 ms, loss 50 permille,
+        // bursts <= 2, reorder 100 permille + 500 ms): T=500: 0/200,
+        // T=1,000: 0/200, T=2,000: 175/200, T=4,000: 200/200,
+        // T=8,000: 200/200.
+        // T=500 completes nothing here because the harsh profile's
+        // minimum round trip (2 x 1,200 ms = 2,400 ms) already exceeds
+        // its whole 3-send stage budget (1,500 ms). T=1,000 also
+        // completes nothing on this fixed seed set, but that is the
+        // measured simulation result, not a minimum-RTT explanation:
+        // 2,400 ms < 3,000 ms, so the minimum round trip fits inside
+        // the T=1,000 stage budget. The table is printed so a reviewer
+        // can see the numbers without re-running; the ordering
+        // assertions below are what the test enforces.
         let mut rates = Vec::new();
         for t in [500u64, 1_000, 2_000, 4_000, 8_000] {
             let (done, _) = simulate_many(t, harsh(), 200, 0xA025);
@@ -1626,9 +1779,124 @@ mod tests {
             );
         }
         // Consequence for the T choice: T=8,000 ms detects the same
-        // failure four times later than T=2,000 ms (47,999 vs 11,999 ms),
-        // while completing no more exchanges on the harsh profile (see
-        // net_harsh_t8000_same_completion_as_t2000). That is the measured
-        // basis for preferring 2,000 ms over larger candidates.
+        // failure four times later than T=2,000 ms (47,999 vs 11,999 ms).
+        // On the harsh profile it does complete more exchanges than
+        // T=2,000 ms (200/200 vs 175/200, see
+        // net_harsh_t8000_completes_more_but_detects_slower) — the
+        // 2,000 ms vs 4,000 ms tradeoff (87.5% vs 100% completion,
+        // 11,999 ms vs 23,999 ms worst-case failure detection) is
+        // recorded in docs/FILE-CHANNEL-NEGOTIATION-v1.md App. C.4
+        // as a draft decision for QFCORE-ADR-054, not decided here.
+    }
+
+    // ---------- FCN-053-01: strictly paired T comparison + large samples ----------
+
+    #[test]
+    fn net_harsh_paired_trajectory_t4000_ge_t2000() {
+        // Strictly paired comparison (FCN-053-01; QFCORE-ADR-053 §三 Q2.3
+        // discovery three): one pre-generated disturbance trajectory per
+        // exchange, consumed identically by both T candidates. Same-seed
+        // runs are only a controlled Monte Carlo comparison; this test is
+        // the paired one. Measured 2026-11-25 in this file's own run
+        // (harsh profile, n=200 trajectories, seed base 0xA025):
+        // T=2,000 ms 185/200 (92.5%, Wilson 95% [88.00%, 95.40%]),
+        // T=4,000 ms 200/200; per-exchange breakdown both=185,
+        // only-T=2,000=0, only-T=4,000=15, neither=0 — T=4,000 completes
+        // every exchange T=2,000 completes, plus 15 more. The paired
+        // rate (92.5%) is higher than the unpaired same-seed rate
+        // (87.5%) because the trajectory set differs; the two tables
+        // must not be mixed. The run is repeated to prove the paired
+        // comparison is deterministic.
+        let trajectories = paired_trajectories(harsh(), 200, 0xA025);
+        let mut both = 0usize;
+        let mut only_2000 = 0usize;
+        let mut only_4000 = 0usize;
+        let mut neither = 0usize;
+        for trajectory in &trajectories {
+            let mut w2 = World::with_trajectory(2_000, harsh(), trajectory.clone());
+            let c2 = w2.run().completed;
+            let mut w4 = World::with_trajectory(4_000, harsh(), trajectory.clone());
+            let c4 = w4.run().completed;
+            match (c2, c4) {
+                (true, true) => both += 1,
+                (true, false) => only_2000 += 1,
+                (false, true) => only_4000 += 1,
+                (false, false) => neither += 1,
+            }
+        }
+        let done_2000 = both + only_2000;
+        let done_4000 = both + only_4000;
+        eprintln!(
+            "paired harsh n=200: T=2000 {done_2000}/200, T=4000 {done_4000}/200 \
+             (both={both} only2000={only_2000} only4000={only_4000} neither={neither})"
+        );
+        assert_eq!(
+            only_2000, 0,
+            "paired harsh: no exchange may complete at T=2,000 ms but fail at T=4,000 ms"
+        );
+        assert!(
+            done_4000 >= done_2000,
+            "paired harsh: T=4,000 ms ({done_4000}/200) must complete at least as many as T=2,000 ms ({done_2000}/200)"
+        );
+        assert_eq!(
+            done_4000, 200,
+            "paired harsh: T=4,000 ms completed {done_4000}/200 (measured 200/200)"
+        );
+        assert!(
+            done_2000 >= 180,
+            "paired harsh: T=2,000 ms completed only {done_2000}/200 (measured 185/200)"
+        );
+        // Determinism: the same trajectories must give the same counts.
+        assert_eq!(
+            simulate_paired_many(2_000, harsh(), &trajectories),
+            done_2000,
+            "paired harsh: T=2,000 ms run must be deterministic"
+        );
+        assert_eq!(
+            simulate_paired_many(4_000, harsh(), &trajectories),
+            done_4000,
+            "paired harsh: T=4,000 ms run must be deterministic"
+        );
+    }
+
+    #[test]
+    fn net_harsh_large_sample_t2000_and_t4000() {
+        // Large-sample check for the QFCORE-ADR-053 §三 Q2.5 suggested
+        // acceptance target (Harsh formally supported only at success
+        // rate >= 95% with the 95% Wilson lower bound >= 95%, on at
+        // least 2,000 independent random samples). Measured 2026-11-25
+        // in this file's own run (harsh profile, n=2,000 each, seed
+        // base 0xA025, unpaired sequential RNG): T=2,000 ms 1778/2000
+        // (88.90%, Wilson 95% [87.45%, 90.20%]) — still below the
+        // suggested 95% target, recorded as-is, no data altered;
+        // T=4,000 ms 1994/2000 (99.70%, Wilson 95% [99.35%, 99.86%])
+        // — clears the suggested target with margin. These are
+        // isolation-model rates, not real-Internet availability.
+        let (done_2000, _) = simulate_many(2_000, harsh(), 2000, 0xA025);
+        let (done_4000, _) = simulate_many(4_000, harsh(), 2000, 0xA025);
+        eprintln!("large-sample harsh n=2000: T=2000 {done_2000}/2000, T=4000 {done_4000}/2000");
+        assert!(
+            (1700..1900).contains(&done_2000),
+            "large-sample harsh: T=2,000 ms completed {done_2000}/2000 (measured 1778/2000, 88.90% — below the suggested 95% target)"
+        );
+        assert!(
+            done_4000 >= 1980,
+            "large-sample harsh: T=4,000 ms completed only {done_4000}/2000 (measured 1994/2000, 99.70%)"
+        );
+    }
+
+    #[test]
+    fn net_moderate_t2000_large_sample_complete() {
+        // Moderate is the recommended formal support envelope (see App.
+        // C.4). Measured 2026-11-25 in this file's own run (n=2,000,
+        // seed base 0xA001): T=2,000 ms completes 2000/2000 (Wilson 95%
+        // lower bound 99.81%), supporting the >= 99% suggested target
+        // for Moderate at this sample size. Isolation model only.
+        let (done, _) = simulate_many(2_000, moderate(), 2000, 0xA001);
+        eprintln!("large-sample moderate n=2000: T=2000 {done}/2000");
+        assert_eq!(
+            done, 2000,
+            "large-sample moderate: T=2,000 ms completed {done}/2000 (measured 2000/2000)"
+        );
     }
 }
