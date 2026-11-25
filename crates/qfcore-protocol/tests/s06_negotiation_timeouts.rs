@@ -12,12 +12,15 @@
 //!   no production `Session` entry point for it, and no such function is
 //!   called or faked here.
 //! * The constants under test (`T_MS = 2,000`, `MAX_SENDS = 3`) are the
-//!   **candidate** values from §6.2.6. QFCORE-ADR-052 **deferred** freezing
-//!   A-5 / A-6 (`DEFERRED / TEST_EVIDENCE_REQUIRED` and
-//!   `DEFERRED / C2_CONSISTENCY_AND_TESTS_REQUIRED`); nothing in this file
-//!   claims they are frozen, claims a production negotiation, or claims a
-//!   production acceptance. The evidence here is what ADR-053 is asked to
-//!   judge: boundary behaviour, the N-C9a / N-C9b distinction, the N-C7
+//!   values from §6.2.6. At QFCORE-ADR-052 time they were **candidates**:
+//!   ADR-052 **deferred** freezing A-5 / A-6 (`DEFERRED /
+//!   TEST_EVIDENCE_REQUIRED` and `DEFERRED /
+//!   C2_CONSISTENCY_AND_TESTS_REQUIRED`). Since then A-6 was frozen by
+//!   QFCORE-ADR-053 and A-5 was frozen by QFCORE-ADR-054 (A-5 = FREEZE
+//!   APPROVED / REGISTRY_SYNC_PENDING / IMPLEMENTATION_NOT_VERIFIED);
+//!   nothing in this file claims a production negotiation, or claims a
+//!   production acceptance. The evidence here is what ADR-053 / ADR-054
+//!   judged: boundary behaviour, the N-C9a / N-C9b distinction, the N-C7
 //!   concurrency bound, and measured false-reject rates for `T = 2,000 ms`
 //!   versus other candidate values under controlled network simulation.
 //! * The controlled network simulation (`World` + `NetProfile`) is
@@ -38,15 +41,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Barrier, Mutex};
 
-/// Candidate wait / retransmission interval from §6.2.6 (NOT frozen).
+/// Wait / retransmission interval from §6.2.6 (FROZEN by QFCORE-ADR-054: T = 2,000 ms; ADR-052-time wording was 'candidate').
 const T_MS: u64 = 2_000;
-/// Candidate per-subtype send cap from §6.2.6: 1 initial + at most 2 resends.
+/// Per-subtype send cap from §6.2.6 (FROZEN by QFCORE-ADR-053: 1 initial + at most 2 resends).
 const MAX_SENDS: u32 = 3;
 /// Single request id for the modelled exchange (E-DUP key component).
 const REQUEST_ID: u64 = 0xA11CE;
-/// Single-stage candidate retry bound: 3 sends x 2,000 ms.
+/// Single-stage retry bound (frozen arithmetic): 3 sends x 2,000 ms = 6,000 ms.
 const STAGE_BUDGET_MS: u64 = MAX_SENDS as u64 * T_MS;
-/// Initiator worst-case candidate arithmetic for the four-message flow:
+/// Initiator worst-case arithmetic for the four-message flow (frozen
+/// per-stage 6,000 ms; the 12,000 ms two-stage sum is NOT a global absolute
+/// timeout — the specified total-loss counterexample is 11,999 ms):
 /// Proposal stage 6,000 ms + OpenConfirm stage 6,000 ms.
 const INITIATOR_WORST_MS: u64 = 2 * STAGE_BUDGET_MS;
 
@@ -1575,15 +1580,16 @@ mod tests {
         assert_eq!(ep.sends(Subtype::Proposal), 3);
     }
 
-    // ---------- constants guard (§6.2.6 candidate values) ----------
+    // ---------- constants guard (§6.2.6 values; FROZEN: A-6 by ADR-053, A-5 by ADR-054) ----------
 
     #[test]
     fn constants_match_doc_section_6_2_6_candidates() {
-        // If the document's candidate values ever change, this test must
-        // fail loudly instead of silently testing different numbers.
-        // These are CANDIDATES (ADR-052 deferred A-5 / A-6 freezing);
-        // the test asserts the model matches the document, not that the
-        // values are frozen.
+        // If the document's frozen values ever change (new ADR), this test
+        // must fail loudly instead of silently testing different numbers.
+        // These were CANDIDATES at ADR-052 time (ADR-052 deferred A-5 /
+        // A-6 freezing); A-6 was frozen by ADR-053 and A-5 by ADR-054 —
+        // see the file header. The test asserts the model matches the
+        // document's frozen values.
         assert_eq!(T_MS, 2_000);
         assert_eq!(MAX_SENDS, 3);
         assert_eq!(STAGE_BUDGET_MS, 6_000);
