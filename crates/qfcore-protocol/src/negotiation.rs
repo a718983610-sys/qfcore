@@ -368,14 +368,18 @@ impl NegotiationError {
 /// the caller; this module holds no send queue and drives no timer
 /// callbacks (decision Q-5).
 ///
-/// `NoSend` means validate-only (B-05): the caller must NOT commit a
-/// nonce or change state for it — it only covers budget-exhausted
-/// lawful repeats. It is NOT the action for "accept but send nothing"
+/// `NoSend` means validate-only (B-05): it suppresses the send and
+/// the record transition only — it does NOT exempt the frame from
+/// the step-9 nonce submission. An ACCEPT decision carrying
+/// `NoSend` still goes through the dispatcher's step-9 final check,
+/// registration and idle refresh (§6.2.12, corrected by
+/// STGB-ACC-01: the budget rule of §6.2.6 limits sends, it does not
+/// create an unregistered-ACCEPT exception). It is NOT the action
+/// for "accept but send nothing"
 /// in general: a lawful explicit rejection uses [`NegotiationAction::TerminateExchange`]
 /// (commit + move to `Rejected`), and an idempotent duplicate received
 /// while already `Open` uses [`NegotiationAction::Ignore`] (commit, no
-/// state change). The distinction matters because the isolation driver
-/// short-circuits `NoSend` before the step-9 commit.
+/// state change).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NegotiationAction {
     /// Send a Select. The Select's content (selected version,
@@ -1195,8 +1199,10 @@ pub fn on_timeout(
 /// `Proposed`) moves the record to `Rejected` and ends the exchange;
 /// no further message is sent. A budget-exhausted lawful repeat
 /// (`NoSend`) keeps the state and the deadline untouched — budget
-/// exhaustion is not a terminal state (N-C9a) — and the caller must
-/// not commit a nonce for it (validate-only, B-05).
+/// exhaustion is not a terminal state (N-C9a). The record
+/// transition is a no-op for `NoSend`, but the dispatcher's step-9
+/// nonce submission is a separate step and still runs for it
+/// (STGB-ACC-01).
 pub fn apply_accepted(
     record: &mut NegotiationStateRecord,
     msg: &NegotiationMessage,
@@ -2013,9 +2019,10 @@ pub enum NegotiationDispatchOutcome {
     /// `Ignore` / `TerminateExchange`).
     Accept { sends: Vec<NegotiationSubtype> },
     /// ACCEPT with `NoSend` (validate-only, B-05): a budget-exhausted
-    /// lawful repeat. No nonce was committed, no state changed, no
-    /// send is required. The exchange stays alive on that ground
-    /// alone.
+    /// lawful repeat. The step-9 nonce submission DID run (final
+    /// check, registration, idle refresh — STGB-ACC-01), but no
+    /// state changed and no send is required. The exchange stays
+    /// alive on that ground alone.
     AcceptValidateOnly,
     /// REJECT_KEEP: unlawful message, state unchanged; no nonce, no
     /// idle refresh.

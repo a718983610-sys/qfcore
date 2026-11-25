@@ -1631,6 +1631,51 @@ impl Session {
         Ok(())
     }
 
+    /// Map a step-9 commit failure to the dispatcher outcome
+    /// (shared by the send and validate-only ACCEPT paths,
+    /// STGB-ACC-01). The U-06 case was already counted exactly
+    /// once inside the commit (its step (4)); the lease / idle
+    /// cases were already closed by the commit's step (1).
+    fn negotiation_commit_error_outcome(
+        &mut self,
+        rejection: InputRejection,
+    ) -> NegotiationDispatchOutcome {
+        match rejection {
+            InputRejection::NonceReplay => {
+                // U-06 already counted exactly once inside the
+                // commit (step 4).
+                self.audit_negotiation("replay", "u-06-step9-recheck");
+                NegotiationDispatchOutcome::Replay
+            }
+            InputRejection::GenerationMismatch => {
+                self.audit_negotiation("e-gen-gen", "generation-changed-before-commit");
+                NegotiationDispatchOutcome::RejectKeep {
+                    error: NegotiationError::GenerationMismatch,
+                }
+            }
+            InputRejection::LeaseExpired => {
+                // The commit already closed the session (step-1
+                // lease close).
+                self.audit_negotiation("lease-expired", "lease-expired-before-commit");
+                NegotiationDispatchOutcome::RejectTerminal {
+                    error: NegotiationError::LeaseExpired,
+                }
+            }
+            InputRejection::SessionExpired => {
+                // The commit already closed the session (step-1
+                // idle close).
+                self.audit_negotiation("idle-expired", "idle-expired-before-commit");
+                NegotiationDispatchOutcome::SessionClosed
+            }
+            _ => {
+                self.audit_negotiation("default-reject", "commit-recheck-denied");
+                NegotiationDispatchOutcome::RejectKeep {
+                    error: NegotiationError::DefaultRejection,
+                }
+            }
+        }
+    }
+
     /// The negotiation dispatcher (design §5, steps 5..10; SB-RW1-02
     /// v2 order; REWORK-2 merged U-06 rule). One `&mut self` call
     /// IS the session lock: steps 5..10 run in this single call, so
@@ -1826,8 +1871,20 @@ impl Session {
             PrecheckOutcome::Accept { action } => {
                 let action = action.clone();
                 if action == NegotiationAction::NoSend {
-                    // Validate-only (B-05): no commit, no state
-                    // change, no send.
+                    // Validate-only (B-05, corrected by
+                    // STGB-ACC-01): the send budget is exhausted,
+                    // so nothing is sent and the record does not
+                    // transition — but the decision is still an
+                    // ACCEPT, so the §6.2.12 step-9 submission
+                    // runs in full (final nonce check,
+                    // registration, idle refresh). A nonce the
+                    // step-9 recheck finds already seen takes
+                    // the U-06 path inside the commit.
+                    if let Err(rejection) =
+                        self.commit_negotiation_nonce(envelope_generation, frame_nonce)
+                    {
+                        return self.negotiation_commit_error_outcome(rejection);
+                    }
                     self.audit_negotiation("accept", "validate-only-nosend");
                     return NegotiationDispatchOutcome::AcceptValidateOnly;
                 }
@@ -1841,40 +1898,7 @@ impl Session {
                 if let Err(rejection) =
                     self.commit_negotiation_nonce(envelope_generation, frame_nonce)
                 {
-                    return match rejection {
-                        InputRejection::NonceReplay => {
-                            // U-06 already counted exactly once
-                            // inside the commit (step 4).
-                            self.audit_negotiation("replay", "u-06-step9-recheck");
-                            NegotiationDispatchOutcome::Replay
-                        }
-                        InputRejection::GenerationMismatch => {
-                            self.audit_negotiation("e-gen-gen", "generation-changed-before-commit");
-                            NegotiationDispatchOutcome::RejectKeep {
-                                error: NegotiationError::GenerationMismatch,
-                            }
-                        }
-                        InputRejection::LeaseExpired => {
-                            // The commit already closed the session
-                            // (step-1 lease close).
-                            self.audit_negotiation("lease-expired", "lease-expired-before-commit");
-                            NegotiationDispatchOutcome::RejectTerminal {
-                                error: NegotiationError::LeaseExpired,
-                            }
-                        }
-                        InputRejection::SessionExpired => {
-                            // The commit already closed the session
-                            // (step-1 idle close).
-                            self.audit_negotiation("idle-expired", "idle-expired-before-commit");
-                            NegotiationDispatchOutcome::SessionClosed
-                        }
-                        _ => {
-                            self.audit_negotiation("default-reject", "commit-recheck-denied");
-                            NegotiationDispatchOutcome::RejectKeep {
-                                error: NegotiationError::DefaultRejection,
-                            }
-                        }
-                    };
+                    return self.negotiation_commit_error_outcome(rejection);
                 }
                 // Step 10: apply the transition. The send list is
                 // derived from the budget BEFORE the commit (the
@@ -1962,7 +1986,9 @@ impl Session {
     /// file business, the OPEN gate -> the existing file path. The
     /// OPEN gate runs BEFORE any file side effect and BEFORE the
     /// file nonce is consumed (IMP-001-03): a gate denial costs no
-    /// nonce and leaves no file trace. The router's pre-gate checks
+    /// nonce and leaves no file trace. The gate also judges
+    /// authorization validity from the same exogenous
+    /// `authorization_expired` input (STGB-ACC-02). The router's pre-gate checks
     /// mirror the adapter's Steps 1..6 in the same order, so a
     /// negotiation frame and a file frame are judged by the same
     /// binding rules (the adapter re-checks all of them when the
@@ -2106,7 +2132,7 @@ impl Session {
         // it must not be reused for another frame or another
         // generation (S-06, S-08) — the gate already verified it
         // against the live session in this same call.
-        let _snapshot = match self.open_gate(envelope.generation, snapshot) {
+        let _snapshot = match self.open_gate(envelope.generation, snapshot, authorization_expired) {
             Ok(snapshot) => snapshot,
             Err(route) => return route,
         };
@@ -2132,9 +2158,26 @@ impl Session {
     /// (b) generation mismatch -> SESSION_EXPIRED (old) /
     /// POLICY_DENIED (new, not yet negotiated, row C-c); lease ->
     /// LeaseExpired + close; idle -> SessionExpired + close; (a)
-    /// current generation not OPEN -> POLICY_DENIED; snapshot
+    /// current generation not OPEN -> POLICY_DENIED; authorization
+    /// validity (STGB-ACC-02: determinable from live state, then
+    /// the caller's expiry judgement) -> POLICY_DENIED; snapshot
     /// verification (S-01..S-06, S-08) when one is presented;
     /// live-state verification (S-08) when none is.
+    ///
+    /// The authorization-validity step mirrors the E-PRE order
+    /// (authorization before expiry) and sits after the
+    /// session-state and channel-state checks, so the frozen
+    /// Closed / generation / lease / idle priority is untouched:
+    /// first the validity must be credibly determinable — an
+    /// authorization snapshot bound to this session at the
+    /// current generation must be attached; without one the gate
+    /// FAILS CLOSED, and the snapshot=None live path below must
+    /// not wave a frame through on the OPEN record alone. Then
+    /// the caller's exogenous `authorization_expired` judgement
+    /// is applied (the gate never compares `now_ms` with
+    /// `expires_at_ms` itself, CODE-001-D; without a trustworthy
+    /// judgement the caller passes `true`). Both denials cost no
+    /// nonce, refresh no idle and never reach the adapter.
     ///
     /// The gate NEVER consults the record's `deadline_ms`
     /// (SNAP-04e): an already-OPEN channel must not be refused
@@ -2147,6 +2190,7 @@ impl Session {
         &mut self,
         generation: u64,
         snapshot: Option<&NegotiationOpenSnapshot>,
+        authorization_expired: bool,
     ) -> Result<NegotiationOpenSnapshot, FileControlRoute> {
         let was_closed = self.state == SessionState::Closed;
         // (d) Session already closed. `closed: false`: this call did
@@ -2210,6 +2254,39 @@ impl Session {
         };
         if !record_open {
             self.audit_negotiation("gate", "gate-deny-not-open");
+            return Err(FileControlRoute::Rejected {
+                code: "POLICY_DENIED",
+                closed: false,
+            });
+        }
+        // Authorization validity (STGB-ACC-02), mirroring the
+        // E-PRE order (authorization, then expiry) after the
+        // session-state and channel-state checks above:
+        // (i) the validity must be credibly determinable from
+        // live state — an authorization snapshot bound to this
+        // session at the current generation must be attached.
+        // Without one there is nothing to judge validity
+        // against, so the gate FAILS CLOSED; in particular the
+        // snapshot=None live path below must not wave a frame
+        // through on the OPEN record alone.
+        // (ii) the caller's exogenous expiry judgement (the
+        // gate never compares `now_ms` with `expires_at_ms`
+        // itself, CODE-001-D; without a trustworthy judgement
+        // the caller passes `true`).
+        // Both denials are POLICY_DENIED, cost no nonce, refresh
+        // no idle and never reach the adapter.
+        let authorization_bound = self.authorization.as_ref().is_some_and(|auth| {
+            auth.generation() == self.generation && auth.session_id() == self.session_id
+        });
+        if !authorization_bound {
+            self.audit_negotiation("gate", "gate-deny-authorization-undetermined");
+            return Err(FileControlRoute::Rejected {
+                code: "POLICY_DENIED",
+                closed: false,
+            });
+        }
+        if authorization_expired {
+            self.audit_negotiation("gate", "gate-deny-authorization-expired");
             return Err(FileControlRoute::Rejected {
                 code: "POLICY_DENIED",
                 closed: false,
