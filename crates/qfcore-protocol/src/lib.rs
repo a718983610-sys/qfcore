@@ -1662,6 +1662,13 @@ impl Session {
     /// Exactly one audit event is recorded per call (the first
     /// matching category), stamped with the generation live at that
     /// moment.
+    ///
+    /// Eight inputs (role, versions, body, envelope generation,
+    /// envelope session id, frame nonce, authorization-expired
+    /// flag) are the frozen dispatcher contract (B-01/B-02/SB-RW1);
+    /// bundling them would change the approved interface, so the
+    /// argument-count lint is allowed here with this reason.
+    #[allow(clippy::too_many_arguments)]
     pub fn receive_negotiation_frame(
         &mut self,
         role: NegotiationRole,
