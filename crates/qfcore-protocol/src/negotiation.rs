@@ -63,6 +63,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::file_adapter::FileReceiveOutcome;
 use crate::{ANOMALY_CLOSE_THRESHOLD, NONCE_RETENTION_MS};
 
 /// Negotiation kind byte (A-1): `0x09` routes to the session-level
@@ -1385,7 +1386,11 @@ pub fn apply_terminal_rejection(record: &mut NegotiationStateRecord, _error: &Ne
 
 /// Whether this end may receive this subtype (E-ROLE): the controller
 /// receives Select / OpenConfirm; the device receives Proposal / Ack.
-fn role_accepts(role: NegotiationRole, subtype: NegotiationSubtype) -> bool {
+///
+/// Stage B: public so the Session dispatcher (`Session::
+/// receive_negotiation_frame`) can run the same E-ROLE pre-scan the
+/// Stage A isolation driver runs; the rule itself is unchanged.
+pub fn role_accepts(role: NegotiationRole, subtype: NegotiationSubtype) -> bool {
     match role {
         NegotiationRole::Controller => matches!(
             subtype,
@@ -1910,6 +1915,207 @@ fn decide_device_open(
         _ => PrecheckOutcome::RejectKeep {
             error: NegotiationError::DefaultRejection,
         },
+    }
+}
+
+// --- Stage B: isolated Session wiring types ---------------------------
+// QFCORE-IMP-CODE-GATE-001-STAGE-B-REWORK-2: APPROVED (STAGE-B ISOLATED
+// SESSION INTEGRATION / IMPLEMENTATION AUTHORIZED). The types below are
+// the Session-facing contracts for the Stage B dispatcher
+// (`Session::receive_negotiation_frame`), the router
+// (`Session::route_file_control_frame`), the OPEN snapshot
+// (`NegotiationOpenSnapshot`) and the timeout wrapper
+// (`Session::negotiation_on_timeout`). They are pure data: they carry
+// no I/O, and the dispatcher/router perform only synchronous in-memory
+// work inside the caller's `&mut Session` borrow (the session lock);
+// actual sends happen outside the lock (B-03 §3.2 C-4). The §6 wire
+// text and the seven frozen parameters (A-1..A-7) are unchanged by
+// this section.
+
+/// Audit category for a negotiation error (the same mapping the Stage A
+/// isolation driver uses). The dispatcher records exactly one audit
+/// event per call, under the first matching category only.
+pub fn error_category(error: &NegotiationError) -> &'static str {
+    match error {
+        NegotiationError::Shape => "shape",
+        NegotiationError::Role => "role",
+        NegotiationError::DuplicateContentChanged => "e-dup",
+        NegotiationError::SelectSemantics => "e-select",
+        NegotiationError::AckSemantics => "e-ack",
+        NegotiationError::OpenConfirmSemantics => "e-openconfirm",
+        NegotiationError::NoCommonVersion => "e-nocommon",
+        NegotiationError::DefaultRejection => "default-reject",
+        NegotiationError::GenerationMismatch => "e-gen-gen",
+        NegotiationError::SessionIdMismatch => "e-gen-id",
+        NegotiationError::Replay => "replay",
+        NegotiationError::Timeout => "timeout",
+        NegotiationError::FrameMalformed => "e-frame",
+        NegotiationError::NotAFileFrame => "not-a-file-frame",
+        NegotiationError::LeaseExpired => "lease-expired",
+        NegotiationError::IdleExpired => "idle-expired",
+    }
+}
+
+/// One negotiation audit event (B-05 §2.6 S-10 observability). The
+/// session keeps an append-only log of these; entries are stamped with
+/// the session generation live when the event was recorded, so a later
+/// generation cannot be confused with an earlier one. Category/reason
+/// are the same short static strings the Stage A isolation driver
+/// used; no event-name enum exists yet (B-05 §3.1 item 4: the name
+/// set is OPEN), so tests assert on the (category, reason) pair,
+/// never on a not-yet-defined enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiationAuditEvent {
+    /// Session generation live when the event was recorded.
+    pub generation: u64,
+    /// Audit category (one of the `error_category` strings, or
+    /// `"accept"` / `"replay"` / `"session"` / `"gate"` / `"route"`).
+    pub category: &'static str,
+    /// Short static reason (for example `"u-06-seen-frame-nonce"`).
+    pub reason: &'static str,
+}
+
+/// An OPEN-channel admission snapshot (B-05 §2.6, S-01..S-10). Captured
+/// by `Session::capture_open_snapshot` in the same session lock that
+/// observed the channel OPEN, and verified by the router's OPEN gate
+/// before any file frame is admitted. The snapshot is evidence, not
+/// authority: verification always re-checks the live session (S-08),
+/// so a snapshot can never admit a frame after the session closed,
+/// re-authenticated, or let its lease/idle lapse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiationOpenSnapshot {
+    /// Session the snapshot was captured for (S-01).
+    pub session_id: [u8; 16],
+    /// Generation the snapshot was captured for (S-02, S-06).
+    pub generation: u64,
+    /// Exchange that opened the channel (S-03).
+    pub request_id: u128,
+    /// Selected version; must be `SELECTED_VERSION_V2` (S-03).
+    pub selected_version: u16,
+    /// Whether the channel was OPEN at capture time.
+    pub open: bool,
+    /// Monotonic ms at capture time (S-04 anchor). Expiry itself is
+    /// judged from the live lease/idle at verification time, never by
+    /// comparing this value to a wall clock.
+    pub captured_at_ms: u64,
+}
+
+/// Outcome of one `Session::receive_negotiation_frame` call (design §8
+/// three precheck kinds, plus the dispatcher-level dispositions).
+/// Exactly one variant is produced per call; there is no fourth kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NegotiationDispatchOutcome {
+    /// ACCEPT: the frame was accepted, the nonce was committed (step
+    /// 9) and the record transitioned (step 10). `sends` lists, in
+    /// order, the subtypes the caller must now transmit (each with a
+    /// FRESH outer frame nonce; the shared send budget was already
+    /// consumed); empty when the action sends nothing (`OpenChannel` /
+    /// `Ignore` / `TerminateExchange`).
+    Accept { sends: Vec<NegotiationSubtype> },
+    /// ACCEPT with `NoSend` (validate-only, B-05): a budget-exhausted
+    /// lawful repeat. No nonce was committed, no state changed, no
+    /// send is required. The exchange stays alive on that ground
+    /// alone.
+    AcceptValidateOnly,
+    /// REJECT_KEEP: unlawful message, state unchanged; no nonce, no
+    /// idle refresh.
+    RejectKeep { error: NegotiationError },
+    /// REJECT_TERMINAL: unlawful message, the record moved to
+    /// `Rejected` in the same call; no nonce, no idle refresh.
+    RejectTerminal { error: NegotiationError },
+    /// U-06: the frame nonce was already seen. The replay was counted
+    /// exactly once (`note_replay`); the session may have closed at
+    /// the cumulative threshold. No nonce, no state transition.
+    Replay,
+    /// The session was already Closed when the frame arrived.
+    SessionClosed,
+}
+
+impl NegotiationDispatchOutcome {
+    /// Wire code for this outcome (`ACCEPT` for both accept kinds;
+    /// the error's wire code for rejections; `NONCE_REPLAY` for a
+    /// replay; `SESSION_EXPIRED` for an already-closed session).
+    pub fn wire_code(&self) -> &'static str {
+        match self {
+            Self::Accept { .. } | Self::AcceptValidateOnly => "ACCEPT",
+            Self::RejectKeep { error } | Self::RejectTerminal { error } => error.wire_code(),
+            // U-06: the input-rejection wire code, not the generic
+            // `NegotiationError::Replay` mapping (which is
+            // POLICY_DENIED).
+            Self::Replay => "NONCE_REPLAY",
+            Self::SessionClosed => "SESSION_EXPIRED",
+        }
+    }
+}
+
+/// Outcome of one `Session::negotiation_on_timeout` call (M-04a-TIMER).
+/// (`NegotiationAction` is not `Copy`, so this enum is not either.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NegotiationTimeoutOutcome {
+    /// No exchange is waiting (no record, or the record is
+    /// `Unnegotiated` / `Rejected` / already `Open`): nothing to
+    /// resend, nothing changed.
+    NoPendingExchange,
+    /// The waiting exchange still has resend budget: the caller must
+    /// transmit the action's message with a FRESH outer frame nonce.
+    /// The budget was consumed and the wait deadline restarted
+    /// (`now + 2,000 ms`, A-5) inside this call.
+    Resend(NegotiationAction),
+    /// The lease expired: the negotiation moved to `Rejected` and the
+    /// session closed (M-04b).
+    LeaseExpired,
+    /// The idle timeout expired: the negotiation moved to `Rejected`
+    /// and the session closed (M-04c).
+    IdleExpired,
+}
+
+/// Outcome of one `Session::route_file_control_frame` call (design
+/// §4.1). The router is the single production entry for file-control
+/// frames (scheme W, W-1): every production file frame must pass
+/// through it, and the OPEN gate runs inside it before any file path.
+/// The router itself calls the existing file path
+/// (`FileTransferAdapter::receive_wire_frame`); the caller never
+/// touches it directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileControlRoute {
+    /// kind `0x09`: the frame was dispatched to the negotiation
+    /// dispatcher; the outcome is attached. No file path was touched.
+    Negotiated(NegotiationDispatchOutcome),
+    /// kind `0x01`–`0x08`: the OPEN gate passed and the existing file
+    /// path accepted the frame. Carries the adapter's outcome.
+    FileAccepted(FileReceiveOutcome),
+    /// Rejected at the router. `code` is the wire code
+    /// (`POLICY_DENIED` / `SESSION_EXPIRED` / `LEASE_EXPIRED` /
+    /// `MALFORMED_FRAME` / `FRAME_TOO_LARGE`); `closed` says whether
+    /// this call closed the session. No nonce was consumed and no
+    /// file side effect happened.
+    Rejected { code: &'static str, closed: bool },
+    /// Decoded, but not a file-business Control frame (design §6.3):
+    /// a local routing error, not a wire error. The session was not
+    /// closed, no nonce was consumed, no negotiation state changed.
+    NotAFileFrame,
+}
+
+/// The subtype an ACCEPT action requires the caller to send, if any.
+/// `OpenChannel` / `Ignore` / `TerminateExchange` / `NoSend` send
+/// nothing; every other action sends exactly one subtype (direct
+/// sends and resends alike; `ResendSame { subtype }` spells the
+/// subtype out).
+pub fn action_send_subtype(action: &NegotiationAction) -> Option<NegotiationSubtype> {
+    match action {
+        NegotiationAction::SendSelect | NegotiationAction::ResendSelect => {
+            Some(NegotiationSubtype::Select)
+        }
+        NegotiationAction::SendAck | NegotiationAction::ResendAck => Some(NegotiationSubtype::Ack),
+        NegotiationAction::SendOpenConfirm | NegotiationAction::ResendOpenConfirm => {
+            Some(NegotiationSubtype::OpenConfirm)
+        }
+        NegotiationAction::ResendProposal => Some(NegotiationSubtype::Proposal),
+        NegotiationAction::ResendSame { subtype } => Some(*subtype),
+        NegotiationAction::OpenChannel
+        | NegotiationAction::Ignore
+        | NegotiationAction::TerminateExchange
+        | NegotiationAction::NoSend => None,
     }
 }
 
