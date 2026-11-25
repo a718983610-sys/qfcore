@@ -1,6 +1,7 @@
 # 会话级协商分发器设计稿 v1（DRAFT）
 
 - **状态：DRAFT（草稿，未批准）**——本稿仅为实施门禁第 2 步的设计稿，不得据此写代码、不得改 `.proto`、不得占用新 kind、不得改已冻结值。批准须经 GPT 裁决（预期登记号 QFCORE-IMP-GATE-001）。
+- **修订 fix1（2026-11-25，IMP-001-01～03 整改）**：按 QFCORE-IMP-GATE-001 裁决（2026-11-24）三项阻塞整改本稿文字，仍为 DRAFT，须经 GPT 最小差异复核后才可转为批准设计；本次修订只改本稿文字，不改 §6 技术正文、不改协商稿正文、不改任何代码。
 - **依据**：`docs/FILE-CHANNEL-NEGOTIATION-v1.md` §6.2.11（会话级协商分发器，FCN-050-02 修订）与 §6.2.12（nonce 提交顺序与 idle 副作用）为唯一权威来源；本稿是其实施侧展开，不改判 §6、不新增线缆规则。§6 与本稿冲突时以 §6 为准。
 - **基线**：分支 `feat/s06-imp-dispatcher-design`，父提交 `c7eaab44`（feat/s06-negotiation-fix14 HEAD）；§6 技术正文 215,148 字节、SHA-256 `d123a8f12b270668fa0c465da4dc3b7ea48dae1ad9c0bf2495e36dec90ef5b53`；main `f429bf9` 未变。
 - **已冻结参数（本稿直接引用，不复核）**：A-1 kind `0x09`、A-2 OpenConfirm 子类型 `0x04`、A-3 protocol_id `0x0001`、A-4 能力证明有效期上限 300 秒、A-5 T = 2,000 ms（`T_proposal = T_select_wait = T_openconfirm_wait = 2,000 ms`）、A-6 `MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE = 3`、A-7 协商 body 上限 256 字节。七项均已完成设计层冻结（A-1／A-2／A-3／A-4／A-7 ADR-052；A-6 ADR-053；A-5 ADR-054）。规范基线 QFCORE-FCN-WIRE-DESIGN-v1.0.0（APPROVED (DESIGN BASELINE)，登记锚点 `c85b73f`）。
@@ -59,11 +60,21 @@
 - **共享入口的复用与禁区**：分发器第 1–2 步沿用 `receive_wire_frame` 同款可信帧解析与会话归属检查（LP4／信封／Control 解码、`input_type == FILE_OPERATION`、`input_seq == 0`、信封与内层代次一致；`session_id` 逐字节一致），但不得复用其 Step 7 之后的文件 kind 顺序。`Session::accept_file_frame`／`accept_file_message` 的既有实现不改；分发器在第 5 步调用 `accept_file_frame` 的预检链时，授权检查须由 §6 的会话级 OR 授权预检入口显式执行（见 §7），不得读成“调用 `accept_file_frame(None)` 即自动完成”。
 - **文件业务的开放门不变**：文件消息的准入检查读会话级协商状态记录（§2）；未开放时文件业务消息不得进入传输路径。下载触发的交付机制仍为独立实施依赖 DEP-FCN-047-04，不在本稿内解决。
 
+### 4.1 文件业务 OPEN 前置门的会话级入口接线位置（IMP-001-03，QFCORE-IMP-GATE-001 限定整改）
+
+可信文件 Control 帧的会话级路由入口（候选名 `Session::route_file_control_frame`，实施时可改名但须保持同一合同）是文件业务 OPEN 前置门的唯一执行位置，接线顺序如下：
+
+1. 入口位于第 1–2 步（可信帧解析与会话归属）之后、kind 分流（第 3 步，§3.1）处：可信文件 Control 帧先进入本会话级路由入口，再按 kind 分流——kind `0x09` 进入独立协商分发器；kind `0x01`–`0x08` 先执行 OPEN 前置门检查，再进入既有 `FileAdapter`。
+2. OPEN 前置门检查内容：读 §2 的会话级协商状态记录，检查本次会话当前代次是否已开放（`OPEN`）且 `generation` 与当前代次一致；未开放或代次不符 → 拒绝并不进入传输路径（`POLICY_DENIED`，状态不变，不消耗 nonce，不产生任何文件副作用）。
+3. 该检查发生在既有 `accept_file_message()` 消耗 nonce 和任何文件副作用之前——即在 `FileAdapter::receive_wire_frame` 的 Step 10 choke 点之前；未通过 OPEN 门的消息永远到不了 choke 点。
+4. 该检查与重鉴权／关闭的状态变化共享同一同步边界（§5 同步边界，同一会话锁内执行）：重鉴权进入新代次或会话关闭使 OPEN 状态失效时，并发到达的文件业务帧不得在旧 OPEN 判定下进入传输路径；检查与状态变化之间不得有 await／让出／跨线程交错。
+5. 本项只写清设计落点，不改代码：不更改 `FileMessageKind::required_action()` 或 `is_receiver_kind()`，不给 `0x09` 增加文件 kind 映射（`from_byte()` 仍只映射 `0x01`–`0x08`），不改 `Session::accept_file_frame`／`accept_file_message` 的既有实现；未来实际接线代码的修改须在单独的代码实施门禁中申请。
+
 ## 5. 唯一接收调用链（十步，不得调换顺序）
 
 以下为 §6.2.11 唯一接收调用链的实施侧复述，权威定义见 §6.2.11／§6.2.10／§6.2.12：
 
-1. **可信帧解析**（Step 1–4）：沿用 `receive_wire_frame` 同款解码与检查；失败按 E-FRAME 处置；
+1. **可信帧解析**（Step 1–4）：沿用 `receive_wire_frame` 同款解码与检查；须区分两种失败（IMP-001-01，见 §6.3）：(a) 解码成功，但不是文件业务 Control，或 `input_type != FILE_OPERATION` → 本地 `NotAFileFrame`，不关闭 Session、不消耗 nonce、不改协商状态（本地路由错误，不是线上 `MALFORMED_FRAME`）；(b) LP4／Envelope／Control 真正畸形、`input_seq != 0` 或内外 generation 不一致 → `MALFORMED_FRAME`，关闭 Session。两类不得混同；
 2. **会话归属**（Step 5）：`session_id` 逐字节一致；不足 16 字节按帧层关闭，其余不匹配按 E-GEN-ID 处置；
 3. **kind 识别**（Step 6）：见 §3.1 分流表；
 4. **协商子类型与角色检查**（E-ROLE）：见 §3.2；
@@ -75,6 +86,8 @@
 10. **协商状态处理**（ACCEPT：执行已通过预检的合法新消息或合法语义重发的状态转移；REJECT_TERMINAL：在同一同步边界内执行权威表要求的已拒绝转移，不登记新 nonce、不刷新 idle；REJECT_KEEP：无状态动作，保持当前状态；均按 §6.2.4／§6.2.10）。
 
 **同步边界**：协商状态验证、nonce 重放检查、nonce 登记及相应状态更新，须在同一个同步边界内完成——状态验证 → 重放检查 → 登记 → 状态更新，四步之间不得有 await／让出／跨线程交错，不得被另一条 QUIC stream 的处理插入；并发到达的两帧不得各自通过重复检查后重复登记同一 nonce；并发到达的同一交换同一子类型的两条合法重复消息，须经会话接收路径串行化（见 §6.2.6 N-C7）。本端等待时限与已拒绝状态的复核也在同一同步边界内：执行第 9–10 步之前，须在该边界内复核本次交换尚未超过等待时限、且未进入已拒绝——已经超时的交换不得被并发到达的合法消息复活，已拒绝的交换不得被并发消息改变状态；复核失败时按 E-TIMEOUT／已拒绝行处置，不登记新 nonce、不刷新 idle。
+
+**同步边界实现策略（IMP-001-02，QFCORE-IMP-GATE-001 限定整改；选定策略 A）**：本稿选定策略 A——**同一会话锁内完成所有依赖可变协商状态的第 8～10 步判定与提交**。第 8 步产生的 ACCEPT 只是暂定判定，只有在同一会话锁内随即完成第 9 步最终 nonce 提交与第 10 步状态转移后才生效；第 8 步的暂定结果不得在锁外被另一帧复用、不得跨锁提交。策略 B（第 8 步产生带状态修订号的暂定结果、第 9 步验证修订号）本次不采用，不作为并列合法选择。十步逻辑顺序不变。第 9 步的“重新检查新鲜度”就是在该同一会话锁内对以下全部依赖状态的重新执行语义判定，不是只复核 nonce：当前状态、交换 ID（`negotiation_request_id`）、已接受的规范化 body、选定版本、剩余发送预算、代次及绝对截止（`now >= deadline` 拒绝迟到消息）。其中任一项在锁内复核时与第 8 步暂定判定所依据的状态不一致 → 丢弃暂定 ACCEPT，重新执行依赖状态的语义判定（按重新判定后的三类结果处置；不得沿用过时的 ACCEPT 提交）。授权失效或重鉴权同样在该同一会话锁内生效：授权失效、重鉴权进入新代次、会话关闭均须先于第 9–10 步的提交被该锁内的复核观察到，不得在验证与提交之间被绕过——即验证通过后、提交完成前发生的授权失效或重鉴权，必须使本次提交失败（按 E-PRE／E-GEN-GEN 行处置，不登记新 nonce）。并发示例：两个不同 QUIC stream 几乎同时递交同一交换的 Select，第一条在锁内完成第 8～10 步、状态转为 `OPEN_PENDING_PEER` 后，第二条进入同一锁时复核到当前状态已变，必须重新执行语义判定（按 §6.2.4 分表，该状态下再收 Select 为默认状态拒绝／已拒绝行处置），不得沿用其第 8 步暂定 ACCEPT 提交。
 
 ## 6. 错误映射（以 §6.2.10 统一表为准）
 
@@ -92,7 +105,7 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 
 一条消息可能同时触发多个错误类别时，按以下顺序判定，取第一个匹配的类别，审计记该类别，不得同时记两个类别、不得由实现自选（§6.2.10）：
 
-1. E-FRAME（帧层解码）→ `MALFORMED_FRAME`＋关闭；
+1. E-FRAME（帧层解码）→ `MALFORMED_FRAME`＋关闭；**仅限真正畸形帧**（LP4／Envelope／Control 真正畸形、`input_seq != 0` 或内外 generation 不一致，见 §6.3）。解码成功但不是文件业务 Control、或 `input_type != FILE_OPERATION` 的非文件帧不属于本项，走本地 `NotAFileFrame`（不关闭、不消耗 nonce、不改协商状态），不得按本项关闭 Session；
 2. E-GEN-ID（会话绑定）→ 见 §6.1；
 3. E-FRAME-kind（kind 解析与分流）→ 见 §3.1；
 4. E-ROLE（子类型与角色）→ `POLICY_DENIED`，状态不变，不消耗 nonce；
@@ -103,11 +116,24 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 9. E-SELECT／E-ACK／E-OPENCONFIRM／E-NOCOMMON（语义错误与合法明确拒绝；合法明确拒绝走 ACCEPT 路径，不是语义错误）；
 10. 默认状态拒绝（§6.2.4 分表未列的组合一律 `POLICY_DENIED`，下一状态“不变”，记审计；权威表明确要求进入已拒绝的组合不属于默认拒绝，见 E-SELECT 行）。
 
+### 6.3 非文件帧与真正畸形帧的区分（IMP-001-01，QFCORE-IMP-GATE-001 限定整改）
+
+§5 第 1 步与本节原先“E-FRAME → `MALFORMED_FRAME`＋关闭”的概括不够准确，按现有 `FileAdapter::receive_wire_frame()` 的真实行为与权威 §6.2.10 第 1 项，须区分为以下两类，不得混同：
+
+| 情形 | 判定 | 错误／结果 | Session | nonce | 协商状态 |
+|---|---|---|---|---|---|
+| LP4／Envelope／Control 真正畸形、`input_seq != 0` 或内外 generation 不一致 | 真正畸形帧 | `MALFORMED_FRAME`（E-FRAME，优先级第 1 项） | 关闭 | 按既有帧层规则 | 按既有规则 |
+| 解码成功，但不是文件业务 Control，或 `input_type != FILE_OPERATION` | 非文件帧误送协商入口 | 本地 `NotAFileFrame`（本地路由错误，不是线上 wire error） | 不关闭 | 不消耗 | 不改 |
+
+约束：非文件消息误送协商入口是本地路由错误，而非对端协议攻击，不得误判为对端协议攻击并错误关闭 Session；不新增 wire error 编号；不修改现有 `NotAFileFrame` 语义；`NotAFileFrame` 不进入 §6.2 错误优先级链作为线上错误类别记审计——审计记本地路由事件（类别 `NotAFileFrame`），不得同时记 `MALFORMED_FRAME`。本区分同样适用于 §4.1 会话级路由入口收到非文件帧的情形：路由入口的帧层解析失败仍按上表两类处置，解析成功后才按 kind 分流。
+
 ## 7. 会话级 OR 授权预检入口（FCN-048-02）
 
 **代码事实（须正面写明）**：`Session::accept_file_frame(required=None)` 不执行 FileRead／FileWrite 授权检查；现有 `accept_frame_prechecks()` 的授权检查仅在 required 为 `Some(action)` 时执行。因此，分发器调用链第 5 步所写的“状态 → 租约 → 会话级授权 → 长度 → 控制载荷”，不能仅靠直接调用 `accept_file_frame(None, ...)` 自动实现——会话级授权须由以下独立入口显式执行，`accept_file_frame(None)` 的调用本身不提供该检查。
 
 **入口合同（候选名 `Session::precheck_negotiation_authorization`，实施时可改名但须保持同一合同）**：输入为 (1) 真实授权快照——本次会话当前有效的授权记录原文（签发方、授权范围 FileRead／FileWrite、会话绑定、代次绑定、有效期），不是缓存的两个布尔标志；入口须实际核验该快照（签发真实性、未过期、绑定本次 `session_id` 与 `generation`），仅检查“缓存里 FileRead／FileWrite 两个布尔标志是否为真”不算完成预检；(2) `session_id`（须与当前会话逐字节一致）；(3) `generation`（须与当前代次一致）；(4) InputReady 要求——会话须处于 InputReady（见 §2 第 2 步），未就绪 → 预检拒绝。输出为二值：`Allowed`（快照核验通过且 FileRead 或 FileWrite 任一授权有效）或 `Denied(reason)`（任一核验失败，原因记审计；不得以“无授权快照”静默放行）。
+
+**授权依赖边界（QFCORE-IMP-GATE-001 裁决 §三末段补记）**：`AuthorizationSnapshot` 的 `synthetic()` 构造入口只作隔离测试标注，本身不进行密码学签名验证，不得作为正式接线的授权证据。正式接线须要求可信验证结果及其来源（签发方真实性、未过期、绑定本次 `session_id` 与 `generation`，见本节入口合同）；没有有效的真实授权证据时必须拒绝，不得静默放行；不得用两个布尔能力标志（FileRead／FileWrite 是否为真）冒充已验证授权；不得把本门禁第 2 步（会话级协商分发器设计稿）中使用的模拟授权成功，登记为 FCN-B01-R1（生产已认证发现源）的通过证据——FCN-B01-R1 继续 OPEN，生产发现源的真实接线与验收须另行申请（见 §12.3）。隔离测试可使用清楚标注的 `synthetic` 凭据，但测试结论须注明“隔离模型证据，不代表生产授权接线通过”。
 
 **与 Step 8 的顺序协调**：本入口在 E-PRE 子顺序的“会话级授权”位置执行，即状态检查 → 租约检查 → 本入口 → 长度检查 → 控制载荷检查（见 §6.2.10 第 5 项）；任一子项失败即按 E-PRE 行处置，不得跳过本入口直接进入代次与 guard 检查。文件业务的方向权限（上传要求接收端 FileWrite、下载要求执行端 FileRead，见 §6.2.13）仍由既有文件适配器在每条文件消息上按 kind 检查，不得提前到本入口、不得把本入口的 OR 结果读成文件读写授权。
 
@@ -177,6 +203,9 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 - nonce／idle 副作用：§6.2.12 四个状态反例——(i) 非法 Select 终态拒绝且不刷新 idle；(ii) 非法 Ack 继续等待（`T_select_wait` 不重启、重发预算不增加）；(iii) 合法拒绝 Select 正常终止交换并具有唯一的 nonce 行为；(iv) 已见帧 nonce ＋ 非法 transcript 组合测试（第 6 步 U-06 优先于第 8 步 REJECT_KEEP）；
 - 超时／重传预算：A-5 2,000 ms 与 A-6 3 次的模型复算（Harsh／Moderate 画像沿用 §6.2.6 与附录 C C.4 的模型方法；配对比较须共同预生成扰动轨迹，不得把同种子误称为严格逐报文配对）；
 - 同步边界：并发到达的两帧不得重复登记同一 nonce；并发到达的同一交换同一子类型的两条合法重复消息须经会话接收路径串行化。
+- 非文件帧与真正畸形帧的区分（IMP-001-01，隔离负向测试设计，只写测试设计、不写代码）：(a) 非文件帧负向测试——构造解码成功、但 `input_type != FILE_OPERATION`（或不是文件业务 Control）的帧送入协商入口，断言结果为本地 `NotAFileFrame`，Session 不关闭、nonce 未消耗、协商状态不变、审计记本地路由事件且不记 `MALFORMED_FRAME`；(b) 真正畸形帧负向测试——构造 LP4／Envelope／Control 真正畸形（另设 `input_seq != 0` 与内外 generation 不一致两个变体）的帧送入同一入口，断言结果为 `MALFORMED_FRAME`＋关闭 Session；两测试须用同一入口、同一会话代次对照执行，以证明两类不混同。
+- 并发过时预检结果（IMP-001-02，隔离模型测试设计）：双 stream 并发递交同一交换的 Select——第一条在同一会话锁内完成第 8～10 步、状态转为 `OPEN_PENDING_PEER` 后，第二条进入同一锁时必须重新执行依赖状态的语义判定、不得沿用其第 8 步暂定 ACCEPT 提交，断言第二条按 §6.2.4 分表处置（默认状态拒绝／已拒绝行）、不登记新 nonce；另设授权失效变体——在验证与提交之间注入授权失效／重鉴权，断言本次提交失败、不登记新 nonce；覆盖复核项须逐项断言：当前状态、交换 ID、已接受的规范化 body、选定版本、剩余发送预算、代次及绝对截止。
+- 文件业务 OPEN 前置门（IMP-001-03，隔离模型测试设计）：未开放会话收到 kind `0x01`–`0x08` 文件业务帧，断言在 `accept_file_message()` 之前被会话级路由入口拒绝（`POLICY_DENIED`，状态不变，不消耗 nonce，无文件副作用）；已开放且代次一致的同一 kind 帧可进入既有 `FileAdapter` 路径；重鉴权进入新代次后，旧代次 OPEN 判定不得放行新代次的文件业务帧；kind `0x09` 帧不受本门限制、进入独立协商分发器。
 
 ### 12.2 真实 Session 并发路径验收（另做，不得混用模型证据）
 
@@ -201,6 +230,8 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 - 协商机制依然 NOT_IMPLEMENTED；会话级协商分发器 NOT_IMPLEMENTED；签名发行／撤销验证生产接线 NOT_IMPLEMENTED / NOT_VERIFIED；真实文件传输端到端 NOT_PASSED；生产部署 NOT_APPROVED；main 未修改。
 - §6.2.11／§6.2.12 的“候选”标注在本稿内全部保留——分发器设计本身仍为候选，须经 GPT 批准后才转为批准设计。
 - 代码行号核查基线为 `feat/s06-negotiation-fix5` HEAD `5e50c05`（§6.2.11 原文）；实施时须以当时工作树重新核对行号，不得照抄旧行号写代码。
+- IMP-001-01～03 已按 QFCORE-IMP-GATE-001 裁决在本稿文字层面闭合（fix1，2026-11-25）：§5 第 1 步与 §6.3 区分非文件帧／真正畸形帧；§5 同步边界选定策略 A（同一会话锁内完成第 8～10 步判定与提交）；§4.1 明确文件业务 OPEN 前置门的会话级入口接线位置；三项均为设计文字整改，仍须经 GPT 最小差异复核，本稿仍为 DRAFT。
+- `AuthorizationSnapshot::synthetic()` 只作隔离测试标注，不作正式授权证据；第 2 步设计稿中的模拟授权成功不得登记为 FCN-B01-R1 通过；FCN-B01-R1／FCN-B03-R1 继续 OPEN。
 
 ## 附录 A. 追溯表
 
@@ -218,3 +249,7 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 | A-6 三次预算批准冻结；N-C7 模型限定 | QFCORE-ADR-053 |
 | A-5 2,000 ms 批准冻结；七项全部完成设计层冻结 | QFCORE-ADR-054 |
 | 发布标签不得擅自修改（站长离线期间） | QFCORE-ADR-003-A06 §三 |
+| IMP-001-01 非文件帧与真正畸形帧的错误语义区分（§5 第 1 步、§6.3、§12.1） | QFCORE-IMP-GATE-001（fix1 整改，待 GPT 最小差异复核） |
+| IMP-001-02 并发过时预检结果，选定策略 A：同一会话锁内完成第 8～10 步判定与提交（§5 同步边界、§12.1） | QFCORE-IMP-GATE-001（fix1 整改，待 GPT 最小差异复核） |
+| IMP-001-03 文件业务 OPEN 前置门的会话级入口接线位置（§4.1、§12.1） | QFCORE-IMP-GATE-001（fix1 整改，待 GPT 最小差异复核） |
+| 授权依赖边界：`synthetic()` 只作隔离测试标注，正式接线须可信验证结果及其来源（§7、§13） | QFCORE-IMP-GATE-001 裁决 §三末段（fix1 补记） |
