@@ -21,6 +21,32 @@
 //! and B-01..B-05 (see the ruling, section six). Closing them is the
 //! Stage B limited review's job, not this module's.
 //!
+//! ## 锁内无阻塞 I/O（B-03 / CODE-001-C）
+//!
+//! 第 8～10 步临界区（同一会话锁内：第 8 步重判定 → 第 9 步最终 nonce
+//! 提交 → 第 10 步状态转移）只含同步 CPU 操作。禁止在临界区内执行
+//! 文件 I/O（`std::fs`、`File::create`／`write`、`sync_all`、
+//! `OpenOptions`、`tokio::fs`）、网络 I/O（`std::net`、`tokio::net`、
+//! `send`、`recv`）、`.await`、`std::thread::sleep`／`tokio::time::sleep`
+//! 以及获取第二把锁。
+//!
+//! 明确排除：`PersistentNonceStore::observe()` 不得在临界区内调用。
+//! 该方法每次成功返回前都执行一次文件追加写与一次 `sync_all()`
+//! （`nonce.rs` 第 447–462 行），与本禁令直接冲突。`contains()` 虽为
+//! 纯内存读，也不得作为协商路径的复用接口——它读的是另一套独立的
+//! `(nonce, generation)` 持久化记录，与 `Session.seen_nonces` 分离，
+//! 复用它将造成 Control／File 用一套重放窗口、协商用另一套的分离域
+//! （CODE-001-A），同一帧 nonce 可能在一路已登记、在另一路仍被判为新
+//! nonce。
+//!
+//! 替代方案：协商第 9 步只登记 `Session.seen_nonces`（内存
+//! `Vec<(u128, u64)>`，`lib.rs` 第 343 行），登记点与
+//! `accept_file_message()` 第 1246 行、`accept_input()` 第 1191 行
+//! 同一集合、同一保留窗口（`NONCE_RETENTION_MS`，300,000 ms）、同一
+//! `note_replay()` U-06 累计关闭规则（`lib.rs` 第 693 行）。会话重启后
+//! 内存 nonce 丢失是既有 Session 合同的已知行为，不由本次隔离实施改变；
+//! 持久化行为不在此次授权范围。
+//!
 //! Sources: Stage A implementation brief
 //! (`stage-a-impl-brief-20261124.md`, sections (a)-(e), (g)); coordinator
 //! decisions Q-1..Q-7 (`stage-a-decisions-20261124.md`); ruling
