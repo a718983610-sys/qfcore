@@ -1,10 +1,10 @@
-# 会话级协商分发器设计稿 v1（DRAFT）
+# 会话级协商分发器设计稿 v1（APPROVED (DESIGN)）
 
-- **状态：DRAFT（草稿，未批准）**——本稿仅为实施门禁第 2 步的设计稿，不得据此写代码、不得改 `.proto`、不得占用新 kind、不得改已冻结值。批准须经 GPT 裁决（预期登记号 QFCORE-IMP-GATE-001）。
-- **修订 fix2（2026-11-25，IMP-R1-01～03 限定文字整改）**：按 QFCORE-IMP-GATE-001-R1 裁决（2026-11-24）§六限定的三处修正本稿文字（§5 第 90 行并发 Select 示例与会话前置条件线性化、§4.1 第 68～70 行代次错误码拆分与准入防竞态、§12.1 并发与 OPEN 测试预期），仍为 DRAFT，须经 GPT 最小差异复核（预期登记号 QFCORE-IMP-GATE-001-R2）后才可转为批准设计；本次修订只改本稿文字，不改 §6 技术正文、不改协商稿正文、不改任何代码。
-- **修订 fix1（2026-11-25，IMP-001-01～03 整改）**：按 QFCORE-IMP-GATE-001 裁决（2026-11-24）三项阻塞整改本稿文字，仍为 DRAFT，须经 GPT 最小差异复核后才可转为批准设计；本次修订只改本稿文字，不改 §6 技术正文、不改协商稿正文、不改任何代码。
+- **状态：APPROVED (DESIGN)（已批准的实施设计合同）**——按 QFCORE-IMP-GATE-001-R2 裁决（2026-11-25，思考 2m 5s）批准；批准对象为本稿，审核提交 `c7950673d08a52ba2ee9dd407fa42a470e82e5b0`，Git blob `ab09ee0301d9d3d9ae3523d78e702aae3e13d4fe`；批准范围为 Session 级分发器的路由、四消息状态机接线规则、十步检查顺序、错误及副作用合同、并发同步策略、文件业务 OPEN 前置门与隔离测试设计；不批准任何新线缆规则、不修改 §6 技术正文、不改变七项冻结编号与参数。批准的是实施设计合同，不是代码实施、生产部署或真实中继放行；分发器代码实施须另行申请 QFCORE-IMP-CODE-GATE-001 独立代码实施门禁，获批前不得写生产 Rust 代码。
+- **修订 fix2（2026-11-25，IMP-R1-01～03 限定文字整改）**：按 QFCORE-IMP-GATE-001-R1 裁决（2026-11-24）§六限定的三处修正本稿文字（§5 第 90 行并发 Select 示例与会话前置条件线性化、§4.1 第 68～70 行代次错误码拆分与准入防竞态、§12.1 并发与 OPEN 测试预期），已由 QFCORE-IMP-GATE-001-R2 裁决（2026-11-25）确认 IMP-R1-01～03 全部 CLOSED (DESIGN CONTRACT)，本稿已转为 APPROVED (DESIGN)；本次修订只改本稿文字，不改 §6 技术正文、不改协商稿正文、不改任何代码。
+- **修订 fix1（2026-11-25，IMP-001-01～03 整改）**：按 QFCORE-IMP-GATE-001 裁决（2026-11-24）三项阻塞整改本稿文字，已由 QFCORE-IMP-GATE-001-R2 裁决（2026-11-25）确认 IMP-001-01～03 全部 CLOSED (DESIGN)，本稿已转为 APPROVED (DESIGN)；本次修订只改本稿文字，不改 §6 技术正文、不改协商稿正文、不改任何代码。
 - **依据**：`docs/FILE-CHANNEL-NEGOTIATION-v1.md` §6.2.11（会话级协商分发器，FCN-050-02 修订）与 §6.2.12（nonce 提交顺序与 idle 副作用）为唯一权威来源；本稿是其实施侧展开，不改判 §6、不新增线缆规则。§6 与本稿冲突时以 §6 为准。
-- **基线**：分支 `feat/s06-imp-dispatcher-design`，父提交 `c7eaab44`（feat/s06-negotiation-fix14 HEAD）；§6 技术正文 215,148 字节、SHA-256 `d123a8f12b270668fa0c465da4dc3b7ea48dae1ad9c0bf2495e36dec90ef5b53`；main `f429bf9` 未变。
+- **基线**：原始派生基线为分支 `feat/s06-imp-dispatcher-design`，父提交 `c7eaab44`（feat/s06-negotiation-fix14 HEAD）；当前获批 HEAD 为分支 `feat/s06-imp-dispatcher-fix2`，提交 `c7950673d08a52ba2ee9dd407fa42a470e82e5b0`（Git blob `ab09ee0301d9d3d9ae3523d78e702aae3e13d4fe`），本次批准对象即该 HEAD，不得误把 `c7eaab44` 当成批准对象；§6 技术正文 215,148 字节、SHA-256 `d123a8f12b270668fa0c465da4dc3b7ea48dae1ad9c0bf2495e36dec90ef5b53`；main `f429bf9` 未变。
 - **已冻结参数（本稿直接引用，不复核）**：A-1 kind `0x09`、A-2 OpenConfirm 子类型 `0x04`、A-3 protocol_id `0x0001`、A-4 能力证明有效期上限 300 秒、A-5 T = 2,000 ms（`T_proposal = T_select_wait = T_openconfirm_wait = 2,000 ms`）、A-6 `MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE = 3`、A-7 协商 body 上限 256 字节。七项均已完成设计层冻结（A-1／A-2／A-3／A-4／A-7 ADR-052；A-6 ADR-053；A-5 ADR-054）。规范基线 QFCORE-FCN-WIRE-DESIGN-v1.0.0（APPROVED (DESIGN BASELINE)，登记锚点 `c85b73f`）。
 
 ## 1. 问题重述（ADR-047 确立的核心问题）
@@ -230,10 +230,11 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 - 本稿不写 Rust 代码、不改 `.proto`、不改九态机／错误码／已冻结值、不改现有测试断言；实施代码须另行申请实施线，获批后按本稿与 §6 编写。
 - 本稿不批准生产部署、不批准真实中继、不批准跨实现准入；§6 线缆设计 APPROVED (WIRE DESIGN) 不等于实现通过。
 - 协商机制依然 NOT_IMPLEMENTED；会话级协商分发器 NOT_IMPLEMENTED；签名发行／撤销验证生产接线 NOT_IMPLEMENTED / NOT_VERIFIED；真实文件传输端到端 NOT_PASSED；生产部署 NOT_APPROVED；main 未修改。
-- §6.2.11／§6.2.12 的“候选”标注在本稿内全部保留——分发器设计本身仍为候选，须经 GPT 批准后才转为批准设计。
+- §6.2.11／§6.2.12 的“候选”标注在本稿内全部保留——分发器设计已由 QFCORE-IMP-GATE-001-R2 裁决（2026-11-25）批准为 APPROVED (DESIGN)；§6 权威规范本身的“候选”标注仍以 §6 原文为准，不由本稿改判。
 - 代码行号核查基线为 `feat/s06-negotiation-fix5` HEAD `5e50c05`（§6.2.11 原文）；实施时须以当时工作树重新核对行号，不得照抄旧行号写代码。
-- IMP-001-01～03 已按 QFCORE-IMP-GATE-001 裁决在本稿文字层面闭合（fix1，2026-11-25）：§5 第 1 步与 §6.3 区分非文件帧／真正畸形帧；§5 同步边界选定策略 A（同一会话锁内完成第 8～10 步判定与提交）；§4.1 明确文件业务 OPEN 前置门的会话级入口接线位置；三项均为设计文字整改，仍须经 GPT 最小差异复核，本稿仍为 DRAFT。
-- IMP-R1-01～03 已按 QFCORE-IMP-GATE-001-R1 裁决 §六限定的三处修正本稿文字（fix2，2026-11-25）：§5 第 90 行修正并发 Select 示例（合法重复 Select 按 §6.2.4 在剩余预算内重发相同 Ack、保持 `OPEN_PENDING_PEER`，其余情形按权威错误优先级处理）并明确会话前置条件与提交线性化边界；§4.1 第 68～70 行拆开 `POLICY_DENIED` 与 `SESSION_EXPIRED`、明确 OPEN／`generation` 校验与实际准入构成同一受保护的判定及全部生产入口必经路由器；§12.1 同步修正并发与 OPEN 测试预期；三项均为限定文字整改，不改 §6 技术正文，本稿仍为 DRAFT，须经 GPT 最小差异复核（预期登记号 QFCORE-IMP-GATE-001-R2）。
+- IMP-001-01～03 已按 QFCORE-IMP-GATE-001 裁决在本稿文字层面闭合（fix1，2026-11-25）：§5 第 1 步与 §6.3 区分非文件帧／真正畸形帧；§5 同步边界选定策略 A（同一会话锁内完成第 8～10 步判定与提交）；§4.1 明确文件业务 OPEN 前置门的会话级入口接线位置；三项均为设计文字整改，已由 QFCORE-IMP-GATE-001-R2 裁决（2026-11-25）确认全部 CLOSED (DESIGN)，本稿已转为 APPROVED (DESIGN)。
+- IMP-R1-01～03 已按 QFCORE-IMP-GATE-001-R1 裁决 §六限定的三处修正本稿文字（fix2，2026-11-25）：§5 第 90 行修正并发 Select 示例（合法重复 Select 按 §6.2.4 在剩余预算内重发相同 Ack、保持 `OPEN_PENDING_PEER`，其余情形按权威错误优先级处理）并明确会话前置条件与提交线性化边界；§4.1 第 68～70 行拆开 `POLICY_DENIED` 与 `SESSION_EXPIRED`、明确 OPEN／`generation` 校验与实际准入构成同一受保护的判定及全部生产入口必经路由器；§12.1 同步修正并发与 OPEN 测试预期；三项均为限定文字整改，不改 §6 技术正文，已由 QFCORE-IMP-GATE-001-R2 裁决（2026-11-25）确认全部 CLOSED (DESIGN CONTRACT)，本稿已转为 APPROVED (DESIGN)。
+- 分发器设计稿已批准（QFCORE-IMP-GATE-001-R2，2026-11-25，思考 2m 5s）：总裁决 APPROVED (DISPATCHER DESIGN CONTRACT / CODE-GATE APPLICATION PERMITTED)；批准范围为 Session 级分发器的路由、四消息状态机接线规则、十步检查顺序、错误及副作用合同、并发同步策略、文件业务 OPEN 前置门与隔离测试设计；不批准任何新线缆规则、不修改 §6 技术正文、不改变七项冻结编号与参数；代码实施门禁 QFCORE-IMP-CODE-GATE-001 申请已获许可（APPLICATION_PERMITTED），实施授权仍待该门禁批准，本稿批准不等于代码实施授权。
 - `AuthorizationSnapshot::synthetic()` 只作隔离测试标注，不作正式授权证据；第 2 步设计稿中的模拟授权成功不得登记为 FCN-B01-R1 通过；FCN-B01-R1／FCN-B03-R1 继续 OPEN。
 
 ## 附录 A. 追溯表
@@ -252,10 +253,11 @@ E-GEN 错误映射须拆开，不得把两类不匹配混为同一错误：
 | A-6 三次预算批准冻结；N-C7 模型限定 | QFCORE-ADR-053 |
 | A-5 2,000 ms 批准冻结；七项全部完成设计层冻结 | QFCORE-ADR-054 |
 | 发布标签不得擅自修改（站长离线期间） | QFCORE-ADR-003-A06 §三 |
-| IMP-001-01 非文件帧与真正畸形帧的错误语义区分（§5 第 1 步、§6.3、§12.1） | QFCORE-IMP-GATE-001（fix1 整改，待 GPT 最小差异复核） |
-| IMP-001-02 并发过时预检结果，选定策略 A：同一会话锁内完成第 8～10 步判定与提交（§5 同步边界、§12.1） | QFCORE-IMP-GATE-001（fix1 整改，待 GPT 最小差异复核） |
-| IMP-001-03 文件业务 OPEN 前置门的会话级入口接线位置（§4.1、§12.1） | QFCORE-IMP-GATE-001（fix1 整改，待 GPT 最小差异复核） |
-| IMP-R1-01 并发 Select 示例修正：合法重复 Select 按 §6.2.4 重发相同 Ack、保持 `OPEN_PENDING_PEER`（§5 第 90 行、§12.1） | QFCORE-IMP-GATE-001-R1 §六（fix2 整改，待 GPT 最小差异复核，预期 QFCORE-IMP-GATE-001-R2） |
-| IMP-R1-02 会话前置条件与提交线性化边界：InputReady、租约、idle、真实授权有效性与撤销状态，失效已生效则提交失败、提交已原子完成则后续失效仅撤销后续准入（§5 第 90 行、§12.1） | QFCORE-IMP-GATE-001-R1 §六（fix2 整改，待 GPT 最小差异复核，预期 QFCORE-IMP-GATE-001-R2） |
-| IMP-R1-03 代次错误码拆分（当前代次未开放 `POLICY_DENIED`／代次不符 `SESSION_EXPIRED`／新代次未协商 `POLICY_DENIED`／已关闭沿用 `SESSION_EXPIRED`）与准入防竞态、全部生产入口必经路由器及 `receive_wire_frame()` 直接调用审计要求（§4.1 第 68～70 行、§12.1） | QFCORE-IMP-GATE-001-R1 §六（fix2 整改，待 GPT 最小差异复核，预期 QFCORE-IMP-GATE-001-R2） |
+| IMP-001-01 非文件帧与真正畸形帧的错误语义区分（§5 第 1 步、§6.3、§12.1） | QFCORE-IMP-GATE-001（fix1 整改），QFCORE-IMP-GATE-001-R2 确认 CLOSED (DESIGN) |
+| IMP-001-02 并发过时预检结果，选定策略 A：同一会话锁内完成第 8～10 步判定与提交（§5 同步边界、§12.1） | QFCORE-IMP-GATE-001（fix1 整改），QFCORE-IMP-GATE-001-R2 确认 CLOSED (DESIGN) |
+| IMP-001-03 文件业务 OPEN 前置门的会话级入口接线位置（§4.1、§12.1） | QFCORE-IMP-GATE-001（fix1 整改），QFCORE-IMP-GATE-001-R2 确认 CLOSED (DESIGN) |
+| IMP-R1-01 并发 Select 示例修正：合法重复 Select 按 §6.2.4 重发相同 Ack、保持 `OPEN_PENDING_PEER`（§5 第 90 行、§12.1） | QFCORE-IMP-GATE-001-R1 §六（fix2 整改），QFCORE-IMP-GATE-001-R2 确认 CLOSED (DESIGN CONTRACT) |
+| IMP-R1-02 会话前置条件与提交线性化边界：InputReady、租约、idle、真实授权有效性与撤销状态，失效已生效则提交失败、提交已原子完成则后续失效仅撤销后续准入（§5 第 90 行、§12.1） | QFCORE-IMP-GATE-001-R1 §六（fix2 整改），QFCORE-IMP-GATE-001-R2 确认 CLOSED (DESIGN CONTRACT) |
+| IMP-R1-03 代次错误码拆分（当前代次未开放 `POLICY_DENIED`／代次不符 `SESSION_EXPIRED`／新代次未协商 `POLICY_DENIED`／已关闭沿用 `SESSION_EXPIRED`）与准入防竞态、全部生产入口必经路由器及 `receive_wire_frame()` 直接调用审计要求（§4.1 第 68～70 行、§12.1） | QFCORE-IMP-GATE-001-R1 §六（fix2 整改），QFCORE-IMP-GATE-001-R2 确认 CLOSED (DESIGN CONTRACT) |
+| 分发器设计稿批准为 APPROVED (DESIGN)；IMP-001-01～03 与 IMP-R1-01～03 全部 CLOSED (DESIGN)；批准范围为路由、四消息状态机接线规则、十步检查顺序、错误及副作用合同、并发同步策略、文件业务 OPEN 前置门与隔离测试设计；不批准新线缆规则、不改 §6、不改变七项冻结编号与参数；代码实施门禁 QFCORE-IMP-CODE-GATE-001 申请已获许可（APPLICATION_PERMITTED），实施授权仍待该门禁批准 | QFCORE-IMP-GATE-001-R2（2026-11-25，思考 2m 5s；审核提交 c795067，Git blob ab09ee03…；本轮登记提交） |
 | 授权依赖边界：`synthetic()` 只作隔离测试标注，正式接线须可信验证结果及其来源（§7、§13） | QFCORE-IMP-GATE-001 裁决 §三末段（fix1 补记） |
