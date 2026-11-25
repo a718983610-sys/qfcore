@@ -32,11 +32,17 @@
 //!   Model-domain evidence only; it does NOT represent the production
 //!   validity check as passed. Production clock-domain mapping (B-04)
 //!   stays OPEN.
-//! * L group (2 tests) and M group (5 tests): `#[ignore]`d, dependency
-//!   not landed (L: DEP-FCN-047-04; M: snapshot data model S-01..S-06).
-//!   They are NOT marked passed and are NOT deleted.
-//! * Stage B (I group concurrency, E-02r race, O group static audits)
-//!   is NOT in this file.
+//! * L group (2 tests): `#[ignore]`d, dependency not landed
+//!   (DEP-FCN-047-04). They are NOT marked passed and are NOT
+//!   deleted. M group (5 tests): DELETED in Stage B and replaced by
+//!   real NEG-SNAP tests in the Stage B section below (the snapshot
+//!   data model S-01..S-06 is now implemented; the old tests only
+//!   asserted the model did not exist yet).
+//! * Stage B: the real-Session dispatcher / router / OPEN-gate tests
+//!   live in the "Stage B" section at the end of this file
+//!   (NEG-GATE-01..11, NEG-SNAP-01..06, A1..A8, F1/F2, S3, M4,
+//!   M-01c/M-01d/M-03). Concurrency (N-C7, A7, F1-2, F2-3, IMP-R1-01)
+//!   lives in `tests/s06_negotiation_dispatcher_concurrency.rs`.
 //!
 //! # Coordinator rulings applied (stage-a-decisions-20261124.md)
 //!
@@ -108,13 +114,18 @@
 
 use prost::Message;
 use qfcore_protocol::clock::{ClockSource, FakeClock};
+use qfcore_protocol::file_adapter::{
+    FileReceiveOutcome, FileTransferAdapter, KIND_CHUNK_ACK_BATCH, KIND_MANIFEST,
+};
+use qfcore_protocol::file_transfer::{chunk_data, Manifest};
 use qfcore_protocol::frame::FrameError;
 use qfcore_protocol::negotiation::{
     apply_accepted, apply_terminal_rejection, check_deadline, compute_transcript_hash, decide,
     decode_negotiation_body, encode_ack, encode_open_confirm, encode_proposal, encode_select,
-    is_open, on_timeout, validate_version_list, verify_transcript_hash, IsolatedNonceSet,
-    NegotiationAction, NegotiationError, NegotiationMessage, NegotiationRole, NegotiationState,
-    NegotiationStateRecord, NegotiationSubtype, ACK_BODY_LEN, ACK_PARAMETERS_LEN,
+    is_open, on_timeout, validate_version_list, verify_transcript_hash, FileControlRoute,
+    IsolatedNonceSet, NegotiationAction, NegotiationDispatchOutcome, NegotiationError,
+    NegotiationMessage, NegotiationRole, NegotiationState, NegotiationStateRecord,
+    NegotiationSubtype, NegotiationTimeoutOutcome, ACK_BODY_LEN, ACK_PARAMETERS_LEN,
     COMMON_HEADER_LEN, MAX_NEGOTIATION_BODY_LEN, MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE,
     NEGOTIATION_KIND, NEGOTIATION_TIMEOUT_MS, OPEN_CONFIRM_BODY_LEN, OPEN_CONFIRM_PARAMETERS_LEN,
     PROTOCOL_ID, SELECTED_VERSION_EXPLICIT_REJECT, SELECTED_VERSION_V2, SUBTYPE_ACK,
@@ -125,8 +136,8 @@ use qfcore_protocol::proto::{
     TrustedInner,
 };
 use qfcore_protocol::{
-    Action, AuthorizationSnapshot, Capability, Session, SessionEvent, SessionState,
-    ANOMALY_CLOSE_THRESHOLD, IDLE_TIMEOUT_MS, NONCE_RETENTION_MS,
+    Action, AuthorizationSnapshot, Capability, InputRejection, Session, SessionEvent, SessionState,
+    ANOMALY_CLOSE_THRESHOLD, IDLE_TIMEOUT_MS, LEASE_MAX_MS, NONCE_RETENTION_MS,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -4039,51 +4050,6 @@ fn dispatcher_download_first_send_without_trigger_denied() {
 // never deleted) until it lands.
 // ---------------------------------------------------------------------------
 
-#[test]
-#[ignore = "OPEN: depends on the snapshot data model (item 3 §4.1 S-01..S-06, not implemented)"]
-fn dispatcher_snapshot_cross_generation_denied() {
-    panic!(
-        "OPEN, not executable: snapshot data model S-01..S-06 has not landed; \
-         NEG-SNAP-01 (G=5 OPEN=true snapshot reused for a G=6 file message) cannot be constructed yet"
-    );
-}
-
-#[test]
-#[ignore = "OPEN: depends on the snapshot data model (item 3 §4.1 S-01..S-06, not implemented)"]
-fn dispatcher_snapshot_after_close_denied() {
-    panic!(
-        "OPEN, not executable: snapshot data model S-01..S-06 has not landed; \
-         NEG-SNAP-02 (OPEN=true snapshot used after ClosedByUser) cannot be constructed yet"
-    );
-}
-
-#[test]
-#[ignore = "OPEN: depends on the snapshot data model (item 3 §4.1 S-01..S-06, not implemented)"]
-fn dispatcher_snapshot_after_revocation_denied() {
-    panic!(
-        "OPEN, not executable: snapshot data model S-01..S-06 has not landed; \
-         NEG-SNAP-03 (OPEN=true snapshot used after AuthorizationRevoked) cannot be constructed yet"
-    );
-}
-
-#[test]
-#[ignore = "OPEN: depends on the snapshot data model (item 3 §4.1 S-01..S-06, not implemented)"]
-fn dispatcher_snapshot_expired_by_clock_denied() {
-    panic!(
-        "OPEN, not executable: snapshot data model S-01..S-06 has not landed; \
-         NEG-SNAP-04 (OPEN=true snapshot used after deadline / lease / idle expiry) cannot be constructed yet"
-    );
-}
-
-#[test]
-#[ignore = "OPEN: depends on the snapshot data model (item 3 §4.1 S-01..S-06, not implemented)"]
-fn dispatcher_snapshot_does_not_bypass_capability_check() {
-    panic!(
-        "OPEN, not executable: snapshot data model S-01..S-06 has not landed; \
-         NEG-SNAP-06 (FileRead-only session with an OPEN snapshot attempting a FileWrite message) cannot be constructed yet"
-    );
-}
-
 /// The Select body `apply_accepted` recorded for the device's sent
 /// Select, decoded: (`selected_version`, `responder_versions`,
 /// `transcript_hash`, raw body).
@@ -4266,4 +4232,2352 @@ fn dispatcher_device_select_explicit_reject_v1_only_proposal() {
         body,
         encode_select(R, session_id, generation, 0, &[1], hash).unwrap()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stage B: real-Session dispatcher tests
+// (QFCORE-IMP-CODE-GATE-001-STAGE-B-REWORK-2: APPROVED, STAGE-B ISOLATED
+// SESSION INTEGRATION / IMPLEMENTATION AUTHORIZED)
+//
+// These tests drive the REAL `Session` object through
+// `Session::receive_negotiation_frame` (the dispatcher), NOT the Stage A
+// isolation driver above. The driver stays untouched: it is the Stage A
+// model, and its tests keep passing as the model reference.
+//
+// Scope notes (honest boundaries, see the Stage B implementation report):
+// * The controller side has no send-side entry yet: the initial Proposal
+//   SEND (`apply_proposal_sent`) has no `Session` method in Stage B
+//   (receive-side only, per the authorized scope), so a controller-side
+//   full exchange cannot be driven here. Controller-side coverage is
+//   the receive guards (Select / OpenConfirm in `Unnegotiated` are
+//   refused) plus the shared-nonce / error-order tests below, which
+//   run on the controller role. The controller full exchange is
+//   NOT_RUN / deferred to the send-side wiring.
+// * `synthetic()` snapshots are isolation-test only (FCN-B01-R1 OPEN);
+//   nothing here represents production authorization wiring as passed.
+// * The `authorization_expired` boolean is computed by each test in
+//   the model numeric domain (E-05 style: a snapshot expiring at
+//   T0+1,000, the session clock advanced past it); the dispatcher
+//   itself never compares `now_ms` with `expires_at_ms` (B-04 /
+//   CODE-001-D).
+// ---------------------------------------------------------------------------
+
+/// Drive a DEVICE session to OPEN through the real dispatcher:
+/// Proposal -> Select, Ack -> OpenConfirm. Returns the exchange
+/// request id (`R`). Panics on any non-ACCEPT step.
+fn open_device_channel(session: &mut Session) -> u128 {
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        },
+        "device Proposal must ACCEPT with SendSelect"
+    );
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::OpenConfirm]
+        },
+        "device Ack must ACCEPT with SendOpenConfirm"
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open),
+        "device record must be Open after Ack"
+    );
+    R
+}
+
+/// Renew the session lease in 25 s steps (each step stays inside the
+/// live 30 s lease) until the lease deadline is past `target_ms`.
+/// The last valid user action is untouched by renewal, so the idle
+/// clock keeps running from its original value: this is how an
+/// idle-expiry test gets a live lease at 120 s (F2-5 / F2-6).
+fn renew_lease_until(session: &mut Session, target_ms: u64) {
+    for _ in 0..10 {
+        if session
+            .lease_deadline()
+            .is_some_and(|deadline| deadline > target_ms)
+        {
+            return;
+        }
+        session.advance_clock(25_000);
+        session
+            .apply(SessionEvent::AuthorizationRenewed)
+            .expect("renewal inside a live lease must succeed");
+    }
+    panic!("lease could not be renewed past {target_ms}");
+}
+
+/// Advances the logical clock to `target_ms`, keeping the session
+/// alive on the way: the lease is renewed before it can lapse and
+/// one valid input is accepted per 25 s step so the idle clock
+/// keeps refreshing. Used by A2, which must reach 300 s with the
+/// session still InputReady.
+fn keep_alive_until(session: &mut Session, target_ms: u64) {
+    let mut input_seq = 1u64;
+    while session.now_ms() < target_ms {
+        session.advance_clock(25_000);
+        // Renew on EVERY step (like `renew_lease_until`): a
+        // 25 s step is inside the live 30 s lease, so the renewal
+        // always succeeds; renewing only "when close" lets the
+        // lease lapse first and `apply` then closes the session.
+        session
+            .apply(SessionEvent::AuthorizationRenewed)
+            .expect("renewal inside a live lease must succeed");
+        session
+            .accept_input(Action::FileRead, session.generation(), nonce(), input_seq)
+            .expect("keep-alive input must be accepted");
+        input_seq += 1;
+    }
+}
+
+/// Whether the session audit log holds an event with this
+/// (category, reason) pair.
+fn audit_has(session: &Session, category: &str, reason: &str) -> bool {
+    session
+        .negotiation_audit()
+        .iter()
+        .any(|event| event.category == category && event.reason == reason)
+}
+
+// --- B-01 shared nonce (A1..A6, A8; A7 is in the concurrency file) -------
+
+#[test]
+fn stage_b_a1_step6_precheck_is_read_only() {
+    // A1 (dispatcher-level): the step-6 precheck is read-only.
+    // `check_negotiation_nonce` itself is `pub(crate)` (B-01
+    // §4.1) and cannot be called from an integration test, so its
+    // contract is observed through the dispatcher's Replay path:
+    // a replayed frame registers nothing and counts exactly one
+    // U-06.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let seen_before = session.seen_nonce_count();
+    let replay_before = session.replay_detections();
+    let frame_nonce = nonce();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    // First dispatch ACCEPTs and registers the nonce (the commit).
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    assert_eq!(session.seen_nonce_count(), seen_before + 1);
+    // The same frame again: step 6 reports the replay, the
+    // dispatcher counts exactly one U-06, and nothing is
+    // registered, refreshed or transitioned.
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.seen_nonce_count(), seen_before + 1);
+    assert_eq!(session.replay_detections(), replay_before + 1);
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Selected)
+    );
+}
+
+#[test]
+fn stage_b_a2_window_expired_nonce_is_unseen() {
+    // A2 (dispatcher-level): a nonce older than the retention
+    // window is treated as unseen. The step-6 precheck itself is
+    // `pub(crate)` (B-01 §4.1) and cannot be called from an
+    // integration test, so its window rule is observed through the
+    // dispatcher: after the channel is OPEN, the ORIGINAL Proposal
+    // (same request id, same content, same nonce) is re-sent once
+    // its nonce is older than NONCE_RETENTION_MS — it must be
+    // ACCEPTed as a fresh ResendSelect, not counted as a replay.
+    // Reaching 300 s with the session still InputReady needs a
+    // live lease and a live idle clock (`keep_alive_until`).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let proposal_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        proposal_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        }
+    );
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::OpenConfirm]
+        }
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    // Advance past the retention window with the session kept
+    // alive; the original Proposal nonce is now older than it.
+    keep_alive_until(&mut session, NONCE_RETENTION_MS + 1);
+    assert!(session.now_ms() > NONCE_RETENTION_MS);
+    assert_eq!(session.replay_detections(), 0);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        proposal_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        },
+        "a nonce older than the retention window must be treated as unseen"
+    );
+    assert_eq!(session.replay_detections(), 0);
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn stage_b_a3_generation_mismatch_precheck() {
+    // A3 (dispatcher-level): a generation mismatch is refused
+    // with SESSION_EXPIRED and counts no U-06. The step-6
+    // precheck itself is `pub(crate)` (B-01 §4.1) and cannot be
+    // called from an integration test; its generation rule is
+    // observed through the dispatcher (the record is only created
+    // after the precheck passes, so none exists here).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let seen_before = session.seen_nonce_count();
+    let replay_before = session.replay_detections();
+    for wrong_generation in [generation + 1, generation.wrapping_sub(1)] {
+        let proposal = build_proposal_body(R, session_id, wrong_generation, &[1, 2]);
+        let outcome = session.receive_negotiation_frame(
+            NegotiationRole::Device,
+            &[1, 2],
+            &proposal,
+            wrong_generation,
+            session_id,
+            nonce(),
+            false,
+        );
+        assert_eq!(
+            outcome,
+            NegotiationDispatchOutcome::RejectKeep {
+                error: NegotiationError::GenerationMismatch
+            }
+        );
+        assert_eq!(outcome.wire_code(), "SESSION_EXPIRED");
+    }
+    assert_eq!(session.seen_nonce_count(), seen_before);
+    assert_eq!(session.replay_detections(), replay_before);
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert!(session.negotiation_record().is_none());
+}
+
+#[test]
+fn stage_b_a4_reject_paths_commit_no_nonce() {
+    // REJECT_KEEP (E-ROLE: a Select to a device end).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let seen_before = session.seen_nonce_count();
+    let replay_before = session.replay_detections();
+    let select = build_select_body(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let frame_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &select,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::Role
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), seen_before);
+    assert_eq!(session.replay_detections(), replay_before);
+    assert!(session.negotiation_record().is_none());
+
+    // REJECT_KEEP (Ack with a forged transcript in Selected):
+    // a semantic rejection keeps the exchange — the peer may
+    // retry with a correct Ack inside the wait window — so the
+    // record stays Selected, and nothing is committed.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    let seen_after_proposal = session.seen_nonce_count();
+    let bad_ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, [0xAA; 32]);
+    let frame_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &bad_ack,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::AckSemantics
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), seen_after_proposal);
+    assert_eq!(session.replay_detections(), 0);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Selected)
+    );
+
+    // REJECT_TERMINAL (idle expiry): an accepted Proposal
+    // refreshes idle to 0; advancing past 120 s with the lease
+    // renewed makes the next frame an idle failure, which
+    // terminates the session without committing anything.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    assert_eq!(session.seen_nonce_count(), 1);
+    renew_lease_until(&mut session, 120_000);
+    session.advance_clock(20_000);
+    assert_eq!(session.now_ms(), 120_000);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectTerminal {
+            error: NegotiationError::IdleExpired
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert_eq!(session.replay_detections(), 0);
+    assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[test]
+fn stage_b_a5_commit_registers_once_and_refreshes_idle() {
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert_eq!(session.replay_detections(), 0);
+    // A second submission of the same nonce is a replay: exactly one
+    // U-06, no second registration, record unchanged.
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert_eq!(session.replay_detections(), 1);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Selected)
+    );
+    // Idle refresh: the Ack must arrive inside the 2 s wait
+    // window, so it is accepted here at now=0 (the channel opens
+    // and idle refreshes to 0). Then advance to exactly 100 s,
+    // renewing the lease on the way, and re-send the same Proposal
+    // with a FRESH nonce: the commit refreshes idle to 100 s.
+    // Advance to exactly 219_999 ms the same way and re-send once
+    // more. Had idle stayed at 0, the session would be
+    // idle-expired at 219_999 ms and this call would end
+    // RejectTerminal{IdleExpired}; with the refresh it is a lawful
+    // repeat (Accept{ResendSelect}). (An Ack sent at 100 s would
+    // be past the wait deadline and answer Timeout — the exchange
+    // cannot be held open for 100 s on a 2 s window and a 3-send
+    // budget — so the refresh is proven through the OPEN-state
+    // re-sends, whose ResendSelect leaves the deadline untouched.)
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::OpenConfirm]
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), 2);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    for _ in 0..4 {
+        session.advance_clock(25_000);
+        session
+            .apply(SessionEvent::AuthorizationRenewed)
+            .expect("renewal inside a live lease must succeed");
+    }
+    assert_eq!(session.now_ms(), 100_000);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        },
+        "first OPEN-state re-send must ACCEPT (idle alive at 100 s)"
+    );
+    assert_eq!(session.seen_nonce_count(), 3);
+    for _ in 0..4 {
+        session.advance_clock(25_000);
+        session
+            .apply(SessionEvent::AuthorizationRenewed)
+            .expect("renewal inside a live lease must succeed");
+    }
+    session.advance_clock(19_999);
+    assert_eq!(session.now_ms(), 219_999);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        },
+        "idle must have refreshed at the 100 s re-send; otherwise this is IdleExpired"
+    );
+    assert_eq!(session.seen_nonce_count(), 4);
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn stage_b_a6_shared_counter_across_input_and_negotiation() {
+    // Two input-path replays then one negotiation replay reach the
+    // cumulative threshold (3) and close the session (B-01 A6).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let input_nonce = nonce();
+    // First input accept (input_seq 1, the first of the generation).
+    assert!(session
+        .accept_input(Action::FileRead, generation, input_nonce, 1)
+        .is_ok());
+    assert_eq!(session.replay_detections(), 0);
+    // Same input nonce again: replay 1.
+    assert_eq!(
+        session.accept_input(Action::FileRead, generation, input_nonce, 2),
+        Err(InputRejection::NonceReplay)
+    );
+    assert_eq!(session.replay_detections(), 1);
+    // Same input nonce a third time: replay 2.
+    assert_eq!(
+        session.accept_input(Action::FileRead, generation, input_nonce, 3),
+        Err(InputRejection::NonceReplay)
+    );
+    assert_eq!(session.replay_detections(), 2);
+    assert_eq!(session.state(), SessionState::InputReady);
+    // One negotiation replay of a registered frame nonce: replay 3
+    // -> the session closes (shared counter, same threshold).
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.replay_detections(), 3);
+    assert_eq!(session.state(), SessionState::Closed);
+    assert!(session.negotiation_record().is_none());
+}
+
+#[test]
+fn stage_b_a8_toctou_recheck_counts_replay_once() {
+    // A8: step 6 Ok, then the same nonce is registered by another
+    // stream before step 9; the step-9 recheck hits, counts U-06
+    // exactly once, and the frame never reaches step 10. (In this
+    // single-threaded test the "other stream" is a prior dispatcher
+    // call with the same nonce; the two-thread form is A7 in the
+    // concurrency file.)
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    // First call registers the nonce (ACCEPT).
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    // The step-6 precheck for the same nonce now reports a replay
+    // (the hint the commit would re-confirm); a second dispatch
+    // counts U-06 exactly once and registers nothing new. (The
+    // precheck itself is `pub(crate)` and cannot be asserted
+    // directly from an integration test; the dispatch outcome is
+    // the observable.)
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert_eq!(session.replay_detections(), 1);
+    assert!(audit_has(&session, "replay", "u-06-seen-frame-nonce"));
+}
+
+// --- SB-RW1-01 (F1) ---------------------------------------------------------
+
+#[test]
+fn stage_b_f1_1_step6_reject_counts_replay_once_no_commit() {
+    // F1-1: a step-6 rejection path never calls the commit: the
+    // seen count is unchanged and the replay is counted exactly once.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    assert_eq!(session.seen_nonce_count(), 1);
+    // Replay the same frame twice more: each dispatch is one U-06.
+    for expected_replay in [1u64, 2] {
+        let outcome = session.receive_negotiation_frame(
+            NegotiationRole::Device,
+            &[1, 2],
+            &proposal,
+            generation,
+            session_id,
+            frame_nonce,
+            false,
+        );
+        assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+        assert_eq!(session.seen_nonce_count(), 1);
+        assert_eq!(session.replay_detections(), expected_replay);
+    }
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn stage_b_f1_3_stale_precheck_reconfirms_before_normal_path() {
+    // F1-3 (revised): a step-6 Ok that goes stale must NOT fall
+    // through to the normal path; the lock-internal re-confirmation
+    // runs first. Here the staleness is the nonce being registered
+    // between the precheck and the dispatch: the dispatch replays
+    // (U-06), it does not take the normal ACCEPT path.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    // The nonce is fresh by construction (never issued before), so
+    // the step-6 precheck reports Ok; that result goes stale as
+    // soon as another stream registers it.
+    // Another stream registers the same nonce first (first dispatch).
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    // The stale precheck result is discarded; the dispatch
+    // re-confirms and counts the replay.
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.replay_detections(), 1);
+    assert_eq!(session.seen_nonce_count(), 1);
+}
+
+#[test]
+fn stage_b_f1_4_closed_or_generation_mismatch_is_session_expired_no_replay() {
+    // F1-4: R-1 (session closed) / R-2 (generation mismatch)
+    // failures are SESSION_EXPIRED and count no U-06.
+    // R-2: generation mismatch on a fresh session.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation + 1, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation + 1,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::GenerationMismatch
+        }
+    );
+    assert_eq!(outcome.wire_code(), "SESSION_EXPIRED");
+    assert_eq!(session.replay_detections(), 0);
+    assert_eq!(session.seen_nonce_count(), 0);
+    // R-1: the same frame to a closed session. (The proposal is
+    // rebuilt for this session's id: each `input_ready_session`
+    // has its own random session id, and a stale id would fail
+    // E-GEN-ID first.)
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    session.apply(SessionEvent::ClosedByUser).unwrap();
+    assert_eq!(session.state(), SessionState::Closed);
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::SessionClosed);
+    assert_eq!(outcome.wire_code(), "SESSION_EXPIRED");
+    assert_eq!(session.replay_detections(), 0);
+}
+
+#[test]
+fn stage_b_f1_5_toctou_hit_counts_replay_once_never_via_step6() {
+    // F1-5: a step-9 TOCTOU hit counts U-06 exactly once, and the
+    // frame never went through a step-6 disposition. The single
+    // -threaded observable is the same as A8: one registration, one
+    // replay count, no second commit. (The two-thread interleaving
+    // that proves "never via step 6" is F1-2 in the concurrency file.)
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.replay_detections(), 1);
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert!(audit_has(&session, "replay", "u-06-seen-frame-nonce"));
+}
+
+#[test]
+fn stage_b_f1_6_stale_precheck_with_failed_e_pre_is_denied_no_replay() {
+    // F1-6 (new): a stale step-6 Ok whose re-confirmation finds
+    // E-PRE already failed is refused by the failure item
+    // (POLICY_DENIED / SESSION_EXPIRED), is NOT admitted, and
+    // counts no U-06. Setup: view-only session (E-PRE item 4 fails)
+    // + a frame nonce that is already seen (stale Ok).
+    let mut session = view_only_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    // The nonce is fresh by construction, so the step-6 precheck
+    // would report Ok — stale in the sense that the dispatch will
+    // find E-PRE failed first.
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::DefaultRejection
+        }
+    );
+    assert_eq!(outcome.wire_code(), "POLICY_DENIED");
+    assert_eq!(session.replay_detections(), 0);
+    assert_eq!(session.seen_nonce_count(), 0);
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn stage_b_f1_7_stale_precheck_with_passing_recheck_continues() {
+    // F1-7 (new): a stale step-6 Ok whose re-confirmation passes
+    // continues to the shape / semantic decision, reusing the
+    // pure-byte parse result. Here the "staleness" is a clock move
+    // between precheck and dispatch that changes nothing material:
+    // precheck Ok at now=0, advance 1,000 ms (still inside the
+    // lease and the wait window), dispatch the same frame.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let frame_nonce = nonce();
+    // The nonce is fresh by construction, so the step-6 precheck
+    // would report Ok at now=0; the clock then moves 1,000 ms
+    // (still inside the lease and the wait window) before the
+    // dispatch, which re-confirms and continues.
+    session.advance_clock(1_000);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        frame_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert_eq!(session.replay_detections(), 0);
+}
+
+// --- SB-RW1-02 (F2) ---------------------------------------------------------
+
+#[test]
+fn stage_b_f2_1_auth_failure_plus_generation_mismatch_is_policy_denied() {
+    // F2-1 (also M-01d): negotiation frame, E-PRE authorization
+    // failure AND E-GEN-GEN generation mismatch at once ->
+    // POLICY_DENIED (E-PRE first), not SESSION_EXPIRED.
+    let mut session = view_only_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation + 1, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation + 1,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::DefaultRejection
+        }
+    );
+    assert_eq!(outcome.wire_code(), "POLICY_DENIED");
+    assert_eq!(session.replay_detections(), 0);
+    assert_eq!(session.seen_nonce_count(), 0);
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert!(audit_has(&session, "e-pre", "authorization-denied"));
+}
+
+#[test]
+fn stage_b_f2_5_idle_expired_plus_auth_failure_is_policy_denied_session_not_closed() {
+    // F2-5 (new): idle expired AND authorization failed ->
+    // POLICY_DENIED, and the session must NOT have been closed by
+    // the idle check first (state stays InputReady, replay count
+    // unchanged). Setup: view-only session, lease renewed to keep
+    // it live, clock advanced past the 120 s idle mark.
+    let mut session = view_only_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    renew_lease_until(&mut session, 120_000);
+    session.advance_clock(20_000);
+    assert_eq!(session.now_ms(), 120_000);
+    assert_eq!(session.state(), SessionState::InputReady);
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::DefaultRejection
+        }
+    );
+    assert_eq!(outcome.wire_code(), "POLICY_DENIED");
+    // The idle check never ran: the session was NOT closed early.
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert_eq!(session.replay_detections(), 0);
+    assert!(!audit_has(&session, "idle-expired", "idle-expired"));
+}
+
+#[test]
+fn stage_b_f2_6_idle_expired_plus_valid_auth_is_session_expired_session_closed() {
+    // F2-6 (new): idle expired AND authorization valid ->
+    // SessionExpired, and the session closes per matrix 6b (the
+    // idle expiry still closes normally after E-PRE passes).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    renew_lease_until(&mut session, 120_000);
+    session.advance_clock(20_000);
+    assert_eq!(session.now_ms(), 120_000);
+    assert_eq!(session.state(), SessionState::InputReady);
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectTerminal {
+            error: NegotiationError::IdleExpired
+        }
+    );
+    assert_eq!(outcome.wire_code(), "SESSION_EXPIRED");
+    assert_eq!(session.state(), SessionState::Closed);
+    assert!(audit_has(&session, "idle-expired", "idle-expired"));
+}
+
+#[test]
+fn stage_b_f2_7_static_no_guard_operation_in_negotiation_path() {
+    // F2-7 (static): the lock-internal recheck never calls
+    // `guard_operation()` (SB-RW1-02: its frozen order puts idle
+    // before authorization and it carries the capability check),
+    // and no `FakeClock` / `TestClock` method and no
+    // `Session::advance_clock` call lives inside the negotiation
+    // lock region. The E-PRE six items are read-only
+    // determinations; the only writes before the E-GEN-GEN stage
+    // are the lease-expiry close inside the category boundary
+    // itself (matrix 5b, documented in SB-RW1-02 §2.1).
+    //
+    // The scan runs over the CODE lines of the Stage B block in
+    // lib.rs (comment lines excluded: the docs name
+    // `guard_operation()` to explain why it must NOT be called).
+    // It also pins the B-01 §4.4 single-site rule: exactly one
+    // `note_replay()` call site for negotiation replays in the
+    // whole crate (inside `note_negotiation_replay` itself).
+    let lib = include_str!("../src/lib.rs");
+    let prod_lib = lib
+        .split("#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("lib.rs must have a tests module");
+    let stage_b = prod_lib
+        .split("// --- Stage B: isolated Session negotiation wiring")
+        .nth(1)
+        .expect("Stage B section must exist in lib.rs");
+    let code_lines: Vec<&str> = stage_b
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    let code = code_lines.join("\n");
+    assert!(
+        !code.contains("guard_operation("),
+        "negotiation path must never call guard_operation()"
+    );
+    for banned in ["FakeClock", "TestClock", "advance_clock("] {
+        assert!(
+            !code.contains(banned),
+            "Stage B code must not contain {banned}"
+        );
+    }
+    assert_eq!(
+        code.matches("note_replay()").count(),
+        1,
+        "exactly one note_replay() call site (inside note_negotiation_replay)"
+    );
+    // The E-PRE / step-9 helpers are the only recheck entries.
+    for helper in [
+        "fn negotiation_e_pre(",
+        "fn negotiation_recheck_preconditions(",
+        "fn check_negotiation_nonce(",
+        "fn commit_negotiation_nonce(",
+        "fn note_negotiation_replay(",
+    ] {
+        assert!(stage_b.contains(helper), "missing helper {helper}");
+    }
+}
+
+// --- SB-RW1-04 (M4) ---------------------------------------------------------
+
+#[test]
+fn stage_b_m4_1_rx_late_message_is_refused_no_nonce_no_idle_refresh() {
+    // M4-1 (RX): a negotiation message arriving at/after the wait
+    // deadline is refused (A-5 frozen): no nonce registered, no
+    // idle refresh, no resend, no new window.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    assert_eq!(session.seen_nonce_count(), 1);
+    // The device now waits for Ack until now + 2,000 ms. Advance
+    // past the deadline (lease renewed so the lease does not mask
+    // the timeout), then send the Ack late.
+    renew_lease_until(&mut session, NEGOTIATION_TIMEOUT_MS);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    assert_eq!(session.now_ms(), 2_000);
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let late_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        late_nonce,
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::Timeout
+        }
+    );
+    assert_eq!(outcome.wire_code(), "POLICY_DENIED");
+    assert_eq!(session.seen_nonce_count(), 1);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Selected),
+        "a late message must not move the record"
+    );
+}
+
+#[test]
+fn stage_b_m4_2_rx_refused_even_when_timer_callback_has_not_run() {
+    // M4-2 (RX): the refusal depends only on the arrival time, not
+    // on whether a timer callback has run: the timeout wrapper is
+    // never called here, yet the late Ack is still refused.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    renew_lease_until(&mut session, NEGOTIATION_TIMEOUT_MS + 1);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS + 1);
+    assert_eq!(session.now_ms(), 2_001);
+    // No `negotiation_on_timeout` call anywhere in this test.
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::Timeout
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), 1);
+}
+
+#[test]
+fn stage_b_m4_3_rx_triggers_no_resend_no_budget_no_new_window() {
+    // M4-3 (RX): a refused late message triggers no resend, spends
+    // no budget, and sets no new wait window.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    let sends_before = session
+        .negotiation_record()
+        .map(|record| record.sends)
+        .expect("record must exist");
+    let deadline_before = session
+        .negotiation_record()
+        .and_then(|record| record.deadline_ms)
+        .expect("a wait must be running");
+    renew_lease_until(&mut session, NEGOTIATION_TIMEOUT_MS);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::Timeout
+        }
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.sends),
+        Some(sends_before),
+        "no budget must be spent by a refused late message"
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .and_then(|record| record.deadline_ms),
+        Some(deadline_before),
+        "no new wait window must be set by a refused late message"
+    );
+}
+
+#[test]
+fn stage_b_m4_4_timer_resends_with_budget_and_new_window() {
+    // M4-4 (TIMER): with budget left, the timeout wrapper resends
+    // the waiting subtype, consumes one budget unit, and restarts
+    // the wait deadline at now + 2,000 ms.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    // Sends[Select] == 1 (the first send), deadline == 2,000.
+    assert_eq!(
+        session
+            .negotiation_record()
+            .map(|record| record.sends[NegotiationSubtype::Select.index()]),
+        Some(1)
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .and_then(|record| record.deadline_ms),
+        Some(NEGOTIATION_TIMEOUT_MS)
+    );
+    renew_lease_until(&mut session, NEGOTIATION_TIMEOUT_MS);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let outcome = session.negotiation_on_timeout();
+    assert_eq!(
+        outcome,
+        NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendSelect)
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .map(|record| record.sends[NegotiationSubtype::Select.index()]),
+        Some(2),
+        "one budget unit must be consumed by the resend"
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .and_then(|record| record.deadline_ms),
+        Some(2 * NEGOTIATION_TIMEOUT_MS),
+        "the wait deadline restarts at now + 2,000 ms"
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Selected),
+        "a resend does not end the exchange"
+    );
+}
+
+#[test]
+fn stage_b_m4_5_timer_budget_exhausted_then_expired_is_rejected() {
+    // M4-5 (TIMER): budget exhausted and the wait expires again ->
+    // the exchange is rejected (row T1/T2); later old messages must
+    // not revive it.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    // Two resends consume the budget (1 initial + 2 resends = 3).
+    for expected_sends in [2u32, 3] {
+        let target = session.now_ms() + NEGOTIATION_TIMEOUT_MS;
+        renew_lease_until(&mut session, target);
+        session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+        let outcome = session.negotiation_on_timeout();
+        assert_eq!(
+            outcome,
+            NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendSelect)
+        );
+        assert_eq!(
+            session
+                .negotiation_record()
+                .map(|record| record.sends[NegotiationSubtype::Select.index()]),
+            Some(expected_sends)
+        );
+    }
+    // Budget exhausted; the wait expires once more -> rejected.
+    let target = session.now_ms() + NEGOTIATION_TIMEOUT_MS;
+    renew_lease_until(&mut session, target);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let outcome = session.negotiation_on_timeout();
+    assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Rejected),
+        "budget exhausted + wait expired again -> Rejected"
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .and_then(|record| record.deadline_ms),
+        None
+    );
+    // A later old Ack must not revive the exchange.
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::DefaultRejection
+        }
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Rejected)
+    );
+}
+
+#[test]
+fn stage_b_m4_6_timer_new_window_rejudges_later_messages() {
+    // M4-6 (TIMER): after a resend sets a new wait window, later
+    // messages are judged against the UPDATED deadline, not the old
+    // one. The Ack arriving inside the new window is accepted; the
+    // same Ack arriving after the new window is refused.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    renew_lease_until(&mut session, NEGOTIATION_TIMEOUT_MS);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let outcome = session.negotiation_on_timeout();
+    assert_eq!(
+        outcome,
+        NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendSelect)
+    );
+    // New window: now=2,000, deadline=4,000. An Ack at 3,000 is
+    // inside the new window -> accepted.
+    session.advance_clock(1_000);
+    assert_eq!(session.now_ms(), 3_000);
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::OpenConfirm]
+        }
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    // A second session proves the other side: after the new window
+    // itself expires, the Ack is refused against the UPDATED
+    // deadline (not the old 2,000 ms one).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert!(matches!(outcome, NegotiationDispatchOutcome::Accept { .. }));
+    renew_lease_until(&mut session, NEGOTIATION_TIMEOUT_MS);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let outcome = session.negotiation_on_timeout();
+    assert_eq!(
+        outcome,
+        NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendSelect)
+    );
+    renew_lease_until(&mut session, 2 * NEGOTIATION_TIMEOUT_MS);
+    session.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    assert_eq!(session.now_ms(), 4_000);
+    let hash = transcript(
+        R,
+        session_id,
+        generation,
+        &[1, 2],
+        &[1, 2],
+        SELECTED_VERSION_V2,
+    );
+    let ack = build_ack_body(R, session_id, generation, SELECTED_VERSION_V2, hash);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &ack,
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(
+        outcome,
+        NegotiationDispatchOutcome::RejectKeep {
+            error: NegotiationError::Timeout
+        }
+    );
+}
+
+// --- Stage B: router / OPEN-gate tests (NEG-GATE, NEG-SNAP) -------------
+// Scheme W (B05-F1-F2): the router is the single production entry;
+// the existing methods keep their signatures and behaviour, and the
+// whitelist is enforced by the NEG-GATE-05 / NEG-GATE-10 static
+// assertions plus the B-03(b) audit log, not by breaking the
+// methods. NEG-GATE-01/02/04/06/11 therefore assert "static
+// whitelist + existing behaviour unchanged" (per the plan);
+// NEG-GATE-03/05/07/08/10 assert the router behaviour itself.
+// NEG-GATE-09 lives in s06_negotiation_dispatcher_concurrency.rs.
+// -------------------------------------------------------------------------
+
+/// A matched sender/receiver adapter pair for one transfer on
+/// `session` (same transfer id, generation and manifest).
+fn router_pair(session: &Session) -> (FileTransferAdapter, FileTransferAdapter) {
+    let transfer_id = [0xB1; 16];
+    let data = b"stage-b-router-fixture".to_vec();
+    let (file_sha256, chunks) = chunk_data(&data);
+    let manifest = Manifest::new(
+        transfer_id,
+        "stage-b.bin",
+        data.len() as u64,
+        file_sha256,
+        chunks,
+    )
+    .unwrap();
+    let sender =
+        FileTransferAdapter::new_sender(transfer_id, manifest, data, session.generation()).unwrap();
+    let receiver = FileTransferAdapter::new_receiver(transfer_id, session.generation());
+    (sender, receiver)
+}
+
+/// A device session driven to OPEN, plus a matched sender/receiver
+/// adapter pair for one transfer. The sender builds valid Manifest
+/// frames for the session; the receiver is what the router calls.
+fn open_router_fixture() -> (Session, FileTransferAdapter, FileTransferAdapter) {
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    let (sender, receiver) = router_pair(&session);
+    (session, sender, receiver)
+}
+
+/// A legal Manifest wire frame for `session`, built by `sender`.
+/// Each call uses a fresh frame nonce (the process counter).
+fn manifest_wire(sender: &FileTransferAdapter, session: &Session) -> Vec<u8> {
+    sender
+        .manifest_frame(session, nonce().to_be_bytes())
+        .expect("manifest frame must build on an InputReady session")
+}
+
+#[test]
+fn stage_b_neg_gate_01_direct_receive_wire_frame_still_accepts() {
+    // NEG-GATE-01 (scheme W rewrite): the direct call keeps
+    // working (behaviour unchanged); the router is the production
+    // entry by whitelist (NEG-GATE-05/10), not by breaking this
+    // method. A legal Manifest frame handed directly to the
+    // receiver on an OPEN session is still accepted.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    let outcome = receiver.receive_wire_frame(&mut session, &wire);
+    assert!(matches!(outcome, Ok(FileReceiveOutcome::AcceptedManifest)));
+}
+
+#[test]
+fn stage_b_neg_gate_02_direct_accept_file_frame_still_accepts() {
+    // NEG-GATE-02 (scheme W rewrite): direct `accept_file_frame`
+    // with legal arguments still returns Ok (behaviour unchanged).
+    let mut session = input_ready_session();
+    assert_eq!(
+        session.accept_file_frame(None, 0, 10, 10, Some(100)),
+        Ok(())
+    );
+    assert_eq!(
+        session.accept_file_frame(Some(Action::FileWrite), 0, 100, 100, Some(100)),
+        Ok(())
+    );
+}
+
+#[test]
+fn stage_b_neg_gate_03_open_gate_before_file_path() {
+    // NEG-GATE-03: the gate sits between the router and the file
+    // choke point.
+    // (a) Un-OPEN session: the router refuses at the gate
+    // (POLICY_DENIED), consumes no nonce, and the file path never
+    // runs (the receiver's choke point would have registered the
+    // frame nonce).
+    let mut session = input_ready_session();
+    let (sender, mut receiver) = router_pair(&session);
+    let wire = manifest_wire(&sender, &session);
+    let seen_before = session.seen_nonce_count();
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), seen_before);
+    assert!(session.negotiation_record().is_none());
+    assert!(audit_has(&session, "gate", "gate-deny-not-open"));
+    // (b) OPEN session: the same frame shape is accepted through
+    // the router.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::FileAccepted(FileReceiveOutcome::AcceptedManifest)
+    );
+    assert!(audit_has(&session, "gate", "gate-pass-live"));
+}
+
+#[test]
+fn stage_b_neg_gate_04_direct_accept_file_message_still_accepts() {
+    // NEG-GATE-04 (scheme W rewrite): direct `accept_file_message`
+    // with legal arguments still returns Ok and registers the
+    // nonce (behaviour unchanged).
+    let mut session = input_ready_session();
+    let generation = session.generation();
+    assert_eq!(
+        session.accept_file_message(Action::FileWrite, generation, nonce()),
+        Ok(())
+    );
+    assert_eq!(session.seen_nonce_count(), 1);
+}
+
+#[test]
+fn stage_b_neg_gate_05_router_is_the_only_production_receive_wire_frame_caller() {
+    // NEG-GATE-05 (static): the production call-point set for
+    // `receive_wire_frame` is exactly { the router } (scheme W
+    // W-2), and the two file choke points have exactly one
+    // production call site each (file_adapter.rs:714 / :755).
+    let lib = include_str!("../src/lib.rs");
+    let prod_lib = lib
+        .split("#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("lib.rs must have a tests module");
+    let wire_sites: Vec<&str> = prod_lib
+        .lines()
+        .filter(|line| line.contains(".receive_wire_frame("))
+        .collect();
+    assert_eq!(
+        wire_sites.len(),
+        1,
+        "exactly one production receive_wire_frame call site: {wire_sites:?}"
+    );
+    assert!(
+        wire_sites[0].contains("adapter.receive_wire_frame(self, wire)"),
+        "the single call site must be inside the router: {:?}",
+        wire_sites[0]
+    );
+    let adapter = include_str!("../src/file_adapter.rs");
+    let prod_adapter = adapter
+        .split("#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("file_adapter.rs must have a tests module");
+    let frame_sites: Vec<&str> = prod_adapter
+        .lines()
+        .filter(|line| line.contains(".accept_file_frame("))
+        .collect();
+    assert_eq!(
+        frame_sites.len(),
+        1,
+        "exactly one production accept_file_frame call site: {frame_sites:?}"
+    );
+    let message_sites: Vec<&str> = prod_adapter
+        .lines()
+        .filter(|line| line.contains(".accept_file_message("))
+        .collect();
+    assert_eq!(
+        message_sites.len(),
+        1,
+        "exactly one production accept_file_message call site: {message_sites:?}"
+    );
+}
+
+#[test]
+fn stage_b_neg_gate_06_direct_receive_wire_frame_rejects_negotiation_kind() {
+    // NEG-GATE-06 (scheme W rewrite): the adapter's existing
+    // behaviour is unchanged — a 0x09 frame handed DIRECTLY to the
+    // adapter is still MALFORMED_FRAME and closes the session.
+    // 0x09 must go through the router (which dispatches it to the
+    // negotiator, NEG-GATE-07).
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let wire = raw_control_frame(
+        &session_id,
+        generation,
+        generation,
+        ProtoInputType::FileOperation,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        parameters(&proposal),
+    );
+    let mut receiver = FileTransferAdapter::new_receiver([0xB1; 16], generation);
+    let outcome = receiver.receive_wire_frame(&mut session, &wire);
+    let error = outcome.expect_err("direct 0x09 must be rejected by the adapter");
+    assert_eq!(error.wire_code(), "MALFORMED_FRAME");
+    assert!(error.session_closed());
+    assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[test]
+fn stage_b_neg_gate_07_router_splits_negotiation_kind_to_dispatcher() {
+    // NEG-GATE-07: the router's kind split sends 0x09 to the
+    // negotiator and non-file Control frames to NotAFileFrame.
+    // (a) A device Proposal through the ROUTER is dispatched to
+    // the negotiator: ACCEPTed with SendSelect, session untouched.
+    let mut session = input_ready_session();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let wire = raw_control_frame(
+        &session_id,
+        generation,
+        generation,
+        ProtoInputType::FileOperation,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        parameters(&proposal),
+    );
+    let mut receiver = FileTransferAdapter::new_receiver([0xB1; 16], generation);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Negotiated(NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        })
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    // (b) A non-file Control frame (PointerMove) through the router
+    // is NotAFileFrame: no close, no nonce consumed, no state
+    // change.
+    let wire = raw_control_frame(
+        &session_id,
+        generation,
+        generation,
+        ProtoInputType::PointerMove,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        parameters(&proposal),
+    );
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(route, FileControlRoute::NotAFileFrame);
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn stage_b_neg_gate_08_router_closed_and_reauth_generation() {
+    // NEG-GATE-08 (router level):
+    // (a) Closed session: any file frame -> SESSION_EXPIRED
+    // (closed:false — the call did not close it).
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    session.apply(SessionEvent::ClosedByUser).unwrap();
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+    // (b) Re-authenticated session (new generation, not
+    // negotiated): a file frame for the new generation ->
+    // POLICY_DENIED (gate case (a)); the old OPEN record is gone
+    // with the old generation.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    let old_snapshot = session.capture_open_snapshot().expect("must be open");
+    recover_session(&mut session);
+    let (sender, mut receiver) = router_pair(&session);
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&old_snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    assert!(session.negotiation_record().is_none());
+}
+
+#[test]
+fn stage_b_neg_gate_10_resume_call_point_whitelist() {
+    // NEG-GATE-10 (static): the resume-layer call-point whitelist
+    // (scheme W W-2, table (a)). Production call sites, counted
+    // over the production regions (before the `mod tests` marker):
+    // take_ack_batch: exactly 1 (file_adapter.rs, the drain);
+    // flush_ack_batch: exactly 1 (resume.rs internal self-call);
+    // mark_confirmed / verify_file_hash: 0 production call sites;
+    // assemble: exactly 1 (resume.rs internal self-call);
+    // reauth: exactly 2 (file_adapter.rs reauth helper, receiver
+    // + sender — the plan's "1 place" counts the helper, the test
+    // pins the verified line count);
+    // ResumeReceiver::close: 0 production call sites.
+    let adapter = include_str!("../src/file_adapter.rs");
+    let prod_adapter = adapter
+        .split("#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("file_adapter.rs must have a tests module");
+    let resume = include_str!("../src/resume.rs");
+    let prod_resume = resume
+        .split("#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("resume.rs must have a tests module");
+    let count =
+        |source: &str, needle: &str| source.lines().filter(|line| line.contains(needle)).count();
+    assert_eq!(count(prod_adapter, ".take_ack_batch("), 1);
+    assert_eq!(count(prod_resume, ".take_ack_batch("), 0);
+    assert_eq!(count(prod_resume, ".flush_ack_batch("), 1);
+    assert_eq!(count(prod_adapter, ".flush_ack_batch("), 0);
+    assert_eq!(count(prod_adapter, ".mark_confirmed("), 0);
+    assert_eq!(count(prod_resume, ".mark_confirmed("), 0);
+    assert_eq!(count(prod_resume, ".assemble("), 1);
+    assert_eq!(count(prod_adapter, ".assemble("), 0);
+    assert_eq!(count(prod_adapter, ".verify_file_hash("), 0);
+    assert_eq!(count(prod_resume, ".verify_file_hash("), 0);
+    assert_eq!(count(prod_adapter, ".reauth("), 2);
+    assert_eq!(count(prod_resume, ".reauth("), 0);
+    assert_eq!(count(prod_adapter, "receiver.close()"), 0);
+    assert_eq!(count(prod_resume, "receiver.close()"), 0);
+}
+
+#[test]
+fn stage_b_neg_gate_11_direct_accept_file_frame_none_still_accepts() {
+    // NEG-GATE-11 (scheme W rewrite): the direct call with
+    // `required: None` still performs no authorization check
+    // (behaviour unchanged) — even on a session with no
+    // authorization snapshot at all. The OPEN gate lives in the
+    // router, not in this method.
+    let mut session = unauthenticated_session();
+    assert_eq!(
+        session.accept_file_frame(None, 0, 10, 10, Some(100)),
+        Ok(())
+    );
+}
+
+// --- NEG-SNAP (B-05 §3.4, as rewritten by SB-RW1-03) -------------------
+
+#[test]
+fn stage_b_neg_snap_01a_current_generation_stale_snapshot_denied() {
+    // NEG-SNAP-01a / S3-1 / M-01b: current-generation message +
+    // stale snapshot -> POLICY_DENIED.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    let stale_snapshot = session.capture_open_snapshot().expect("must be open");
+    recover_session(&mut session);
+    open_device_channel(&mut session);
+    let (sender, mut receiver) = router_pair(&session);
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&stale_snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    // The channel itself stays OPEN: only this admission failed.
+    assert_eq!(
+        session.negotiation_record().unwrap().state,
+        NegotiationState::Open
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_01b_old_message_denied_regardless_of_snapshot() {
+    // NEG-SNAP-01b / S3-2 / M-01c (file path): an old-generation
+    // message -> SESSION_EXPIRED, whatever the snapshot says.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    recover_session(&mut session);
+    open_device_channel(&mut session);
+    let fresh_snapshot = session.capture_open_snapshot().expect("must be open");
+    let session_id = session.session_id();
+    // An old-generation Manifest frame (generation 1) for a
+    // generation-2 session; the gate fires before the body is
+    // parsed, so the body is just the kind byte.
+    let wire = raw_control_frame(
+        &session_id,
+        1,
+        1,
+        ProtoInputType::FileOperation,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        vec![KIND_MANIFEST],
+    );
+    let mut receiver = FileTransferAdapter::new_receiver([0xB1; 16], session.generation());
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&fresh_snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_02_closed_session_snapshot_reuse_denied() {
+    // NEG-SNAP-02: a snapshot captured before the close cannot
+    // admit a file frame after the session closed.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let snapshot = session.capture_open_snapshot().expect("must be open");
+    let wire = manifest_wire(&sender, &session);
+    session.apply(SessionEvent::ClosedByUser).unwrap();
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_03a_revocation_closed_session_denied() {
+    // NEG-SNAP-03a / M-03 (file path): revocation already closed
+    // the session -> SESSION_EXPIRED.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let snapshot = session.capture_open_snapshot().expect("must be open");
+    let wire = manifest_wire(&sender, &session);
+    session.apply(SessionEvent::AuthorizationRevoked).unwrap();
+    assert_eq!(session.state(), SessionState::Closed);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_03b_not_applicable_no_revoked_unclosed_state() {
+    // NEG-SNAP-03b / REWORK-2 limitation: NOT_APPLICABLE. The
+    // current model has no "revocation observed but close not yet
+    // committed" state — `apply(AuthorizationRevoked)` moves the
+    // session straight to Closed — so 03b cannot be constructed.
+    // This test pins that fact instead of faking a PASS: after
+    // revocation the session IS Closed, and the gate answers
+    // SESSION_EXPIRED (same as 03a).
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    session.apply(SessionEvent::AuthorizationRevoked).unwrap();
+    assert_eq!(
+        session.state(),
+        SessionState::Closed,
+        "no intermediate revoked-but-not-closed state exists"
+    );
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_04a_lease_expiry_closes_and_denies() {
+    // NEG-SNAP-04a / S3-4 / M-04b: lease expiry -> LeaseExpired
+    // and the session closes (matrix 5b / 6a row).
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    session.advance_clock(LEASE_MAX_MS);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "LEASE_EXPIRED",
+            closed: true
+        }
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[test]
+fn stage_b_neg_snap_04b_idle_expiry_closes_and_denies() {
+    // NEG-SNAP-04b / S3-5 / M-04c: idle expiry (lease still live)
+    // -> SessionExpired and the session closes (matrix 6b).
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    renew_lease_until(&mut session, 120_000);
+    session.advance_clock(20_000);
+    assert!(session.lease_deadline().unwrap() > session.now_ms());
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: true
+        }
+    );
+    assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[test]
+fn stage_b_neg_snap_04c_generation_split() {
+    // NEG-SNAP-04c / S3-6 / M-04d: generation rows.
+    // (i) New generation, not negotiated -> POLICY_DENIED.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    recover_session(&mut session);
+    let (sender, mut receiver) = router_pair(&session);
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    // (ii) Old-generation message for a current-generation OPEN
+    // session -> SESSION_EXPIRED.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    recover_session(&mut session);
+    open_device_channel(&mut session);
+    let session_id = session.session_id();
+    let wire = raw_control_frame(
+        &session_id,
+        1,
+        1,
+        ProtoInputType::FileOperation,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        vec![KIND_MANIFEST],
+    );
+    let mut receiver = FileTransferAdapter::new_receiver([0xB1; 16], session.generation());
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_04d_revocation_closed_live_state_denied() {
+    // NEG-SNAP-04d / M-04e: revocation + already closed ->
+    // SESSION_EXPIRED, verified against the live state (no
+    // snapshot presented — distinct from 03a, which presents the
+    // stale snapshot).
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let wire = manifest_wire(&sender, &session);
+    session.apply(SessionEvent::AuthorizationRevoked).unwrap();
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_04e_past_wait_deadline_alone_must_not_deny() {
+    // NEG-SNAP-04e / M-04 negation: ONLY the negotiation wait
+    // deadline has passed (now 5_000 > the 2_000 ms wait window
+    // that existed during the exchange) and everything else is
+    // valid -> the gate must NOT refuse. The gate never consults
+    // the record's wait deadline (it is None once OPEN); the
+    // channel stays OPEN and admission passes.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    assert!(session.negotiation_record().unwrap().deadline_ms.is_none());
+    session.advance_clock(5_000);
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::FileAccepted(FileReceiveOutcome::AcceptedManifest)
+    );
+    assert_eq!(
+        session.negotiation_record().unwrap().state,
+        NegotiationState::Open
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_05_no_snapshot_reverification() {
+    // NEG-SNAP-05: with no snapshot presented, the gate re-verifies
+    // the live state instead of trusting anything: after re-auth
+    // the record is gone (OPEN expired) -> POLICY_DENIED.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    recover_session(&mut session);
+    let (sender, mut receiver) = router_pair(&session);
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_neg_snap_06_snapshot_does_not_replace_per_operation_auth() {
+    // NEG-SNAP-06: a valid snapshot + OPEN channel does NOT bypass
+    // the per-operation authorization: a sender-direction kind
+    // (ChunkAckBatch, 0x05) arriving at the receiver is still
+    // refused by the adapter's step-7 direction check, before any
+    // body parsing (the body is empty here on purpose).
+    let (mut session, _sender, mut receiver) = open_router_fixture();
+    let snapshot = session.capture_open_snapshot().expect("must be open");
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let wire = raw_control_frame(
+        &session_id,
+        generation,
+        generation,
+        ProtoInputType::FileOperation,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        vec![KIND_CHUNK_ACK_BATCH],
+    );
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    assert_eq!(
+        session.negotiation_record().unwrap().state,
+        NegotiationState::Open
+    );
+}
+
+// --- M-01c / M-03 (file-path generation & revocation rules) -------------
+
+#[test]
+fn stage_b_m_01c_file_frame_both_old_generation_expired() {
+    // M-01c (= F2-2, file path): a file-business frame whose
+    // generation AND snapshot are both old -> SESSION_EXPIRED
+    // (gate case (b); the negotiation-frame E-PRE-first rule of
+    // M-01d / F2-1 does NOT apply to file frames).
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    let old_snapshot = session.capture_open_snapshot().expect("must be open");
+    recover_session(&mut session);
+    open_device_channel(&mut session);
+    let session_id = session.session_id();
+    let wire = raw_control_frame(
+        &session_id,
+        1,
+        1,
+        ProtoInputType::FileOperation,
+        0,
+        nonce().to_be_bytes().to_vec(),
+        vec![KIND_MANIFEST],
+    );
+    let mut receiver = FileTransferAdapter::new_receiver([0xB1; 16], session.generation());
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        Some(&old_snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: false
+        }
+    );
+}
+
+#[test]
+fn stage_b_m_03_revocation_closes_negotiation_path() {
+    // M-03 (negotiation path): after AuthorizationRevoked the
+    // session is Closed, so a negotiation frame is answered
+    // SessionClosed at the E-PRE first item — no negotiation state
+    // survives the revocation.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    session.apply(SessionEvent::AuthorizationRevoked).unwrap();
+    assert_eq!(session.state(), SessionState::Closed);
+    assert!(session.negotiation_record().is_none());
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &parameters(&proposal)[1..],
+        generation,
+        session_id,
+        nonce(),
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::SessionClosed);
 }

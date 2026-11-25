@@ -135,12 +135,11 @@ pub use revocation::{Coordinator, DeviceEndpoint, Lease, RevocationNotice, Revoc
 // and proto names. All are in-crate; no new dependency.
 use file_adapter::{FileMessageKind, FileTransferAdapter};
 use negotiation::{
-    action_send_subtype, apply_accepted, apply_terminal_rejection, decode_negotiation_body,
-    decide, error_category, is_open, on_timeout, role_accepts, FileControlRoute,
-    NegotiationAction, NegotiationAuditEvent, NegotiationDispatchOutcome, NegotiationError,
-    NegotiationOpenSnapshot, NegotiationRole, NegotiationStateRecord, NegotiationSubtype,
-    NegotiationTimeoutOutcome, PrecheckOutcome, MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE,
-    NEGOTIATION_KIND, SELECTED_VERSION_V2,
+    action_send_subtype, apply_accepted, apply_terminal_rejection, decide, decode_negotiation_body,
+    error_category, is_open, on_timeout, role_accepts, FileControlRoute, NegotiationAction,
+    NegotiationAuditEvent, NegotiationDispatchOutcome, NegotiationError, NegotiationOpenSnapshot,
+    NegotiationRole, NegotiationStateRecord, NegotiationSubtype, NegotiationTimeoutOutcome,
+    PrecheckOutcome, MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE, NEGOTIATION_KIND, SELECTED_VERSION_V2,
 };
 use proto::{decode_trusted_frame, ProtoInputType, TrustedInner};
 
@@ -939,8 +938,7 @@ impl Session {
         self.authorization = Some(authorization);
     }
 
-
-/// The single capability choke point (ADR-009 §三 M-04, G-01).
+    /// The single capability choke point (ADR-009 §三 M-04, G-01).
     ///
     /// Every guarded operation calls this before executing: `accept_input`
     /// and the `file.write` model path both go through it. Returns
@@ -1717,9 +1715,7 @@ impl Session {
         // E-PRE items 2..6 (read-only determination). The lease
         // close is executed here, in the same boundary, AFTER the
         // category was determined (REWORK-2 constraint).
-        if let Err(rejection) =
-            self.negotiation_e_pre(envelope_session_id, authorization_expired)
-        {
+        if let Err(rejection) = self.negotiation_e_pre(envelope_session_id, authorization_expired) {
             return match rejection {
                 InputRejection::LeaseExpired => {
                     let _ = self.apply(SessionEvent::LeaseExpired);
@@ -1846,10 +1842,7 @@ impl Session {
                             NegotiationDispatchOutcome::Replay
                         }
                         InputRejection::GenerationMismatch => {
-                            self.audit_negotiation(
-                                "e-gen-gen",
-                                "generation-changed-before-commit",
-                            );
+                            self.audit_negotiation("e-gen-gen", "generation-changed-before-commit");
                             NegotiationDispatchOutcome::RejectKeep {
                                 error: NegotiationError::GenerationMismatch,
                             }
@@ -1857,10 +1850,7 @@ impl Session {
                         InputRejection::LeaseExpired => {
                             // The commit already closed the session
                             // (step-1 lease close).
-                            self.audit_negotiation(
-                                "lease-expired",
-                                "lease-expired-before-commit",
-                            );
+                            self.audit_negotiation("lease-expired", "lease-expired-before-commit");
                             NegotiationDispatchOutcome::RejectTerminal {
                                 error: NegotiationError::LeaseExpired,
                             }
@@ -1868,17 +1858,11 @@ impl Session {
                         InputRejection::SessionExpired => {
                             // The commit already closed the session
                             // (step-1 idle close).
-                            self.audit_negotiation(
-                                "idle-expired",
-                                "idle-expired-before-commit",
-                            );
+                            self.audit_negotiation("idle-expired", "idle-expired-before-commit");
                             NegotiationDispatchOutcome::SessionClosed
                         }
                         _ => {
-                            self.audit_negotiation(
-                                "default-reject",
-                                "commit-recheck-denied",
-                            );
+                            self.audit_negotiation("default-reject", "commit-recheck-denied");
                             NegotiationDispatchOutcome::RejectKeep {
                                 error: NegotiationError::DefaultRejection,
                             }
@@ -1893,8 +1877,7 @@ impl Session {
                 // action, but the dispatcher does not trust it).
                 let sends = match action_send_subtype(&action) {
                     Some(subtype)
-                        if sends_before[subtype.index()]
-                            < MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE =>
+                        if sends_before[subtype.index()] < MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE =>
                     {
                         vec![subtype]
                     }
@@ -2065,9 +2048,7 @@ impl Session {
             };
         }
         // Step 6: request_id is the nonce — exactly 16 bytes.
-        let Ok(nonce_bytes): Result<[u8; 16], _> =
-            envelope.request_id.as_slice().try_into()
-        else {
+        let Ok(nonce_bytes): Result<[u8; 16], _> = envelope.request_id.as_slice().try_into() else {
             self.close_for_malformed_frame();
             let closed = !was_closed && self.state == SessionState::Closed;
             self.audit_negotiation("route", "request-id-not-16-bytes");
@@ -2325,10 +2306,7 @@ impl Session {
             return NegotiationTimeoutOutcome::IdleExpired;
         }
         let action = {
-            let record = self
-                .negotiation_record
-                .as_mut()
-                .expect("record exists");
+            let record = self.negotiation_record.as_mut().expect("record exists");
             on_timeout(record, now, false, false)
         };
         match action {
@@ -2352,7 +2330,6 @@ impl Session {
         &self.negotiation_audit
     }
 }
-
 
 #[cfg(test)]
 mod tests {
