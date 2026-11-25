@@ -130,6 +130,20 @@ pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
 pub use recovery::{RecoveryAction, RecoveryCloseReason, RecoveryController};
 pub use revocation::{Coordinator, DeviceEndpoint, Lease, RevocationNotice, RevocationReason};
 
+// Stage B (QFCORE-IMP-CODE-GATE-001-STAGE-B-REWORK-2): the Session
+// negotiation dispatcher/router uses these negotiation, file-adapter
+// and proto names. All are in-crate; no new dependency.
+use file_adapter::{FileMessageKind, FileTransferAdapter};
+use negotiation::{
+    action_send_subtype, apply_accepted, apply_terminal_rejection, decode_negotiation_body,
+    decide, error_category, is_open, on_timeout, role_accepts, FileControlRoute,
+    NegotiationAction, NegotiationAuditEvent, NegotiationDispatchOutcome, NegotiationError,
+    NegotiationOpenSnapshot, NegotiationRole, NegotiationStateRecord, NegotiationSubtype,
+    NegotiationTimeoutOutcome, PrecheckOutcome, MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE,
+    NEGOTIATION_KIND, SELECTED_VERSION_V2,
+};
+use proto::{decode_trusted_frame, ProtoInputType, TrustedInner};
+
 pub const PROTOCOL_MAJOR: u16 = 0;
 pub const PROTOCOL_MINOR: u16 = 1;
 
@@ -361,6 +375,17 @@ pub struct Session {
     /// Accepted `file.read` model operations (audit counter only; the
     /// model performs no real file I/O).
     file_reads_accepted: u64,
+    /// Stage B: the negotiation record for the current generation
+    /// (exactly one per session per generation; re-authentication
+    /// into a new generation discards it whole, and closing the
+    /// session discards it too). `None` before any negotiation
+    /// frame has been dispatched to this session.
+    negotiation_record: Option<NegotiationStateRecord>,
+    /// Stage B: append-only negotiation audit log (B-05 §2.6 S-10).
+    /// Entries are stamped with the generation live when recorded;
+    /// the log survives re-authentication and close, so a later
+    /// generation cannot erase an earlier generation's evidence.
+    negotiation_audit: Vec<NegotiationAuditEvent>,
 }
 
 impl Default for Session {
@@ -403,6 +428,8 @@ impl Session {
             frame_rejections: 0,
             file_writes_accepted: 0,
             file_reads_accepted: 0,
+            negotiation_record: None,
+            negotiation_audit: Vec::new(),
         }
     }
 
@@ -686,6 +713,10 @@ impl Session {
         self.transport_ready_since_ms = None;
         self.input_ready_since_ms = None;
         self.last_valid_user_action_ms = None;
+        // Stage B: a closed session has no negotiation state (an old
+        // OPEN must never survive a close). The audit log is kept:
+        // it is append-only evidence, stamped per generation.
+        self.negotiation_record = None;
     }
 
     /// Record one nonce replay. At the cumulative threshold (U-06) the
@@ -844,6 +875,11 @@ impl Session {
                 self.last_input_seq = 0;
                 self.last_frame_seq = None;
                 self.seen_nonces.clear();
+                // Stage B: the old generation's negotiation record is
+                // revoked whole with the old generation (B-05 S-06):
+                // an old OPEN never carries into the new generation.
+                // (The audit log is kept: append-only evidence.)
+                self.negotiation_record = None;
                 // The old authorization is void with the old generation: a
                 // fresh snapshot (new credential) must be attached before
                 // any further guarded operation can succeed.
@@ -903,7 +939,8 @@ impl Session {
         self.authorization = Some(authorization);
     }
 
-    /// The single capability choke point (ADR-009 §三 M-04, G-01).
+
+/// The single capability choke point (ADR-009 §三 M-04, G-01).
     ///
     /// Every guarded operation calls this before executing: `accept_input`
     /// and the `file.write` model path both go through it. Returns
@@ -1273,6 +1310,1049 @@ impl Session {
         self.enter_closed();
     }
 }
+
+// --- Stage B: isolated Session negotiation wiring --------------------
+// QFCORE-IMP-CODE-GATE-001-STAGE-B-REWORK-2: APPROVED (STAGE-B ISOLATED
+// SESSION INTEGRATION / IMPLEMENTATION AUTHORIZED). Five isolated jobs
+// only (no real file I/O, no real relay, no production entry, no
+// deploy):
+//   1. shared nonce in `seen_nonces` (step-6 precheck, step-9 ACCEPT
+//      commit, U-06 replay disposal; no separate replay domain, no
+//      `PersistentNonceStore::observe()`);
+//   2. negotiation state + revocation on the real `Session` object;
+//   3. OPEN gate for file business between the router and the file
+//      choke point (`FileTransferAdapter::receive_wire_frame`);
+//   4. controlled concurrency tests (see
+//      `tests/s06_negotiation_dispatcher_concurrency.rs`);
+//   5. controlled isolated integration (FakeClock, test
+//      authorizations, in-memory frames, simulated send queue).
+//
+// Lock model: this crate's `Session` has no internal lock; the
+// "session lock" is the caller's exclusive `&mut Session` borrow.
+// Every method below runs its steps 5..10 in ONE `&mut self` call,
+// so no other code can interleave between the step-9 recheck and the
+// step-10 transition. No method below performs I/O of any kind: no
+// disk, no network, no `PersistentNonceStore`, no wall-clock read.
+// The only time source is the monotonic `Session::now_ms` (and the
+// `authorization_expired` boolean the CALLER computes outside the
+// lock, see B-04 / CODE-001-D).
+//
+// Error order (design §6.2.10, SB-RW1-02 v2, REWORK-2 merged rule):
+//   E-GEN-ID (envelope session id) -> E-ROLE (subtype receivable) ->
+//   E-PRE (Closed -> lease -> InputReady -> authorization ->
+//   authorization expiry -> revocation) -> E-GEN-GEN (generation ->
+//   idle -> nonce / U-06) -> E-SHAPE / decode -> E-DUP / semantics
+//   (`decide`) -> step 9 (commit, ACCEPT only) -> step 10 (record
+//   transition). U-06 is first only among the errors AFTER
+//   generation/idle; it is never the first choice of the whole
+//   E-GEN-GEN group, and it outranks only the LATER semantic errors
+//   (E-ACK, E-OPENCONFIRM).
+
+impl Session {
+    /// Read-only lease-expiry determination (monotonic clock only).
+    /// True when a lease deadline exists and `now_ms` reached it.
+    /// Does not close the session: the caller determines the
+    /// category first, then executes the close the category
+    /// requires in the same protected boundary (REWORK-2
+    /// constraint: an E-PRE read-only check must never cancel a
+    /// lease-expiry close, and must never close early either).
+    fn lease_expired(&self) -> bool {
+        match self.lease_deadline {
+            Some(deadline) => self.now_ms >= deadline,
+            None => false,
+        }
+    }
+
+    /// Read-only idle-expiry determination (monotonic clock only).
+    /// True only while `InputReady` with a last-valid-action time
+    /// at least `IDLE_TIMEOUT_MS` in the past. `None` (no valid
+    /// action yet) never counts as expired.
+    fn idle_expired(&self) -> bool {
+        self.state == SessionState::InputReady
+            && match self.last_valid_user_action_ms {
+                Some(last) => self.now_ms >= last.saturating_add(IDLE_TIMEOUT_MS),
+                None => false,
+            }
+    }
+
+    /// Append one negotiation audit event, stamped with the
+    /// generation live at this moment (B-05 §2.6 S-10). Append-only:
+    /// the log survives re-authentication and close, so a later
+    /// generation cannot erase an earlier generation's evidence.
+    fn audit_negotiation(&mut self, category: &'static str, reason: &'static str) {
+        self.negotiation_audit.push(NegotiationAuditEvent {
+            generation: self.generation,
+            category,
+            reason,
+        });
+    }
+
+    /// The negotiation record for the CURRENT generation, creating
+    /// a fresh one (state `Unnegotiated`, this session, this
+    /// generation) when none exists, or discarding a stale one
+    /// whole when the generation changed (re-authentication revokes
+    /// the old OPEN as a whole, B-05 S-06). `role` /
+    /// `local_versions` are used only when creating a fresh record:
+    /// the endpoint role and its supported versions are endpoint
+    /// configuration, not per-frame data, so an existing record
+    /// keeps the values it was created with.
+    fn negotiation_record_for(
+        &mut self,
+        role: NegotiationRole,
+        local_versions: &[u16],
+    ) -> &mut NegotiationStateRecord {
+        let stale = match &self.negotiation_record {
+            Some(record) => record.generation != self.generation,
+            None => false,
+        };
+        if stale {
+            self.negotiation_record = None;
+        }
+        if self.negotiation_record.is_none() {
+            self.negotiation_record = Some(
+                NegotiationStateRecord::new(self.session_id, self.generation, role)
+                    .with_local_versions(local_versions.to_vec()),
+            );
+        }
+        self.negotiation_record
+            .as_mut()
+            .expect("record just created")
+    }
+
+    /// Step-6 freshness precheck (B-01 §4.1): read-only.
+    /// `generation` is the ENVELOPE generation. Returns `Ok(())`
+    /// when the nonce has not been seen in the current generation's
+    /// window, `Err(GenerationMismatch)` when the envelope
+    /// generation is not the current generation, `Err(NonceReplay)`
+    /// when the nonce was already seen (still inside the 300 s
+    /// retention window). A nonce seen longer ago than
+    /// `NONCE_RETENTION_MS` is treated as unseen (windowed
+    /// predicate, no pruning here — pruning would mutate, and this
+    /// step must be side-effect-free; see B-01 §4.1). The result is
+    /// a snapshot-style hint only: step 9 re-checks inside the lock
+    /// (R-3).
+    ///
+    /// `&self` (shared borrow) is itself the proof of no mutation:
+    /// this function cannot change the session, the nonce set, the
+    /// replay counter, or the idle clock.
+    pub(crate) fn check_negotiation_nonce(
+        &self,
+        generation: u64,
+        nonce: u128,
+    ) -> Result<(), InputRejection> {
+        if generation != self.generation {
+            return Err(InputRejection::GenerationMismatch);
+        }
+        let seen = self.seen_nonces.iter().any(|&(n, seen_at)| {
+            n == nonce && self.now_ms.saturating_sub(seen_at) <= NONCE_RETENTION_MS
+        });
+        if seen {
+            Err(InputRejection::NonceReplay)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Step-9 session-precondition recheck for the final nonce
+    /// submission (B-01 §4.2 step (1), R-3a/R-3b): Closed, lease,
+    /// InputReady, idle — inline, never `guard_operation()` (its
+    /// frozen order puts idle before authorization and it carries
+    /// the capability check, both wrong for the step-9 recheck;
+    /// SB-RW1-02 F2-7). The category is determined first; a
+    /// lease/idle failure then closes the session in this same
+    /// boundary and returns the corresponding rejection. Nothing
+    /// is recorded, no U-06 is counted, idle is not refreshed.
+    /// No authorization check lives here: capability was already
+    /// decided at step 5 (the OR precheck) and re-verified at step
+    /// 8 (`decide`).
+    fn negotiation_recheck_preconditions(&mut self) -> Result<(), InputRejection> {
+        if self.state == SessionState::Closed {
+            return Err(InputRejection::SessionExpired);
+        }
+        if self.lease_expired() {
+            self.enter_closed();
+            return Err(InputRejection::LeaseExpired);
+        }
+        if self.state != SessionState::InputReady {
+            return Err(InputRejection::NotInputReady);
+        }
+        if self.idle_expired() {
+            self.enter_closed();
+            return Err(InputRejection::SessionExpired);
+        }
+        Ok(())
+    }
+
+    /// Step-9 final nonce submission (B-01 §4.2): ACCEPT only. Runs,
+    /// in order: (1) recheck the session preconditions (Closed,
+    /// lease, InputReady, idle — see
+    /// `negotiation_recheck_preconditions`); (2) generation check;
+    /// (3) `prune_nonces()`; (4) replay recheck — a hit counts U-06
+    /// exactly once via `note_negotiation_replay()` and returns
+    /// `Err(NonceReplay)` without pushing or refreshing idle; (5)
+    /// push the nonce; (6) refresh the idle clock. Steps (4)–(6)
+    /// run consecutively in this one `&mut self` call, so no other
+    /// code can interleave a second registration of the same nonce.
+    /// No `Action` parameter, no `authorize_action()` call:
+    /// capability/authorization were already decided at step 5 (the
+    /// OR precheck) and re-verified at step 8.
+    ///
+    /// R-3c (the wait deadline): the deadline is re-confirmed by
+    /// `decide()` in the same `&mut self` call, immediately before
+    /// this commit, with the same frozen `now_ms` — no clock
+    /// movement can happen between the two, so the commit does not
+    /// need a second deadline check of its own.
+    pub(crate) fn commit_negotiation_nonce(
+        &mut self,
+        generation: u64,
+        nonce: u128,
+    ) -> Result<(), InputRejection> {
+        // (1) Session preconditions (R-3a/R-3b re-confirmation).
+        self.negotiation_recheck_preconditions()?;
+        // (2) Generation.
+        if generation != self.generation {
+            return Err(InputRejection::GenerationMismatch);
+        }
+        // (3) Prune expired nonces. After pruning, every retained
+        // nonce is inside the retention window, so the plain
+        // equality check in (4) is exactly the windowed predicate.
+        self.prune_nonces();
+        // (4) Replay recheck (R-3d/R-3e: the pure-byte parse result
+        // may be reused, but the session facts are re-confirmed
+        // here, inside the lock).
+        let seen = self.seen_nonces.iter().any(|&(n, _)| n == nonce);
+        if seen {
+            return Err(self.note_negotiation_replay());
+        }
+        // (5) Register.
+        self.seen_nonces.push((nonce, self.now_ms));
+        // (6) Refresh the idle clock: an accepted frame is a valid
+        // user action (F-06, same as `accept_input`).
+        self.last_valid_user_action_ms = Some(self.now_ms);
+        Ok(())
+    }
+
+    /// The ONLY negotiation-replay counting path (SB-RW1-01, B-01
+    /// §4.4(b)). Returns the rejection the caller must return; the
+    /// caller writes `return Err(self.note_negotiation_replay());`
+    /// (commit step (4)) or the equivalent `Err(...)` wrapping in a
+    /// step-6 disposition. This is the single `note_replay()` call
+    /// site for negotiation replays in the whole crate (B-03 audit
+    /// checks this); `accept_input` / `accept_file_message` keep
+    /// their own existing call sites.
+    fn note_negotiation_replay(&mut self) -> InputRejection {
+        self.note_replay();
+        InputRejection::NonceReplay
+    }
+
+    /// Step-5 OR authorization precheck (design §7). Passes when
+    /// the session is `InputReady`, the frame is addressed to this
+    /// session (`session_id` matches), the attached snapshot is
+    /// bound to this session at `generation` (the SESSION's current
+    /// generation — the frame's CLAIMED generation is judged at
+    /// E-GEN-GEN item 7, never here; see below), and the snapshot
+    /// grants `FileRead` OR `FileWrite` (either direction may open
+    /// the channel; direction-specific checks stay with the file
+    /// choke point, B-05 S-09). Fails closed (`PolicyDenied`) on
+    /// any missing piece, including no snapshot at all.
+    ///
+    /// CODE-001-D / B-04: this function NEVER judges credential
+    /// validity periods. It does not compare `now_ms` with
+    /// `expires_at_ms` in any form; expiry is the caller's
+    /// exogenous `authorization_expired` boolean (E-PRE item 5).
+    /// `synthetic()` snapshots are isolation-test only (FCN-B01-R1
+    /// OPEN).
+    pub(crate) fn precheck_negotiation_authorization(
+        &self,
+        session_id: [u8; 16],
+        generation: u64,
+    ) -> Result<(), InputRejection> {
+        if self.state != SessionState::InputReady {
+            return Err(InputRejection::NotInputReady);
+        }
+        if session_id != self.session_id {
+            return Err(InputRejection::PolicyDenied);
+        }
+        if generation != self.generation {
+            return Err(InputRejection::PolicyDenied);
+        }
+        // OR: either file direction grants the channel (design §7).
+        match self.authorize_action(Action::FileRead) {
+            Ok(()) => Ok(()),
+            Err(_) => self.authorize_action(Action::FileWrite),
+        }
+    }
+
+    /// E-PRE items 2..6, read-only determination (SB-RW1-02 v2).
+    /// Item 1 (session Closed) is checked by the caller before
+    /// this (it yields `SessionClosed`, not a rejection). Returns
+    /// the failure as `InputRejection`; the caller executes the
+    /// close the category requires (lease) in the same boundary —
+    /// this function itself never closes anything.
+    ///
+    /// Item order (authoritative, design §6.2.10): lease (2) ->
+    /// InputReady (3) -> authorization (4) -> authorization expiry
+    /// (5) -> revocation (6). Item 5 is an EXOGENOUS boolean:
+    /// `authorization_expired` is computed by the CALLER outside
+    /// the lock (B-04 / CODE-001-D: the dispatcher NEVER compares
+    /// `now_ms` with `expires_at_ms`, in any form).
+    ///
+    /// Item 6 (revocation): in the current model a revocation
+    /// closes the session the moment it is applied (`Session::apply`
+    /// `AuthorizationRevoked` -> `Closed`), so an observed
+    /// revocation is already caught by item 1; this step re-asserts
+    /// `state != Closed` after items 2..5 as a TOCTOU guard inside
+    /// the call. There is no independently observable "revoked but
+    /// not yet closed" state (SNAP-03b NOT_APPLICABLE).
+    fn negotiation_e_pre(
+        &self,
+        envelope_session_id: [u8; 16],
+        authorization_expired: bool,
+    ) -> Result<(), InputRejection> {
+        // Item 2: lease.
+        if self.lease_expired() {
+            return Err(InputRejection::LeaseExpired);
+        }
+        // Item 3: InputReady.
+        if self.state != SessionState::InputReady {
+            return Err(InputRejection::NotInputReady);
+        }
+        // Item 4: authorization (OR of FileRead / FileWrite). The
+        // generation passed is the SESSION's current generation
+        // (see `precheck_negotiation_authorization`): the frame's
+        // claimed generation is E-GEN-GEN item 7's job.
+        self.precheck_negotiation_authorization(envelope_session_id, self.generation)?;
+        // Item 5: authorization expiry (caller-computed boolean).
+        if authorization_expired {
+            return Err(InputRejection::PolicyDenied);
+        }
+        // Item 6: revocation already observed (see doc above).
+        if self.state == SessionState::Closed {
+            return Err(InputRejection::SessionExpired);
+        }
+        Ok(())
+    }
+
+    /// The negotiation dispatcher (design §5, steps 5..10; SB-RW1-02
+    /// v2 order; REWORK-2 merged U-06 rule). One `&mut self` call
+    /// IS the session lock: steps 5..10 run in this single call, so
+    /// no other code can interleave between the step-9 recheck and
+    /// the step-10 transition.
+    ///
+    /// Inputs: `role` (this end's role), `local_versions` (this
+    /// end's supported body versions, used only when a fresh record
+    /// is created), `body` (the negotiation body: `parameters[1..]`
+    /// of the 0x09 control frame, WITHOUT the kind byte), the
+    /// envelope's `generation` / `session_id`, the outer frame's
+    /// `nonce`, and `authorization_expired` — an EXOGENOUS boolean
+    /// the CALLER computes outside the lock (B-04 / CODE-001-D:
+    /// the dispatcher NEVER compares `now_ms` with `expires_at_ms`,
+    /// in any form; without a trustworthy expiry judgement the
+    /// caller must pass `true`, i.e. fail closed).
+    ///
+    /// Order (authoritative, design §6.2.10 + SB-RW1-02 v2):
+    /// E-GEN-ID (envelope session id) -> E-ROLE (subtype
+    /// receivable) -> E-PRE (Closed -> lease -> InputReady ->
+    /// authorization -> authorization expiry -> revocation) ->
+    /// E-GEN-GEN (generation -> idle -> nonce / U-06) -> E-SHAPE /
+    /// decode -> E-DUP / semantics (`decide`) -> step 9 (commit,
+    /// ACCEPT only) -> step 10 (record transition). Generation
+    /// (item 7) and idle (item 8) are both checked before the nonce
+    /// (item 9), so U-06 never outranks them, and U-06 outranks
+    /// only the LATER semantic errors (E-ACK, E-OPENCONFIRM).
+    ///
+    /// Exactly one audit event is recorded per call (the first
+    /// matching category), stamped with the generation live at that
+    /// moment.
+    pub fn receive_negotiation_frame(
+        &mut self,
+        role: NegotiationRole,
+        local_versions: &[u16],
+        body: &[u8],
+        envelope_generation: u64,
+        envelope_session_id: [u8; 16],
+        frame_nonce: u128,
+        authorization_expired: bool,
+    ) -> NegotiationDispatchOutcome {
+        let now = self.now_ms;
+        // E-GEN-ID (§6.2.10 item 2): the frame must be addressed to
+        // this session. (Wire code POLICY_DENIED, same as the
+        // router's session-binding rule and the `decide` body-level
+        // check.)
+        if envelope_session_id != self.session_id {
+            self.audit_negotiation("e-gen-id", "session-id-mismatch");
+            return NegotiationDispatchOutcome::RejectKeep {
+                error: NegotiationError::SessionIdMismatch,
+            };
+        }
+        // E-ROLE pre-scan (§6.2.10 item 4): pure bytes only, no
+        // session state read. A body shorter than the 3-byte subtype
+        // slot cannot carry a subtype at all.
+        if body.len() < 3 {
+            self.audit_negotiation("shape", "body-too-short-for-subtype");
+            return NegotiationDispatchOutcome::RejectKeep {
+                error: NegotiationError::Shape,
+            };
+        }
+        let subtype = match NegotiationSubtype::from_byte(body[2]) {
+            Some(subtype) => subtype,
+            None => {
+                self.audit_negotiation("role", "unassigned-subtype");
+                return NegotiationDispatchOutcome::RejectKeep {
+                    error: NegotiationError::Role,
+                };
+            }
+        };
+        if !role_accepts(role, subtype) {
+            self.audit_negotiation("role", "subtype-role-mismatch");
+            return NegotiationDispatchOutcome::RejectKeep {
+                error: NegotiationError::Role,
+            };
+        }
+        // E-PRE item 1: already closed.
+        if self.state == SessionState::Closed {
+            self.audit_negotiation("session", "session-closed");
+            return NegotiationDispatchOutcome::SessionClosed;
+        }
+        // E-PRE items 2..6 (read-only determination). The lease
+        // close is executed here, in the same boundary, AFTER the
+        // category was determined (REWORK-2 constraint).
+        if let Err(rejection) =
+            self.negotiation_e_pre(envelope_session_id, authorization_expired)
+        {
+            return match rejection {
+                InputRejection::LeaseExpired => {
+                    let _ = self.apply(SessionEvent::LeaseExpired);
+                    self.audit_negotiation("lease-expired", "lease-expired");
+                    NegotiationDispatchOutcome::RejectTerminal {
+                        error: NegotiationError::LeaseExpired,
+                    }
+                }
+                InputRejection::SessionExpired => {
+                    self.audit_negotiation("session", "session-closed");
+                    NegotiationDispatchOutcome::SessionClosed
+                }
+                InputRejection::NotInputReady => {
+                    self.audit_negotiation("e-pre", "session-not-input-ready");
+                    NegotiationDispatchOutcome::RejectKeep {
+                        error: NegotiationError::DefaultRejection,
+                    }
+                }
+                InputRejection::PolicyDenied => {
+                    self.audit_negotiation("e-pre", "authorization-denied");
+                    NegotiationDispatchOutcome::RejectKeep {
+                        error: NegotiationError::DefaultRejection,
+                    }
+                }
+                _ => {
+                    self.audit_negotiation("default-reject", "e-pre-denied");
+                    NegotiationDispatchOutcome::RejectKeep {
+                        error: NegotiationError::DefaultRejection,
+                    }
+                }
+            };
+        }
+        // E-GEN-GEN items 7 + 9, via the step-6 precheck; item 8
+        // (idle) sits between them (v2). The precheck is read-only;
+        // its result is a hint the step-9 commit re-confirms (R-3).
+        let nonce_seen = match self.check_negotiation_nonce(envelope_generation, frame_nonce) {
+            Ok(()) => false,
+            Err(InputRejection::GenerationMismatch) => {
+                self.audit_negotiation("e-gen-gen", "generation-mismatch");
+                return NegotiationDispatchOutcome::RejectKeep {
+                    error: NegotiationError::GenerationMismatch,
+                };
+            }
+            Err(InputRejection::NonceReplay) => true,
+            Err(_) => {
+                self.audit_negotiation("default-reject", "step6-precheck-denied");
+                return NegotiationDispatchOutcome::RejectKeep {
+                    error: NegotiationError::DefaultRejection,
+                };
+            }
+        };
+        // E-GEN-GEN item 8 (idle): checked BEFORE the nonce
+        // disposition (v2). A replayed nonce on an idle-expired
+        // session is an idle failure, not a U-06: no replay is
+        // counted, the session closes (matrix 6b).
+        if self.idle_expired() {
+            let _ = self.check_timeouts();
+            self.audit_negotiation("idle-expired", "idle-expired");
+            return NegotiationDispatchOutcome::RejectTerminal {
+                error: NegotiationError::IdleExpired,
+            };
+        }
+        // E-GEN-GEN item 9 (nonce / U-06): the step-6 disposition.
+        // The single U-06 counting path (SB-RW1-01): the helper
+        // returns the rejection, and the dispatcher maps it to the
+        // `Replay` outcome. (The `return
+        // Err(self.note_negotiation_replay());` caller form applies
+        // where the caller returns a `Result` — see
+        // `commit_negotiation_nonce` step (4) — while this function
+        // returns an outcome enum.)
+        if nonce_seen {
+            let rejection = self.note_negotiation_replay();
+            debug_assert_eq!(rejection, InputRejection::NonceReplay);
+            self.audit_negotiation("replay", "u-06-seen-frame-nonce");
+            return NegotiationDispatchOutcome::Replay;
+        }
+        // E-SHAPE + E-DUP / semantics (steps 7..8): decode (pure
+        // bytes; the length gate lives inside
+        // `decode_negotiation_body`) then the pure decision.
+        // `decide` re-confirms binding, generation, lease/idle and
+        // the wait deadline from the same values (defence in depth,
+        // same lock, frozen `now`).
+        let msg = match decode_negotiation_body(NEGOTIATION_KIND, body) {
+            Ok(msg) => msg,
+            Err(error) => {
+                self.audit_negotiation(error_category(&error), "decode-shape");
+                return NegotiationDispatchOutcome::RejectKeep { error };
+            }
+        };
+        // The record for this generation (fresh `Unnegotiated` when
+        // none exists; a stale generation is discarded whole).
+        self.negotiation_record_for(role, local_versions);
+        let outcome = {
+            let record = self
+                .negotiation_record
+                .as_ref()
+                .expect("record just created");
+            decide(record, &msg, frame_nonce, false, now, false, false)
+        };
+        match &outcome {
+            PrecheckOutcome::Accept { action } => {
+                let action = action.clone();
+                if action == NegotiationAction::NoSend {
+                    // Validate-only (B-05): no commit, no state
+                    // change, no send.
+                    self.audit_negotiation("accept", "validate-only-nosend");
+                    return NegotiationDispatchOutcome::AcceptValidateOnly;
+                }
+                let sends_before = self
+                    .negotiation_record
+                    .as_ref()
+                    .map(|record| record.sends)
+                    .unwrap_or([0; 4]);
+                // Step 9: final nonce submission (ACCEPT only).
+                // The commit re-confirms R-3a..R-3e inside the lock.
+                if let Err(rejection) =
+                    self.commit_negotiation_nonce(envelope_generation, frame_nonce)
+                {
+                    return match rejection {
+                        InputRejection::NonceReplay => {
+                            // U-06 already counted exactly once
+                            // inside the commit (step 4).
+                            self.audit_negotiation("replay", "u-06-step9-recheck");
+                            NegotiationDispatchOutcome::Replay
+                        }
+                        InputRejection::GenerationMismatch => {
+                            self.audit_negotiation(
+                                "e-gen-gen",
+                                "generation-changed-before-commit",
+                            );
+                            NegotiationDispatchOutcome::RejectKeep {
+                                error: NegotiationError::GenerationMismatch,
+                            }
+                        }
+                        InputRejection::LeaseExpired => {
+                            // The commit already closed the session
+                            // (step-1 lease close).
+                            self.audit_negotiation(
+                                "lease-expired",
+                                "lease-expired-before-commit",
+                            );
+                            NegotiationDispatchOutcome::RejectTerminal {
+                                error: NegotiationError::LeaseExpired,
+                            }
+                        }
+                        InputRejection::SessionExpired => {
+                            // The commit already closed the session
+                            // (step-1 idle close).
+                            self.audit_negotiation(
+                                "idle-expired",
+                                "idle-expired-before-commit",
+                            );
+                            NegotiationDispatchOutcome::SessionClosed
+                        }
+                        _ => {
+                            self.audit_negotiation(
+                                "default-reject",
+                                "commit-recheck-denied",
+                            );
+                            NegotiationDispatchOutcome::RejectKeep {
+                                error: NegotiationError::DefaultRejection,
+                            }
+                        }
+                    };
+                }
+                // Step 10: apply the transition. The send list is
+                // derived from the budget BEFORE the commit (the
+                // decision-time budget); `apply_accepted` consumes
+                // it. A subtype already at the cap sends nothing
+                // (defensive: `decide` never produces such an
+                // action, but the dispatcher does not trust it).
+                let sends = match action_send_subtype(&action) {
+                    Some(subtype)
+                        if sends_before[subtype.index()]
+                            < MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE =>
+                    {
+                        vec![subtype]
+                    }
+                    _ => Vec::new(),
+                };
+                {
+                    let record = self
+                        .negotiation_record
+                        .as_mut()
+                        .expect("record just created");
+                    apply_accepted(record, &msg, &outcome, now);
+                }
+                self.audit_negotiation("accept", "negotiation-accepted");
+                NegotiationDispatchOutcome::Accept { sends }
+            }
+            PrecheckOutcome::RejectKeep { error } => {
+                let error = *error;
+                self.audit_negotiation(error_category(&error), "reject-keep");
+                NegotiationDispatchOutcome::RejectKeep { error }
+            }
+            PrecheckOutcome::RejectTerminal { error } => {
+                let error = *error;
+                {
+                    let record = self
+                        .negotiation_record
+                        .as_mut()
+                        .expect("record just created");
+                    apply_terminal_rejection(record, &error);
+                }
+                // Defensive: `decide` cannot produce a lease/idle
+                // terminal here (both booleans were false), but the
+                // terminal contract requires the close in the same
+                // boundary if one ever appears.
+                match error {
+                    NegotiationError::LeaseExpired => {
+                        let _ = self.apply(SessionEvent::LeaseExpired);
+                    }
+                    NegotiationError::IdleExpired => {
+                        let _ = self.check_timeouts();
+                    }
+                    _ => {}
+                }
+                self.audit_negotiation(error_category(&error), "reject-terminal");
+                NegotiationDispatchOutcome::RejectTerminal { error }
+            }
+        }
+    }
+
+    /// The file-control router (design §4.1; scheme W, W-1): the
+    /// SINGLE production entry for file-control frames. Every
+    /// production file frame must pass through this method; the
+    /// existing file path (`FileTransferAdapter::receive_wire_frame`)
+    /// is called only from here, so the production call-point set
+    /// is exactly `{ this router }` (NEG-GATE-05). Direct calls to
+    /// `receive_wire_frame` / `accept_file_frame` /
+    /// `accept_file_message` stay possible (their signatures and
+    /// behaviour are unchanged, scheme W W-4) but are NOT
+    /// production entries: NEG-GATE-10 audits the call-point
+    /// whitelist on every submission, and any new production call
+    /// point must be justified in that audit.
+    ///
+    /// Inputs: the raw `wire` frame, an optional OPEN `snapshot`
+    /// captured earlier (the caller presents its admission
+    /// evidence; `None` means "verify from live state at the
+    /// decision point", B-05 S-08), this end's negotiation `role` /
+    /// `local_versions` (used only when a negotiation frame
+    /// arrives), and the exogenous `authorization_expired` boolean
+    /// (same rule as the dispatcher: computed by the caller
+    /// outside the lock, never by comparing `now_ms` with
+    /// `expires_at_ms` here).
+    ///
+    /// Order (design §4.1): decode (trusted frame) -> not-a-file
+    /// routing -> sequence / generation / binding checks -> kind
+    /// split (0x09 negotiation vs 0x01..0x08 file business) -> for
+    /// file business, the OPEN gate -> the existing file path. The
+    /// OPEN gate runs BEFORE any file side effect and BEFORE the
+    /// file nonce is consumed (IMP-001-03): a gate denial costs no
+    /// nonce and leaves no file trace. The router's pre-gate checks
+    /// mirror the adapter's Steps 1..6 in the same order, so a
+    /// negotiation frame and a file frame are judged by the same
+    /// binding rules (the adapter re-checks all of them when the
+    /// file path runs).
+    ///
+    /// This method performs no real file I/O itself: the file path
+    /// it calls is the existing adapter, which in this isolated
+    /// stage operates on the in-memory model only (real file
+    /// operations stay closed; the router never opens a file).
+    /// The router audits only its own decisions (decode / binding
+    /// / malformed / kind rejections); the dispatcher and the gate
+    /// audit theirs.
+    pub fn route_file_control_frame(
+        &mut self,
+        adapter: &mut FileTransferAdapter,
+        wire: &[u8],
+        snapshot: Option<&NegotiationOpenSnapshot>,
+        role: NegotiationRole,
+        local_versions: &[u16],
+        authorization_expired: bool,
+    ) -> FileControlRoute {
+        let was_closed = self.state == SessionState::Closed;
+        // Step 1: trusted decode (the same entry the adapter uses;
+        // no second parser is written here). A decode failure is a
+        // frame-layer rejection: MALFORMED_FRAME / FRAME_TOO_LARGE
+        // close the session (the adapter's Step 1 rule); anything
+        // else is rejected without closing.
+        let trusted = match decode_trusted_frame(wire) {
+            Ok(trusted) => trusted,
+            Err(rejection) => {
+                let code = rejection.error_code();
+                let closes = rejection.closes_session();
+                if closes {
+                    self.close_for_malformed_frame();
+                }
+                let closed = !was_closed && self.state == SessionState::Closed;
+                self.audit_negotiation("route", "decode-rejected");
+                return FileControlRoute::Rejected { code, closed };
+            }
+        };
+        let envelope = &trusted.envelope;
+        // Step 2: inner must be Control + FILE_OPERATION. Any other
+        // inner type is NotAFileFrame (design §6.3): a local
+        // routing error, not a wire error. No close, no nonce, no
+        // negotiation state change.
+        let TrustedInner::Control(control) = trusted.inner else {
+            self.audit_negotiation("route", "not-a-file-frame");
+            return FileControlRoute::NotAFileFrame;
+        };
+        if control.input_type != ProtoInputType::FileOperation as i32 {
+            self.audit_negotiation("route", "not-a-file-frame");
+            return FileControlRoute::NotAFileFrame;
+        }
+        // Step 3: input_seq must be 0 on both layers.
+        if control.input_seq != 0 || envelope.input_seq != 0 {
+            self.close_for_malformed_frame();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("route", "input-seq-not-zero");
+            return FileControlRoute::Rejected {
+                code: "MALFORMED_FRAME",
+                closed,
+            };
+        }
+        // Step 4: envelope and inner generations must agree.
+        if envelope.generation != control.generation {
+            self.close_for_malformed_frame();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("route", "generation-mismatch");
+            return FileControlRoute::Rejected {
+                code: "MALFORMED_FRAME",
+                closed,
+            };
+        }
+        // Step 5: session binding. Under 16 bytes is malformed
+        // (and closes); any other mismatch is POLICY_DENIED.
+        if envelope.session_id.len() < 16 {
+            self.close_for_malformed_frame();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("route", "session-id-too-short");
+            return FileControlRoute::Rejected {
+                code: "MALFORMED_FRAME",
+                closed,
+            };
+        }
+        if envelope.session_id.as_slice() != self.session_id.as_slice() {
+            self.audit_negotiation("route", "session-id-mismatch");
+            return FileControlRoute::Rejected {
+                code: "POLICY_DENIED",
+                closed: false,
+            };
+        }
+        // Step 6: request_id is the nonce — exactly 16 bytes.
+        let Ok(nonce_bytes): Result<[u8; 16], _> =
+            envelope.request_id.as_slice().try_into()
+        else {
+            self.close_for_malformed_frame();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("route", "request-id-not-16-bytes");
+            return FileControlRoute::Rejected {
+                code: "MALFORMED_FRAME",
+                closed,
+            };
+        };
+        let frame_nonce = u128::from_be_bytes(nonce_bytes);
+        // Kind split: `parameters[0]` is the kind byte. An empty
+        // parameters list is malformed (the adapter's rule) and
+        // closes the session. kind 0x09 is negotiation; any other
+        // unassigned kind is malformed (the adapter's
+        // `FileMessageKind::from_byte` rule) and closes.
+        let Some((&kind, body)) = control.parameters.split_first() else {
+            self.close_for_malformed_frame();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("route", "parameters-empty");
+            return FileControlRoute::Rejected {
+                code: "MALFORMED_FRAME",
+                closed,
+            };
+        };
+        if kind == NEGOTIATION_KIND {
+            let outcome = self.receive_negotiation_frame(
+                role,
+                local_versions,
+                body,
+                envelope.generation,
+                self.session_id,
+                frame_nonce,
+                authorization_expired,
+            );
+            return FileControlRoute::Negotiated(outcome);
+        }
+        if FileMessageKind::from_byte(kind).is_none() {
+            self.close_for_malformed_frame();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("route", "unassigned-kind");
+            return FileControlRoute::Rejected {
+                code: "MALFORMED_FRAME",
+                closed,
+            };
+        }
+        // File business: the OPEN gate (IMP-001-03: before the file
+        // nonce is consumed, before any file side effect). The gate
+        // returns the admission snapshot for this one frame only;
+        // it must not be reused for another frame or another
+        // generation (S-06, S-08) — the gate already verified it
+        // against the live session in this same call.
+        let _snapshot = match self.open_gate(envelope.generation, snapshot) {
+            Ok(snapshot) => snapshot,
+            Err(route) => return route,
+        };
+        match adapter.receive_wire_frame(self, wire) {
+            Ok(outcome) => FileControlRoute::FileAccepted(outcome),
+            Err(error) => FileControlRoute::Rejected {
+                code: error.wire_code(),
+                closed: error.session_closed(),
+            },
+        }
+    }
+
+    /// The OPEN gate (B-05 §2.2, IMP-001-03): the single admission
+    /// check for file business, run by the router AFTER the kind
+    /// split and BEFORE the file nonce is consumed. Returns the
+    /// admission snapshot (the evidence for this one frame) or the
+    /// rejection route. The gate is read-only except for the
+    /// lease/idle close the category requires (SNAP-04a/b): it
+    /// never consumes a nonce, never touches file state, never
+    /// changes the negotiation record.
+    ///
+    /// Order (B-05 §2.2): (d) session Closed -> SESSION_EXPIRED;
+    /// (b) generation mismatch -> SESSION_EXPIRED (old) /
+    /// POLICY_DENIED (new, not yet negotiated, row C-c); lease ->
+    /// LeaseExpired + close; idle -> SessionExpired + close; (a)
+    /// current generation not OPEN -> POLICY_DENIED; snapshot
+    /// verification (S-01..S-06, S-08) when one is presented;
+    /// live-state verification (S-08) when none is.
+    ///
+    /// The gate NEVER consults the record's `deadline_ms`
+    /// (SNAP-04e): an already-OPEN channel must not be refused
+    /// only because a past negotiation wait deadline has passed.
+    /// The gate's lease code is `LEASE_EXPIRED` (the same wire code
+    /// `guard_operation` reports for a lease failure); this is a
+    /// different code from `NegotiationError::LeaseExpired`, whose
+    /// wire code is `SESSION_EXPIRED` (the dispatcher's rule).
+    fn open_gate(
+        &mut self,
+        generation: u64,
+        snapshot: Option<&NegotiationOpenSnapshot>,
+    ) -> Result<NegotiationOpenSnapshot, FileControlRoute> {
+        let was_closed = self.state == SessionState::Closed;
+        // (d) Session already closed. `closed: false`: this call did
+        // not close it — it was already closed.
+        if self.state == SessionState::Closed {
+            self.audit_negotiation("gate", "gate-deny-session-closed");
+            return Err(FileControlRoute::Rejected {
+                code: "SESSION_EXPIRED",
+                closed: false,
+            });
+        }
+        // (b) Generation mismatch. An OLD generation message is a
+        // stale frame (SESSION_EXPIRED); a NEW generation message is
+        // a frame for a generation that has not negotiated yet
+        // (POLICY_DENIED, row C-c). This is the router's rule: the
+        // Stage A isolation driver's C-group model conflated the
+        // two, and must not be copied here (B-05 §2.2).
+        if generation < self.generation {
+            self.audit_negotiation("gate", "gate-deny-old-generation");
+            return Err(FileControlRoute::Rejected {
+                code: "SESSION_EXPIRED",
+                closed: false,
+            });
+        }
+        if generation > self.generation {
+            self.audit_negotiation("gate", "gate-deny-new-generation");
+            return Err(FileControlRoute::Rejected {
+                code: "POLICY_DENIED",
+                closed: false,
+            });
+        }
+        // Lease / idle (SNAP-04a/b): the category is determined
+        // first, then the close is executed in this same boundary
+        // (REWORK-2 constraint).
+        if self.lease_expired() {
+            let _ = self.apply(SessionEvent::LeaseExpired);
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("gate", "gate-deny-lease-expired");
+            return Err(FileControlRoute::Rejected {
+                code: "LEASE_EXPIRED",
+                closed,
+            });
+        }
+        if self.idle_expired() {
+            let _ = self.check_timeouts();
+            let closed = !was_closed && self.state == SessionState::Closed;
+            self.audit_negotiation("gate", "gate-deny-idle-expired");
+            return Err(FileControlRoute::Rejected {
+                code: "SESSION_EXPIRED",
+                closed,
+            });
+        }
+        // (a) Current generation not OPEN. The live record's
+        // generation and state are read into locals first, so no
+        // borrow is held while the gate audits (below).
+        let (record_request_id, record_open) = match &self.negotiation_record {
+            Some(record) if record.generation == self.generation => {
+                (record.negotiation_request_id, is_open(record))
+            }
+            _ => (None, false),
+        };
+        if !record_open {
+            self.audit_negotiation("gate", "gate-deny-not-open");
+            return Err(FileControlRoute::Rejected {
+                code: "POLICY_DENIED",
+                closed: false,
+            });
+        }
+        // Snapshot verification (S-01..S-06, S-08). A presented
+        // snapshot must agree with the live record on every bound
+        // field; any disagreement is POLICY_DENIED. No snapshot
+        // means "verify from live state at the decision point"
+        // (S-08): the record is OPEN at the current generation
+        // (checked above) and the lease/idle are live (checked
+        // above), so the gate passes and a fresh snapshot is
+        // captured for this frame.
+        if let Some(snapshot) = snapshot {
+            let bound = snapshot.session_id == self.session_id
+                && snapshot.generation == self.generation
+                && snapshot.open
+                && snapshot.selected_version == SELECTED_VERSION_V2
+                && record_request_id == Some(snapshot.request_id);
+            if !bound {
+                self.audit_negotiation("gate", "gate-deny-snapshot-mismatch");
+                return Err(FileControlRoute::Rejected {
+                    code: "POLICY_DENIED",
+                    closed: false,
+                });
+            }
+            self.audit_negotiation("gate", "gate-pass-snapshot");
+            Ok(*snapshot)
+        } else {
+            let live = self
+                .capture_open_snapshot()
+                .expect("record is OPEN at the current generation");
+            self.audit_negotiation("gate", "gate-pass-live");
+            Ok(live)
+        }
+    }
+
+    /// Capture the OPEN admission snapshot for the current
+    /// generation (B-05 §2.6), or `None` when the channel is not
+    /// OPEN at the current generation. The snapshot is evidence
+    /// only: the router's gate re-verifies it against the live
+    /// session (S-08) before admitting any frame, and it is never
+    /// valid across a generation change (S-06) or after the lease
+    /// / idle lapses (S-04). The record's `deadline_ms` is NOT part
+    /// of the snapshot (SNAP-04e). A record that is OPEN but lacks
+    /// an exchange id or a selected version yields `None`: such a
+    /// snapshot would be malformed evidence.
+    pub fn capture_open_snapshot(&self) -> Option<NegotiationOpenSnapshot> {
+        let record = self.negotiation_record.as_ref()?;
+        if record.generation != self.generation || !is_open(record) {
+            return None;
+        }
+        let request_id = record.negotiation_request_id?;
+        let selected_version = record.selected_version?;
+        Some(NegotiationOpenSnapshot {
+            session_id: self.session_id,
+            generation: self.generation,
+            request_id,
+            selected_version,
+            open: true,
+            captured_at_ms: self.now_ms,
+        })
+    }
+
+    /// The local-timeout wrapper (M-04a-TIMER): drive the waiting
+    /// exchange's timeout from the REAL session state. No record
+    /// (or a record that is not waiting) means nothing to resend.
+    /// Lease/idle expiry is checked first (M-04b/M-04c): the
+    /// negotiation moves to `Rejected` AND the session closes, in
+    /// this same call. Otherwise the resend budget is consumed and
+    /// the wait deadline restarted (`now + 2,000 ms`, A-5) inside
+    /// `on_timeout`. A budget-exhausted exchange moves to
+    /// `Rejected` and returns `NoPendingExchange` (N-C9b: budget
+    /// exhaustion is not, by itself, a terminal state until the
+    /// wait expires again — the record tells which).
+    ///
+    /// The caller transmits the returned action's message with a
+    /// FRESH outer frame nonce (REWORK-2: a TIMER resend is a new
+    /// frame, not a replay of the old one).
+    pub fn negotiation_on_timeout(&mut self) -> NegotiationTimeoutOutcome {
+        if self.negotiation_record.is_none() {
+            return NegotiationTimeoutOutcome::NoPendingExchange;
+        }
+        let now = self.now_ms;
+        let lease = self.lease_expired();
+        let idle = self.idle_expired();
+        if lease {
+            if let Some(record) = self.negotiation_record.as_mut() {
+                let _ = on_timeout(record, now, true, false);
+            }
+            self.audit_negotiation("timeout", "lease-expired");
+            let _ = self.apply(SessionEvent::LeaseExpired);
+            return NegotiationTimeoutOutcome::LeaseExpired;
+        }
+        if idle {
+            if let Some(record) = self.negotiation_record.as_mut() {
+                let _ = on_timeout(record, now, false, true);
+            }
+            self.audit_negotiation("timeout", "idle-expired");
+            let _ = self.check_timeouts();
+            return NegotiationTimeoutOutcome::IdleExpired;
+        }
+        let action = {
+            let record = self
+                .negotiation_record
+                .as_mut()
+                .expect("record exists");
+            on_timeout(record, now, false, false)
+        };
+        match action {
+            Some(action) => {
+                self.audit_negotiation("timeout", "resend-scheduled");
+                NegotiationTimeoutOutcome::Resend(action)
+            }
+            None => NegotiationTimeoutOutcome::NoPendingExchange,
+        }
+    }
+
+    /// The negotiation record for the current generation, if one
+    /// exists (read-only view for tests and for the timeout
+    /// wrapper's callers).
+    pub fn negotiation_record(&self) -> Option<&NegotiationStateRecord> {
+        self.negotiation_record.as_ref()
+    }
+
+    /// The append-only negotiation audit log (S-10).
+    pub fn negotiation_audit(&self) -> &[NegotiationAuditEvent] {
+        &self.negotiation_audit
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
