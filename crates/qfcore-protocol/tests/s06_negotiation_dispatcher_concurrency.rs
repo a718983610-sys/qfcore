@@ -541,7 +541,8 @@ fn stage_b_n_c7_send_budget_race() {
     // sent), two threads re-send the same Proposal with fresh
     // nonces. Both are lawful repeats within the 3-send budget
     // (sends 1 -> 2 -> 3). A third re-send then hits the cap:
-    // AcceptValidateOnly (NoSend) — no commit, no state change.
+    // AcceptValidateOnly (NoSend) — no send, no state change,
+    // but the step-9 nonce submission still runs (STGB-ACC-01).
     let mut session = input_ready_session();
     open_device_channel(&mut session);
     let session_id = session.session_id();
@@ -589,18 +590,53 @@ fn stage_b_n_c7_send_budget_race() {
         Some(MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE)
     );
     assert_eq!(session.seen_nonce_count(), 4);
-    // The third re-send is past the budget: validate-only.
+    // The third re-send is past the budget: validate-only — no
+    // send, no record transition. But the decision is an ACCEPT,
+    // so the step-9 submission still runs (STGB-ACC-01,
+    // §6.2.12): the fresh nonce IS registered.
+    let budget_nonce = nonce();
     let outcome = session.receive_negotiation_frame(
         NegotiationRole::Device,
         &[1, 2],
         &proposal,
         generation,
         session_id,
-        nonce(),
+        budget_nonce,
         false,
     );
     assert_eq!(outcome, NegotiationDispatchOutcome::AcceptValidateOnly);
-    assert_eq!(session.seen_nonce_count(), 4);
+    assert_eq!(
+        session.seen_nonce_count(),
+        5,
+        "a validate-only ACCEPT must still register its nonce (ACC-01)"
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .map(|record| record.sends[NegotiationSubtype::Select.index()]),
+        Some(MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE),
+        "the send count must stay at the cap"
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    // The same nonce again is now a replay (U-06): it was
+    // registered by the validate-only ACCEPT above. Budget
+    // exhaustion must not unconditionally end the exchange.
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        budget_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.seen_nonce_count(), 5);
+    assert_eq!(session.replay_detections(), 1);
     assert_eq!(
         session.negotiation_record().map(|record| record.state),
         Some(NegotiationState::Open)

@@ -6581,3 +6581,266 @@ fn stage_b_m_03_revocation_closes_negotiation_path() {
     );
     assert_eq!(outcome, NegotiationDispatchOutcome::SessionClosed);
 }
+
+// --- Stage B acceptance fixes (STGB-ACC-01 / STGB-ACC-02) -----------------
+// The two P1 findings of QFCORE-IMP-CODE-GATE-001-STAGE-B-ACCEPTANCE.
+// ACC-01: a NoSend ACCEPT bypassed the step-9 nonce submission.
+// ACC-02: `authorization_expired` never reached the file-business
+// OPEN gate. Both fixes live in lib.rs (dispatcher / router / gate);
+// these tests pin the corrected behaviour on the real Session.
+// -------------------------------------------------------------------------
+
+#[test]
+fn stage_b_acc_01_nosend_accept_still_commits_nonce() {
+    // STGB-ACC-01 (§6.2.12): a budget-exhausted lawful repeat is
+    // decided ACCEPT with NoSend. The send is suppressed and the
+    // record does not transition, but the step-9 nonce submission
+    // still runs: the fresh nonce is registered (and idle
+    // refreshed by the commit), and the same nonce arriving
+    // again is a U-06 replay. Sequential form of the N-C7 tail
+    // in the concurrency file.
+    let mut session = input_ready_session();
+    open_device_channel(&mut session);
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let proposal = build_proposal_body(R, session_id, generation, &[1, 2]);
+    assert_eq!(session.seen_nonce_count(), 2);
+    // Two lawful repeats consume the remaining Select budget
+    // (sends 1 -> 2 -> 3), each registering its nonce.
+    for expected_seen in [3, 4] {
+        let outcome = session.receive_negotiation_frame(
+            NegotiationRole::Device,
+            &[1, 2],
+            &proposal,
+            generation,
+            session_id,
+            nonce(),
+            false,
+        );
+        assert_eq!(
+            outcome,
+            NegotiationDispatchOutcome::Accept {
+                sends: vec![NegotiationSubtype::Select]
+            }
+        );
+        assert_eq!(session.seen_nonce_count(), expected_seen);
+    }
+    assert_eq!(
+        session
+            .negotiation_record()
+            .map(|record| record.sends[NegotiationSubtype::Select.index()]),
+        Some(MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE)
+    );
+    // Budget exhausted: validate-only ACCEPT with a fresh nonce.
+    // No send (count stays at the cap), no record transition —
+    // but the nonce IS registered.
+    let budget_nonce = nonce();
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        budget_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::AcceptValidateOnly);
+    assert_eq!(
+        session.seen_nonce_count(),
+        5,
+        "a validate-only ACCEPT must still register its nonce (ACC-01)"
+    );
+    assert_eq!(
+        session
+            .negotiation_record()
+            .map(|record| record.sends[NegotiationSubtype::Select.index()]),
+        Some(MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE),
+        "the send count must stay at the cap"
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    // The same nonce again is a replay (U-06), counted once; the
+    // exchange is NOT terminated by budget exhaustion.
+    let outcome = session.receive_negotiation_frame(
+        NegotiationRole::Device,
+        &[1, 2],
+        &proposal,
+        generation,
+        session_id,
+        budget_nonce,
+        false,
+    );
+    assert_eq!(outcome, NegotiationDispatchOutcome::Replay);
+    assert_eq!(session.seen_nonce_count(), 5);
+    assert_eq!(session.replay_detections(), 1);
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
+
+#[test]
+fn stage_b_acc_02_expired_authorization_denied_at_gate() {
+    // STGB-ACC-02 (1): the channel is OPEN at the current
+    // generation, the frame is a legal Manifest with a fresh
+    // nonce — but the caller's authorization-validity judgement
+    // says expired. The gate must deny POLICY_DENIED before the
+    // nonce is consumed, before idle is refreshed and before
+    // the adapter runs.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    // Move to 100 s, renewing the lease on the way (the A5
+    // pattern). The last idle refresh is the OPEN commit at
+    // now = 0, so the idle deadline is 120 s.
+    for _ in 0..4 {
+        session.advance_clock(25_000);
+        session
+            .apply(SessionEvent::AuthorizationRenewed)
+            .expect("renewal inside a live lease must succeed");
+    }
+    assert_eq!(session.now_ms(), 100_000);
+    let seen_before = session.seen_nonce_count();
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        true,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    assert_eq!(
+        session.seen_nonce_count(),
+        seen_before,
+        "a gate denial must not consume the frame nonce (the adapter never ran)"
+    );
+    assert!(audit_has(
+        &session,
+        "gate",
+        "gate-deny-authorization-expired"
+    ));
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+    // Idle was NOT refreshed by the denied attempt: at 219_999
+    // the session is past the 120 s idle deadline anchored at
+    // the OPEN commit (now = 0). Had the denied frame refreshed
+    // idle to 100 s, the deadline would be 220 s and this lawful
+    // frame would be admitted instead of expiring at the gate.
+    for _ in 0..4 {
+        session.advance_clock(25_000);
+        session
+            .apply(SessionEvent::AuthorizationRenewed)
+            .expect("renewal inside a live lease must succeed");
+    }
+    session.advance_clock(19_999);
+    assert_eq!(session.now_ms(), 219_999);
+    let wire = manifest_wire(&sender, &session);
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "SESSION_EXPIRED",
+            closed: true
+        },
+        "idle must still be anchored at the OPEN commit: the denied frame refreshed nothing"
+    );
+}
+
+#[test]
+fn stage_b_acc_02_undetermined_authorization_fails_closed() {
+    // STGB-ACC-02 (2): the channel is OPEN, but authorization
+    // validity cannot be credibly determined from live state:
+    // the attached authorization snapshot is bound to ANOTHER
+    // generation, so nothing attached speaks for the current
+    // generation. (No-snapshot-at-all is unreachable here via
+    // the public API: E-PRE requires an attached snapshot to
+    // reach OPEN, and every path that clears it also clears
+    // the record or closes the session.) The gate must FAIL
+    // CLOSED — neither the snapshot=None live path nor a
+    // presented OPEN snapshot may wave the frame through.
+    let (mut session, sender, mut receiver) = open_router_fixture();
+    let session_id = session.session_id();
+    let generation = session.generation();
+    let snapshot = session
+        .capture_open_snapshot()
+        .expect("an OPEN snapshot must capture on an OPEN channel");
+    // Build both frames BEFORE replacing the authorization: the
+    // sender builds frames against the session's current
+    // authorization, and a generation-mismatched snapshot would
+    // (correctly) refuse the build itself.
+    let wire_live = manifest_wire(&sender, &session);
+    let wire_snapshot = manifest_wire(&sender, &session);
+    session.attach_authorization(full_authorization(session_id, generation + 1));
+    assert!(session.has_authorization());
+    assert_eq!(session.authorization_generation(), Some(generation + 1));
+    let seen_before = session.seen_nonce_count();
+    // (a) Live path (snapshot = None): fail closed.
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire_live,
+        None,
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    assert_eq!(session.seen_nonce_count(), seen_before);
+    assert!(audit_has(
+        &session,
+        "gate",
+        "gate-deny-authorization-undetermined"
+    ));
+    // (b) A presented, otherwise-valid OPEN snapshot does not
+    // bypass the validity determination either.
+    let route = session.route_file_control_frame(
+        &mut receiver,
+        &wire_snapshot,
+        Some(&snapshot),
+        NegotiationRole::Device,
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        route,
+        FileControlRoute::Rejected {
+            code: "POLICY_DENIED",
+            closed: false
+        }
+    );
+    assert_eq!(
+        session.seen_nonce_count(),
+        seen_before,
+        "neither attempt may consume a nonce or reach the adapter"
+    );
+    assert_eq!(
+        session.negotiation_record().map(|record| record.state),
+        Some(NegotiationState::Open)
+    );
+    assert_eq!(session.state(), SessionState::InputReady);
+}
