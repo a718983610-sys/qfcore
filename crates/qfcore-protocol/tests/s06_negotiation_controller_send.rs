@@ -76,7 +76,7 @@ use qfcore_protocol::negotiation::{
     SUBTYPE_PROPOSAL, SUBTYPE_SELECT,
 };
 use qfcore_protocol::{
-    AuthorizationSnapshot, Capability, InputRejection, Session, SessionEvent, SessionState,
+    Action, AuthorizationSnapshot, Capability, InputRejection, Session, SessionEvent, SessionState,
     ANOMALY_CLOSE_THRESHOLD,
 };
 
@@ -399,18 +399,24 @@ struct Delivery {
     intents: Vec<NegotiationSendIntent>,
 }
 
-/// §7.1 discard predicate against the SOURCE session's live state.
-/// D4's snapshot-binding half is not publicly observable from a test
-/// (no snapshot accessor); the bridge checks snapshot presence plus
-/// the record's generation binding, and the receiver independently
-/// re-checks generation + authorization on every frame (E-PRE) and at
-/// the OPEN gate, which the re-authentication tests exercise.
+/// §7.1 discard predicate against the SOURCE session's live state
+/// (CS-C3-01): D1 requires the source to be `InputReady` (which also
+/// covers `Closed` and `TransportLost` / `Recovering`, where a live
+/// record and authorization may still be attached); D4 is the OR
+/// authorization check `authorize_action(FileRead)` or
+/// `authorize_action(FileWrite)`, which verifies the live snapshot
+/// still binds this session id and generation and grants a file
+/// capability — snapshot presence alone (`has_authorization`) is not
+/// enough. The intent's `session_id` must also equal the source's.
 fn deliverable(src: &Session, intent: &NegotiationSendIntent, authorization_expired: bool) -> bool {
-    if src.state() == SessionState::Closed {
-        return false; // D1
+    if src.state() != SessionState::InputReady {
+        return false; // D1 (C0 §7.2: only InputReady may send)
     }
     if intent.generation() != src.generation() {
         return false; // D2
+    }
+    if intent.session_id() != src.session_id() {
+        return false; // intent source binding (CS-C3-01)
     }
     match src.negotiation_record() {
         Some(record)
@@ -418,8 +424,10 @@ fn deliverable(src: &Session, intent: &NegotiationSendIntent, authorization_expi
                 && record.negotiation_request_id == Some(intent.exchange_id()) => {}
         _ => return false, // D3
     }
-    if !src.has_authorization() {
-        return false; // D4 (presence half)
+    if src.authorize_action(Action::FileRead).is_err()
+        && src.authorize_action(Action::FileWrite).is_err()
+    {
+        return false; // D4 (CS-C3-01: OR authorization, bound snapshot)
     }
     if authorization_expired {
         return false; // D5
@@ -2087,6 +2095,321 @@ fn cs_t09d_close_mid_exchange_invalidates_intent() {
             closed: false,
         }
     );
+}
+
+// ---------------------------------------------------------------------------
+// CS-C3-01: bridge D4 authorization binding (C3 limited rework,
+// QFCORE-S06-CONTROLLER-SEND-GATE-001 C3 acceptance ruling §三).
+// The bridge must discard an intent when the SOURCE session's
+// authorization snapshot no longer binds the current session id /
+// generation, grants neither FileRead nor FileWrite, or the source
+// has left InputReady — presence of *some* snapshot is not enough.
+// ---------------------------------------------------------------------------
+
+/// Everything a discarded delivery must leave untouched on the peer:
+/// its negotiation record state, its nonce set size, and its per
+/// subtype send counts.
+struct PeerSnapshot {
+    record: Option<NegotiationState>,
+    nonces: usize,
+    sends: [u32; 4],
+}
+
+fn peer_snapshot(peer: &Session) -> PeerSnapshot {
+    PeerSnapshot {
+        record: record_state(peer),
+        nonces: peer.seen_nonce_count(),
+        sends: [
+            sends(peer, NegotiationSubtype::Proposal),
+            sends(peer, NegotiationSubtype::Select),
+            sends(peer, NegotiationSubtype::Ack),
+            sends(peer, NegotiationSubtype::OpenConfirm),
+        ],
+    }
+}
+
+fn assert_peer_unchanged(peer: &Session, before: &PeerSnapshot) {
+    assert_eq!(
+        record_state(peer),
+        before.record,
+        "peer negotiation record must be untouched by a discarded delivery"
+    );
+    assert_eq!(
+        peer.seen_nonce_count(),
+        before.nonces,
+        "peer nonce set must be untouched by a discarded delivery"
+    );
+    assert_eq!(
+        [
+            sends(peer, NegotiationSubtype::Proposal),
+            sends(peer, NegotiationSubtype::Select),
+            sends(peer, NegotiationSubtype::Ack),
+            sends(peer, NegotiationSubtype::OpenConfirm),
+        ],
+        before.sends,
+        "peer send counts must be untouched by a discarded delivery"
+    );
+}
+
+/// The threefold no-delivery proof (ruling §三 CS-C3-01): no fresh
+/// frame nonce was generated for an actual send, the peer receive
+/// entry was never called, and the peer's nonce set and negotiation
+/// record are unchanged.
+fn assert_discarded(delivery: &Delivery, peer: &Session, before: &PeerSnapshot) {
+    assert!(
+        !delivery.delivered,
+        "CS-C3-01: misbound/stale intent must not be delivered"
+    );
+    assert!(
+        delivery.frame_nonce.is_none(),
+        "CS-C3-01: a discarded delivery must not mint a fresh frame nonce"
+    );
+    assert!(
+        delivery.outcome.is_none(),
+        "CS-C3-01: a discarded delivery must not call the peer receive entry"
+    );
+    assert!(
+        delivery.intents.is_empty(),
+        "CS-C3-01: a discarded delivery must not materialize peer intents"
+    );
+    assert_peer_unchanged(peer, before);
+}
+
+/// Begin a lawful Proposal on a fresh rig and return it with the rig.
+fn controller_proposal(ends: &mut TwoEnds, request_id: u128) -> NegotiationSendIntent {
+    let proposal = ends
+        .controller
+        .begin_controller_negotiation(request_id, false)
+        .expect("begin must succeed on a legal controller");
+    assert_eq!(proposal.exchange_id(), request_id);
+    assert_eq!(proposal.subtype(), NegotiationSubtype::Proposal);
+    proposal
+}
+
+#[test]
+fn cs_c3_01_01_next_generation_snapshot_not_delivered() {
+    let mut ends = two_ends();
+    let session_id = ends.session_id();
+    let generation = ends.generation();
+    let proposal = controller_proposal(&mut ends, R);
+    // Swap the source snapshot for one bound to the NEXT generation.
+    // The source stays InputReady, the record stays Proposed, and
+    // `has_authorization()` stays true — only the binding is stale.
+    ends.controller
+        .attach_authorization(full_authorization(session_id, generation + 1));
+    assert!(ends.controller.has_authorization());
+    assert_eq!(ends.controller.state(), SessionState::InputReady);
+    assert_eq!(
+        record_state(&ends.controller),
+        Some(NegotiationState::Proposed)
+    );
+    assert!(
+        ends.controller.authorize_action(Action::FileRead).is_err(),
+        "next-generation snapshot must not authorize FileRead for this generation"
+    );
+    assert!(
+        ends.controller.authorize_action(Action::FileWrite).is_err(),
+        "next-generation snapshot must not authorize FileWrite for this generation"
+    );
+
+    let before = peer_snapshot(&ends.device);
+    assert!(!deliverable(&ends.controller, &proposal, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+    );
+    assert_discarded(&delivery, &ends.device, &before);
+}
+
+#[test]
+fn cs_c3_01_02_other_session_id_snapshot_not_delivered() {
+    let mut ends = two_ends();
+    let session_id = ends.session_id();
+    let generation = ends.generation();
+    let proposal = controller_proposal(&mut ends, R);
+    // Swap the source snapshot for one bound to another session id.
+    let other_session_id = [0xEEu8; 16];
+    assert_ne!(other_session_id, session_id);
+    ends.controller
+        .attach_authorization(full_authorization(other_session_id, generation));
+    assert!(ends.controller.has_authorization());
+    assert_eq!(ends.controller.state(), SessionState::InputReady);
+    assert_eq!(
+        record_state(&ends.controller),
+        Some(NegotiationState::Proposed)
+    );
+    assert!(
+        ends.controller.authorize_action(Action::FileRead).is_err(),
+        "other-session snapshot must not authorize FileRead for this session"
+    );
+    assert!(
+        ends.controller.authorize_action(Action::FileWrite).is_err(),
+        "other-session snapshot must not authorize FileWrite for this session"
+    );
+
+    let before = peer_snapshot(&ends.device);
+    assert!(!deliverable(&ends.controller, &proposal, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+    );
+    assert_discarded(&delivery, &ends.device, &before);
+}
+
+#[test]
+fn cs_c3_01_03_view_only_snapshot_not_delivered() {
+    let mut ends = two_ends();
+    let session_id = ends.session_id();
+    let generation = ends.generation();
+    let proposal = controller_proposal(&mut ends, R);
+    // Shrink the source authorization to ViewDesktop only: bound to
+    // the right session and generation, but grants neither file
+    // capability the file-channel negotiation needs.
+    ends.controller
+        .attach_authorization(view_only_authorization(session_id, generation));
+    assert!(ends.controller.has_authorization());
+    assert_eq!(ends.controller.state(), SessionState::InputReady);
+    assert_eq!(
+        record_state(&ends.controller),
+        Some(NegotiationState::Proposed)
+    );
+    assert!(
+        ends.controller.authorize_action(Action::FileRead).is_err(),
+        "view-only snapshot must not authorize FileRead"
+    );
+    assert!(
+        ends.controller.authorize_action(Action::FileWrite).is_err(),
+        "view-only snapshot must not authorize FileWrite"
+    );
+
+    let before = peer_snapshot(&ends.device);
+    assert!(!deliverable(&ends.controller, &proposal, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+    );
+    assert_discarded(&delivery, &ends.device, &before);
+}
+
+#[test]
+fn cs_c3_01_04_transport_lost_and_recovering_not_delivered() {
+    let mut ends = two_ends();
+    let proposal = controller_proposal(&mut ends, R);
+    // Transport loss leaves the record AND the authorization attached
+    // (enter_transport_lost clears neither); only the state moves.
+    ends.controller
+        .apply(SessionEvent::TransportLostDetected)
+        .expect("TransportLostDetected must apply from InputReady");
+    assert_eq!(ends.controller.state(), SessionState::TransportLost);
+    assert!(ends.controller.has_authorization());
+    assert_eq!(
+        record_state(&ends.controller),
+        Some(NegotiationState::Proposed),
+        "transport loss must not clear the live record (C0 §7.2)"
+    );
+    let before = peer_snapshot(&ends.device);
+    assert!(!deliverable(&ends.controller, &proposal, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+    );
+    assert_discarded(&delivery, &ends.device, &before);
+
+    // Recovery has started: still not InputReady, still no delivery.
+    ends.controller
+        .apply(SessionEvent::ReauthenticationStarted)
+        .expect("ReauthenticationStarted must apply from TransportLost");
+    assert_eq!(ends.controller.state(), SessionState::Recovering);
+    assert!(ends.controller.has_authorization());
+    assert_eq!(
+        record_state(&ends.controller),
+        Some(NegotiationState::Proposed)
+    );
+    let before = peer_snapshot(&ends.device);
+    assert!(!deliverable(&ends.controller, &proposal, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+    );
+    assert_discarded(&delivery, &ends.device, &before);
+}
+
+#[test]
+fn cs_c3_01_05_intent_from_other_session_not_delivered() {
+    let mut ends = two_ends();
+    let mut other = two_ends();
+    // The foreign intent comes from another Session with the same
+    // generation and exchange id, but a different session id.
+    let foreign = controller_proposal(&mut other, R);
+    assert_ne!(foreign.session_id(), ends.session_id());
+    assert_eq!(foreign.generation(), ends.generation());
+    assert_eq!(foreign.exchange_id(), R);
+    // The source Session holds its OWN live record for the same
+    // exchange id, so D2/D3 pass against the source — only the
+    // intent/source session-id comparison can refuse this.
+    let _own = controller_proposal(&mut ends, R);
+    assert_eq!(
+        record_state(&ends.controller),
+        Some(NegotiationState::Proposed)
+    );
+
+    let before = peer_snapshot(&ends.device);
+    assert!(!deliverable(&ends.controller, &foreign, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &foreign,
+        false,
+    );
+    assert_discarded(&delivery, &ends.device, &before);
+}
+
+#[test]
+fn cs_c3_01_06_valid_authorization_delivers() {
+    let mut ends = two_ends();
+    let proposal = controller_proposal(&mut ends, R);
+    assert!(deliverable(&ends.controller, &proposal, false));
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+    );
+    assert!(
+        delivery.delivered,
+        "control: a bound, authorized intent must deliver"
+    );
+    assert!(
+        delivery.frame_nonce.is_some(),
+        "control: a real delivery mints a fresh frame nonce"
+    );
+    assert_eq!(
+        delivery.outcome,
+        Some(NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        }),
+        "control: device Proposal must ACCEPT with SendSelect"
+    );
+    assert_eq!(record_state(&ends.device), Some(NegotiationState::Selected));
+    assert_eq!(ends.device.seen_nonce_count(), 1);
+    assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 1);
 }
 
 // ---------------------------------------------------------------------------
