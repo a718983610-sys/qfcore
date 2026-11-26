@@ -2789,7 +2789,11 @@ impl Session {
         }
         let state_matches = match subtype {
             NegotiationSubtype::Proposal => record.state == NegotiationState::Proposed,
-            NegotiationSubtype::Select => record.state == NegotiationState::Selected,
+            NegotiationSubtype::Select => {
+                record.state == NegotiationState::Selected
+                    || record.state == NegotiationState::Open
+                    || record.state == NegotiationState::Rejected
+            }
             NegotiationSubtype::Ack => {
                 record.state == NegotiationState::OpenPendingPeer
                     || record.state == NegotiationState::Open
