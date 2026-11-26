@@ -235,7 +235,7 @@ pub fn negotiation_send_intent(
 - **位置**：`lib.rs` Stage B 区段（`negotiation_record`（`lib.rs:2408`）旁）。`&self` 共享借用本身就是无 mutation 的证明（与 `check_negotiation_nonce`（`lib.rs:1436`）的同款论证）。
 - **准入谓词**（全部满足才返回 `Some`，任一不满足返回 `None`，不 panic、不记审计——材料化失败本身不是协议事件；调用方按 §4.4 处置）：
   1. 记录存在且 `record.generation == self.generation`（旧代次记录不产生意图）。
-  2. 状态与子类型对应（当前交换的应发消息）：Proposal → `Proposed`；Select → `Selected`；Ack → `OpenPendingPeer` 或 `Open`；OpenConfirm → `Open`。
+  2. 状态与子类型对应（当前交换的应发消息）：Proposal → `Proposed`；Select → `Selected` | `Open` | `Rejected`（仅当 `sends[Select] >= 1` 且已存 Select body 解码核对通过时；对应 §8.2：明确拒绝 Select 与 Open 态重发 Select）；Ack → `OpenPendingPeer` 或 `Open`；OpenConfirm → `Open`。
   3. `record.sends[subtype.index()] >= 1`（该子类型在本交换内已有至少一次已消费的合法发送——预算消费先于意图产生；`sends` 的计数点见 §8）。
   4. `record.negotiation_request_id` 为 `Some`（交换已绑定）。
   5. body 来源存在且自洽（§4.3）。
@@ -246,6 +246,7 @@ pub fn negotiation_send_intent(
   - OpenConfirm：同理，设备分支（`negotiation.rs:1336-1350`）只存 Ack body、计 `sends[OpenConfirm] = 1`、进 `Open`，不编码 OpenConfirm。材料化时从记录字段重建：`encode_open_confirm(request_id, session_id, generation, selected_version, transcript_hash)`（`negotiation.rs:954`）。任一字段为 `None` 或编码失败 → `None`。
   - **不允许的来源**：禁止从 `record.accepted_bodies` 以外的地方取 Proposal／Select body；禁止用已存的别子类型 body 改 subtype 后冒充；禁止在记录字段缺失时以默认值（如 `selected_version = 2` 硬编码、`transcript_hash = [0u8; 32]`）补全重建——缺失即 `None`。
 - **为什么 Ack／OpenConfirm 必须重建而不是复用已存 body**：这是代码事实，不是选型——`apply_accepted` 只在设备接收 Proposal 时编码并存储 Select body（`negotiation.rs:1255-1267`），控制器发送 Ack 与设备发送 OpenConfirm 的 body 在纯层转移中从未被编码存储；重建输入（request_id、session_id、generation、selected_version、transcript_hash）全部是记录内已锁定的交换事实，重建输出与对端期望的规范化 body 逐字节一致（由 `encode_ack`／`encode_open_confirm` 的确定性保证；C2 以 CS-T12 的“重发规范化 body 与原消息一致”断言覆盖）。
+- **修订注记（C1-FIX，2026-11-26）**：C2 双端测试发现 §4.2 v1.0 的状态表（Select → `Selected`）与 §8.2 不一致：已冻结的纯层行为（§8.2，阶段 B 已验收）中，分发器在 `Rejected` 态（明确拒绝 Select）与 `Open` 态（重发 Select）下合法地产生 Select 发送。按已冻结纯层行为修正状态表：Select 的准入状态扩展为 `Selected` | `Open` | `Rejected`，其余准入门槛（第 1、3、4、5 项）不变；`Rejected` 态下无已存 Select body 或解码核对不通过时仍返回 `None`（由第 3、5 项保证）。本次修订不改 §6、不改线缆、不改其他条款。
 
 ### §4.3 桥接（外部内存传递层）的责任边界（裁决已定，本合同落地；桥接是 C2 的测试代码，不是生产代码）
 
