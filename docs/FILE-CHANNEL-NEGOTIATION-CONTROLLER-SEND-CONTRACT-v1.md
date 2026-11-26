@@ -249,7 +249,7 @@ pub fn negotiation_send_intent(
 
 ### §4.3 桥接（外部内存传递层）的责任边界（裁决已定，本合同落地；桥接是 C2 的测试代码，不是生产代码）
 
-桥接指 C2 双端测试中把一端意图交付给另一端的测试内传递层（新测试文件，见 §10）。其责任是且仅是：
+桥接指 C2 双端测试中把一端意图交付给另一端的测试内传递层（新测试文件，见 §12.3）。其责任是且仅是：
 
 1. **取意图**：在 §4.4 的锁持有规则下调用 §4.2 的材料化方法（或直接取 `begin_controller_negotiation` 返回的意图）；材料化返回 `None` 时，本次无发送，不得伪造意图、不得用旧意图顶替。
 2. **交付前丢弃判定**：按 §7 的谓词对意图逐条判定；丢弃时记测试断言（丢弃发生且可观测），不交付、不补发。
@@ -257,6 +257,12 @@ pub fn negotiation_send_intent(
 4. **封装可信帧并交付对端**：把意图 body 作为 kind `0x09` 帧的 `parameters[1..]`（body 口径，§2.1），以新外层帧 nonce调用对端的真实接收入口 `receive_negotiation_frame`（配置角色、版本、外生 `authorization_expired`，见 §3.3）。**不得用手工修改对端 `negotiation_record.state = Open` 代替消息交换**（裁决 Q3 原文）。
 5. **模拟丢包／延迟／重复／乱序**（裁决 Q3）：桥接可丢弃某次交付（模拟丢包）、延迟交付、重复交付同一意图（重复交付必须用**新外层帧 nonce**重新封装——逐字节旧帧 nonce 重放是 U-06 行为，不是合法重发，见 §8 与 CS-T07）、乱序交付。所有状态变化必须通过真实 Session API 完成；桥接本身不持有、不修改任何一端的 `seen_nonces`（两端各自维护，§5.3）。
 6. **禁止事项**：桥接不得调用 `apply_proposal_sent`／`apply_accepted`／`decide`／`on_timeout`（纯层函数只由 Session 方法调用）；不得读写 `Session` 的私有字段；不得跨两个 Session 合并 `seen_nonces`；不得把 `AuthorizationSnapshot::synthetic()` 的隔离测试标注当作生产授权证据（设计稿 §7 授权依赖边界）。
+
+### §4.4 锁持有规则（本节为 §2.2 与 §4.2 的执行点说明，不新增语义）
+
+1. **材料化必须在同一把锁内完成**：`receive_negotiation_frame` 或 `negotiation_on_timeout` 产生响应／重发意图时，桥接在产生它的那次 `&mut self` 调用所持有的同一把会话锁内立即调用 §4.2 的材料化方法取意图。`begin_controller_negotiation` 直接返回首发 Proposal 意图，不另行材料化。
+2. **意图一旦离开该调用即冻结**：此后 Session 的任何变化都不改写已发出的意图；意图是否仍可交付，只由 §7 的丢弃谓词在交付前重新判定。
+3. **材料化返回 `None` 时，本次该子类型无发送**：不得伪造意图、不得用旧意图顶替、不得事后在锁外重读已变化的 Session 再拼意图。
 
 ---
 
