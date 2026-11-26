@@ -2755,7 +2755,10 @@ impl Session {
     ///
     /// Admission (all must hold): the record exists for the current
     /// generation; the state matches the subtype (Proposal ->
-    /// `Proposed`, Select -> `Selected`, Ack -> `OpenPendingPeer`
+    /// `Proposed`, Select -> `Selected` | `Open` | `Rejected`
+    /// (C1-FIX: explicit-rejection and Open-resend Selects are
+    /// materializable, contract §4.2 as amended per frozen §8.2),
+    /// Ack -> `OpenPendingPeer`
     /// or `Open`, OpenConfirm -> `Open`); the subtype already has
     /// at least one consumed send in this exchange (the budget is
     /// consumed before the intent is produced); the exchange is

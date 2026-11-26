@@ -1788,16 +1788,12 @@ fn cs_t08b_wrong_role_session_and_versions() {
     assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 0);
 }
 
-/// BLOCKED BY A C1 GAP (see the C2 report §C1-GAP-1): the device
-/// accepts the [1]-only Proposal with a lawful explicit-rejection
-/// Select (selected_version 0, counted once), but its record moves
-/// to `Rejected`, and `negotiation_send_intent(Select)` only matches
-/// `Selected` (contract §4.2 table), so the Select the dispatcher
-/// lists can never be materialized or delivered. Contract §8.2 says
-/// the rejection Select "is still sent, counted once", and the
-/// controller can only terminate lawfully by receiving it. This test
-/// asserts the contract behavior and FAILS until C1 extends the
-/// Select materialization states (or the contract is amended).
+/// The device accepts the [1]-only Proposal with a lawful explicit-rejection
+/// Select (selected_version 0, counted once); its record moves to `Rejected`,
+/// and `negotiation_send_intent(Select)` materializes the Select from the
+/// `Rejected` record (contract §4.2 as amended by C1-FIX per frozen §8.2:
+/// the rejection Select "is still sent, counted once"). The controller
+/// receives it and terminates lawfully.
 #[test]
 fn cs_t08d_lawful_explicit_rejection() {
     let mut ends = two_ends_with_versions(&[1], &[1, 2]);
@@ -2721,14 +2717,10 @@ fn cs_t12a_resend_body_identity() {
     );
 }
 
-/// BLOCKED BY A C1 GAP (see the C2 report §C1-GAP-2): the device
-/// in `Open` answers a repeated Proposal with `ResendSelect`
-/// (contract §8.2: "Selected／Open＋重复 Proposal＋ResendSelect"),
-/// but `negotiation_send_intent(Select)` only matches `Selected`
-/// (contract §4.2 table), so the resend can never be materialized.
-/// This test asserts the contract behavior and FAILS until C1
-/// extends the Select materialization states (or the contract is
-/// amended).
+/// The device in `Open` answers a repeated Proposal with `ResendSelect`
+/// (contract §8.2: "Selected／Open＋重复 Proposal＋ResendSelect"), and
+/// `negotiation_send_intent(Select)` materializes the resend from the `Open`
+/// record (contract §4.2 as amended by C1-FIX per frozen §8.2).
 #[test]
 fn cs_t12c_select_resend_from_open_device() {
     let mut ends = two_ends();
