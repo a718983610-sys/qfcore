@@ -135,11 +135,14 @@ pub use revocation::{Coordinator, DeviceEndpoint, Lease, RevocationNotice, Revoc
 // and proto names. All are in-crate; no new dependency.
 use file_adapter::{FileMessageKind, FileTransferAdapter};
 use negotiation::{
-    action_send_subtype, apply_accepted, apply_terminal_rejection, decide, decode_negotiation_body,
-    error_category, is_open, on_timeout, role_accepts, FileControlRoute, NegotiationAction,
-    NegotiationAuditEvent, NegotiationDispatchOutcome, NegotiationError, NegotiationOpenSnapshot,
-    NegotiationRole, NegotiationStateRecord, NegotiationSubtype, NegotiationTimeoutOutcome,
-    PrecheckOutcome, MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE, NEGOTIATION_KIND, SELECTED_VERSION_V2,
+    action_send_subtype, apply_accepted, apply_proposal_sent, apply_terminal_rejection,
+    check_deadline, decide, decode_negotiation_body, encode_ack, encode_open_confirm,
+    encode_proposal, error_category, is_open, on_timeout, role_accepts, validate_version_list,
+    FileControlRoute, NegotiationAction, NegotiationAuditEvent, NegotiationDispatchOutcome,
+    NegotiationError, NegotiationMessage, NegotiationOpenSnapshot, NegotiationRole,
+    NegotiationSendIntent, NegotiationState, NegotiationStateRecord, NegotiationSubtype,
+    NegotiationTimeoutOutcome, PrecheckOutcome, MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE,
+    NEGOTIATION_KIND, SELECTED_VERSION_V2,
 };
 use proto::{decode_trusted_frame, ProtoInputType, TrustedInner};
 
@@ -385,6 +388,15 @@ pub struct Session {
     /// the log survives re-authentication and close, so a later
     /// generation cannot erase an earlier generation's evidence.
     negotiation_audit: Vec<NegotiationAuditEvent>,
+    /// Controller-send gate (QFCORE-S06-CONTROLLER-SEND-GATE-001,
+    /// contract §3.2): trusted local negotiation endpoint
+    /// configuration — this end's role and supported body versions,
+    /// set once by the endpoint owner before any negotiation use.
+    /// `None` means "not configured": every negotiation entry
+    /// refuses closed. Survives re-authentication (endpoint
+    /// identity does not change across generations); a new `Session`
+    /// object starts unconfigured.
+    negotiation_endpoint: Option<NegotiationEndpointConfig>,
 }
 
 impl Default for Session {
@@ -429,6 +441,7 @@ impl Session {
             file_reads_accepted: 0,
             negotiation_record: None,
             negotiation_audit: Vec::new(),
+            negotiation_endpoint: None,
         }
     }
 
@@ -938,6 +951,53 @@ impl Session {
         self.authorization = Some(authorization);
     }
 
+    /// Set the trusted local negotiation endpoint configuration
+    /// (contract §3.2, CS-X2): this end's role and supported body
+    /// versions. Set once by the endpoint owner before any
+    /// negotiation use; `Session::new()` starts unconfigured.
+    ///
+    /// - The version list must pass `validate_version_list`,
+    ///   otherwise `Err(PolicyDenied)` and nothing is stored.
+    /// - While a live record for the current generation exists
+    ///   (negotiation already started), the endpoint is locked:
+    ///   `Err(PolicyDenied)`, no rewrite.
+    /// - A stored configuration may only be re-set to the same
+    ///   value (idempotent `Ok(())`); a different value is refused
+    ///   with `Err(PolicyDenied)` — endpoint identity does not
+    ///   change within a `Session` lifetime, and re-authentication
+    ///   does not change it either.
+    ///
+    /// Pure configuration: creates no negotiation record, counts
+    /// nothing, records no audit event. May be called in any
+    /// session state, but must happen before the first negotiation
+    /// use.
+    pub fn configure_negotiation_endpoint(
+        &mut self,
+        role: NegotiationRole,
+        local_versions: &[u16],
+    ) -> Result<(), InputRejection> {
+        if validate_version_list(local_versions).is_err() {
+            return Err(InputRejection::PolicyDenied);
+        }
+        if let Some(record) = &self.negotiation_record {
+            if record.generation == self.generation {
+                return Err(InputRejection::PolicyDenied);
+            }
+        }
+        let new_config = NegotiationEndpointConfig {
+            role,
+            local_versions: local_versions.to_vec(),
+        };
+        if let Some(existing) = &self.negotiation_endpoint {
+            if *existing != new_config {
+                return Err(InputRejection::PolicyDenied);
+            }
+            return Ok(());
+        }
+        self.negotiation_endpoint = Some(new_config);
+        Ok(())
+    }
+
     /// The single capability choke point (ADR-009 §三 M-04, G-01).
     ///
     /// Every guarded operation calls this before executing: `accept_input`
@@ -1309,6 +1369,16 @@ impl Session {
     }
 }
 
+/// Trusted endpoint configuration (contract §3.2, CS-X2). Private;
+/// constructed only via [`Session::configure_negotiation_endpoint`].
+/// The endpoint role and its supported versions are endpoint
+/// configuration, not per-frame data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NegotiationEndpointConfig {
+    role: NegotiationRole,
+    local_versions: Vec<u16>,
+}
+
 // --- Stage B: isolated Session negotiation wiring --------------------
 // QFCORE-IMP-CODE-GATE-001-STAGE-B-REWORK-2: APPROVED (STAGE-B ISOLATED
 // SESSION INTEGRATION / IMPLEMENTATION AUTHORIZED). Five isolated jobs
@@ -1676,15 +1746,203 @@ impl Session {
         }
     }
 
+    /// Start a controller-side negotiation: send the initial
+    /// Proposal (contract §1, CS-01 / CS-02 / CS-03 / CS-X3). The
+    /// ONLY Session entry for a first Proposal: the caller never
+    /// touches `apply_proposal_sent` directly.
+    ///
+    /// `request_id` is this exchange's body `request_id` (fixed
+    /// for the exchange). The CALLER generates it outside the lock
+    /// (contract §5.1: the production source is
+    /// `Nonce128::try_random()`; `try_random` does file I/O and
+    /// must never run inside this call) and passes it in.
+    /// `authorization_expired` is the exogenous expiry boolean the
+    /// caller computes outside the lock (B-04 / CODE-001-D); pass
+    /// `true` without a trustworthy expiry judgement (fail closed).
+    ///
+    /// Ten pre-flight checks (§1.2, frozen order) run read-only
+    /// before the first mutation; any failure returns
+    /// `Err(InputRejection)` with zero mutation (no record is
+    /// created, rewritten or discarded; no send is counted; the
+    /// idle clock is not refreshed) and exactly one audit event.
+    /// Lease / idle expiry close the session — that terminal state
+    /// is what those checks themselves require, not a half-finished
+    /// state. On success the record is created from the trusted
+    /// endpoint configuration, `apply_proposal_sent` counts the
+    /// first send and starts `T_proposal`, and the immutable
+    /// [`NegotiationSendIntent`] for the Proposal is returned.
+    ///
+    /// Three non-rules (§1.5): initiating does NOT refresh the idle
+    /// clock, does NOT require the version list to contain 2, and
+    /// does NOT produce an outer-frame nonce.
+    pub fn begin_controller_negotiation(
+        &mut self,
+        request_id: u128,
+        authorization_expired: bool,
+    ) -> Result<NegotiationSendIntent, InputRejection> {
+        // Check 1: session not closed.
+        if self.state == SessionState::Closed {
+            self.audit_negotiation("session", "session-closed");
+            return Err(InputRejection::SessionExpired);
+        }
+        // Check 2: lease valid (same close-then-audit shape as the
+        // dispatcher's E-PRE lease handling).
+        if self.lease_expired() {
+            let _ = self.apply(SessionEvent::LeaseExpired);
+            self.audit_negotiation("lease-expired", "lease-expired");
+            return Err(InputRejection::LeaseExpired);
+        }
+        // Check 3: InputReady.
+        if self.state != SessionState::InputReady {
+            self.audit_negotiation("e-pre", "session-not-input-ready");
+            return Err(InputRejection::NotInputReady);
+        }
+        // Check 4: idle not expired (same close-then-audit shape as
+        // the dispatcher's idle handling).
+        if self.idle_expired() {
+            let _ = self.check_timeouts();
+            self.audit_negotiation("idle-expired", "idle-expired");
+            return Err(InputRejection::SessionExpired);
+        }
+        // Check 5: trusted endpoint configured, and this end is the
+        // Controller. The configuration is cloned once so the later
+        // `&mut self` steps are not blocked on the borrow.
+        let config = match &self.negotiation_endpoint {
+            Some(config) => config.clone(),
+            None => {
+                self.audit_negotiation("e-pre", "negotiation-endpoint-unconfigured");
+                return Err(InputRejection::PolicyDenied);
+            }
+        };
+        if config.role != NegotiationRole::Controller {
+            self.audit_negotiation("e-pre", "negotiation-endpoint-not-controller");
+            return Err(InputRejection::PolicyDenied);
+        }
+        // Check 6: current-session / current-generation authorization
+        // grants FileRead or FileWrite (OR precheck). The error is
+        // returned as-is; `NotInputReady` is unreachable here
+        // (check 3 already passed).
+        if let Err(rejection) =
+            self.precheck_negotiation_authorization(self.session_id, self.generation)
+        {
+            self.audit_negotiation("e-pre", "authorization-denied");
+            return Err(rejection);
+        }
+        // Check 7: authorization not expired (exogenous boolean).
+        if authorization_expired {
+            self.audit_negotiation("e-pre", "authorization-expired");
+            return Err(InputRejection::PolicyDenied);
+        }
+        // Check 8: version list legal.
+        if validate_version_list(&config.local_versions).is_err() {
+            self.audit_negotiation("shape", "invalid-version-list");
+            return Err(InputRejection::PolicyDenied);
+        }
+        // Check 9: the current exchange may start (read-only: the
+        // record is read, never created here). Allowed only with no
+        // record, a stale-generation record, or an `Unnegotiated`
+        // current-generation record.
+        if let Some(record) = &self.negotiation_record {
+            if record.generation == self.generation {
+                match record.state {
+                    NegotiationState::Unnegotiated => {}
+                    NegotiationState::Rejected => {
+                        self.audit_negotiation("e-pre", "negotiation-rejected-terminal");
+                        return Err(InputRejection::PolicyDenied);
+                    }
+                    _ => {
+                        self.audit_negotiation("e-pre", "negotiation-already-in-progress");
+                        return Err(InputRejection::PolicyDenied);
+                    }
+                }
+            }
+        }
+        // Check 10: the Proposal encodes (theoretically unreachable
+        // once check 8 passed; fail closed as an encode failure).
+        let body = match encode_proposal(
+            request_id,
+            self.session_id,
+            self.generation,
+            &config.local_versions,
+        ) {
+            Ok(body) => body,
+            Err(_) => {
+                self.audit_negotiation("shape", "proposal-encode-failed");
+                return Err(InputRejection::PolicyDenied);
+            }
+        };
+        // §1.3 step 1: create the record from the TRUSTED
+        // configuration values (this method takes no role / versions
+        // parameters). A stale-generation record is discarded whole
+        // here, and only here.
+        let now = self.now_ms;
+        self.negotiation_record_for(config.role, &config.local_versions);
+        // §1.3 step 2: decode the just-encoded body back to the
+        // structured Proposal. Unreachable on failure (the body was
+        // just produced by `encode_proposal`); if it ever happened,
+        // fail closed as an encode failure without submitting: the
+        // fresh `Unnegotiated` record holds no exchange and counts
+        // no send.
+        let proposal = match decode_negotiation_body(NEGOTIATION_KIND, &body) {
+            Ok(NegotiationMessage::Proposal(proposal)) => proposal,
+            _ => {
+                self.audit_negotiation("shape", "proposal-encode-failed");
+                return Err(InputRejection::PolicyDenied);
+            }
+        };
+        // §1.3 step 3: `apply_proposal_sent` stores the canonical
+        // Proposal body, binds the exchange id, moves
+        // `Unnegotiated` -> `Proposed`, counts the first send
+        // (`sends[Proposal] = 1`) and starts `T_proposal`. The
+        // record is `Unnegotiated` here by check 9 plus step 1, as
+        // its documented precondition requires.
+        {
+            let record = self
+                .negotiation_record
+                .as_mut()
+                .expect("record just created");
+            apply_proposal_sent(record, &proposal, now);
+        }
+        // §1.3 step 4: the intent's body is the encoded bytes just
+        // stored as `accepted_bodies[Proposal]` — the two must be
+        // the same byte string.
+        debug_assert_eq!(
+            self.negotiation_record
+                .as_ref()
+                .and_then(
+                    |record| record.accepted_bodies[NegotiationSubtype::Proposal.index()]
+                        .as_deref()
+                ),
+            Some(body.as_slice()),
+            "stored Proposal body must equal the encoded intent body"
+        );
+        let intent = NegotiationSendIntent::new(
+            request_id,
+            self.session_id,
+            self.generation,
+            NegotiationSubtype::Proposal,
+            body,
+        );
+        // §1.3 step 5: one success audit event. The idle clock is
+        // NOT refreshed (§1.5).
+        self.audit_negotiation("send", "controller-proposal-sent");
+        Ok(intent)
+    }
+
     /// The negotiation dispatcher (design §5, steps 5..10; SB-RW1-02
     /// v2 order; REWORK-2 merged U-06 rule). One `&mut self` call
     /// IS the session lock: steps 5..10 run in this single call, so
     /// no other code can interleave between the step-9 recheck and
     /// the step-10 transition.
     ///
-    /// Inputs: `role` (this end's role), `local_versions` (this
-    /// end's supported body versions, used only when a fresh record
-    /// is created), `body` (the negotiation body: `parameters[1..]`
+    /// Inputs: `role` (this end's role — must equal the trusted
+    /// endpoint configuration set via
+    /// [`Session::configure_negotiation_endpoint`], otherwise the
+    /// frame is refused with `Role`; CS-X2), `_local_versions`
+    /// (this end's supported body versions — kept for signature
+    /// compatibility with the frozen eight-input dispatcher
+    /// contract; the record is created from the trusted
+    /// configuration values, never from this parameter), `body` (the
     /// of the 0x09 control frame, WITHOUT the kind byte), the
     /// envelope's `generation` / `session_id`, the outer frame's
     /// `nonce`, and `authorization_expired` — an EXOGENOUS boolean
@@ -1717,7 +1975,7 @@ impl Session {
     pub fn receive_negotiation_frame(
         &mut self,
         role: NegotiationRole,
-        local_versions: &[u16],
+        _local_versions: &[u16],
         body: &[u8],
         envelope_generation: u64,
         envelope_session_id: [u8; 16],
@@ -1733,6 +1991,16 @@ impl Session {
             self.audit_negotiation("e-gen-id", "session-id-mismatch");
             return NegotiationDispatchOutcome::RejectKeep {
                 error: NegotiationError::SessionIdMismatch,
+            };
+        }
+        // CS-X2 (§3.3 item 1): no trusted endpoint configuration,
+        // no trustworthy role to receive as. Fail closed before any
+        // subtype parsing: state unchanged, no nonce consumed, no
+        // idle refresh, no record created.
+        if self.negotiation_endpoint.is_none() {
+            self.audit_negotiation("e-pre", "negotiation-endpoint-unconfigured");
+            return NegotiationDispatchOutcome::RejectKeep {
+                error: NegotiationError::DefaultRejection,
             };
         }
         // E-ROLE pre-scan (§6.2.10 item 4): pure bytes only, no
@@ -1755,6 +2023,21 @@ impl Session {
         };
         if !role_accepts(role, subtype) {
             self.audit_negotiation("role", "subtype-role-mismatch");
+            return NegotiationDispatchOutcome::RejectKeep {
+                error: NegotiationError::Role,
+            };
+        }
+        // CS-X2 (§3.3 item 2): the per-frame `role` must equal the
+        // trusted configured role. An existing record whose role
+        // disagrees with the passed role is refused, never silently
+        // rewritten. State unchanged, no nonce consumed.
+        let endpoint_role = self
+            .negotiation_endpoint
+            .as_ref()
+            .map(|config| config.role)
+            .expect("endpoint configuration checked above");
+        if role != endpoint_role {
+            self.audit_negotiation("role", "negotiation-role-mismatch");
             return NegotiationDispatchOutcome::RejectKeep {
                 error: NegotiationError::Role,
             };
@@ -1859,7 +2142,18 @@ impl Session {
         };
         // The record for this generation (fresh `Unnegotiated` when
         // none exists; a stale generation is discarded whole).
-        self.negotiation_record_for(role, local_versions);
+        // CS-X2 (§3.3 item 3): the record is created from the
+        // TRUSTED endpoint configuration, never from the per-frame
+        // parameters — `role` / `local_versions` stay in the
+        // signature only (frozen eight-input dispatcher contract)
+        // and are not read for record creation. An existing record
+        // keeps the values it was created with, as before.
+        let (endpoint_role, endpoint_versions) = self
+            .negotiation_endpoint
+            .as_ref()
+            .map(|config| (config.role, config.local_versions.clone()))
+            .expect("endpoint configuration checked above");
+        self.negotiation_record_for(endpoint_role, &endpoint_versions);
         let outcome = {
             let record = self
                 .negotiation_record
@@ -2389,6 +2683,44 @@ impl Session {
             let _ = self.check_timeouts();
             return NegotiationTimeoutOutcome::IdleExpired;
         }
+        // §6.2 V1–V4 (CS-04): the pure-layer `on_timeout` trusts
+        // its caller to have verified expiry; this wrapper is that
+        // caller. Lease / idle stay first (they outrank the retry
+        // budget). A failed validation returns `NoPendingExchange`
+        // with no resend, no budget consumed, no deadline reset,
+        // no state change — the only side effect is one audit event.
+        {
+            let record = self.negotiation_record.as_ref().expect("record exists");
+            // V1: the record belongs to the current generation (a
+            // callback left over from before re-authentication).
+            if record.generation != self.generation {
+                self.audit_negotiation("timeout", "timeout-stale-record");
+                return NegotiationTimeoutOutcome::NoPendingExchange;
+            }
+            // V2: the record is in a waiting state. `Unnegotiated` /
+            // `Rejected` have nothing waiting; `Open` stays open
+            // (the device side keeps `Open` after its OpenConfirm
+            // budget is exhausted).
+            if !matches!(
+                record.state,
+                NegotiationState::Proposed
+                    | NegotiationState::Selected
+                    | NegotiationState::OpenPendingPeer
+            ) {
+                self.audit_negotiation("timeout", "timeout-no-waiting-exchange");
+                return NegotiationTimeoutOutcome::NoPendingExchange;
+            }
+            // V3: the current wait has a deadline.
+            if record.deadline_ms.is_none() {
+                self.audit_negotiation("timeout", "timeout-no-deadline");
+                return NegotiationTimeoutOutcome::NoPendingExchange;
+            }
+            // V4: the wait has really expired (`now >= deadline`).
+            if !check_deadline(record, now) {
+                self.audit_negotiation("timeout", "timeout-too-early");
+                return NegotiationTimeoutOutcome::NoPendingExchange;
+            }
+        }
         let action = {
             let record = self.negotiation_record.as_mut().expect("record exists");
             on_timeout(record, now, false, false)
@@ -2407,6 +2739,118 @@ impl Session {
     /// wrapper's callers).
     pub fn negotiation_record(&self) -> Option<&NegotiationStateRecord> {
         self.negotiation_record.as_ref()
+    }
+
+    /// Materialize the immutable send intent for `subtype` from the
+    /// live record, if that subtype is currently due for this
+    /// exchange (contract §4.2, CS-X1 / CS-06).
+    ///
+    /// Read-only (`&self`): proves no mutation. Returns `None`
+    /// (fail-closed) when no intent is due. The caller MUST call
+    /// this while still holding the session lock of the
+    /// `receive_negotiation_frame` / `negotiation_on_timeout` call
+    /// that produced the send (§4.4): an intent is frozen the
+    /// moment it leaves that call, and its later delivery is gated
+    /// by the §7 discard predicate.
+    ///
+    /// Admission (all must hold): the record exists for the current
+    /// generation; the state matches the subtype (Proposal ->
+    /// `Proposed`, Select -> `Selected`, Ack -> `OpenPendingPeer`
+    /// or `Open`, OpenConfirm -> `Open`); the subtype already has
+    /// at least one consumed send in this exchange (the budget is
+    /// consumed before the intent is produced); the exchange is
+    /// bound (`negotiation_request_id` is `Some`); and the body
+    /// source exists and is self-consistent (§4.3).
+    ///
+    /// Body sources: Proposal / Select come from the stored
+    /// canonical bytes in `accepted_bodies` and are decoded back
+    /// to check the three bindings (request_id, session_id,
+    /// generation) — plus the decoded subtype, so a stored body of
+    /// another subtype can never be passed off as this one. Ack /
+    /// OpenConfirm were never encoded-and-stored by the pure layer
+    /// for the sending end (the controller branch stores only the
+    /// Select body; the device branch stores only the Ack body), so
+    /// they are rebuilt from the locked record fields
+    /// (`negotiation_request_id`, `session_id`, `generation`,
+    /// `selected_version`, `transcript_hash`) via `encode_ack` /
+    /// `encode_open_confirm`. A missing field or an encode failure
+    /// yields `None`; no default (such as a hard-coded
+    /// `selected_version = 2` or a zero transcript hash) is ever
+    /// substituted. The `sends >= 1` gate also keeps a received
+    /// peer body from ever being materialized as this end's send:
+    /// this end never counts a send for a subtype it does not send.
+    pub fn negotiation_send_intent(
+        &self,
+        subtype: NegotiationSubtype,
+    ) -> Option<NegotiationSendIntent> {
+        let record = self.negotiation_record.as_ref()?;
+        if record.generation != self.generation {
+            return None;
+        }
+        let state_matches = match subtype {
+            NegotiationSubtype::Proposal => record.state == NegotiationState::Proposed,
+            NegotiationSubtype::Select => record.state == NegotiationState::Selected,
+            NegotiationSubtype::Ack => {
+                record.state == NegotiationState::OpenPendingPeer
+                    || record.state == NegotiationState::Open
+            }
+            NegotiationSubtype::OpenConfirm => record.state == NegotiationState::Open,
+        };
+        if !state_matches {
+            return None;
+        }
+        if record.sends[subtype.index()] < 1 {
+            return None;
+        }
+        let request_id = record.negotiation_request_id?;
+        match subtype {
+            NegotiationSubtype::Proposal | NegotiationSubtype::Select => {
+                let body = record.accepted_bodies[subtype.index()].clone()?;
+                let msg = decode_negotiation_body(NEGOTIATION_KIND, &body).ok()?;
+                if msg.subtype() != subtype
+                    || msg.request_id() != request_id
+                    || msg.session_id() != self.session_id
+                    || msg.generation() != self.generation
+                {
+                    return None;
+                }
+                Some(NegotiationSendIntent::new(
+                    request_id,
+                    self.session_id,
+                    self.generation,
+                    subtype,
+                    body,
+                ))
+            }
+            NegotiationSubtype::Ack | NegotiationSubtype::OpenConfirm => {
+                let selected_version = record.selected_version?;
+                let transcript_hash = record.transcript_hash?;
+                let body = match subtype {
+                    NegotiationSubtype::Ack => encode_ack(
+                        request_id,
+                        self.session_id,
+                        self.generation,
+                        selected_version,
+                        transcript_hash,
+                    ),
+                    _ => encode_open_confirm(
+                        request_id,
+                        self.session_id,
+                        self.generation,
+                        selected_version,
+                        transcript_hash,
+                    ),
+                }
+                .ok()?;
+                Some(NegotiationSendIntent::new(
+                    request_id,
+                    self.session_id,
+                    self.generation,
+                    subtype,
+                    body,
+                ))
+            }
+        }
     }
 
     /// The append-only negotiation audit log (S-10).

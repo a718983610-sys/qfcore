@@ -2055,6 +2055,69 @@ impl NegotiationDispatchOutcome {
     }
 }
 
+/// Immutable, fully-bound send intent (contract §2): one canonical
+/// negotiation body plus every binding fact the bridge needs to
+/// deliver it. Constructed only by `Session` methods
+/// (`begin_controller_negotiation`, `negotiation_send_intent`); the
+/// bridge treats it as read-only. Fields are private so the bridge
+/// cannot rewrite the body or the binding facts; `Clone` lets the
+/// bridge clone one intent for repeated delivery attempts (cloning
+/// never changes the bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiationSendIntent {
+    exchange_id: u128, // == body request_id == record.negotiation_request_id
+    session_id: [u8; 16],
+    generation: u64,
+    subtype: NegotiationSubtype,
+    body: Vec<u8>, // canonical negotiation body WITHOUT the kind byte
+}
+
+impl NegotiationSendIntent {
+    /// Build an intent. Crate-private: only `Session` methods may
+    /// construct one, so an intent always comes from a live record
+    /// inside one `&mut self` call (contract §2.2).
+    pub(crate) fn new(
+        exchange_id: u128,
+        session_id: [u8; 16],
+        generation: u64,
+        subtype: NegotiationSubtype,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            exchange_id,
+            session_id,
+            generation,
+            subtype,
+            body,
+        }
+    }
+
+    /// Exchange identifier: the body `request_id` this intent is bound to.
+    pub fn exchange_id(&self) -> u128 {
+        self.exchange_id
+    }
+
+    /// Session this intent belongs to.
+    pub fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+
+    /// Generation this intent was produced in.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Subtype of the bound body.
+    pub fn subtype(&self) -> NegotiationSubtype {
+        self.subtype
+    }
+
+    /// Canonical negotiation body (kind byte excluded).
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
 /// Outcome of one `Session::negotiation_on_timeout` call (M-04a-TIMER).
 /// (`NegotiationAction` is not `Copy`, so this enum is not either.)
 #[derive(Debug, Clone, PartialEq, Eq)]

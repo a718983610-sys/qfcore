@@ -102,6 +102,13 @@ fn input_ready_session() -> Session {
     let session_id = session.session_id();
     session.attach_authorization(full_authorization(session_id, 1));
     drive_to_input_ready(&mut session);
+    // CS-X2 (§3.4 fixture migration): the trusted endpoint is
+    // configured here, with the same values this file always passed
+    // per-frame (Device, [1, 2]); record creation now reads the
+    // configuration, so the behaviour is unchanged.
+    session
+        .configure_negotiation_endpoint(NegotiationRole::Device, &[1, 2])
+        .unwrap();
     session
 }
 

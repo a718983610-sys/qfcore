@@ -239,6 +239,13 @@ fn input_ready_session() -> Session {
     let session_id = session.session_id();
     session.attach_authorization(full_authorization(session_id, 1));
     drive_to_input_ready(&mut session);
+    // CS-X2 (§3.4 fixture migration): the trusted endpoint is
+    // configured here, with the same values this file always passed
+    // per-frame (Device, [1, 2]); record creation now reads the
+    // configuration, so the behaviour is unchanged.
+    session
+        .configure_negotiation_endpoint(NegotiationRole::Device, &[1, 2])
+        .unwrap();
     session
 }
 
@@ -248,6 +255,13 @@ fn view_only_session() -> Session {
     let session_id = session.session_id();
     session.attach_authorization(view_only_authorization(session_id, 1));
     drive_to_input_ready(&mut session);
+    // CS-X2 (§3.4 fixture migration): same Device / [1, 2]
+    // endpoint as `input_ready_session`, so these sessions still
+    // reach E-PRE (and its `authorization-denied` audit) instead
+    // of failing at the unconfigured-endpoint gate.
+    session
+        .configure_negotiation_endpoint(NegotiationRole::Device, &[1, 2])
+        .unwrap();
     session
 }
 
@@ -256,6 +270,10 @@ fn unauthenticated_session() -> Session {
     let mut session = Session::new();
     drive_to_input_ready(&mut session);
     assert!(!session.has_authorization());
+    // CS-X2 (§3.4 fixture migration): Device / [1, 2], as above.
+    session
+        .configure_negotiation_endpoint(NegotiationRole::Device, &[1, 2])
+        .unwrap();
     session
 }
 
@@ -729,6 +747,10 @@ impl Driver {
         let auth = expiring_authorization(session_id, 1, expires_at_ms);
         session.attach_authorization(auth.clone());
         drive_to_input_ready(&mut session);
+        // CS-X2 (§3.4 fixture migration): Device / [1, 2].
+        session
+            .configure_negotiation_endpoint(NegotiationRole::Device, &[1, 2])
+            .unwrap();
         let now = session.now_ms();
         Self {
             session,
