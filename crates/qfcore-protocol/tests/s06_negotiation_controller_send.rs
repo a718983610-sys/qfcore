@@ -37,6 +37,30 @@
 //!   intent re-encapsulates with a NEW nonce. Byte-for-byte replay
 //!   (same body, same nonce) is delivered only by the explicit
 //!   `deliver_frame` path, which is how the U-06 tests forge it.
+//! * **Send-budget ledger (CS-C3-02).** Every `deliver_intent` call is
+//!   classified by a per-rig [`BridgeLedger`] keyed by (exchange id,
+//!   generation, direction, subtype). A delivery is a
+//!   [`DeliveryKind::LawfulNewSend`] only when it consumes one
+//!   unconsumed source `Session` decision token — i.e. the source's
+//!   live `sends[subtype]` count exceeds the lawful deliveries the
+//!   bridge has already made for that key. Re-delivering the same
+//!   intent with no new source decision is a
+//!   [`DeliveryKind::FixtureDuplicate`]: the frame still reaches the
+//!   peer (the receiver's lawful-repeat handling is exactly what it
+//!   exercises), but it counts for nothing on the source's send
+//!   budget. The ledger also logs each decision's kind (`Initial` /
+//!   `Timer` / `Reactive`, §三 CS-C3-02 taxonomy) at the point the
+//!   bridge observes the production, and
+//!   [`BridgeLedger::assert_reconciled`] checks, per key, that lawful
+//!   deliveries never exceed Session-authorized sends and that neither
+//!   exceeds the frozen cap of 3. Intents for one (exchange, subtype)
+//!   are byte-identical across decisions, so the ledger accounts
+//!   decision *tokens*, not intent object identity: a delivery
+//!   consumes the oldest unconsumed token for its key.
+//! * `deliver_frame` is the RAW frame-injection path (replays,
+//!   forgeries, concurrent races). It never touches the ledger and
+//!   never counts as a lawful bridge delivery; a lawful first delivery
+//!   must go through `deliver_intent`.
 //! * Materialization happens inside the same `&mut Session` borrow
 //!   that ran the receive/timer call that produced the send, with no
 //!   intervening `Session` access (§4.4: the session lock IS the
@@ -61,6 +85,7 @@
 //! in lockstep would also expire the peer's wait deadline and is not a
 //! faithful interleaving (production ends run separate timer tasks).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
@@ -71,9 +96,9 @@ use qfcore_protocol::negotiation::{
     encode_open_confirm, is_open, FileControlRoute, NegotiationAction, NegotiationDispatchOutcome,
     NegotiationError, NegotiationMessage, NegotiationRole, NegotiationSendIntent, NegotiationState,
     NegotiationSubtype, NegotiationTimeoutOutcome, ACK_BODY_LEN, COMMON_HEADER_LEN,
-    NEGOTIATION_KIND, NEGOTIATION_TIMEOUT_MS, OPEN_CONFIRM_BODY_LEN, PROTOCOL_ID,
-    SELECTED_VERSION_EXPLICIT_REJECT, SELECTED_VERSION_V2, SUBTYPE_ACK, SUBTYPE_OPEN_CONFIRM,
-    SUBTYPE_PROPOSAL, SUBTYPE_SELECT,
+    MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE, NEGOTIATION_KIND, NEGOTIATION_TIMEOUT_MS,
+    OPEN_CONFIRM_BODY_LEN, PROTOCOL_ID, SELECTED_VERSION_EXPLICIT_REJECT, SELECTED_VERSION_V2,
+    SUBTYPE_ACK, SUBTYPE_OPEN_CONFIRM, SUBTYPE_PROPOSAL, SUBTYPE_SELECT,
 };
 use qfcore_protocol::{
     Action, AuthorizationSnapshot, Capability, InputRejection, Session, SessionEvent, SessionState,
@@ -319,6 +344,11 @@ fn manifest_wire(sender: &FileTransferAdapter, session: &Session) -> Vec<u8> {
 struct TwoEnds {
     controller: Session,
     device: Session,
+    /// CS-C3-02 send-budget ledger for this rig's bridge traffic.
+    /// Owned by the rig so every bridge call in a scenario shares
+    /// one account; tests that destructure the ends (CS-T10/T11)
+    /// ignore it with `..`.
+    ledger: BridgeLedger,
 }
 
 impl TwoEnds {
@@ -350,7 +380,11 @@ fn two_ends_with_versions(controller_versions: &[u16], device_versions: &[u16]) 
     device
         .configure_negotiation_endpoint(NegotiationRole::Device, device_versions)
         .expect("device endpoint config must succeed");
-    TwoEnds { controller, device }
+    TwoEnds {
+        controller,
+        device,
+        ledger: BridgeLedger::default(),
+    }
 }
 
 fn two_ends() -> TwoEnds {
@@ -386,11 +420,378 @@ fn session_is_open(session: &Session) -> bool {
 // Bridge (contract §4.3 / §4.4 / §7)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// CS-C3-02 send-budget ledger (test-only, per rig; ruling §三 CS-C3-02)
+// ---------------------------------------------------------------------------
+
+/// Direction of a bridge delivery, from the SOURCE end's role.
+/// Statistics are kept per (exchange id, direction, subtype).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BridgeDirection {
+    ControllerToDevice,
+    DeviceToController,
+}
+
+impl BridgeDirection {
+    /// The direction a `Session` with this endpoint role sends in.
+    fn for_source_role(role: NegotiationRole) -> Self {
+        match role {
+            NegotiationRole::Controller => BridgeDirection::ControllerToDevice,
+            NegotiationRole::Device => BridgeDirection::DeviceToController,
+        }
+    }
+
+    /// The direction a delivery's RECEIVER sends its replies in.
+    fn opposite(self) -> Self {
+        match self {
+            BridgeDirection::ControllerToDevice => BridgeDirection::DeviceToController,
+            BridgeDirection::DeviceToController => BridgeDirection::ControllerToDevice,
+        }
+    }
+}
+
+/// The direction the intent's subtype travels in: the controller
+/// sends Proposal/Ack, the device sends Select/OpenConfirm
+/// (contract §8.2).
+fn direction_for_subtype(subtype: NegotiationSubtype) -> BridgeDirection {
+    match subtype {
+        NegotiationSubtype::Proposal | NegotiationSubtype::Ack => {
+            BridgeDirection::ControllerToDevice
+        }
+        NegotiationSubtype::Select | NegotiationSubtype::OpenConfirm => {
+            BridgeDirection::DeviceToController
+        }
+    }
+}
+
+/// How the source `Session` produced one send decision (ruling §三
+/// CS-C3-02 taxonomy). `Initial` is the `begin_controller_negotiation`
+/// Proposal; `Timer` is a `negotiation_on_timeout` resend;
+/// `Reactive` is a resend produced by a lawful inbound ACCEPT.
+/// `UntrackedProduction` is the honest fallback: the decision was
+/// produced on a path the ledger does not observe (a raw
+/// `deliver_frame` injection or a direct `receive_negotiation_frame`
+/// call, e.g. CS-T12c) and only becomes visible when a later lawful
+/// delivery consumes its token. It never appears in scenarios that
+/// drive every production through the tracked bridge / `fire_timer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendDecisionKind {
+    Initial,
+    Timer,
+    Reactive,
+    UntrackedProduction,
+}
+
+/// Classification of one bridge delivery attempt (ruling §三 CS-C3-02).
+/// `delivered` still reports whether a frame reached the peer's real
+/// receive entry: a `FixtureDuplicate` IS delivered (the receiver's
+/// lawful-repeat handling is exactly what it exercises) — it is
+/// simply not counted as a source-authorized new send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryKind {
+    /// Consumed one unconsumed source decision token: the source
+    /// `Session` made this send decision and spent one budget unit.
+    LawfulNewSend,
+    /// The same intent re-delivered with no new source decision:
+    /// simulated abnormal input. The frame still reaches the peer,
+    /// but it counts for nothing on the source's send budget.
+    FixtureDuplicate,
+    /// Byte-for-byte replay of an old outer nonce (raw-frame path
+    /// only): the U-06 path, never a lawful new send.
+    ByteReplay,
+    /// A hand-built or concurrently injected raw frame (raw-frame path
+    /// only): not a lawful bridge delivery at all.
+    RawInjection,
+    /// The §7 discard predicate refused the intent: no frame was
+    /// sent, no nonce minted, no token consumed.
+    Discarded,
+}
+
+/// One ledger key: one (exchange, generation, direction, subtype)
+/// send stream. Generation is carried so a reused exchange id in a
+/// new generation can never merge two exchanges' accounts; the
+/// ruling's statistic is reported per (exchange, direction, subtype).
+/// The subtype is stored as its `index()` because
+/// `NegotiationSubtype` has no `Ord`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LedgerKey {
+    exchange_id: u128,
+    generation: u64,
+    direction: BridgeDirection,
+    subtype_index: u8,
+}
+
+impl LedgerKey {
+    fn for_intent(intent: &NegotiationSendIntent, direction: BridgeDirection) -> Self {
+        LedgerKey {
+            exchange_id: intent.exchange_id(),
+            generation: intent.generation(),
+            direction,
+            subtype_index: intent.subtype().index() as u8,
+        }
+    }
+
+    fn subtype(self) -> NegotiationSubtype {
+        match self.subtype_index {
+            0 => NegotiationSubtype::Proposal,
+            1 => NegotiationSubtype::Select,
+            2 => NegotiationSubtype::Ack,
+            _ => NegotiationSubtype::OpenConfirm,
+        }
+    }
+}
+
+/// Per-key account: which decisions the source `Session` made, in
+/// token order, and how many of them the bridge lawfully delivered.
+#[derive(Debug, Default)]
+struct LedgerKeyState {
+    /// Decision kinds by token index (position 0 == token 1).
+    decisions: Vec<SendDecisionKind>,
+    /// Lawful bridge deliveries: each consumed one distinct token.
+    lawful: u32,
+    /// Fixture-duplicate deliveries: frames that reached the peer
+    /// with no token left to consume.
+    fixture_duplicates: u32,
+}
+
+/// CS-C3-02 bridge send-budget ledger (test-only, per rig). The
+/// accounting model is decision tokens, not intent object identity:
+/// intents for one (exchange, subtype) are byte-identical across
+/// decisions (contract §4.3 / CS-T12), so a lawful delivery consumes
+/// the OLDEST unconsumed token for its key. `sends[subtype]` on the
+/// source `Session` is the number of tokens minted — each decision
+/// consumed exactly one budget unit (contract §8) — so lawful
+/// deliveries must never exceed it, and neither may exceed the
+/// frozen cap of 3.
+#[derive(Debug, Default)]
+struct BridgeLedger {
+    entries: BTreeMap<LedgerKey, LedgerKeyState>,
+}
+
+impl BridgeLedger {
+    /// Record that the source `Session` just produced one send
+    /// decision of `kind` for `key`, as its `token`-th decision
+    /// (1-based; the token index is the source's live
+    /// `sends[subtype]` count right after the decision). Called by
+    /// `fire_timer` (Timer) and by `deliver_intent` when it
+    /// materializes the peer's reactive intents (Reactive). `Initial`
+    /// is never recorded here: `begin_controller_negotiation` has no
+    /// ledger in scope, so token 1 of a Proposal stream is back-filled
+    /// (see `inferred_kind`) when an earlier token is first needed.
+    fn note_decision(&mut self, key: LedgerKey, kind: SendDecisionKind, token: u32) {
+        let state = self.entries.entry(key).or_default();
+        // Fill any earlier tokens the ledger never saw produced.
+        while state.decisions.len() as u32 + 1 < token {
+            let missing = state.decisions.len() as u32 + 1;
+            state.decisions.push(Self::inferred_kind(key, missing));
+        }
+        if state.decisions.len() as u32 + 1 == token {
+            state.decisions.push(kind);
+        }
+        // Else this token was already recorded (back-filled at an
+        // earlier consumption); the recorded kind stands. This is
+        // unreachable in practice: a token exists only because its
+        // decision was already made, so no production of it can
+        // arrive after its consumption.
+    }
+
+    /// The kind of a token the ledger never saw produced. Token 1 is
+    /// always classifiable from the subtype alone: only
+    /// `begin_controller_negotiation` produces the first Proposal
+    /// (`Initial`, contract §8.2: the controller never resends
+    /// Proposal on inbound traffic), and the first Select/Ack/
+    /// OpenConfirm is always produced by a receive (`Reactive`). A
+    /// later token with no production record came from an untracked
+    /// path (raw frame / direct receive) and is labelled honestly
+    /// instead of guessed.
+    fn inferred_kind(key: LedgerKey, token: u32) -> SendDecisionKind {
+        if token == 1 {
+            if key.subtype() == NegotiationSubtype::Proposal {
+                SendDecisionKind::Initial
+            } else {
+                SendDecisionKind::Reactive
+            }
+        } else {
+            SendDecisionKind::UntrackedProduction
+        }
+    }
+
+    /// Consume one decision token for `key` if the source `Session`
+    /// has made more decisions than the bridge has lawfully delivered.
+    /// `authorized` is the source's live `sends[subtype]` count.
+    /// Returns `true` for a lawful new send, `false` for a fixture
+    /// duplicate (which is then counted, not consumed).
+    fn consume_token(&mut self, key: LedgerKey, authorized: u32) -> bool {
+        let state = self.entries.entry(key).or_default();
+        if state.lawful < authorized {
+            state.lawful += 1;
+            // Back-fill kinds for tokens the ledger never saw
+            // produced (see `inferred_kind`).
+            while state.decisions.len() < state.lawful as usize {
+                let token = state.decisions.len() + 1;
+                state.decisions.push(Self::inferred_kind(key, token as u32));
+            }
+            true
+        } else {
+            state.fixture_duplicates += 1;
+            false
+        }
+    }
+
+    fn lawful(&self, key: LedgerKey) -> u32 {
+        self.entries
+            .get(&key)
+            .map(|state| state.lawful)
+            .unwrap_or(0)
+    }
+
+    fn fixture_duplicates(&self, key: LedgerKey) -> u32 {
+        self.entries
+            .get(&key)
+            .map(|state| state.fixture_duplicates)
+            .unwrap_or(0)
+    }
+
+    fn decisions(&self, key: LedgerKey) -> &[SendDecisionKind] {
+        self.entries
+            .get(&key)
+            .map(|state| state.decisions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The source `Session` for `key`'s direction.
+    fn source<'a>(
+        controller: &'a Session,
+        device: &'a Session,
+        direction: BridgeDirection,
+    ) -> &'a Session {
+        match direction {
+            BridgeDirection::ControllerToDevice => controller,
+            BridgeDirection::DeviceToController => device,
+        }
+    }
+
+    /// Universal CS-C3-02 reconciliation (callable after any
+    /// scenario): every lawful bridge delivery consumed a distinct
+    /// `Session` decision, the ledger never claims more decisions
+    /// than the `Session` made, and no (exchange, direction, subtype)
+    /// stream exceeds the frozen cap of 3 — on either side.
+    fn assert_reconciled(&self, controller: &Session, device: &Session) {
+        for (key, state) in &self.entries {
+            let src = Self::source(controller, device, key.direction);
+            let authorized = sends(src, key.subtype());
+            assert!(
+                state.lawful <= authorized,
+                "CS-C3-02: lawful bridge deliveries ({}) exceed Session-authorized sends ({}) \
+                 for exchange {:#x} generation {} {:?} {:?}",
+                state.lawful,
+                authorized,
+                key.exchange_id,
+                key.generation,
+                key.direction,
+                key.subtype()
+            );
+            assert!(
+                authorized <= MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE,
+                "CS-C3-02: Session-authorized sends ({authorized}) exceed the frozen cap of 3 \
+                 for exchange {:#x} {:?} {:?}",
+                key.exchange_id,
+                key.direction,
+                key.subtype()
+            );
+            assert!(
+                state.lawful <= MAX_SENDS_PER_SUBTYPE_PER_EXCHANGE,
+                "CS-C3-02: lawful bridge deliveries ({}) exceed the frozen cap of 3 \
+                 for exchange {:#x} {:?} {:?}",
+                state.lawful,
+                key.exchange_id,
+                key.direction,
+                key.subtype()
+            );
+            assert!(
+                state.decisions.len() as u32 <= authorized,
+                "CS-C3-02: ledger logged more decisions ({}) than the Session made ({authorized}) \
+                 for exchange {:#x} {:?} {:?}",
+                state.decisions.len(),
+                key.exchange_id,
+                key.direction,
+                key.subtype()
+            );
+            assert!(
+                state.decisions.len() >= state.lawful as usize,
+                "CS-C3-02: a consumed token has no decision kind recorded \
+                 for exchange {:#x} {:?} {:?}",
+                key.exchange_id,
+                key.direction,
+                key.subtype()
+            );
+        }
+    }
+
+    /// Strict form for scenarios that drive EVERY production through
+    /// the tracked bridge / `fire_timer`: the decision log is
+    /// complete (one entry per `Session` decision) and fully
+    /// classified — no `UntrackedProduction`.
+    fn assert_fully_tracked(&self, controller: &Session, device: &Session) {
+        self.assert_reconciled(controller, device);
+        for (key, state) in &self.entries {
+            let src = Self::source(controller, device, key.direction);
+            let authorized = sends(src, key.subtype());
+            assert_eq!(
+                state.decisions.len() as u32,
+                authorized,
+                "CS-C3-02: decision log incomplete ({} logged, {authorized} authorized) \
+                 for exchange {:#x} {:?} {:?}",
+                state.decisions.len(),
+                key.exchange_id,
+                key.direction,
+                key.subtype()
+            );
+            assert!(
+                !state
+                    .decisions
+                    .contains(&SendDecisionKind::UntrackedProduction),
+                "CS-C3-02: an untracked production reached the ledger \
+                 for exchange {:#x} {:?} {:?}",
+                key.exchange_id,
+                key.direction,
+                key.subtype()
+            );
+        }
+    }
+
+    /// One line per key for test logs: exchange, direction, subtype,
+    /// decision kinds in token order, lawful vs authorized sends,
+    /// fixture duplicates.
+    fn summary(&self, controller: &Session, device: &Session) -> String {
+        let mut lines = String::from("CS-C3-02 LEDGER (exchange, direction, subtype | decisions | lawful/authorized | fixture-dupes):");
+        for (key, state) in &self.entries {
+            let src = Self::source(controller, device, key.direction);
+            let authorized = sends(src, key.subtype());
+            lines.push_str(&format!(
+                "\n  {:#x} gen {} {:?} {:?} | {:?} | {}/{} | {}",
+                key.exchange_id,
+                key.generation,
+                key.direction,
+                key.subtype(),
+                state.decisions,
+                state.lawful,
+                authorized,
+                state.fixture_duplicates
+            ));
+        }
+        lines
+    }
+}
+
 /// One bridge delivery attempt.
 struct Delivery {
     /// False when the §7 discard predicate refused the intent: no
     /// frame was sent, no nonce consumed, no peer state touched.
     delivered: bool,
+    /// CS-C3-02 classification of this attempt (lawful new send vs
+    /// fixture duplicate vs replay vs raw injection vs discarded).
+    kind: DeliveryKind,
     /// Outer frame nonce used for the actual frame send, if any.
     frame_nonce: Option<u128>,
     /// The peer's real dispatch outcome, if delivered.
@@ -439,7 +840,12 @@ fn deliverable(src: &Session, intent: &NegotiationSendIntent, authorization_expi
 /// explicit outer frame nonce, then — in the SAME `&mut Session`
 /// borrow, immediately, with no intervening `Session` access (§4.4)
 /// — materialize every subtype the outcome lists for sending.
-/// This is the only path that may reuse a nonce (replay tests).
+/// This is the RAW frame-injection path (CS-C3-02): it never touches
+/// the ledger and never counts as a lawful bridge delivery. It is
+/// the only path that may reuse a nonce (replay tests), and the path
+/// for hand-built unlawful bodies and concurrent races. Its
+/// `DeliveryKind` is `ByteReplay` when the peer answers `Replay`
+/// (U-06), else `RawInjection`.
 fn deliver_frame(
     dst: &mut Session,
     role: NegotiationRole,
@@ -457,6 +863,11 @@ fn deliver_frame(
         frame_nonce,
         false,
     );
+    let kind = if outcome == NegotiationDispatchOutcome::Replay {
+        DeliveryKind::ByteReplay
+    } else {
+        DeliveryKind::RawInjection
+    };
     let intents = match &outcome {
         NegotiationDispatchOutcome::Accept { sends } => sends
             .iter()
@@ -469,6 +880,7 @@ fn deliver_frame(
     };
     Delivery {
         delivered: true,
+        kind,
         frame_nonce: Some(frame_nonce),
         outcome: Some(outcome),
         intents,
@@ -478,39 +890,106 @@ fn deliver_frame(
 /// Deliver one real intent: §7 predicate first, then a FRESH outer
 /// frame nonce for this actual frame send (§4.3 item 3). A discarded
 /// intent is never delivered and never re-encapsulated.
+///
+/// CS-C3-02: the delivery is classified against the per-rig ledger
+/// BEFORE the frame is sent. It is a `LawfulNewSend` only when the
+/// source `Session` still has an unconsumed send decision for this
+/// (exchange, direction, subtype) — i.e. `sends[subtype]` exceeds
+/// the lawful deliveries already made. Otherwise it is a
+/// `FixtureDuplicate` (simulated abnormal input): the frame still
+/// reaches the peer with a fresh nonce — the receiver's
+/// lawful-repeat handling is exactly what that exercises — but it
+/// consumes no token and counts for nothing on the source's budget.
+/// The peer's materialized intents are its own new REACTIVE send
+/// decisions, logged in the opposite direction. A discarded intent
+/// consumes no token.
 fn deliver_intent(
     src: &Session,
     dst: &mut Session,
     role: NegotiationRole,
     intent: &NegotiationSendIntent,
     authorization_expired: bool,
+    ledger: &mut BridgeLedger,
 ) -> Delivery {
     if !deliverable(src, intent, authorization_expired) {
         return Delivery {
             delivered: false,
+            kind: DeliveryKind::Discarded,
             frame_nonce: None,
             outcome: None,
             intents: Vec::new(),
         };
     }
-    deliver_frame(
+    let direction = direction_for_subtype(intent.subtype());
+    let key = LedgerKey::for_intent(intent, direction);
+    let authorized = sends(src, intent.subtype());
+    let lawful = ledger.consume_token(key, authorized);
+    let mut delivery = deliver_frame(
         dst,
         role,
         intent.body(),
         intent.generation(),
         intent.session_id(),
         nonce(),
-    )
+    );
+    // The fresh nonce can never be a replay (the counter never
+    // reuses a value within the process), so the token verdict is
+    // the classification: no `ByteReplay` case is reachable here.
+    delivery.kind = if lawful {
+        DeliveryKind::LawfulNewSend
+    } else {
+        DeliveryKind::FixtureDuplicate
+    };
+    for reactive in &delivery.intents {
+        // The token index is the receiver's live count for this
+        // subtype right after the receive that produced the decision.
+        let token = sends(dst, reactive.subtype());
+        ledger.note_decision(
+            LedgerKey::for_intent(reactive, direction.opposite()),
+            SendDecisionKind::Reactive,
+            token,
+        );
+    }
+    delivery
 }
 
 /// Fire one negotiation timer tick on `session` and materialize the
 /// resend intent (if any) in the same borrow (§4.4).
-fn fire_timer(session: &mut Session) -> (NegotiationTimeoutOutcome, Vec<NegotiationSendIntent>) {
+///
+/// CS-C3-02: a `Resend` outcome is a new TIMER send decision for
+/// this session's (exchange, direction, subtype); it is logged in
+/// the ledger before the intent is materialized, so a later lawful
+/// delivery of that intent can consume its token.
+fn fire_timer(
+    session: &mut Session,
+    ledger: &mut BridgeLedger,
+) -> (NegotiationTimeoutOutcome, Vec<NegotiationSendIntent>) {
     let outcome = session.negotiation_on_timeout();
     let intents = match &outcome {
         NegotiationTimeoutOutcome::Resend(action) => {
             let subtype = action_send_subtype(action)
                 .unwrap_or_else(|| panic!("timer resend {action:?} must name a subtype"));
+            let record = session
+                .negotiation_record()
+                .expect("a timer resend implies a live record");
+            let exchange_id = record
+                .negotiation_request_id
+                .expect("a timer resend implies a bound exchange");
+            let generation = record.generation;
+            let direction = BridgeDirection::for_source_role(record.role);
+            // The token index is the live count for this subtype
+            // right after `on_timeout` consumed the budget.
+            let token = record.sends[subtype.index()];
+            ledger.note_decision(
+                LedgerKey {
+                    exchange_id,
+                    generation,
+                    direction,
+                    subtype_index: subtype.index() as u8,
+                },
+                SendDecisionKind::Timer,
+                token,
+            );
             vec![session
                 .negotiation_send_intent(subtype)
                 .unwrap_or_else(|| panic!("timer resend {subtype:?} must materialize"))]
@@ -615,6 +1094,7 @@ fn exchange_to_open(ends: &mut TwoEnds, request_id: u128) -> Exchange {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered, "Proposal must be deliverable");
     assert_eq!(
@@ -634,6 +1114,7 @@ fn exchange_to_open(ends: &mut TwoEnds, request_id: u128) -> Exchange {
         NegotiationRole::Controller,
         &select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered, "Select must be deliverable");
     assert_eq!(
@@ -657,6 +1138,7 @@ fn exchange_to_open(ends: &mut TwoEnds, request_id: u128) -> Exchange {
         NegotiationRole::Device,
         &ack,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered, "Ack must be deliverable");
     assert_eq!(
@@ -681,6 +1163,7 @@ fn exchange_to_open(ends: &mut TwoEnds, request_id: u128) -> Exchange {
         NegotiationRole::Controller,
         &open_confirm,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered, "OpenConfirm must be deliverable");
     assert_eq!(
@@ -991,6 +1474,7 @@ fn cs_t03_open_gate_before_open_confirm() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let select = delivery.intents.into_iter().next().expect("Select intent");
@@ -1000,6 +1484,7 @@ fn cs_t03_open_gate_before_open_confirm() {
         NegotiationRole::Controller,
         &select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(
@@ -1013,6 +1498,7 @@ fn cs_t03_open_gate_before_open_confirm() {
         NegotiationRole::Device,
         &ack,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(record_state(&ends.device), Some(NegotiationState::Open));
@@ -1037,6 +1523,7 @@ fn cs_t03_open_gate_before_open_confirm() {
         NegotiationRole::Controller,
         &open_confirm,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(record_state(&ends.controller), Some(NegotiationState::Open));
@@ -1069,7 +1556,7 @@ fn cs_t04_proposal_loss_and_timer_resends() {
 
     // 1,000 ms: too early — no resend, no budget spent, no new window.
     ends.controller.advance_clock(1_000);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(sends(&ends.controller, NegotiationSubtype::Proposal), 1);
@@ -1079,7 +1566,7 @@ fn cs_t04_proposal_loss_and_timer_resends() {
     // 2,000 ms: second send (budget 2), window restarts at 4,000 ms.
     // The resend body is byte-identical to the first Proposal.
     ends.controller.advance_clock(1_000);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(
         outcome,
         NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendProposal)
@@ -1094,7 +1581,7 @@ fn cs_t04_proposal_loss_and_timer_resends() {
     // 4,000 ms: third send (budget 3, the cap), window restarts at
     // 6,000 ms. Never more than 3.
     ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(
         outcome,
         NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendProposal)
@@ -1108,7 +1595,7 @@ fn cs_t04_proposal_loss_and_timer_resends() {
     // 6,000 ms: budget exhausted and the wait expires again — the
     // exchange is Rejected, with no fourth send.
     ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(
@@ -1120,7 +1607,7 @@ fn cs_t04_proposal_loss_and_timer_resends() {
 
     // A stale timer tick afterwards consumes nothing and changes
     // nothing.
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(sends(&ends.controller, NegotiationSubtype::Proposal), 3);
@@ -1164,6 +1651,7 @@ fn cs_t05a_ack_loss_timer_recovery() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let select = delivery.intents.into_iter().next().expect("Select intent");
@@ -1173,6 +1661,7 @@ fn cs_t05a_ack_loss_timer_recovery() {
         NegotiationRole::Controller,
         &select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(
@@ -1189,7 +1678,7 @@ fn cs_t05a_ack_loss_timer_recovery() {
     // the lawful 2,000 ms deadline; the device clock is untouched, so
     // its Select-wait deadline has not expired.
     ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(
         outcome,
         NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendAck)
@@ -1202,6 +1691,7 @@ fn cs_t05a_ack_loss_timer_recovery() {
         NegotiationRole::Device,
         &ack_resend,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(
@@ -1223,6 +1713,7 @@ fn cs_t05a_ack_loss_timer_recovery() {
         NegotiationRole::Controller,
         &open_confirm,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(record_state(&ends.controller), Some(NegotiationState::Open));
@@ -1245,7 +1736,7 @@ fn cs_t05b_open_confirm_loss_reactive_recovery() {
 
     // The controller's timer resends its Ack at 2,000 ms.
     ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(
         outcome,
         NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendAck)
@@ -1260,6 +1751,7 @@ fn cs_t05b_open_confirm_loss_reactive_recovery() {
         NegotiationRole::Device,
         &ack_resend,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(
@@ -1281,6 +1773,7 @@ fn cs_t05b_open_confirm_loss_reactive_recovery() {
         NegotiationRole::Controller,
         &open_confirm,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(record_state(&ends.controller), Some(NegotiationState::Open));
@@ -1300,6 +1793,7 @@ fn exchange_to_open_partial(ends: &mut TwoEnds) -> Exchange {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let select = delivery.intents.into_iter().next().expect("Select intent");
@@ -1309,6 +1803,7 @@ fn exchange_to_open_partial(ends: &mut TwoEnds) -> Exchange {
         NegotiationRole::Controller,
         &select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let ack = delivery.intents.into_iter().next().expect("Ack intent");
@@ -1318,6 +1813,7 @@ fn exchange_to_open_partial(ends: &mut TwoEnds) -> Exchange {
         NegotiationRole::Device,
         &ack,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let open_confirm = delivery
@@ -1334,6 +1830,459 @@ fn exchange_to_open_partial(ends: &mut TwoEnds) -> Exchange {
 }
 
 // ---------------------------------------------------------------------------
+// CS-C3-02: bridge send-budget evidence (ruling §三 CS-C3-02).
+// The gap this section closes: `deliver_intent` used to re-encapsulate
+// the same already-produced intent with a fresh outer nonce and report
+// success, with nothing distinguishing a lawful resend from a fixture
+// duplicate delivery. The pre-fix reproduction (Session-authorized
+// Select sends == 1, bridge successful deliveries == 2, no field
+// telling them apart) is preserved in
+// `hidden_files/sprint-06-controller-send-gate-001-c3-fix-cs-c3-02/logs/cs-c3-02-gap-repro-20261126.log`.
+// The tests below assert the fixed taxonomy instead:
+//   Initial   — `begin_controller_negotiation` Proposal;
+//   Timer     — `negotiation_on_timeout` resend;
+//   Reactive  — lawful inbound ACCEPT producing a new send decision;
+//   old-frame byte replay — old outer nonce, U-06, never a new send;
+//   fixture duplicate — same intent re-delivered, simulated abnormal
+//     input, never counted as a source-authorized new send.
+// Each test reconciles per (exchange id, direction, subtype):
+// lawful bridge deliveries <= Session-authorized sends <= 3.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cs_c3_02_01_duplicate_intent_is_fixture_not_new_send() {
+    let mut ends = two_ends();
+    let proposal = ends
+        .controller
+        .begin_controller_negotiation(R, false)
+        .expect("begin must succeed");
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    let select = delivery.intents.into_iter().next().expect("Select intent");
+    // The device's ONLY Select send decision: budget 1.
+    assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 1);
+
+    // First lawful delivery of that decision.
+    let first = deliver_intent(
+        &ends.device,
+        &mut ends.controller,
+        NegotiationRole::Controller,
+        &select,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(first.delivered);
+    assert_eq!(
+        first.kind,
+        DeliveryKind::LawfulNewSend,
+        "the first delivery consumes the device's one Select decision token"
+    );
+    let first_nonce = first.frame_nonce.expect("a delivery has an outer nonce");
+    assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 1);
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 1);
+
+    // Fixture duplicate: the SAME stored intent, no new Session
+    // decision on the device, no new budget consumed — yet the bridge
+    // re-encapsulates it with a fresh outer nonce and the frame still
+    // reaches the peer (that is the point of the exercise).
+    let second = deliver_intent(
+        &ends.device,
+        &mut ends.controller,
+        NegotiationRole::Controller,
+        &select,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(second.delivered);
+    assert_eq!(
+        second.kind,
+        DeliveryKind::FixtureDuplicate,
+        "the second delivery of the same intent is simulated abnormal input, \
+         not a second source-authorized send"
+    );
+    let second_nonce = second
+        .frame_nonce
+        .expect("a duplicate delivery also mints a fresh outer nonce");
+    assert_ne!(
+        second_nonce, first_nonce,
+        "the duplicate is re-encapsulated with a NEW outer nonce"
+    );
+    // The receiver lawfully treats the repeat as a repeat (Ack 1 -> 2);
+    // that is receiver-side behaviour, not a second source decision.
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 2);
+
+    // The reconciliation, in numbers (exchange R, direction
+    // Device -> Controller, subtype Select): Session-authorized send
+    // attempts == 1, lawful bridge deliveries == 1, fixture
+    // duplicates == 1 — the duplicate is accounted for, not hidden.
+    let generation = ends.generation();
+    let select_key = LedgerKey {
+        exchange_id: R,
+        generation,
+        direction: BridgeDirection::DeviceToController,
+        subtype_index: NegotiationSubtype::Select.index() as u8,
+    };
+    assert_eq!(ends.ledger.lawful(select_key), 1);
+    assert_eq!(ends.ledger.fixture_duplicates(select_key), 1);
+    assert_eq!(
+        ends.ledger.decisions(select_key),
+        &[SendDecisionKind::Reactive]
+    );
+    ends.ledger
+        .assert_fully_tracked(&ends.controller, &ends.device);
+    eprintln!(
+        "CS-C3-02 01 RECONCILIATION:\n{}",
+        ends.ledger.summary(&ends.controller, &ends.device)
+    );
+}
+
+#[test]
+fn cs_c3_02_02_reconciliation_per_exchange_direction_subtype() {
+    let mut ends = two_ends();
+    let exchange = exchange_to_open_partial(&mut ends);
+    // Controller in OpenPendingPeer: Ack budget 1, deadline 2,000.
+    // The partial exchange already lawfully delivered one Proposal,
+    // one Select and one Ack; the OpenConfirm was produced but never
+    // delivered (simulated loss).
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 1);
+
+    // TIMER resend of the Ack (decision 2), delivered: a lawful new
+    // send. The Open device answers with its OpenConfirm resend.
+    ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
+    assert_eq!(
+        outcome,
+        NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendAck)
+    );
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 2);
+    let ack_resend = intents.into_iter().next().expect("resent Ack intent");
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &ack_resend,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::LawfulNewSend);
+    assert_eq!(
+        delivery.outcome,
+        Some(NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::OpenConfirm]
+        })
+    );
+    assert_eq!(sends(&ends.device, NegotiationSubtype::OpenConfirm), 2);
+
+    // RESPONSE resend: the repeated Select is a fixture duplicate on
+    // the device side, but it triggers the controller's genuine third
+    // Ack decision (reactive, budget 3). Deliver that Ack: lawful.
+    let delivery = deliver_intent(
+        &ends.device,
+        &mut ends.controller,
+        NegotiationRole::Controller,
+        &exchange.select,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::FixtureDuplicate);
+    assert_eq!(
+        delivery.outcome,
+        Some(NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Ack]
+        })
+    );
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 3);
+    let ack_third = delivery.intents.into_iter().next().expect("Ack intent");
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &ack_third,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::LawfulNewSend);
+    assert_eq!(
+        delivery.outcome,
+        Some(NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::OpenConfirm]
+        })
+    );
+    assert_eq!(sends(&ends.device, NegotiationSubtype::OpenConfirm), 3);
+
+    // One more repeated Select: still a fixture duplicate, and now
+    // the controller's Ack budget is exhausted, so it validates only.
+    let delivery = deliver_intent(
+        &ends.device,
+        &mut ends.controller,
+        NegotiationRole::Controller,
+        &exchange.select,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::FixtureDuplicate);
+    assert_eq!(
+        delivery.outcome,
+        Some(NegotiationDispatchOutcome::AcceptValidateOnly)
+    );
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 3);
+
+    // Full per-key reconciliation:
+    //   Proposal    C->D: decisions [Initial],            lawful 1 / authorized 1.
+    //   Select      D->C: decisions [Reactive],           lawful 1 / authorized 1, fixture 2.
+    //   Ack         C->D: decisions [Reactive, Timer, Reactive],
+    //                                    lawful 3 / authorized 3.
+    //   OpenConfirm D->C: decisions [Reactive, Reactive, Reactive],
+    //                                    lawful 0 / authorized 3 (all three lost).
+    let generation = ends.generation();
+    let key = |direction: BridgeDirection, subtype: NegotiationSubtype| LedgerKey {
+        exchange_id: R,
+        generation,
+        direction,
+        subtype_index: subtype.index() as u8,
+    };
+    let proposal_key = key(
+        BridgeDirection::ControllerToDevice,
+        NegotiationSubtype::Proposal,
+    );
+    assert_eq!(
+        ends.ledger.decisions(proposal_key),
+        &[SendDecisionKind::Initial]
+    );
+    assert_eq!(ends.ledger.lawful(proposal_key), 1);
+    let select_key = key(
+        BridgeDirection::DeviceToController,
+        NegotiationSubtype::Select,
+    );
+    assert_eq!(
+        ends.ledger.decisions(select_key),
+        &[SendDecisionKind::Reactive]
+    );
+    assert_eq!(ends.ledger.lawful(select_key), 1);
+    assert_eq!(ends.ledger.fixture_duplicates(select_key), 2);
+    let ack_key = key(BridgeDirection::ControllerToDevice, NegotiationSubtype::Ack);
+    assert_eq!(
+        ends.ledger.decisions(ack_key),
+        &[
+            SendDecisionKind::Reactive,
+            SendDecisionKind::Timer,
+            SendDecisionKind::Reactive
+        ]
+    );
+    assert_eq!(ends.ledger.lawful(ack_key), 3);
+    let open_confirm_key = key(
+        BridgeDirection::DeviceToController,
+        NegotiationSubtype::OpenConfirm,
+    );
+    assert_eq!(
+        ends.ledger.decisions(open_confirm_key),
+        &[
+            SendDecisionKind::Reactive,
+            SendDecisionKind::Reactive,
+            SendDecisionKind::Reactive
+        ]
+    );
+    assert_eq!(ends.ledger.lawful(open_confirm_key), 0);
+    ends.ledger
+        .assert_fully_tracked(&ends.controller, &ends.device);
+    eprintln!(
+        "CS-C3-02 02 RECONCILIATION:\n{}",
+        ends.ledger.summary(&ends.controller, &ends.device)
+    );
+}
+
+#[test]
+fn cs_c3_02_03_timer_resend_consumes_new_token() {
+    let mut ends = two_ends();
+    let proposal = ends
+        .controller
+        .begin_controller_negotiation(R, false)
+        .expect("begin must succeed");
+    // The first Proposal decision is LOST (never delivered): a lost
+    // decision still spent its budget, and lawful < authorized stays
+    // reconcilable.
+    drop(proposal);
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Proposal), 1);
+
+    // TIMER resend 2 at 2,000 ms: a new decision, a lawful delivery.
+    ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
+    assert_eq!(
+        outcome,
+        NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendProposal)
+    );
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Proposal), 2);
+    let proposal_resend = intents.into_iter().next().expect("resent Proposal");
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal_resend,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::LawfulNewSend);
+    assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 1);
+
+    // TIMER resend 3 at 4,000 ms: again a new decision and a lawful
+    // delivery. The device answers the repeated Proposal with its
+    // Select resend (reactive decision 2).
+    ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
+    assert_eq!(
+        outcome,
+        NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendProposal)
+    );
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Proposal), 3);
+    let proposal_resend = intents.into_iter().next().expect("resent Proposal");
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal_resend,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::LawfulNewSend);
+    assert_eq!(
+        delivery.outcome,
+        Some(NegotiationDispatchOutcome::Accept {
+            sends: vec![NegotiationSubtype::Select]
+        })
+    );
+    assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 2);
+
+    // Proposal: decisions [Initial, Timer, Timer], lawful 2 of 3
+    // authorized (decision 1 was lost, never delivered). Select:
+    // decisions [Reactive, Reactive], lawful 0 of 2 (never delivered).
+    let generation = ends.generation();
+    let proposal_key = LedgerKey {
+        exchange_id: R,
+        generation,
+        direction: BridgeDirection::ControllerToDevice,
+        subtype_index: NegotiationSubtype::Proposal.index() as u8,
+    };
+    assert_eq!(
+        ends.ledger.decisions(proposal_key),
+        &[
+            SendDecisionKind::Initial,
+            SendDecisionKind::Timer,
+            SendDecisionKind::Timer
+        ]
+    );
+    assert_eq!(ends.ledger.lawful(proposal_key), 2);
+    let select_key = LedgerKey {
+        exchange_id: R,
+        generation,
+        direction: BridgeDirection::DeviceToController,
+        subtype_index: NegotiationSubtype::Select.index() as u8,
+    };
+    assert_eq!(
+        ends.ledger.decisions(select_key),
+        &[SendDecisionKind::Reactive, SendDecisionKind::Reactive]
+    );
+    assert_eq!(ends.ledger.lawful(select_key), 0);
+    ends.ledger
+        .assert_fully_tracked(&ends.controller, &ends.device);
+    eprintln!(
+        "CS-C3-02 03 RECONCILIATION:\n{}",
+        ends.ledger.summary(&ends.controller, &ends.device)
+    );
+}
+
+#[test]
+fn cs_c3_02_04_byte_replay_is_not_a_new_send() {
+    let mut ends = two_ends();
+    let session_id = ends.session_id();
+    let generation = ends.generation();
+    let proposal = ends
+        .controller
+        .begin_controller_negotiation(R, false)
+        .expect("begin must succeed");
+    let delivery = deliver_intent(
+        &ends.controller,
+        &mut ends.device,
+        NegotiationRole::Device,
+        &proposal,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    let select = delivery.intents.into_iter().next().expect("Select intent");
+
+    // The one lawful Select delivery; keep its outer nonce F1.
+    let delivery = deliver_intent(
+        &ends.device,
+        &mut ends.controller,
+        NegotiationRole::Controller,
+        &select,
+        false,
+        &mut ends.ledger,
+    );
+    assert!(delivery.delivered);
+    assert_eq!(delivery.kind, DeliveryKind::LawfulNewSend);
+    let first_nonce = delivery.frame_nonce.expect("a delivery has an outer nonce");
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 1);
+    assert_eq!(ends.controller.seen_nonce_count(), 1);
+
+    // Byte-for-byte replay (same body, same outer nonce F1): U-06.
+    // It is classified ByteReplay, spends no budget, registers no
+    // nonce, and — critically — is not counted as a lawful bridge
+    // delivery anywhere in the ledger.
+    let delivery = deliver_frame(
+        &mut ends.controller,
+        NegotiationRole::Controller,
+        select.body(),
+        generation,
+        session_id,
+        first_nonce,
+    );
+    assert_eq!(delivery.outcome, Some(NegotiationDispatchOutcome::Replay));
+    assert_eq!(delivery.kind, DeliveryKind::ByteReplay);
+    assert!(delivery.intents.is_empty());
+    assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 1);
+    assert_eq!(sends(&ends.device, NegotiationSubtype::Select), 1);
+    assert_eq!(ends.controller.seen_nonce_count(), 1);
+    assert!(audit_has(
+        &ends.controller,
+        "replay",
+        "u-06-seen-frame-nonce"
+    ));
+
+    let select_key = LedgerKey {
+        exchange_id: R,
+        generation,
+        direction: BridgeDirection::DeviceToController,
+        subtype_index: NegotiationSubtype::Select.index() as u8,
+    };
+    assert_eq!(ends.ledger.lawful(select_key), 1);
+    assert_eq!(ends.ledger.fixture_duplicates(select_key), 0);
+    assert_eq!(
+        ends.ledger.decisions(select_key),
+        &[SendDecisionKind::Reactive]
+    );
+    ends.ledger
+        .assert_fully_tracked(&ends.controller, &ends.device);
+    eprintln!(
+        "CS-C3-02 04 RECONCILIATION:\n{}",
+        ends.ledger.summary(&ends.controller, &ends.device)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // CS-T06: shared budget and timer races
 // ---------------------------------------------------------------------------
 
@@ -1347,7 +2296,7 @@ fn cs_t06_shared_budget_and_timer_races() {
 
     // Early timer tick: no resend, no budget spent, no new window.
     ends.controller.advance_clock(1_000);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 1);
@@ -1357,7 +2306,7 @@ fn cs_t06_shared_budget_and_timer_races() {
     // Timer resend at 2,000 ms: budget 2 (active resend shares the
     // budget with reactive resends), window restarts at 4,000 ms.
     ends.controller.advance_clock(1_000);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(
         outcome,
         NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendAck)
@@ -1367,16 +2316,25 @@ fn cs_t06_shared_budget_and_timer_races() {
     assert_eq!(intents.len(), 1);
     assert_eq!(intents[0].body(), exchange.ack.body());
 
-    // Reactive resend: the lawful repeated Select (new outer nonce)
-    // consumes the LAST budget unit (2 -> 3) and restarts the window.
+    // Reactive resend: the repeated Select (new outer nonce) is a
+    // CS-C3-02 fixture duplicate on the DEVICE side — the device made
+    // no second Select decision — but the receiver lawfully treats
+    // it as a repeat and its Ack resend consumes the LAST budget unit
+    // (2 -> 3), a genuine new reactive decision, restarting the window.
     let delivery = deliver_intent(
         &ends.device,
         &mut ends.controller,
         NegotiationRole::Controller,
         &exchange.select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::FixtureDuplicate,
+        "CS-C3-02: the repeated Select is a fixture duplicate, not a second device send"
+    );
     assert_eq!(
         delivery.outcome,
         Some(NegotiationDispatchOutcome::Accept {
@@ -1397,8 +2355,14 @@ fn cs_t06_shared_budget_and_timer_races() {
         NegotiationRole::Controller,
         &exchange.select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::FixtureDuplicate,
+        "CS-C3-02: the third Select delivery is still a fixture duplicate"
+    );
     assert_eq!(
         delivery.outcome,
         Some(NegotiationDispatchOutcome::AcceptValidateOnly)
@@ -1420,7 +2384,7 @@ fn cs_t06_shared_budget_and_timer_races() {
     // The wait expires again with an empty budget: the exchange is
     // Rejected, and a further stale tick consumes nothing.
     ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(
@@ -1429,17 +2393,65 @@ fn cs_t06_shared_budget_and_timer_races() {
     );
     assert_eq!(deadline(&ends.controller), None);
     assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 3);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 3);
 
     // An already-Open end has no waiting exchange: its timer is a
     // no-op and the channel stays Open.
-    let (outcome, intents) = fire_timer(&mut ends.device);
+    let (outcome, intents) = fire_timer(&mut ends.device, &mut ends.ledger);
     assert_eq!(outcome, NegotiationTimeoutOutcome::NoPendingExchange);
     assert!(intents.is_empty());
     assert_eq!(record_state(&ends.device), Some(NegotiationState::Open));
+
+    // CS-C3-02: the T06 conclusion now extends from "Session count
+    // cap proven" to "lawful bridge send cap proven". The ledger
+    // reconciles per (exchange, direction, subtype) — this is the
+    // evidence, not a comment claim:
+    //   Proposal C->D: decisions [Initial], lawful 1 / authorized 1.
+    //   Select   D->C: decisions [Reactive], lawful 1 / authorized 1,
+    //     plus 2 fixture duplicates (the two repeated deliveries above).
+    //   Ack      C->D: decisions [Reactive, Timer, Reactive], lawful 1
+    //     (the partial exchange's Ack) / authorized 3 — the timer and
+    //     reactive resend decisions were made but their intents were
+    //     dropped, never delivered, so lawful < authorized is legal.
+    //   OpenConfirm D->C: decisions [Reactive], lawful 0 / authorized 1
+    //     (produced by the partial exchange, never delivered: loss).
+    let generation = ends.generation();
+    let select_key = LedgerKey {
+        exchange_id: R,
+        generation,
+        direction: BridgeDirection::DeviceToController,
+        subtype_index: NegotiationSubtype::Select.index() as u8,
+    };
+    assert_eq!(ends.ledger.lawful(select_key), 1);
+    assert_eq!(ends.ledger.fixture_duplicates(select_key), 2);
+    assert_eq!(
+        ends.ledger.decisions(select_key),
+        &[SendDecisionKind::Reactive]
+    );
+    let ack_key = LedgerKey {
+        exchange_id: R,
+        generation,
+        direction: BridgeDirection::ControllerToDevice,
+        subtype_index: NegotiationSubtype::Ack.index() as u8,
+    };
+    assert_eq!(
+        ends.ledger.decisions(ack_key),
+        &[
+            SendDecisionKind::Reactive,
+            SendDecisionKind::Timer,
+            SendDecisionKind::Reactive
+        ]
+    );
+    assert_eq!(ends.ledger.lawful(ack_key), 1);
+    ends.ledger
+        .assert_fully_tracked(&ends.controller, &ends.device);
+    eprintln!(
+        "CS-C3-02 T06 RECONCILIATION:\n{}",
+        ends.ledger.summary(&ends.controller, &ends.device)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,20 +2480,30 @@ fn cs_t07_fresh_nonce_replay_and_threshold() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let select = delivery.intents.into_iter().next().expect("Select intent");
 
     // First lawful Select, outer nonce F1: ACCEPT, Ack budget 1.
-    let first_nonce = nonce();
-    let delivery = deliver_frame(
+    // CS-C3-02: the first delivery of the device's only Select
+    // decision goes through the tracked bridge (not the raw frame
+    // path), so its outer nonce F1 is read back from the `Delivery`.
+    let delivery = deliver_intent(
+        &ends.device,
         &mut ends.controller,
         NegotiationRole::Controller,
-        select.body(),
-        generation,
-        session_id,
-        first_nonce,
+        &select,
+        false,
+        &mut ends.ledger,
     );
+    assert!(delivery.delivered);
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::LawfulNewSend,
+        "CS-C3-02: the first delivery consumes the device's one Select decision token"
+    );
+    let first_nonce = delivery.frame_nonce.expect("a delivery has an outer nonce");
     assert_eq!(
         delivery.outcome,
         Some(NegotiationDispatchOutcome::Accept {
@@ -1503,6 +2525,11 @@ fn cs_t07_fresh_nonce_replay_and_threshold() {
         first_nonce,
     );
     assert_eq!(delivery.outcome, Some(NegotiationDispatchOutcome::Replay));
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::ByteReplay,
+        "CS-C3-02: an old outer nonce is a replay, never a lawful new send"
+    );
     assert!(delivery.intents.is_empty());
     assert_eq!(sends(&ends.controller, NegotiationSubtype::Ack), 1);
     assert_eq!(ends.controller.seen_nonce_count(), 1);
@@ -1516,18 +2543,30 @@ fn cs_t07_fresh_nonce_replay_and_threshold() {
         "u-06-seen-frame-nonce"
     ));
 
-    // Same content, NEW outer nonce F2: a lawful repeat, ACCEPTED
-    // under the ACCEPT rules, resending the identical Ack body.
-    let second_nonce = nonce();
-    assert_ne!(second_nonce, first_nonce);
-    let delivery = deliver_frame(
+    // Same content, NEW outer nonce F2: the receiver ACCEPTs it as a
+    // lawful repeat under the ACCEPT rules, resending the identical
+    // Ack body — but CS-C3-02 classifies the DELIVERY itself as a
+    // fixture duplicate: the device made no second Select decision,
+    // so no second source token exists to consume. The Ack resend it
+    // triggers is a genuine new reactive decision (Ack 1 -> 2).
+    let delivery = deliver_intent(
+        &ends.device,
         &mut ends.controller,
         NegotiationRole::Controller,
-        select.body(),
-        generation,
-        session_id,
-        second_nonce,
+        &select,
+        false,
+        &mut ends.ledger,
     );
+    assert!(delivery.delivered);
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::FixtureDuplicate,
+        "CS-C3-02: re-delivering the same Select intent with no new device decision is a fixture duplicate"
+    );
+    let second_nonce = delivery
+        .frame_nonce
+        .expect("a duplicate delivery also mints a fresh outer nonce");
+    assert_ne!(second_nonce, first_nonce);
     assert_eq!(
         delivery.outcome,
         Some(NegotiationDispatchOutcome::Accept {
@@ -1550,6 +2589,11 @@ fn cs_t07_fresh_nonce_replay_and_threshold() {
     );
     assert_eq!(delivery.outcome, Some(NegotiationDispatchOutcome::Replay));
     assert_eq!(
+        delivery.kind,
+        DeliveryKind::ByteReplay,
+        "CS-C3-02: replaying F2 is a replay, never a lawful new send"
+    );
+    assert_eq!(
         record_state(&ends.controller),
         Some(NegotiationState::OpenPendingPeer)
     );
@@ -1565,6 +2609,11 @@ fn cs_t07_fresh_nonce_replay_and_threshold() {
         first_nonce,
     );
     assert_eq!(delivery.outcome, Some(NegotiationDispatchOutcome::Replay));
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::ByteReplay,
+        "CS-C3-02: replaying F1 is a replay, never a lawful new send"
+    );
     assert_eq!(ends.controller.state(), SessionState::Closed);
     assert!(ends.controller.negotiation_record().is_none());
     assert_eq!(
@@ -1848,6 +2897,7 @@ fn cs_t08d_lawful_explicit_rejection() {
         NegotiationRole::Controller,
         &select,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(
@@ -1886,6 +2936,7 @@ fn cs_t08c_bad_ack_and_open_confirm() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     assert_eq!(record_state(&ends.device), Some(NegotiationState::Selected));
@@ -1969,6 +3020,7 @@ fn cs_t09a_reauth_mid_exchange_invalidates_intent() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(!delivery.delivered);
     assert!(delivery.outcome.is_none());
@@ -2084,6 +3136,7 @@ fn cs_t09d_close_mid_exchange_invalidates_intent() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(!delivery.delivered);
     assert!(ends.device.negotiation_record().is_none());
@@ -2160,6 +3213,11 @@ fn assert_discarded(delivery: &Delivery, peer: &Session, before: &PeerSnapshot) 
         !delivery.delivered,
         "CS-C3-01: misbound/stale intent must not be delivered"
     );
+    assert_eq!(
+        delivery.kind,
+        DeliveryKind::Discarded,
+        "CS-C3-02: a discarded delivery must be classified Discarded, not counted anywhere"
+    );
     assert!(
         delivery.frame_nonce.is_none(),
         "CS-C3-01: a discarded delivery must not mint a fresh frame nonce"
@@ -2220,6 +3278,7 @@ fn cs_c3_01_01_next_generation_snapshot_not_delivered() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert_discarded(&delivery, &ends.device, &before);
 }
@@ -2258,6 +3317,7 @@ fn cs_c3_01_02_other_session_id_snapshot_not_delivered() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert_discarded(&delivery, &ends.device, &before);
 }
@@ -2296,6 +3356,7 @@ fn cs_c3_01_03_view_only_snapshot_not_delivered() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert_discarded(&delivery, &ends.device, &before);
 }
@@ -2324,6 +3385,7 @@ fn cs_c3_01_04_transport_lost_and_recovering_not_delivered() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert_discarded(&delivery, &ends.device, &before);
 
@@ -2345,6 +3407,7 @@ fn cs_c3_01_04_transport_lost_and_recovering_not_delivered() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert_discarded(&delivery, &ends.device, &before);
 }
@@ -2376,6 +3439,7 @@ fn cs_c3_01_05_intent_from_other_session_not_delivered() {
         NegotiationRole::Device,
         &foreign,
         false,
+        &mut ends.ledger,
     );
     assert_discarded(&delivery, &ends.device, &before);
 }
@@ -2391,6 +3455,7 @@ fn cs_c3_01_06_valid_authorization_delivers() {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(
         delivery.delivered,
@@ -2487,6 +3552,7 @@ fn controller_proposed_with_select() -> (TwoEnds, NegotiationSendIntent) {
         NegotiationRole::Device,
         &proposal,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     let select = delivery.intents.into_iter().next().expect("Select intent");
@@ -2505,6 +3571,7 @@ fn cs_t10a_controller_concurrent_legal_repeat() {
     let TwoEnds {
         controller,
         device: _device,
+        ..
     } = ends;
     let (shared, outcomes) = race_two_selects(
         controller,
@@ -2551,6 +3618,7 @@ fn cs_t10b_controller_concurrent_same_nonce() {
     let TwoEnds {
         controller,
         device: _device,
+        ..
     } = ends;
     let (shared, outcomes) = race_two_selects(
         controller,
@@ -2599,6 +3667,7 @@ fn cs_t10c_controller_concurrent_changed_content() {
     let TwoEnds {
         controller,
         device: _device,
+        ..
     } = ends;
     let (shared, outcomes) = race_two_selects(
         controller,
@@ -2662,6 +3731,7 @@ fn cs_t10d_controller_concurrent_wrong_exchange() {
     let TwoEnds {
         controller,
         device: _device,
+        ..
     } = ends;
     let (shared, outcomes) = race_two_selects(
         controller,
@@ -2702,6 +3772,7 @@ fn cs_t10e_controller_concurrent_after_timeout() {
     let TwoEnds {
         mut controller,
         device: _device,
+        ..
     } = ends;
     controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
     assert_eq!(controller.now_ms(), NEGOTIATION_TIMEOUT_MS);
@@ -2754,6 +3825,7 @@ fn cs_t11a_race_submit_vs_revoke() {
     let TwoEnds {
         controller,
         device: _device,
+        ..
     } = ends;
     let shared = Arc::new(Mutex::new(controller));
     let barrier = Arc::new(Barrier::new(2));
@@ -2843,6 +3915,7 @@ fn cs_t11b_revoke_before_submit() {
     let TwoEnds {
         mut controller,
         device: _device,
+        ..
     } = ends;
     controller
         .apply(SessionEvent::AuthorizationRevoked)
@@ -2936,7 +4009,7 @@ fn cs_t12a_resend_body_identity() {
 
     // Timer resend of the Proposal: same body as the first send.
     ends.controller.advance_clock(NEGOTIATION_TIMEOUT_MS);
-    let (outcome, intents) = fire_timer(&mut ends.controller);
+    let (outcome, intents) = fire_timer(&mut ends.controller, &mut ends.ledger);
     assert_eq!(
         outcome,
         NegotiationTimeoutOutcome::Resend(NegotiationAction::ResendProposal)
@@ -2957,6 +4030,7 @@ fn cs_t12a_resend_body_identity() {
         NegotiationRole::Device,
         &proposal_resend,
         false,
+        &mut ends.ledger,
     );
     assert!(first_delivery.delivered);
     frame_nonces.push(
@@ -2975,6 +4049,7 @@ fn cs_t12a_resend_body_identity() {
         NegotiationRole::Controller,
         &select_first,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     frame_nonces.push(delivery.frame_nonce.expect("a delivery has an outer nonce"));
@@ -2985,6 +4060,7 @@ fn cs_t12a_resend_body_identity() {
         NegotiationRole::Device,
         &ack_first,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     frame_nonces.push(delivery.frame_nonce.expect("a delivery has an outer nonce"));
@@ -2999,6 +4075,7 @@ fn cs_t12a_resend_body_identity() {
         NegotiationRole::Controller,
         &open_confirm,
         false,
+        &mut ends.ledger,
     );
     assert!(delivery.delivered);
     frame_nonces.push(delivery.frame_nonce.expect("a delivery has an outer nonce"));
@@ -3016,8 +4093,15 @@ fn cs_t12a_resend_body_identity() {
         NegotiationRole::Controller,
         &select_first,
         false,
+        &mut ends.ledger,
     );
     assert!(repeat.delivered);
+    assert_eq!(
+        repeat.kind,
+        DeliveryKind::FixtureDuplicate,
+        "CS-C3-02: repeating the Select with no new device decision is a fixture duplicate, \
+         even though the receiver ACCEPTs it and resends the Ack"
+    );
     frame_nonces.push(repeat.frame_nonce.expect("a delivery has an outer nonce"));
     assert_eq!(
         repeat.outcome,
@@ -3112,6 +4196,7 @@ fn cs_t12b_stale_intent_never_rebuilt() {
         NegotiationRole::Device,
         &exchange.ack,
         false,
+        &mut ends.ledger,
     );
     assert!(!delivery.delivered);
 
