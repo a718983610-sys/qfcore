@@ -1080,13 +1080,10 @@ mod tests {
         assert!(receiver.temp_path().exists());
         assert!(!receiver.final_path().exists());
         // Out-of-order writes are fine: chunk 2 first.
-        assert_eq!(
-            receiver.write_chunk(2, &data[2 * CHUNK_SIZE..]).unwrap(),
-            true
-        );
-        assert_eq!(receiver.write_chunk(0, &data[..CHUNK_SIZE]).unwrap(), true);
+        assert!(receiver.write_chunk(2, &data[2 * CHUNK_SIZE..]).unwrap());
+        assert!(receiver.write_chunk(0, &data[..CHUNK_SIZE]).unwrap());
         // Duplicate identical chunk: accepted, no state change.
-        assert_eq!(receiver.write_chunk(0, &data[..CHUNK_SIZE]).unwrap(), false);
+        assert!(!receiver.write_chunk(0, &data[..CHUNK_SIZE]).unwrap());
         // Wrong bytes for chunk 1: refused, bitmap unchanged.
         let mut wrong = data[CHUNK_SIZE..2 * CHUNK_SIZE].to_vec();
         wrong[0] ^= 0xff;
@@ -1095,11 +1092,10 @@ mod tests {
             Err(FileTransferError::HashMismatch { .. })
         ));
         assert!(!receiver.confirmed().is_confirmed(1));
-        assert_eq!(
+        assert!(
             receiver
                 .write_chunk(1, &data[CHUNK_SIZE..2 * CHUNK_SIZE])
-                .unwrap(),
-            true
+                .unwrap()
         );
         assert!(receiver.confirmed().is_complete());
         let digest = receiver.finish().unwrap();
