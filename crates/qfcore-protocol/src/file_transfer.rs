@@ -1092,11 +1092,9 @@ mod tests {
             Err(FileTransferError::HashMismatch { .. })
         ));
         assert!(!receiver.confirmed().is_confirmed(1));
-        assert!(
-            receiver
-                .write_chunk(1, &data[CHUNK_SIZE..2 * CHUNK_SIZE])
-                .unwrap()
-        );
+        assert!(receiver
+            .write_chunk(1, &data[CHUNK_SIZE..2 * CHUNK_SIZE])
+            .unwrap());
         assert!(receiver.confirmed().is_complete());
         let digest = receiver.finish().unwrap();
         assert_eq!(digest, sha256_of(&data));
