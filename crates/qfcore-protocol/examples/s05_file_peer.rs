@@ -64,10 +64,7 @@ fn run_recv(dir: PathBuf, files: usize) -> Result<(), FileTransferError> {
         stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         let mut receiver: Option<FileReceiver> = None;
         let mut name = String::new();
-        loop {
-            let Some(frame) = read_frame(&mut stream)? else {
-                break;
-            };
+        while let Some(frame) = read_frame(&mut stream)? {
             if frame.is_empty() {
                 continue;
             }
