@@ -10,10 +10,11 @@ export PATH="/home/hatch/.cargo/bin:$HOME/.local/bin:$PATH"
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # 只验证正常开发分支（Sprint 01 主分支与 Sprint 02 主分支及各并行线分支，
-# Sprint 03 各线 feat/s03-*，Sprint 04 主分支 feat/s04-win 及各线 feat/s04-*）
+# Sprint 03 各线 feat/s03-*，Sprint 04 主分支 feat/s04-win 及各线 feat/s04-*，
+# Sprint 05 主分支 feat/s05-file 及各线 feat/s05-*）
 BRANCH="$(git branch --show-current)"
 case "$BRANCH" in
-  feat/s01-foundation|feat/s02-auth|feat/s02-*|feat/s03-quic|feat/s03-*|feat/s04-win|feat/s04-*) ;;
+  feat/s01-foundation|feat/s02-auth|feat/s02-*|feat/s03-quic|feat/s03-*|feat/s04-win|feat/s04-*|feat/s05-file|feat/s05-*) ;;
   *) echo "unexpected branch: $BRANCH" >&2; exit 1 ;;
 esac
 
