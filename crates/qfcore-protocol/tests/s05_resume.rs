@@ -9,8 +9,8 @@
 //! test-only transport envelope, not a frozen wire format.
 
 use qfcore_protocol::resume::{
-    decode_chunk_frame, encode_chunk_frame, FileManifest, ReceiverState, ResumeError,
-    ResumeReceiver, ResumeSender, CHUNK_SIZE,
+    decode_chunk_frame, encode_chunk_frame, FileManifest, FileTransferError, ReceiverState,
+    ResumeError, ResumeReceiver, ResumeSender, CHUNK_SIZE,
 };
 use qfcore_protocol::weaknet::{ChannelKind, FaultChannel, WeaknetConfig, WeaknetHarness};
 use qfcore_protocol::{Session, SessionEvent, SessionState};
@@ -131,18 +131,18 @@ fn p04_manifest_encode_decode_round_trip() {
     let mut bad = bytes.clone();
     let size_off = 4 + 1 + 16 + 2 + "resume.bin".len() + 8 + 32;
     bad[size_off..size_off + 4].copy_from_slice(&16u32.to_be_bytes());
-    assert_eq!(
+    assert!(matches!(
         FileManifest::decode(&bad),
-        Err(ResumeError::ManifestInvalid)
-    );
+        Err(FileTransferError::InvalidManifest(_))
+    ));
     // A chunk entry whose index is out of order is rejected.
     let mut bad = bytes;
     let first_chunk_off = size_off + 4 + 4;
     bad[first_chunk_off..first_chunk_off + 4].copy_from_slice(&7u32.to_be_bytes());
-    assert_eq!(
+    assert!(matches!(
         FileManifest::decode(&bad),
-        Err(ResumeError::ManifestInvalid)
-    );
+        Err(FileTransferError::InvalidManifest(_))
+    ));
 }
 
 #[test]

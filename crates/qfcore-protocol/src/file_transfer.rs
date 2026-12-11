@@ -446,6 +446,53 @@ impl Manifest {
         self.chunks.len() as u32
     }
 
+    /// Build a manifest for in-memory `data` under `file_name`, with
+    /// the given random `transfer_id`. Chunks the data at 32 KiB and
+    /// hashes every chunk plus the whole file with SHA-256.
+    /// (Convergence 2026-12-11: replaces `resume::FileManifest::build`.
+    /// The in-memory 1 GiB bound is enforced by the resume receiver,
+    /// not here — this constructor only enforces the `MAX_CHUNKS`
+    /// bound via [`Self::new`].)
+    pub fn build(transfer_id: [u8; 16], file_name: &str, data: &[u8]) -> FileTransferResult<Self> {
+        if transfer_id == [0u8; 16] {
+            return Err(FileTransferError::InvalidManifest(
+                "transfer id must not be all zero".to_string(),
+            ));
+        }
+        let (file_sha256, chunks) = chunk_data(data);
+        Self::new(
+            transfer_id,
+            file_name,
+            data.len() as u64,
+            file_sha256,
+            chunks,
+        )
+    }
+
+    /// Structural validation of an already-built manifest: transfer id
+    /// non-zero, chunk size fixed, file name valid, chunk list
+    /// consistent with `file_len`.
+    pub fn validate(&self) -> FileTransferResult<()> {
+        if self.transfer_id == [0u8; 16] {
+            return Err(FileTransferError::InvalidManifest(
+                "transfer id must not be all zero".to_string(),
+            ));
+        }
+        if self.chunk_size != CHUNK_SIZE_U32 {
+            return Err(FileTransferError::InvalidManifest(
+                "chunk_size is not 32768".to_string(),
+            ));
+        }
+        Self::new(
+            self.transfer_id,
+            &self.file_name,
+            self.file_len,
+            self.file_sha256,
+            self.chunks.clone(),
+        )
+        .map(|_| ())
+    }
+
     /// Lowercase hex of the transfer id (log-safe: ids are random,
     /// not secrets, but never log file contents).
     pub fn transfer_id_hex(&self) -> String {
