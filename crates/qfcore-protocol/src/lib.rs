@@ -98,6 +98,7 @@ pub mod clock;
 pub mod contract;
 pub mod credential;
 pub mod desktop_loop;
+pub mod file_transfer;
 pub mod frame;
 pub mod handshake;
 pub mod input;
