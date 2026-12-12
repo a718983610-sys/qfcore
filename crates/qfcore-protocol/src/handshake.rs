@@ -1209,6 +1209,8 @@ pub struct DeviceParams {
 pub struct DeviceConnectionReport {
     /// Wire session id from the hello (zeros if no hello arrived).
     pub session_id: [u8; 16],
+    /// Wire generation from the hello (0 if no hello arrived).
+    pub generation: u64,
     /// Whether the full handshake completed (version confirmed).
     pub completed_handshake: bool,
     /// Whether the model reached `TransportReady`.
@@ -1254,6 +1256,11 @@ pub struct DeviceServer {
     issuer_verifying_key: Ed25519VerifyingKey,
     shared: Arc<Mutex<DeviceShared>>,
     config: HandshakeConfig,
+    /// The one recoverable session this server instance will admit
+    /// at generation > 1 (P0-11): exact (session_id, generation)
+    /// pair set by the agent runner from the server's recovery
+    /// offer. `None` = new sessions only (generation must be 1).
+    expected_recovery: Option<([u8; 16], u64)>,
 }
 
 impl DeviceServer {
@@ -1275,7 +1282,22 @@ impl DeviceServer {
                 revoked_devices: HashSet::new(),
             })),
             config,
+            expected_recovery: None,
         }
+    }
+
+    /// Admit exactly one recovery handshake: the transport-lost
+    /// session `session_id` re-authenticating at `generation`
+    /// (previous generation + 1, decided by the coordinator, never
+    /// by the connecting controller). Any other generation > 1, or
+    /// a different session id at generation > 1, is refused exactly
+    /// like an unannounced new session. The credential must still
+    /// bind (account/device/session/generation) and verify; this
+    /// only lifts the generation-1 admission rule for the one
+    /// announced pair.
+    pub fn expect_recovery(mut self, session_id: [u8; 16], generation: u64) -> Self {
+        self.expected_recovery = Some((session_id, generation));
+        self
     }
 
     /// The device `kid` (SHA-256 of the registered public key).
@@ -1373,6 +1395,7 @@ impl DeviceServer {
         let mut session = Session::new();
         let mut report = DeviceConnectionReport {
             session_id: [0u8; 16],
+            generation: 0,
             completed_handshake: false,
             reached_transport_ready: false,
             final_state: SessionState::Created,
@@ -1481,8 +1504,14 @@ impl DeviceServer {
             Err(error) => return Err(send_error(channel, &error)),
         };
         report.session_id = hello.session_id;
+        report.generation = hello.generation;
+        // The one announced recovery pair (P0-11) is not a
+        // reactivation of a closed session: the session never
+        // closed, only its transport was lost.
+        let is_expected_recovery =
+            self.expected_recovery == Some((hello.session_id, hello.generation));
         // A closed session id can never be reactivated.
-        if self.is_closed(&hello.session_id) {
+        if !is_expected_recovery && self.is_closed(&hello.session_id) {
             let error = HandshakeError::new(
                 "SESSION_EXPIRED",
                 "session id is already closed and cannot be reactivated",
@@ -1502,9 +1531,11 @@ impl DeviceServer {
         // attempt arrives as extra wire data (unknown field 99) and
         // the strict scanner already refused it `POLICY_DENIED` in
         // step 1, before any proof or credential processing.
-        if hello.generation != 1 {
-            let error =
-                HandshakeError::new("POLICY_DENIED", "a new session must start at generation 1");
+        if hello.generation != 1 && !is_expected_recovery {
+            let error = HandshakeError::new(
+                "POLICY_DENIED",
+                "a new session must start at generation 1; generation > 1                  is only admitted for the announced recovery pair",
+            );
             return Err(send_error(channel, &error));
         }
         if hello.device_id != self.device_id {
@@ -1734,7 +1765,7 @@ impl DeviceServer {
                                     &encode_frame_ack(
                                         session.state(),
                                         report.session_id,
-                                        session.generation(),
+                                        report.generation,
                                         next_frame_seq,
                                     ),
                                 );

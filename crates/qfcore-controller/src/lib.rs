@@ -379,7 +379,12 @@ impl Controller {
         })
     }
 
-    /// Receive one control message (sequential use only).
+    /// Receive one control response (sequential use only).
+    /// `SESSION_CLOSED` is an asynchronous notification, not a
+    /// response: a previous session's close notice queued on this
+    /// connection must not poison the next request (P0-11), so it
+    /// is skipped here. A teardown that fails a pending request
+    /// still sends its ERROR after the notice.
     async fn recv_control(&self) -> Result<Vec<u8>> {
         let mut recv = self
             .control_recv
@@ -387,7 +392,14 @@ impl Controller {
             .expect("control receiver lock")
             .take()
             .ok_or_else(|| ControllerError::decode("control receiver in use"))?;
-        let result = recv_msg(&mut recv).await;
+        let result = loop {
+            match recv_msg(&mut recv).await {
+                Err(ControllerError::Remote { ref code, .. }) if code == "SESSION_CLOSED" => {
+                    continue;
+                }
+                other => break other,
+            }
+        };
         *self.control_recv.lock().expect("control receiver lock") = Some(recv);
         result
     }
@@ -437,15 +449,59 @@ impl Controller {
             )));
         }
         let opened = r.str()?;
+        if opened != device_id {
+            return Err(ControllerError::decode("server opened a different device"));
+        }
+        self.finish_open(device_id, r).await
+    }
+
+    /// Recover a transport-lost session (P0-11) on this fresh,
+    /// re-authenticated connection: same session_id, generation
+    /// advanced by exactly one by the server, fresh credential,
+    /// full protocol handshake against the agent, fresh channel
+    /// receivers. This is a complete re-establishment, not a
+    /// channel liveness check. Unconfirmed input from the old
+    /// generation is never replayed (fresh sequencer, fresh
+    /// sequence space). A Closed/unknown session is refused
+    /// SESSION_EXPIRED — open a new session instead.
+    pub async fn recover_session(
+        &mut self,
+        session_id: [u8; 16],
+        recovery_token: [u8; 16],
+    ) -> Result<Session> {
+        let mut w = Writer::new(msg::RECOVER_REQ);
+        w.fixed(&session_id);
+        w.fixed(&recovery_token);
+        send_msg(&self.control_send, w.finish()).await?;
+        let bytes = self.recv_control().await?;
+        let (kind, mut r) = Reader::new(&bytes)?;
+        expect_not_error(kind, &mut r)?;
+        if kind != msg::RECOVER_OK {
+            return Err(ControllerError::decode(format!(
+                "expected RECOVER_OK, got type {kind}"
+            )));
+        }
+        let device_id = r.str()?;
+        let session = self.finish_open(&device_id, r).await?;
+        if session.session_id != session_id {
+            return Err(ControllerError::decode(
+                "server recovered a different session",
+            ));
+        }
+        Ok(session)
+    }
+
+    /// Shared OPEN_OK / RECOVER_OK tail: parse the grant, run the
+    /// protocol handshake against the agent, take fresh channel
+    /// receivers. `r` is positioned after the device_id string.
+    async fn finish_open(&mut self, device_id: &str, mut r: Reader<'_>) -> Result<Session> {
         let session_id = r.fixed::<16>()?;
         let generation = r.u64()?;
         let credential = wire::read_credential(&mut r)?;
         let device_public_key = r.bytes()?;
         let displays = r.displays()?;
+        let recovery_token = r.fixed::<16>()?;
         r.finish()?;
-        if opened != device_id {
-            return Err(ControllerError::decode("server opened a different device"));
-        }
         if displays.is_empty() {
             return Err(ControllerError::decode("agent reported no displays"));
         }
@@ -501,6 +557,7 @@ impl Controller {
             device_id: device_id.to_string(),
             session_id,
             generation,
+            recovery_token,
             granted_capabilities: handshake.granted_capabilities.clone(),
             handshake: Some(handshake),
             first_frame_marked: false,
@@ -509,7 +566,7 @@ impl Controller {
                 recv: desktop_recv,
                 decoder: FrameDecoder::new(),
             },
-            input: InputChannel::new(input_send, display_set),
+            input: InputChannel::new(input_send, display_set, generation),
             file: FileChannel {
                 send: file_send,
                 recv: file_recv,
@@ -530,6 +587,11 @@ pub struct Session {
     pub device_id: String,
     pub session_id: [u8; 16],
     pub generation: u64,
+    /// Single-use recovery token for this generation (P0-11).
+    /// Present it on a fresh authenticated connection via
+    /// [`Controller::recover_session`] after transport loss; it
+    /// rotates on every successful recovery.
+    pub recovery_token: [u8; 16],
     pub granted_capabilities: Vec<Capability>,
     handshake: Option<ControllerSession>,
     first_frame_marked: bool,
@@ -589,6 +651,17 @@ impl Session {
         self.input.release_local();
         self.desktop.send.close();
         self.file.send.close();
+    }
+
+    /// Transport lost: release logical keys locally at once and
+    /// hand back the (session_id, recovery_token) pair needed to
+    /// recover this session on a fresh connection (P0-11).
+    /// Nothing unconfirmed is retained for replay.
+    pub fn into_recovery(mut self) -> ([u8; 16], [u8; 16]) {
+        self.input.release_local();
+        self.desktop.send.close();
+        self.file.send.close();
+        (self.session_id, self.recovery_token)
     }
 }
 
@@ -667,15 +740,17 @@ pub enum InputEvent {
 
 pub struct InputChannel {
     send: ChannelSender,
+    generation: u64,
     sequencer: InputSequencer,
     displays: DisplaySet,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u8>,
 }
 impl InputChannel {
-    fn new(send: ChannelSender, displays: DisplaySet) -> Self {
+    fn new(send: ChannelSender, displays: DisplaySet, generation: u64) -> Self {
         Self {
             send,
+            generation,
             sequencer: InputSequencer::new(),
             displays,
             pressed_keys: HashSet::new(),
@@ -720,6 +795,7 @@ impl InputChannel {
             .submit(numbered_kind)
             .map_err(|e| ControllerError::InvalidInput(e.reason().into()))?;
         let mut w = Writer::new(msg::INPUT_EVENT);
+        w.u64(self.generation);
         w.u64(numbered.input_seq);
         w.u8(kind);
         match event {
@@ -798,6 +874,7 @@ impl InputChannel {
             .submit(InputKind::Key)
             .map_err(|e| ControllerError::InvalidInput(e.reason().into()))?;
         let mut w = Writer::new(msg::RELEASE_ALL);
+        w.u64(self.generation);
         w.u64(numbered.input_seq);
         w.u32(self.pressed_keys.len() as u32);
         for k in &self.pressed_keys {
@@ -872,11 +949,11 @@ impl FileChannel {
     pub fn session_id(&self) -> [u8; 16] {
         self.session_id
     }
-    /// The file channel is part of the session channel layer and
-    /// persists for the session's life; resume state lives in the
-    /// caller / receiver. This only verifies the channel is still
-    /// open (a dropped session cannot be revived in place — open a
-    /// new session and resume by bitmap/manifest).
+    /// Liveness check only. Real reconnection after transport
+    /// loss is [`Controller::recover_session`] on a fresh
+    /// connection (P0-11): same session_id, generation+1, full
+    /// handshake, fresh channels; file resume then continues by
+    /// bitmap/manifest under the new generation.
     pub async fn reconnect(&mut self) -> Result<()> {
         if self.send.is_closed() {
             return Err(ControllerError::Remote {

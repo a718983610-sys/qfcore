@@ -849,6 +849,35 @@ where
                             end_active(agent, &mut active).await;
                         }
                     }
+                    msg::SESSION_TRANSPORT_LOST => {
+                        // Controller transport lost (P0-11): drop
+                        // unconfirmed input, release keys, retain
+                        // the session for a recovery offer at
+                        // generation+1. Never replay anything.
+                        let mut reader = reader;
+                        if let (Ok(lost_id), Ok(lost_gen)) =
+                            (reader.fixed::<16>(), reader.u64())
+                        {
+                            if let Some(session_state) = active.as_mut() {
+                                if session_state.session_id == lost_id
+                                    && session_state.generation == lost_gen
+                                {
+                                    agent.on_transport_lost();
+                                    session_state.authorized = false;
+                                    session_state.upload = None;
+                                    // End the old handshake task; a
+                                    // fresh one spawns on recovery.
+                                    session_state.handshake_inbox = None;
+                                    if let Some(done) = session_state.handshake_done.take() {
+                                        tokio::spawn(async move {
+                                            let _ = done.await;
+                                        });
+                                    }
+                                    session_state.authorized_rx = None;
+                                }
+                            }
+                        }
+                    }
                     msg::SESSION_OFFER => {
                         handle_offer(
                             agent, &identity, &control_send, reader, &mut active,
@@ -917,7 +946,11 @@ where
                     }
                 }
                 if let Some(session_state) = active.as_mut() {
-                    if std::time::Instant::now() >= session_state.next_lease_renew {
+                    // No renewal while transport-lost: the lease
+                    // deadline bounds the recovery window (P0-11).
+                    if agent.state() == AgentState::InSession
+                        && std::time::Instant::now() >= session_state.next_lease_renew
+                    {
                         session_state.next_lease_renew = std::time::Instant::now()
                             + agent.config().lease_renew_interval;
                         let mut w = Writer::new(msg::LEASE_RENEW_REQ);
@@ -1064,6 +1097,60 @@ async fn recv_control(control_recv: &mut ChannelReceiver) -> AgentResult<Message
     }
 }
 
+/// Spawn the protocol handshake task. DeviceServer verifies the
+/// credential before `on_authorized` fires; desktop/input/file
+/// stay gated until then. `recovery` announces the one
+/// (session_id, generation) pair admitted above generation 1
+/// (P0-11); `None` admits new sessions only.
+fn spawn_handshake<C, I, E, S, P>(
+    agent: &Agent<C, I, E, S, P>,
+    identity: &AgentIdentity,
+    control_send: &ChannelSender,
+    recovery: Option<([u8; 16], u64)>,
+) -> (
+    std_mpsc::SyncSender<Vec<u8>>,
+    tokio::sync::oneshot::Receiver<Vec<Capability>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    // Bounded handshake inbox (resource budget): a legitimate
+    // handshake is a handful of frames; 16 is ample headroom.
+    const HANDSHAKE_INBOX_CAPACITY: usize = 16;
+    let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(HANDSHAKE_INBOX_CAPACITY);
+    let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
+    let mut device_server = DeviceServer::new(
+        DeviceParams {
+            device_id: agent.config().device_id.clone(),
+            signing_key: identity.device_key.clone(),
+            issuer_verifying_key: identity.issuer_verifying_key,
+        },
+        HandshakeConfig::default(),
+    );
+    if let Some((session_id, generation)) = recovery {
+        device_server = device_server.expect_recovery(session_id, generation);
+    }
+    let channel = HandshakeInboxChannel {
+        send: control_send.clone(),
+        inbox: inbox_rx,
+        handle: tokio::runtime::Handle::current(),
+    };
+    let handshake_done = tokio::task::spawn_blocking(move || {
+        let mut authorized_tx = Some(authorized_tx);
+        let _report = device_server.serve_connection_observed(channel, move |snapshot| {
+            if let Some(tx) = authorized_tx.take() {
+                let _ = tx.send(snapshot.capabilities().to_vec());
+            }
+        });
+    });
+    (inbox_tx, authorized_rx, handshake_done)
+}
+
 async fn handle_offer<C, I, E, S, P>(
     agent: &mut Agent<C, I, E, S, P>,
     identity: &AgentIdentity,
@@ -1105,6 +1192,62 @@ async fn handle_offer<C, I, E, S, P>(
         w.finish()
     };
 
+    // Recovery offer (P0-11): same session_id, generation exactly
+    // one above the retained transport-lost session, same
+    // account. Anything else while a session is retained is busy
+    // (a different session, a skipped generation, or a replayed
+    // old generation never resumes).
+    let is_recovery = active.as_ref().is_some_and(|s| {
+        s.session_id == session_id
+            && s.account_id == account_id
+            && generation == s.generation + 1
+            && agent.state() == AgentState::TransportLost
+    });
+    if is_recovery {
+        if !granted.iter().all(|c| c.is_grantable_in_v1()) {
+            let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
+            return;
+        }
+        if let Err(e) = agent.on_recovered(generation) {
+            let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
+            return;
+        }
+        let displays = match agent.displays() {
+            Ok(displays) if !displays.is_empty() => displays,
+            _ => {
+                let _ = agent.abandon_session();
+                *active = None;
+                let _ = send_qfct(control_send, reply(false, &[], "no displays")).await;
+                return;
+            }
+        };
+        if send_qfct(control_send, reply(true, &displays, ""))
+            .await
+            .is_err()
+        {
+            let _ = agent.abandon_session();
+            *active = None;
+            return;
+        }
+        let (inbox_tx, authorized_rx, handshake_done) = spawn_handshake(
+            agent,
+            identity,
+            control_send,
+            Some((session_id, generation)),
+        );
+        let session_state = active.as_mut().expect("recovery session retained");
+        session_state.generation = generation;
+        session_state.granted = granted;
+        session_state.authorized = false;
+        session_state.lease_deadline = std::time::Instant::now() + agent.config().lease_duration;
+        session_state.next_lease_renew = std::time::Instant::now();
+        session_state.handshake_inbox = Some(inbox_tx);
+        session_state.handshake_done = Some(handshake_done);
+        session_state.authorized_rx = Some(authorized_rx);
+        session_state.upload = None;
+        return;
+    }
+
     // A previous close with failed cleanup items gets a retry
     // before this offer is judged: only a still-Closing agent (or
     // an active session) is busy.
@@ -1141,35 +1284,8 @@ async fn handle_offer<C, I, E, S, P>(
         return;
     }
 
-    // Protocol handshake: DeviceServer verifies the credential
-    // before `on_authorized` fires; desktop/input/file stay gated
-    // until then.
-    // Bounded handshake inbox (resource budget): a legitimate
-    // handshake is a handful of frames; 16 is ample headroom.
-    const HANDSHAKE_INBOX_CAPACITY: usize = 16;
-    let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(HANDSHAKE_INBOX_CAPACITY);
-    let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
-    let device_server = DeviceServer::new(
-        DeviceParams {
-            device_id: agent.config().device_id.clone(),
-            signing_key: identity.device_key.clone(),
-            issuer_verifying_key: identity.issuer_verifying_key,
-        },
-        HandshakeConfig::default(),
-    );
-    let channel = HandshakeInboxChannel {
-        send: control_send.clone(),
-        inbox: inbox_rx,
-        handle: tokio::runtime::Handle::current(),
-    };
-    let handshake_done = tokio::task::spawn_blocking(move || {
-        let mut authorized_tx = Some(authorized_tx);
-        let _report = device_server.serve_connection_observed(channel, move |snapshot| {
-            if let Some(tx) = authorized_tx.take() {
-                let _ = tx.send(snapshot.capabilities().to_vec());
-            }
-        });
-    });
+    let (inbox_tx, authorized_rx, handshake_done) =
+        spawn_handshake(agent, identity, control_send, None);
 
     *active = Some(ActiveSession {
         session_id,
@@ -1209,7 +1325,7 @@ async fn end_active<C, I, E, S, P>(
                 let _ = done.await;
             });
         }
-        let _ = agent.end_session();
+        let _ = agent.abandon_session();
     }
 }
 
@@ -1231,9 +1347,11 @@ fn handle_input_message<C, I, E, S, P>(
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
         return;
     };
-    let generation = session_state.generation;
+    // Generation rides the wire (P0-11): stale-generation input
+    // is rejected by the gate, never re-stamped as current.
     let event = match kind {
         msg::INPUT_EVENT => {
+            let Ok(generation) = reader.u64() else { return };
             let Ok(input_seq) = reader.u64() else { return };
             let Ok(event_kind) = reader.u8() else { return };
             let event = match event_kind {
@@ -1305,6 +1423,7 @@ fn handle_input_message<C, I, E, S, P>(
             }
         }
         msg::RELEASE_ALL => {
+            let Ok(generation) = reader.u64() else { return };
             let Ok(input_seq) = reader.u64() else { return };
             SequencedInput {
                 generation,
