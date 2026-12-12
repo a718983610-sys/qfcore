@@ -118,13 +118,11 @@ impl RecoveryController {
         }
     }
 
-    /// Fresh 128-bit session id from the OS CSPRNG (`/dev/urandom`).
-    /// Fails closed on any read error.
+    /// Fresh 128-bit session id from the OS CSPRNG.
+    /// Fails closed on any error.
     pub fn new_session_id() -> std::io::Result<[u8; 16]> {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom")?;
         let mut bytes = [0u8; 16];
-        file.read_exact(&mut bytes)?;
+        crate::nonce::fill_os_random(&mut bytes)?;
         Ok(bytes)
     }
 
