@@ -826,9 +826,8 @@ impl DesktopChannel {
                 let _generation = r.u64()?;
                 let displays = r.displays()?;
                 r.finish()?;
-                let new_set = DisplaySet::new(displays).map_err(|e| {
-                    ControllerError::decode(format!("invalid display set: {e:?}"))
-                })?;
+                let new_set = DisplaySet::new(displays)
+                    .map_err(|e| ControllerError::decode(format!("invalid display set: {e:?}")))?;
                 // Removed/geometry/scale-changed displays lose
                 // their baseline; next frame must be keyframe.
                 let mut guard = self.displays.write().expect("display lock");
