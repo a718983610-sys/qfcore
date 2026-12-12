@@ -1,0 +1,20 @@
+[package]
+name = "qfcore-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+qfcore-protocol = { path = "../qfcore-protocol" }
+qfcore-transport = { path = "../qfcore-transport" }
+# Async runtime for the QUIC client loop (same tokio line the transport
+# adapter already locks; no new runtime family enters the workspace).
+tokio = { version = "1", features = ["full"] }
+
+# NOTE: no `windows` crate dependency. The Windows backends
+# (src/windows.rs) use raw Win32 / DXGI FFI declarations so the
+# workspace lockfile gains no new dependency family for code that can
+# only be compiled on Windows; see README.md "未验证项".
+
+[lints.rust]
+warnings = "deny"
