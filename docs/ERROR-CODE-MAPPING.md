@@ -111,6 +111,14 @@ Transport/Session/Handshake→内层映射（租约 LEASE_EXPIRED、Closed SESSI
 FrameGap→SEQUENCE_VIOLATION；HashMismatch（完整性）→MALFORMED_FRAME；
 Io（本地文件）→ERROR_CODE_UNSPECIFIED；InvalidInput（本地拒绝）→POLICY_DENIED。
 
+## qfcore-protocol `product::ProductError`（P1-15）
+
+配置解析/校验/向导落盘失败→CONFIG_INVALID（扩展码，本地）；
+账号权威未供应（P0-01 未关，含登记交接拒绝）→
+ACCOUNT_AUTHORITY_UNPROVISIONED（扩展码，本地拒绝，永不冒充已鉴别）。
+产品错误码目录 `error_code_catalog()` = §8 冻结码 + 已登记扩展码，
+对外说明见 `docs/PRODUCT-API.md`。
+
 ## 未决登记
 
 - 中继架构维持开发候选（P0-06），本表不追认终止式中继合同。

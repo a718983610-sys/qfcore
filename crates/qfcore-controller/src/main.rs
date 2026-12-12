@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use qfcore_controller::frame_codec::FrameSink;
 use qfcore_controller::{Controller, DownloadState, ServerAuth};
 use qfcore_protocol::authorization::Capability;
+use qfcore_protocol::product::{ConfigOverrides, ProductConfig};
 use qfcore_transport::TestTls;
 
 struct Args {
@@ -36,6 +37,8 @@ fn parse_args() -> Result<Args, String> {
     ) {
         return Err(usage());
     }
+    let mut overrides = ConfigOverrides::default();
+    let mut config_path: Option<PathBuf> = None;
     let mut a = Args {
         command,
         server: "127.0.0.1:18443".parse().unwrap(),
@@ -58,19 +61,34 @@ fn parse_args() -> Result<Args, String> {
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match flag {
-            "--server" => a.server = value()?.parse().map_err(|_| "bad --server address")?,
-            "--account" => a.account = value()?,
+            "--config" => config_path = Some(PathBuf::from(value()?)),
+            "--server" => {
+                overrides.server = Some(value()?.parse().map_err(|_| "bad --server address")?)
+            }
+            "--account" => overrides.account_id = Some(value()?),
             "--device" => a.device = Some(value()?),
             "--frames" => a.frames = value()?.parse().map_err(|_| "bad --frames")?,
             "--remote" => a.remote = Some(value()?),
             "--text" => a.text = Some(value()?),
             "--local" => a.local = Some(PathBuf::from(value()?)),
-            "--server-cert-der" => a.server_cert_der = Some(PathBuf::from(value()?)),
-            "--test-keys" => a.test_keys = true,
+            "--server-cert-der" => overrides.server_cert_der = Some(PathBuf::from(value()?)),
+            "--test-keys" => overrides.test_keys = Some(true),
             other => return Err(format!("unknown argument {other}\n{}", usage())),
         }
         i += 1;
     }
+    // P1-15 unified configuration: CLI > environment > config file.
+    let config = ProductConfig::resolve_from_process(config_path.as_deref(), &overrides)
+        .map_err(|e| e.to_string())?;
+    if let Some(server) = config.server {
+        a.server = server;
+    }
+    a.account = config.account_id;
+    if a.device.is_none() {
+        a.device = config.device_id;
+    }
+    a.server_cert_der = config.server_cert_der;
+    a.test_keys = config.test_keys;
     if !a.test_keys {
         return Err("refusing to run: credential provisioning is undefined; \
                     pass --test-keys for TEST-ONLY keys (loopback/mock only)"
@@ -83,7 +101,7 @@ fn parse_args() -> Result<Args, String> {
 
 fn usage() -> String {
     "usage: qfcore-controller <list-devices|connect|get|put|clip-get|clip-set> --test-keys \
-     [--server IP:PORT] [--account ID] [--device ID] [--frames N] \
+     [--config PATH] [--server IP:PORT] [--account ID] [--device ID] [--frames N] \
      [--remote PATH] [--local PATH] [--text TEXT] [--server-cert-der PATH]"
         .into()
 }

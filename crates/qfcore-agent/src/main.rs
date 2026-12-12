@@ -51,31 +51,28 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut server: Option<SocketAddr> = None;
-    let mut device_name: Option<String> = None;
-    let mut device_id: Option<String> = None;
-    let mut fps: u32 = 30;
+    use qfcore_protocol::product::{ConfigOverrides, ProductConfig};
+    let mut overrides = ConfigOverrides::default();
+    let mut config_path: Option<PathBuf> = None;
     let mut allow_read: Vec<PathBuf> = Vec::new();
     let mut allow_write: Vec<PathBuf> = Vec::new();
-    let mut server_cert_der: Option<PathBuf> = None;
-    let mut test_keys = false;
-    let mut mock = false;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| iter.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
+            "--config" => config_path = Some(PathBuf::from(value("--config")?)),
             "--server" => {
                 let v = value("--server")?;
-                server = Some(
+                overrides.server = Some(
                     v.parse()
                         .map_err(|_| format!("--server {v} is not ip:port"))?,
                 );
             }
-            "--device-name" => device_name = Some(value("--device-name")?),
-            "--device-id" => device_id = Some(value("--device-id")?),
+            "--device-name" => overrides.device_name = Some(value("--device-name")?),
+            "--device-id" => overrides.device_id = Some(value("--device-id")?),
             "--fps" => {
                 let v = value("--fps")?;
-                fps = v.parse().map_err(|_| format!("--fps {v} invalid"))?;
+                overrides.fps = Some(v.parse().map_err(|_| format!("--fps {v} invalid"))?);
             }
             "--allow-read" => allow_read.push(PathBuf::from(value("--allow-read")?)),
             "--allow-write" => allow_write.push(PathBuf::from(value("--allow-write")?)),
@@ -85,10 +82,10 @@ fn parse_args() -> Result<Args, String> {
                 allow_write.push(root);
             }
             "--server-cert-der" => {
-                server_cert_der = Some(PathBuf::from(value("--server-cert-der")?))
+                overrides.server_cert_der = Some(PathBuf::from(value("--server-cert-der")?))
             }
-            "--test-keys" => test_keys = true,
-            "--mock" => mock = true,
+            "--test-keys" => overrides.test_keys = Some(true),
+            "--mock" => overrides.mock = Some(true),
             // Launch marker set by the service manager; service mode
             // runs the identical core as foreground mode (P1-10).
             "--service" => {}
@@ -104,17 +101,91 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if !allow_read.is_empty() {
+        overrides.allow_read = Some(allow_read);
+    }
+    if !allow_write.is_empty() {
+        overrides.allow_write = Some(allow_write);
+    }
+    // P1-15 unified configuration: CLI > environment > config file.
+    let config = ProductConfig::resolve_from_process(config_path.as_deref(), &overrides)
+        .map_err(|e| e.to_string())?;
     Ok(Args {
-        server: server.ok_or("--server is required")?,
-        device_name: device_name.ok_or("--device-name is required")?,
-        device_id,
-        fps,
-        allow_read,
-        allow_write,
-        server_cert_der,
-        test_keys,
-        mock,
+        server: config.server.ok_or("--server is required")?,
+        device_name: config.device_name.ok_or("--device-name is required")?,
+        device_id: config.device_id,
+        fps: config.fps,
+        allow_read: config.allow_read,
+        allow_write: config.allow_write,
+        server_cert_der: config.server_cert_der,
+        test_keys: config.test_keys,
+        mock: config.mock,
     })
+}
+
+/// First-run wizard (P1-15): `qfcore-agent init [--config-dir <dir>]
+/// [--server <ip:port>] [--device-name <name>] [--test-keys]`.
+/// Generates/persists identity, hands registration to the (still
+/// unprovisioned, P0-01) registrar and prints the self-check.
+/// Exit 0 only when no check failed.
+fn init_command(argv: &[String]) -> ExitCode {
+    use qfcore_protocol::product::{
+        run_first_run, ConfigOverrides, FirstRunInput, UnprovisionedAccountAuthority,
+        UnprovisionedRegistrar,
+    };
+    let mut dir = PathBuf::from(".");
+    let mut overrides = ConfigOverrides::default();
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        let mut value = |name: &str| {
+            iter.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        let parsed = match arg.as_str() {
+            "--config-dir" => value("--config-dir").map(|v| dir = PathBuf::from(v)),
+            "--server" => value("--server").and_then(|v| {
+                v.parse()
+                    .map(|server| overrides.server = Some(server))
+                    .map_err(|_| format!("--server {v} is not ip:port"))
+            }),
+            "--device-name" => value("--device-name").map(|v| overrides.device_name = Some(v)),
+            "--test-keys" => {
+                overrides.test_keys = Some(true);
+                Ok(())
+            }
+            other => Err(format!("unknown argument {other}")),
+        };
+        if let Err(message) = parsed {
+            eprintln!("qfcore-agent init: {message}");
+            return ExitCode::from(2);
+        }
+    }
+    let input = FirstRunInput {
+        dev_gate: qfcore_protocol::dev_mode::test_keys_allowed(
+            overrides.test_keys.unwrap_or(false),
+        ),
+        overrides,
+        registrar: &UnprovisionedRegistrar,
+        authority: &UnprovisionedAccountAuthority,
+    };
+    match run_first_run(&dir, &input) {
+        Ok(report) => {
+            for check in &report.checks {
+                println!("{:?}\t{}\t{}", check.status, check.name, check.detail);
+            }
+            println!("{}", report.summary());
+            if report.ready_for_development() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+        Err(e) => {
+            eprintln!("qfcore-agent init: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -126,6 +197,9 @@ fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("service") {
         return service_command(&raw[1..]);
+    }
+    if raw.first().map(String::as_str) == Some("init") {
+        return init_command(&raw[1..]);
     }
     if raw
         .iter()
