@@ -317,13 +317,18 @@ impl SessionChannels {
         }
     }
 
-    pub fn close(self) {
+    /// Explicit clean close: SESSION_CLOSE must be written to the
+    /// stream before the connection closes. Fire-and-forget raced
+    /// teardown, the queued message was discarded, and the server
+    /// parked the session for recovery instead of freeing the
+    /// device (CI fix9).
+    pub async fn close(self) {
         let mut w = Writer::new(msg::SESSION_CLOSE);
         w.str("controller helper closing");
-        let control_send = self.control_send.clone();
-        tokio::spawn(async move {
-            let _ = send_qfct(&control_send, w.finish()).await;
-        });
+        if let Ok(seq) = self.control_send.send_qfct(w.finish()).await {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), self.control_send.flush(seq)).await;
+        }
         self.session.close();
     }
 }

@@ -745,6 +745,11 @@ struct QueueState {
     aborted: bool,
     /// Items discarded by abort, awaiting writer accounting.
     discarded: u64,
+    /// Highest seq the writer has actually written to the stream.
+    written_seq: u64,
+    /// Highest seq discarded unwritten (abort / clear / drop-oldest
+    /// / write failure): flush waiters for it fail, never hang.
+    dropped_upto: u64,
 }
 
 /// Bounded sender queue with reliable (await space) and lossy
@@ -754,6 +759,7 @@ struct BoundedQueue {
     capacity: usize,
     not_empty: Notify,
     not_full: Notify,
+    written: Notify,
 }
 
 impl BoundedQueue {
@@ -763,6 +769,7 @@ impl BoundedQueue {
             capacity,
             not_empty: Notify::new(),
             not_full: Notify::new(),
+            written: Notify::new(),
         }
     }
 
@@ -806,12 +813,15 @@ impl BoundedQueue {
         }
         let mut dropped = 0;
         while state.items.len() >= self.capacity {
-            state.items.pop_front();
+            if let Some(old) = state.items.pop_front() {
+                state.dropped_upto = state.dropped_upto.max(old.seq);
+            }
             dropped += 1;
         }
         state.items.push_back(item);
         drop(state);
         self.not_empty.notify_waiters();
+        self.written.notify_waiters();
         Ok(dropped)
     }
 
@@ -853,11 +863,54 @@ impl BoundedQueue {
         if !state.aborted {
             state.aborted = true;
             state.discarded += state.items.len() as u64;
+            if let Some(last) = state.items.back() {
+                state.dropped_upto = state.dropped_upto.max(last.seq);
+            }
             state.items.clear();
         }
         drop(state);
         self.not_empty.notify_waiters();
         self.not_full.notify_waiters();
+        self.written.notify_waiters();
+    }
+
+    /// Writer wrote `seq` to the stream: wake flush waiters.
+    fn mark_written(&self, seq: u64) {
+        let mut state = self.state.lock().expect("queue lock");
+        state.written_seq = state.written_seq.max(seq);
+        drop(state);
+        self.written.notify_waiters();
+    }
+
+    /// `seq` will never be written (write failure): fail flush.
+    fn mark_dropped(&self, seq: u64) {
+        let mut state = self.state.lock().expect("queue lock");
+        state.dropped_upto = state.dropped_upto.max(seq);
+        drop(state);
+        self.written.notify_waiters();
+    }
+
+    /// Wait until `seq` is written to the stream. Err if it was
+    /// discarded unwritten or the transport aborted first. This is
+    /// what makes an explicit SESSION_CLOSE reliable: enqueueing
+    /// alone races connection teardown, which discards the queue
+    /// and turns a clean close into transport-loss parking.
+    async fn wait_written(&self, seq: u64) -> Result<(), ()> {
+        loop {
+            let notified = self.written.notified();
+            tokio::pin!(notified);
+            {
+                let state = self.state.lock().expect("queue lock");
+                if state.written_seq >= seq {
+                    return Ok(());
+                }
+                if state.aborted || state.dropped_upto >= seq {
+                    return Err(());
+                }
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
     }
 
     fn is_aborted(&self) -> bool {
@@ -1051,9 +1104,13 @@ impl ChannelSender {
     pub fn clear_pending(&self) {
         let mut state = self.queue.state.lock().expect("queue lock");
         state.discarded += state.items.len() as u64;
+        if let Some(last) = state.items.back() {
+            state.dropped_upto = state.dropped_upto.max(last.seq);
+        }
         state.items.clear();
         drop(state);
         self.queue.not_full.notify_waiters();
+        self.queue.written.notify_waiters();
     }
 
     /// True after local half-close or transport abort.
@@ -1117,6 +1174,18 @@ impl ChannelSender {
         let kind = wire::message_type(&payload)
             .ok_or(SessionError::Malformed("payload is not a QFCT message"))?;
         self.send(u16::from(kind), payload).await
+    }
+
+    /// Wait until the message with `seq` (from [`ChannelSender::send`])
+    /// has been written to the stream, not merely queued. Clean
+    /// close must flush its SESSION_CLOSE before tearing the
+    /// connection down, or the queued message is discarded and the
+    /// peer sees transport loss instead of an explicit end.
+    pub async fn flush(&self, seq: u64) -> Result<(), SessionError> {
+        self.queue
+            .wait_written(seq)
+            .await
+            .map_err(|()| SessionError::ChannelClosed { kind: self.kind })
     }
 
     /// Half-close this channel's send direction: queued messages are
@@ -1672,10 +1741,12 @@ async fn writer_task(
             Ok(()) => {
                 stats.bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
                 stats.messages_sent.fetch_add(1, Ordering::Relaxed);
+                queue.mark_written(item.seq);
             }
             Err(_) => {
                 graceful = false;
                 in_flight_failed = 1;
+                queue.mark_dropped(item.seq);
                 queue.abort();
                 break;
             }
@@ -1799,6 +1870,52 @@ mod tests {
         }
         assert!(saw_closed);
         assert_eq!(b.state(), SessionState::Closed);
+    }
+
+    #[tokio::test]
+    async fn flush_makes_clean_close_survive_immediate_teardown() {
+        // CI fix9: SESSION_CLOSE enqueued then connection closed at
+        // once was discarded, so the server parked the session for
+        // recovery instead of freeing the device. Flushing the
+        // close message first must deliver it even when teardown
+        // follows immediately.
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let mut b_control = b.take_receiver(ChannelKind::Control).unwrap();
+        let control = a.sender(ChannelKind::Control);
+        let mut w = wire::Writer::new(wire::msg::SESSION_CLOSE);
+        w.str("closing");
+        let seq = control.send_qfct(w.finish()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), control.flush(seq))
+            .await
+            .expect("flush within timeout")
+            .expect("flushed");
+        a.close();
+        let msg = tokio::time::timeout(Duration::from_secs(2), b_control.recv())
+            .await
+            .expect("recv within timeout")
+            .unwrap()
+            .expect("SESSION_CLOSE delivered");
+        assert_eq!(msg.tag, u16::from(wire::msg::SESSION_CLOSE));
+    }
+
+    #[tokio::test]
+    async fn flush_fails_instead_of_hanging_when_discarded() {
+        let (a, _b) = Session::pair_memory(SessionConfig::default());
+        let control = a.sender(ChannelKind::Control);
+        let seq = control
+            .send_qfct(wire::error_message("X", "y", false))
+            .await
+            .unwrap();
+        control.clear_pending();
+        // Either already written (Ok) or discarded (Err); never hang.
+        let _ = tokio::time::timeout(Duration::from_secs(2), control.flush(seq))
+            .await
+            .expect("flush resolves");
+        a.abort();
+        // Flush of an already-resolved seq still resolves at once.
+        let _ = tokio::time::timeout(Duration::from_secs(2), control.flush(seq))
+            .await
+            .expect("flush resolves after abort");
     }
 
     // ---- P0-08 attack-class tests ----
