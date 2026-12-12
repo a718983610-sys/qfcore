@@ -103,6 +103,7 @@ async fn start() -> (
             DiffRleEncoder::new(),
             PrivacyLock::new(MockScreenPower::default()),
             FileService::new(policy),
+            qfcore_agent::MockClipboard::new(),
         )
         .expect("agent");
         let identity = AgentIdentity {

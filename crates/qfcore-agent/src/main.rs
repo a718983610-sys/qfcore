@@ -201,7 +201,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     if !args.mock {
         use qfcore_agent::windows::{
-            WindowsCaptureBackend, WindowsInputBackend, WindowsScreenPower,
+            WindowsCaptureBackend, WindowsClipboard, WindowsInputBackend, WindowsScreenPower,
         };
         let capture = match WindowsCaptureBackend::new() {
             Ok(capture) => capture,
@@ -217,6 +217,7 @@ fn main() -> ExitCode {
             DiffRleEncoder::new(),
             PrivacyLock::new(WindowsScreenPower::new()),
             FileService::new(policy),
+            WindowsClipboard::new(),
         ) {
             Ok(agent) => agent,
             Err(e) => {
@@ -245,6 +246,7 @@ fn main() -> ExitCode {
         DiffRleEncoder::new(),
         PrivacyLock::new(MockScreenPower::default()),
         FileService::new(policy),
+        qfcore_agent::MockClipboard::new(),
     ) {
         Ok(agent) => agent,
         Err(e) => {

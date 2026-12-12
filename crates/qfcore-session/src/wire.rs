@@ -73,6 +73,10 @@
 //! 36 DESKTOP_FRAME_CHUNK {seq, width, height, keyframe, base_seq,
 //!                      codec, chunk_index, chunk_count,
 //!                      total_payload_len, payload}
+//! 37 CLIPBOARD_GET_REQ {format}
+//! 38 CLIPBOARD_SET_REQ {format, data}
+//! 39 CLIPBOARD_DATA    {format, data}
+//! 40 CLIPBOARD_SET_OK  {}
 //! ```
 //! Frames whose encoded payload fits one message keep the legacy
 //! DESKTOP_FRAME shape; larger frames (P1-03) are split into
@@ -81,6 +85,13 @@
 //! reassembles by (seq, chunk_index); an incomplete frame superseded
 //! by a newer seq is discarded whole — never decoded partially — and
 //! recovery is a keyframe request.
+//! Clipboard messages ride the file channel (relayed end-to-end,
+//! 1 MiB cap; the control channel terminates at the server).
+//! Read and write are independent capabilities
+//! (`clipboard.read` / `clipboard.write`); format 1 = UTF-8 text
+//! (implemented, capped at [`CLIPBOARD_TEXT_MAX_BYTES`]), formats
+//! 2 (image) and 3 (file list) are reserved and explicitly refused
+//! with `CLIPBOARD_FORMAT_UNSUPPORTED` until implemented.
 //! File paths are strings interpreted by the agent against its
 //! allow-list roots (relative paths resolve under a root; see the
 //! agent file service). Desktop codec 1 payload is the agent's
@@ -155,6 +166,16 @@ pub mod msg {
     /// (P1-03); see module docs. Renumbered from 33 at integration:
     /// 33-35 were taken by P0-11 recovery, merged first.
     pub const DESKTOP_FRAME_CHUNK: u8 = 36;
+    /// Controller -> agent: read clipboard {format} (file channel;
+    /// needs `clipboard.read`). Renumbered from 33 at integration.
+    pub const CLIPBOARD_GET_REQ: u8 = 37;
+    /// Controller -> agent: write clipboard {format, data}
+    /// (file channel; needs `clipboard.write`).
+    pub const CLIPBOARD_SET_REQ: u8 = 38;
+    /// Agent -> controller: clipboard contents {format, data}.
+    pub const CLIPBOARD_DATA: u8 = 39;
+    /// Agent -> controller: clipboard write applied.
+    pub const CLIPBOARD_SET_OK: u8 = 40;
 }
 
 /// Unified desktop-frame memory budget (P1-03), shared by agent,
@@ -170,6 +191,22 @@ pub const MAX_DESKTOP_ENCODED_BYTES: usize = 72 * 1024 * 1024;
 pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize = 512 * 1024;
 pub const MAX_DESKTOP_CHUNKS: usize =
     MAX_DESKTOP_ENCODED_BYTES.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
+
+/// Clipboard content formats. Only text is implemented; image and
+/// file-list values are reserved so peers can probe them and get an
+/// explicit `CLIPBOARD_FORMAT_UNSUPPORTED`, never a silent ignore.
+pub mod clipboard_format {
+    pub const TEXT: u8 = 1;
+    pub const IMAGE: u8 = 2;
+    pub const FILE_LIST: u8 = 3;
+}
+
+/// Hard cap on clipboard text, both directions. Larger content
+/// belongs on the file channel as a transfer, not the clipboard
+/// (QFCORE-AI-001). Enforced by the agent on read and write and
+/// pre-checked by the controller on write; refusal code is
+/// `FRAME_TOO_LARGE`.
+pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 256 * 1024;
 
 /// QFCT decode failure class, mapped to PROTOCOL-v1 §8 semantics.
 /// Unknown types/fields and version mismatch are rejected, never
@@ -321,10 +358,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=36). Unknown types
+/// True for defined QFCT v1 message types (1..=40). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::DESKTOP_FRAME_CHUNK
+    kind >= msg::AUTH_REQ && kind <= msg::CLIPBOARD_SET_OK
 }
 
 impl<'a> Reader<'a> {

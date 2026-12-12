@@ -12,6 +12,7 @@
 pub mod agent;
 pub mod authz;
 pub mod capture;
+pub mod clipboard;
 pub mod codec;
 pub mod error;
 pub mod files;
@@ -29,6 +30,7 @@ pub use authz::{authorize, AuthzDeny, ProtectedOp, SessionAuthorization};
 pub use capture::{
     CaptureBackend, DisplayId, DisplayInfo, FrameRateLimiter, MockCaptureBackend, RawFrame, Scale,
 };
+pub use clipboard::{ClipboardBackend, MockClipboard};
 pub use codec::{DiffRleDecoder, DiffRleEncoder, EncodedFrame, FrameEncoder, H264Encoder};
 pub use error::{AgentError, AgentResult, FileFailure};
 pub use files::{

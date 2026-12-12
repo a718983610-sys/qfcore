@@ -21,6 +21,7 @@ type TestAgent = Agent<
     DiffRleEncoder,
     MockScreenPower,
     AllowlistPathPolicy,
+    qfcore_agent::MockClipboard,
 >;
 
 const ALL_CAPS: [Capability; 7] = [
@@ -52,6 +53,7 @@ fn make_agent(root: &Path) -> TestAgent {
         FileService::new(
             AllowlistPathPolicy::new(&[root.to_path_buf()], &[root.to_path_buf()]).unwrap(),
         ),
+        qfcore_agent::MockClipboard::new(),
     )
     .unwrap();
     agent.register().unwrap();

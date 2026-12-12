@@ -33,6 +33,7 @@ fn accept_authorized(
         DiffRleEncoder,
         MockScreenPower,
         AllowlistPathPolicy,
+        qfcore_agent::MockClipboard,
     >,
     generation: u64,
     lock_required: bool,
@@ -65,8 +66,14 @@ fn test_context(session: u8, generation: u64) -> TransferContext {
 
 fn make_agent(
     root: &Path,
-) -> Agent<MockCaptureBackend, MockInputBackend, DiffRleEncoder, MockScreenPower, AllowlistPathPolicy>
-{
+) -> Agent<
+    MockCaptureBackend,
+    MockInputBackend,
+    DiffRleEncoder,
+    MockScreenPower,
+    AllowlistPathPolicy,
+    qfcore_agent::MockClipboard,
+> {
     let mut config = AgentConfig::new("127.0.0.1:9".parse().unwrap(), "test-device");
     config.fps = 30;
     Agent::new(
@@ -78,6 +85,7 @@ fn make_agent(
         FileService::new(
             AllowlistPathPolicy::new(&[root.to_path_buf()], &[root.to_path_buf()]).unwrap(),
         ),
+        qfcore_agent::MockClipboard::new(),
     )
     .unwrap()
 }

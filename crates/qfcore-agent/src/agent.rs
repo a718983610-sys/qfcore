@@ -26,6 +26,7 @@ use crate::authz::{authorize_op, ProtectedOp, SessionAuthorization};
 use crate::capture::DisplayId;
 
 use crate::capture::{CaptureBackend, FrameRateLimiter};
+use crate::clipboard::ClipboardBackend;
 use crate::codec::{EncodedFrame, FrameEncoder};
 use crate::error::{AgentError, AgentResult};
 use crate::files::{
@@ -65,6 +66,8 @@ impl AgentConfig {
                 qfcore_protocol::Capability::InputPointer,
                 qfcore_protocol::Capability::FileRead,
                 qfcore_protocol::Capability::FileWrite,
+                qfcore_protocol::Capability::ClipboardRead,
+                qfcore_protocol::Capability::ClipboardWrite,
             ],
             fps: 30,
             heartbeat_interval: Duration::from_secs(10),
@@ -186,13 +189,14 @@ impl CleanupReport {
     }
 }
 
-pub struct Agent<C, I, E, S, P>
+pub struct Agent<C, I, E, S, P, B>
 where
     C: CaptureBackend,
     I: InputBackend,
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     config: AgentConfig,
     capture: C,
@@ -200,6 +204,7 @@ where
     encoder: E,
     privacy: PrivacyLock<S>,
     files: FileService<P>,
+    clipboard: B,
     limiter: FrameRateLimiter,
     gate: Option<InputGate>,
     /// Live per-operation authorization facts (P0-04); `None`
@@ -212,13 +217,14 @@ where
     last_heartbeat_ms: Option<u64>,
 }
 
-impl<C, I, E, S, P> Agent<C, I, E, S, P>
+impl<C, I, E, S, P, B> Agent<C, I, E, S, P, B>
 where
     C: CaptureBackend,
     I: InputBackend,
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     pub fn new(
         config: AgentConfig,
@@ -227,6 +233,7 @@ where
         encoder: E,
         privacy: PrivacyLock<S>,
         files: FileService<P>,
+        clipboard: B,
     ) -> AgentResult<Self> {
         capture.set_frame_rate(config.fps)?;
         let limiter = FrameRateLimiter::new(config.fps)?;
@@ -237,6 +244,7 @@ where
             encoder,
             privacy,
             files,
+            clipboard,
             limiter,
             gate: None,
             authz: None,
@@ -274,6 +282,10 @@ where
 
     pub fn files_mut(&mut self) -> &mut FileService<P> {
         &mut self.files
+    }
+
+    pub fn clipboard_mut(&mut self) -> &mut B {
+        &mut self.clipboard
     }
 
     pub const fn heartbeats_sent(&self) -> u64 {
@@ -693,8 +705,8 @@ use qfcore_protocol::signature::{
 };
 use qfcore_protocol::Capability;
 use qfcore_session::wire::{
-    msg, Reader, Writer, DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_ENCODED_BYTES,
-    TAG_HANDSHAKE_FRAME,
+    clipboard_format, msg, Reader, Writer, CLIPBOARD_TEXT_MAX_BYTES, DESKTOP_CHUNK_DATA_MAX_BYTES,
+    MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
 use qfcore_transport::{QuicEndpoint, TestTls};
@@ -794,10 +806,52 @@ struct UploadInProgress {
     transfer_id: [u8; 16],
 }
 
+/// Consume a completed handshake authorization, if it has landed:
+/// mark the session authorized and bind the file-transfer context
+/// (P0-17). Idempotent; called at the loop top and again before
+/// file/clipboard handling so a request arriving in the same
+/// select! wakeup as handshake completion is not refused as
+/// unauthorized.
+fn poll_authorization<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
+    active: &mut Option<ActiveSession>,
+    now_ms: u64,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+    B: ClipboardBackend,
+{
+    if let Some(session_state) = active.as_mut() {
+        if !session_state.authorized {
+            if let Some(rx) = session_state.authorized_rx.as_mut() {
+                if let Ok(granted) = rx.try_recv() {
+                    session_state.authorized = true;
+                    session_state.granted = granted.clone();
+                    // Activate continuous per-operation
+                    // authorization in the core (P0-04).
+                    let _ = agent.mark_authorized(granted, now_ms);
+                    let device_id = agent.config().device_id.clone();
+                    agent.files_mut().set_session_context(TransferContext {
+                        account_id: session_state.account_id.clone(),
+                        device_id,
+                        session_id: session_state.session_id,
+                        generation: session_state.generation,
+                        can_read: session_state.granted.contains(&Capability::FileRead),
+                        can_write: session_state.granted.contains(&Capability::FileWrite),
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Connect to the server over QUIC and serve until the connection
 /// closes. `tls` pins the server certificate (see binary flags).
-pub async fn run_client<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+pub async fn run_client<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     identity: AgentIdentity,
     tls: &TestTls,
 ) -> AgentResult<()>
@@ -807,6 +861,7 @@ where
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     let endpoint = QuicEndpoint::client("0.0.0.0:0".parse().expect("literal addr"), tls, None)
         .map_err(transport_err)?;
@@ -822,8 +877,8 @@ where
 
 /// Serve one established session (QUIC or in-memory transport).
 /// Returns when the control channel closes.
-pub async fn run_session<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+pub async fn run_session<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     identity: AgentIdentity,
     session: Session,
 ) -> AgentResult<()>
@@ -833,6 +888,7 @@ where
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     let control_send = session.sender(ChannelKind::Control);
     let mut control_recv = session
@@ -875,32 +931,7 @@ where
     loop {
         // Authorization completion (handshake verified): only now
         // may desktop/input/file traffic flow.
-        if let Some(session_state) = active.as_mut() {
-            if !session_state.authorized {
-                if let Some(rx) = session_state.authorized_rx.as_mut() {
-                    if let Ok(granted) = rx.try_recv() {
-                        session_state.authorized = true;
-                        session_state.granted = granted.clone();
-                        // Activate continuous per-operation
-                        // authorization in the core (P0-04).
-                        let now_ms = started.elapsed().as_millis() as u64;
-                        let _ = agent.mark_authorized(granted, now_ms);
-                        // File transfers bind to this authorized
-                        // session context (P0-17); nothing file-
-                        // related may run before this point.
-                        let device_id = agent.config().device_id.clone();
-                        agent.files_mut().set_session_context(TransferContext {
-                            account_id: session_state.account_id.clone(),
-                            device_id,
-                            session_id: session_state.session_id,
-                            generation: session_state.generation,
-                            can_read: session_state.granted.contains(&Capability::FileRead),
-                            can_write: session_state.granted.contains(&Capability::FileWrite),
-                        });
-                    }
-                }
-            }
-        }
+        poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
 
         tokio::select! {
             incoming = control_rx.recv() => {
@@ -1038,6 +1069,7 @@ where
             incoming = file_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
+                        poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
                         handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await;
                     }
                     _ => {
@@ -1159,8 +1191,8 @@ where
     }
 }
 
-async fn register<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+async fn register<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     identity: &AgentIdentity,
     control_send: &ChannelSender,
     control_recv: &mut ChannelReceiver,
@@ -1171,6 +1203,7 @@ where
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     let config = agent.config().clone();
     let public_key = identity
@@ -1251,8 +1284,8 @@ async fn recv_control(control_recv: &mut ChannelReceiver) -> AgentResult<Message
 /// stay gated until then. `recovery` announces the one
 /// (session_id, generation) pair admitted above generation 1
 /// (P0-11); `None` admits new sessions only.
-fn spawn_handshake<C, I, E, S, P>(
-    agent: &Agent<C, I, E, S, P>,
+fn spawn_handshake<C, I, E, S, P, B>(
+    agent: &Agent<C, I, E, S, P, B>,
     identity: &AgentIdentity,
     control_send: &ChannelSender,
     recovery: Option<([u8; 16], u64)>,
@@ -1267,6 +1300,7 @@ where
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     // Bounded handshake inbox (resource budget): a legitimate
     // handshake is a handful of frames; 16 is ample headroom.
@@ -1300,8 +1334,8 @@ where
     (inbox_tx, authorized_rx, handshake_done)
 }
 
-async fn handle_offer<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+async fn handle_offer<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     identity: &AgentIdentity,
     control_send: &ChannelSender,
     mut reader: Reader<'_>,
@@ -1313,6 +1347,7 @@ async fn handle_offer<C, I, E, S, P>(
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     let parsed = (|| {
         let session_id = reader.fixed::<16>()?;
@@ -1358,7 +1393,7 @@ async fn handle_offer<C, I, E, S, P>(
             let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
             return;
         }
-        if let Err(e) = agent.on_recovered(generation) {
+        if let Err(e) = agent.on_recovered(generation, now_ms) {
             let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
             return;
         }
@@ -1452,8 +1487,8 @@ async fn handle_offer<C, I, E, S, P>(
     });
 }
 
-async fn end_active<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+async fn end_active<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
 ) where
     C: CaptureBackend,
@@ -1461,6 +1496,7 @@ async fn end_active<C, I, E, S, P>(
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     if let Some(mut session_state) = active.take() {
         // Closing the inbox ends the handshake task promptly if it
@@ -1479,8 +1515,8 @@ async fn end_active<C, I, E, S, P>(
     }
 }
 
-fn handle_input_message<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+fn handle_input_message<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     active: Option<&ActiveSession>,
     message: &Message,
     now_ms: u64,
@@ -1490,8 +1526,9 @@ fn handle_input_message<C, I, E, S, P>(
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
-    let Some(session_state) = active else { return };
+    let Some(_session_state) = active else { return };
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
         return;
     };
@@ -1577,8 +1614,8 @@ fn handle_input_message<C, I, E, S, P>(
     let _ = agent.handle_input(event, now_ms);
 }
 
-async fn handle_file_message<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+async fn handle_file_message<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
     file_send: &ChannelSender,
     message: &Message,
@@ -1589,7 +1626,34 @@ async fn handle_file_message<C, I, E, S, P>(
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
+    // A request can legitimately arrive in the same instant the
+    // handshake completes on the controller side, before the
+    // authorization lands here. Wait briefly for it instead of
+    // refusing a session that is about to be authorized; a
+    // handshake that never completes still fails closed.
+    if active.as_ref().is_some_and(|s| !s.authorized) {
+        let rx = active.as_mut().and_then(|s| s.authorized_rx.take());
+        if let Some(rx) = rx {
+            if let Ok(Ok(granted)) = tokio::time::timeout(Duration::from_secs(5), rx).await {
+                if let Some(session_state) = active.as_mut() {
+                    session_state.authorized = true;
+                    session_state.granted = granted.clone();
+                    let _ = agent.mark_authorized(granted, now_ms);
+                    let device_id = agent.config().device_id.clone();
+                    agent.files_mut().set_session_context(TransferContext {
+                        account_id: session_state.account_id.clone(),
+                        device_id,
+                        session_id: session_state.session_id,
+                        generation: session_state.generation,
+                        can_read: session_state.granted.contains(&Capability::FileRead),
+                        can_write: session_state.granted.contains(&Capability::FileWrite),
+                    });
+                }
+            }
+        }
+    }
     let Some(session_state) = active.as_mut() else {
         return;
     };
@@ -1804,12 +1868,87 @@ async fn handle_file_message<C, I, E, S, P>(
                 Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
             }
         }
+        // Clipboard (P1-06) rides the file channel. Read/write are
+        // independent capabilities; only text is implemented —
+        // reserved formats and oversize are explicit refusals.
+        msg::CLIPBOARD_GET_REQ => {
+            if let Err(e) = agent.authorize_op(ProtectedOp::ClipboardRead, Some(generation), now_ms)
+            {
+                send_error(file_send, e.reason(), &e.to_string()).await;
+                return;
+            }
+            let Ok(format) = reader.u8() else { return };
+            if format != clipboard_format::TEXT {
+                send_error(
+                    file_send,
+                    "CLIPBOARD_FORMAT_UNSUPPORTED",
+                    "only clipboard text (format 1) is implemented",
+                )
+                .await;
+                return;
+            }
+            match agent.clipboard_mut().read_text() {
+                Ok(text) if text.len() > CLIPBOARD_TEXT_MAX_BYTES => {
+                    send_error(
+                        file_send,
+                        "FRAME_TOO_LARGE",
+                        "clipboard text exceeds the size cap; use a file transfer",
+                    )
+                    .await;
+                }
+                Ok(text) => {
+                    let mut w = Writer::new(msg::CLIPBOARD_DATA);
+                    w.u8(clipboard_format::TEXT);
+                    w.bytes(text.as_bytes());
+                    let _ = send_qfct(file_send, w.finish()).await;
+                }
+                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+            }
+        }
+        msg::CLIPBOARD_SET_REQ => {
+            if let Err(e) =
+                agent.authorize_op(ProtectedOp::ClipboardWrite, Some(generation), now_ms)
+            {
+                send_error(file_send, e.reason(), &e.to_string()).await;
+                return;
+            }
+            let Ok(format) = reader.u8() else { return };
+            let Ok(data) = reader.bytes() else { return };
+            if format != clipboard_format::TEXT {
+                send_error(
+                    file_send,
+                    "CLIPBOARD_FORMAT_UNSUPPORTED",
+                    "only clipboard text (format 1) is implemented",
+                )
+                .await;
+                return;
+            }
+            if data.len() > CLIPBOARD_TEXT_MAX_BYTES {
+                send_error(
+                    file_send,
+                    "FRAME_TOO_LARGE",
+                    "clipboard text exceeds the size cap; use a file transfer",
+                )
+                .await;
+                return;
+            }
+            let Ok(text) = String::from_utf8(data) else {
+                send_error(file_send, "MALFORMED_FRAME", "clipboard text is not UTF-8").await;
+                return;
+            };
+            match agent.clipboard_mut().write_text(&text) {
+                Ok(()) => {
+                    let _ = send_qfct(file_send, Writer::new(msg::CLIPBOARD_SET_OK).finish()).await;
+                }
+                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+            }
+        }
         _ => {}
     }
 }
 
-async fn finish_upload<C, I, E, S, P>(
-    agent: &mut Agent<C, I, E, S, P>,
+async fn finish_upload<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
     session_state: &mut ActiveSession,
     file_send: &ChannelSender,
     now_ms: u64,
@@ -1819,6 +1958,7 @@ async fn finish_upload<C, I, E, S, P>(
     E: FrameEncoder,
     S: ScreenPowerBackend,
     P: PathPolicy,
+    B: ClipboardBackend,
 {
     let Some(upload) = session_state.upload.take() else {
         return;

@@ -44,7 +44,9 @@ use qfcore_protocol::resume::{
     decode_chunk_frame, encode_chunk_frame, ResumeError, ResumeReceiver, ResumeSender,
 };
 use qfcore_protocol::signature::device_kid_from_uncompressed_point;
-use qfcore_session::wire::{msg, Reader, WireError, Writer, TAG_HANDSHAKE_FRAME};
+use qfcore_session::wire::{
+    clipboard_format, msg, Reader, WireError, Writer, CLIPBOARD_TEXT_MAX_BYTES, TAG_HANDSHAKE_FRAME,
+};
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
 
@@ -110,6 +112,9 @@ impl ControllerError {
                             | "AGENT_REJECTED"
                             | "REVOKED"
                             | "REGISTRATION_DENIED"
+                            // QFCT clipboard extensions (P1-06).
+                            | "CLIPBOARD_FORMAT_UNSUPPORTED"
+                            | "CLIPBOARD_UNAVAILABLE"
                     )
                 {
                     code
@@ -604,6 +609,17 @@ pub struct Session {
 }
 
 impl Session {
+    /// Read the agent clipboard text (needs `clipboard.read`;
+    /// rides the file channel, see `FileChannel::clipboard_get_text`).
+    pub async fn clipboard_get_text(&mut self) -> Result<String> {
+        self.file.clipboard_get_text().await
+    }
+
+    /// Write text to the agent clipboard (needs `clipboard.write`).
+    pub async fn clipboard_set_text(&mut self, text: &str) -> Result<()> {
+        self.file.clipboard_set_text(text).await
+    }
+
     /// Tell the agent the first desktop frame decoded (protocol
     /// first-frame deadline). Call once after the first successful
     /// `desktop.next_frame`.
@@ -1267,6 +1283,81 @@ impl FileChannel {
             .and_then(|n| n.to_str())
             .ok_or_else(|| ControllerError::InvalidInput("local path has no file name".into()))?;
         self.upload(remote_path, name, data, progress).await
+    }
+
+    /// Read the agent clipboard as text (needs `clipboard.read`).
+    /// Oversize agent content is refused by the agent with
+    /// `FRAME_TOO_LARGE`; a response over the cap is also rejected
+    /// here, never truncated silently.
+    pub async fn clipboard_get_text(&mut self) -> Result<String> {
+        let data = self.clipboard_get_format(clipboard_format::TEXT).await?;
+        if data.len() > CLIPBOARD_TEXT_MAX_BYTES {
+            return Err(ControllerError::decode(
+                "agent clipboard text exceeds the size cap",
+            ));
+        }
+        String::from_utf8(data)
+            .map_err(|_| ControllerError::decode("agent clipboard text is not UTF-8"))
+    }
+
+    /// Write text to the agent clipboard (needs `clipboard.write`).
+    /// Over-cap text is refused locally before anything is sent;
+    /// the agent enforces the same cap independently.
+    pub async fn clipboard_set_text(&mut self, text: &str) -> Result<()> {
+        if text.len() > CLIPBOARD_TEXT_MAX_BYTES {
+            return Err(ControllerError::InvalidInput(format!(
+                "clipboard text {} bytes exceeds the {CLIPBOARD_TEXT_MAX_BYTES} byte cap; \
+                 use a file transfer",
+                text.len()
+            )));
+        }
+        self.clipboard_set_format(clipboard_format::TEXT, text.as_bytes())
+            .await
+    }
+
+    /// Raw-format clipboard read. Reserved formats (image, file
+    /// list) are explicitly refused by the agent with
+    /// `CLIPBOARD_FORMAT_UNSUPPORTED` until implemented.
+    pub async fn clipboard_get_format(&mut self, format: u8) -> Result<Vec<u8>> {
+        let mut w = Writer::new(msg::CLIPBOARD_GET_REQ);
+        w.u8(format);
+        send_msg(&self.send, w.finish()).await?;
+        let bytes = recv_msg(&mut self.recv).await?;
+        let (kind, mut r) = Reader::new(&bytes)?;
+        expect_not_error(kind, &mut r)?;
+        if kind != msg::CLIPBOARD_DATA {
+            return Err(ControllerError::decode(format!(
+                "expected CLIPBOARD_DATA, got {kind}"
+            )));
+        }
+        let got_format = r.u8()?;
+        let data = r.bytes()?;
+        r.finish()?;
+        if got_format != format {
+            return Err(ControllerError::decode(
+                "agent returned a different clipboard format than requested",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Raw-format clipboard write (no local size pre-check: the
+    /// agent's cap refusal is the authoritative one).
+    pub async fn clipboard_set_format(&mut self, format: u8, data: &[u8]) -> Result<()> {
+        let mut w = Writer::new(msg::CLIPBOARD_SET_REQ);
+        w.u8(format);
+        w.bytes(data);
+        send_msg(&self.send, w.finish()).await?;
+        let bytes = recv_msg(&mut self.recv).await?;
+        let (kind, mut r) = Reader::new(&bytes)?;
+        expect_not_error(kind, &mut r)?;
+        if kind != msg::CLIPBOARD_SET_OK {
+            return Err(ControllerError::decode(format!(
+                "expected CLIPBOARD_SET_OK, got {kind}"
+            )));
+        }
+        r.finish()?;
+        Ok(())
     }
 }
 

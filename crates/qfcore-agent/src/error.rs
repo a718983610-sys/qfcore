@@ -86,6 +86,11 @@ pub enum AgentError {
     InputClosed(String),
     /// File-service failure, family-split (see [`FileFailure`]).
     File(FileFailure),
+    /// Clipboard backend unavailable / OS clipboard failure.
+    /// Wire code `CLIPBOARD_UNAVAILABLE` (QFCT extension, see
+    /// `docs/ERROR-CODE-MAPPING.md`); format and size refusals are
+    /// decided by the runner before the backend is touched.
+    Clipboard(String),
     /// Privacy-lock failure; fail-closed: the session must not proceed
     /// in an unlocked-but-claimed-locked state.
     Privacy(String),
@@ -120,6 +125,7 @@ impl AgentError {
                 FileFailure::Protocol(_) => "FILE_PROTOCOL",
             },
             AgentError::Privacy(_) => "PRIVACY_LOCK",
+            AgentError::Clipboard(_) => "CLIPBOARD_UNAVAILABLE",
             AgentError::Transport(_) => "TRANSPORT",
             AgentError::State(_) => "STATE",
             AgentError::Unauthorized(_) => "UNAUTHORIZED",
@@ -140,6 +146,7 @@ impl AgentError {
                 "SESSION_EXPIRED"
             }
             AgentError::File(f) => f.protocol_code(),
+            AgentError::Clipboard(_) => "CLIPBOARD_UNAVAILABLE",
             AgentError::Privacy(_) => "POLICY_DENIED",
             AgentError::Unauthorized(deny) => deny.protocol_code(),
             AgentError::Transport(_) => "TRANSPORT_LOST",
@@ -156,6 +163,7 @@ impl fmt::Display for AgentError {
             | AgentError::InputSequence(d)
             | AgentError::InputClosed(d)
             | AgentError::Privacy(d)
+            | AgentError::Clipboard(d)
             | AgentError::Transport(d)
             | AgentError::State(d)
             | AgentError::Cleanup(d) => d,

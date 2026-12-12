@@ -21,6 +21,7 @@ struct Args {
     device: Option<String>,
     frames: usize,
     remote: Option<String>,
+    text: Option<String>,
     local: Option<PathBuf>,
     server_cert_der: Option<PathBuf>,
     test_keys: bool,
@@ -29,7 +30,10 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let command = argv.first().cloned().ok_or_else(usage)?;
-    if !matches!(command.as_str(), "list-devices" | "connect" | "get" | "put") {
+    if !matches!(
+        command.as_str(),
+        "list-devices" | "connect" | "get" | "put" | "clip-get" | "clip-set"
+    ) {
         return Err(usage());
     }
     let mut a = Args {
@@ -39,6 +43,7 @@ fn parse_args() -> Result<Args, String> {
         device: None,
         frames: 10,
         remote: None,
+        text: None,
         local: None,
         server_cert_der: None,
         test_keys: false,
@@ -58,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
             "--device" => a.device = Some(value()?),
             "--frames" => a.frames = value()?.parse().map_err(|_| "bad --frames")?,
             "--remote" => a.remote = Some(value()?),
+            "--text" => a.text = Some(value()?),
             "--local" => a.local = Some(PathBuf::from(value()?)),
             "--server-cert-der" => a.server_cert_der = Some(PathBuf::from(value()?)),
             "--test-keys" => a.test_keys = true,
@@ -76,9 +82,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn usage() -> String {
-    "usage: qfcore-controller <list-devices|connect|get|put> --test-keys \
+    "usage: qfcore-controller <list-devices|connect|get|put|clip-get|clip-set> --test-keys \
      [--server IP:PORT] [--account ID] [--device ID] [--frames N] \
-     [--remote PATH] [--local PATH] [--server-cert-der PATH]"
+     [--remote PATH] [--local PATH] [--text TEXT] [--server-cert-der PATH]"
         .into()
 }
 
@@ -113,13 +119,20 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let device = a.device.clone().ok_or("--device is required")?;
-    let requested = [
+    let mut requested = vec![
         Capability::ViewDesktop,
         Capability::InputKeyboard,
         Capability::InputPointer,
         Capability::FileRead,
         Capability::FileWrite,
     ];
+    // Clipboard directions are independent capabilities; request
+    // only the direction this command uses.
+    match a.command.as_str() {
+        "clip-get" => requested.push(Capability::ClipboardRead),
+        "clip-set" => requested.push(Capability::ClipboardWrite),
+        _ => {}
+    }
     let mut session = controller.open_session(&device, &requested).await?;
     println!(
         "session open: device={} generation={} granted={:?}",
@@ -185,6 +198,15 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await?;
             println!("uploaded {} -> {remote}", local.display());
+        }
+        "clip-get" => {
+            let text = session.clipboard_get_text().await?;
+            println!("{text}");
+        }
+        "clip-set" => {
+            let text = a.text.clone().ok_or("--text is required")?;
+            session.clipboard_set_text(&text).await?;
+            println!("clipboard set ({} bytes)", text.len());
         }
         _ => unreachable!(),
     }
