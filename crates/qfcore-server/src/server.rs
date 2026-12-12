@@ -397,7 +397,7 @@ struct Shared {
 }
 
 /// Max concurrent connection handlers (P1-11).
-pub const MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = qfcore_protocol::budget::MAX_CONCURRENT_CONNECTIONS;
 
 /// Max registered devices held (P1-11); re-registration of a
 /// known device id is always allowed.

@@ -94,6 +94,7 @@
 //!   nonce retention at least 5 minutes (`NONCE_RETENTION_MS`).
 
 pub mod authorization;
+pub mod budget;
 pub mod build_identity;
 pub mod clock;
 pub mod contract;

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use qfcore_session::wire::AudioFrame;
 
 /// Default capacity: 25 frames = 500 ms of audio.
-pub const JITTER_CAPACITY_FRAMES: usize = 25;
+pub const JITTER_CAPACITY_FRAMES: usize = qfcore_protocol::budget::AUDIO_JITTER_CAPACITY_FRAMES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushOutcome {

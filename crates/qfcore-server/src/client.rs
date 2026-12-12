@@ -182,7 +182,9 @@ impl AgentClient {
 
         let heartbeat_enabled = Arc::new(AtomicBool::new(true));
         let accept_sessions = Arc::new(AtomicBool::new(true));
-        let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingChannel>(16);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingChannel>(
+            qfcore_protocol::budget::SERVER_INCOMING_CHANNEL_CAPACITY,
+        );
 
         // Channel receiver pool shared across sequential sessions.
         let mut pool: Vec<(ChannelKind, Arc<Mutex<Option<ChannelReceiver>>>)> = Vec::new();
