@@ -240,20 +240,38 @@ fn main() -> ExitCode {
         "qfcore-agent: {}",
         qfcore_protocol::build_identity::startup_line("qfcore-agent", env!("CARGO_PKG_VERSION"))
     );
+    // P0-03: test keys only in explicit development mode. Non-test runs
+    // load/create the non-exportable device key from the key store
+    // (Linux 0600 file + memory zeroization; Windows system key service
+    // FFI, compile-only with real-machine proof pending — G-3).
+    let device_key = if args.test_keys {
+        if let Err(message) = qfcore_protocol::dev_mode::test_keys_allowed(true) {
+            eprintln!("qfcore-agent: {message}");
+            return ExitCode::from(2);
+        }
+        qfcore_protocol::signature::test_device_signing_key()
+    } else {
+        match qfcore_agent::key_store::load_or_create_device_key(std::path::Path::new(".")) {
+            Ok(key) => key,
+            Err(e) => {
+                eprintln!("qfcore-agent: device key store: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    // The device key store is now implemented, but a full non-test run
+    // still needs issuer + TLS certificate provisioning (P0-01/P0-05),
+    // so refuse with the precise remaining blocker.
     if !args.test_keys {
         eprintln!(
-            "qfcore-agent: device-key provisioning is not implemented yet; \
-             refusing to run without --test-keys (development only)"
+            "qfcore-agent: issuer + TLS certificate provisioning (P0-01/P0-05) \
+             is not implemented yet; refusing to run without --test-keys \
+             (development only)"
         );
         return ExitCode::from(2);
     }
-    // P0-03: test keys only in explicit development mode.
-    if let Err(message) = qfcore_protocol::dev_mode::test_keys_allowed(true) {
-        eprintln!("qfcore-agent: {message}");
-        return ExitCode::from(2);
-    }
     let identity = AgentIdentity {
-        device_key: qfcore_protocol::signature::test_device_signing_key(),
+        device_key,
         issuer_verifying_key: ed25519_dalek::SigningKey::from_bytes(
             &qfcore_protocol::credential::TEST_ISSUER_SEED,
         )
