@@ -179,7 +179,9 @@ impl AgentClient {
 
         let heartbeat_enabled = Arc::new(AtomicBool::new(true));
         let accept_sessions = Arc::new(AtomicBool::new(true));
-        let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingChannel>(16);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingChannel>(
+            qfcore_protocol::budget::SERVER_INCOMING_CHANNEL_CAPACITY,
+        );
 
         // Channel receiver pool shared across sequential sessions.
         let mut pool: Vec<(ChannelKind, Arc<Mutex<Option<ChannelReceiver>>>)> = Vec::new();
@@ -329,7 +331,15 @@ impl SessionChannels {
         let mut w = Writer::new(msg::SESSION_CLOSE);
         w.str("controller helper closing");
         let result = tokio::time::timeout(Duration::from_secs(5), async {
-            send_qfct(&self.control_send, w.finish()).await?;
+            let seq = self
+                .control_send
+                .send_qfct(w.finish())
+                .await
+                .map_err(|e| ServerError::Transport(e.to_string()))?;
+            self.control_send
+                .flush(seq)
+                .await
+                .map_err(|e| ServerError::Transport(e.to_string()))?;
             let bytes = recv_qfct(&mut self.control_recv).await?;
             let mut reader = expect_ok(&bytes, msg::SESSION_CLOSED)?;
             reader.str()?;
