@@ -1,0 +1,286 @@
+//! Input injection abstraction + the receiver-side sequence gate.
+//!
+//! Input travels on the reliable ordered control channel only
+//! (protocol `input.rs`): `input_seq` strictly consecutive from 1 per
+//! generation. [`InputGate`] enforces that on the agent side and owns
+//! the recovery rule: **unconfirmed inputs are dropped on transport
+//! loss and never replayed after recovery**; a new generation starts
+//! again at seq 1 and old-generation input is rejected.
+//!
+//! Backends: [`MockInputBackend`] records events for assertions;
+//! `WindowsInputBackend` (`src/windows.rs`, `#[cfg(windows)]`) uses
+//! `SendInput`. **Unverified** on Windows (see README 未验证项).
+
+use std::collections::BTreeSet;
+
+use qfcore_protocol::input::InputKind;
+
+use crate::error::{AgentError, AgentResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+/// Virtual-key code (Windows VK numbering is the wire convention;
+/// other platforms map at their backend edge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KeyCode(pub u16);
+
+impl KeyCode {
+    pub const SHIFT: Self = Self(0x10);
+    pub const CONTROL: Self = Self(0x11);
+    pub const ALT: Self = Self(0x12);
+    pub const ESCAPE: Self = Self(0x1b);
+    pub const SPACE: Self = Self(0x20);
+    pub const ENTER: Self = Self(0x0d);
+    pub const TAB: Self = Self(0x09);
+    /// Letter key A..=Z (VK codes equal ASCII uppercase).
+    pub const fn letter(c: char) -> Self {
+        Self(c as u16)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Absolute move in virtual-screen physical pixels.
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+    },
+    /// Wheel deltas in detents (120 units = one detent on Windows;
+    /// the wire unit here is already detents, backends scale).
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        key: KeyCode,
+        down: bool,
+    },
+    /// Chord: keys pressed in order, released in reverse order.
+    Combo {
+        keys: Vec<KeyCode>,
+    },
+    /// Unicode text input (typed as-is; no key simulation).
+    Text {
+        text: String,
+    },
+}
+
+impl InputEvent {
+    /// Protocol channel kind for capability checks
+    /// (`input.pointer` vs `input.keyboard`).
+    pub const fn kind(&self) -> InputKind {
+        match self {
+            InputEvent::MouseMove { .. } => InputKind::PointerMove,
+            InputEvent::MouseButton { .. } | InputEvent::Wheel { .. } => InputKind::PointerClick,
+            InputEvent::Key { .. } | InputEvent::Combo { .. } => InputKind::Key,
+            InputEvent::Text { .. } => InputKind::Text,
+        }
+    }
+
+    pub const fn is_pointer(&self) -> bool {
+        matches!(
+            self,
+            InputEvent::MouseMove { .. }
+                | InputEvent::MouseButton { .. }
+                | InputEvent::Wheel { .. }
+        )
+    }
+}
+
+/// Injection backend contract.
+pub trait InputBackend {
+    fn inject(&mut self, event: &InputEvent) -> AgentResult<()>;
+    /// Release every logically pressed key/button. Called on session
+    /// end, lease expiry and transport loss — a stuck key after a
+    /// drop is a safety bug, not a cosmetic one.
+    fn release_all(&mut self) -> AgentResult<()>;
+}
+
+/// Recording backend for tests: keeps the full event log, the current
+/// pointer position and the pressed set.
+#[derive(Debug, Default, Clone)]
+pub struct MockInputBackend {
+    pub events: Vec<InputEvent>,
+    pub pointer: (i32, i32),
+    pub pressed_keys: BTreeSet<KeyCode>,
+    pub pressed_buttons: BTreeSet<&'static str>,
+    pub release_all_calls: u64,
+}
+
+fn button_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        MouseButton::X1 => "x1",
+        MouseButton::X2 => "x2",
+    }
+}
+
+impl InputBackend for MockInputBackend {
+    fn inject(&mut self, event: &InputEvent) -> AgentResult<()> {
+        match event {
+            InputEvent::MouseMove { x, y } => self.pointer = (*x, *y),
+            InputEvent::MouseButton { button, down } => {
+                if *down {
+                    self.pressed_buttons.insert(button_name(*button));
+                } else {
+                    self.pressed_buttons.remove(button_name(*button));
+                }
+            }
+            InputEvent::Key { key, down } => {
+                if *down {
+                    self.pressed_keys.insert(*key);
+                } else {
+                    self.pressed_keys.remove(key);
+                }
+            }
+            InputEvent::Combo { keys } => {
+                // A chord ends fully released by construction.
+                for key in keys {
+                    self.pressed_keys.insert(*key);
+                }
+                for key in keys {
+                    self.pressed_keys.remove(key);
+                }
+            }
+            InputEvent::Wheel { .. } | InputEvent::Text { .. } => {}
+        }
+        self.events.push(event.clone());
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> AgentResult<()> {
+        self.pressed_keys.clear();
+        self.pressed_buttons.clear();
+        self.release_all_calls += 1;
+        Ok(())
+    }
+}
+
+/// One input as it arrives from the controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencedInput {
+    pub generation: u64,
+    pub input_seq: u64,
+    pub event: InputEvent,
+}
+
+/// Receiver-side gate: generation + strict sequence + unconfirmed
+/// tracking, with drop-never-replay recovery semantics.
+#[derive(Debug, Clone)]
+pub struct InputGate {
+    generation: u64,
+    /// Next acceptable `input_seq` (1 at generation start).
+    expected_seq: u64,
+    /// Accepted-but-unconfirmed seqs of the current generation.
+    unconfirmed: BTreeSet<u64>,
+    dropped_unconfirmed_total: u64,
+    accepting: bool,
+}
+
+impl InputGate {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            expected_seq: 1,
+            unconfirmed: BTreeSet::new(),
+            dropped_unconfirmed_total: 0,
+            accepting: true,
+        }
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub const fn expected_seq(&self) -> u64 {
+        self.expected_seq
+    }
+
+    pub fn unconfirmed_count(&self) -> usize {
+        self.unconfirmed.len()
+    }
+
+    pub const fn dropped_unconfirmed_total(&self) -> u64 {
+        self.dropped_unconfirmed_total
+    }
+
+    pub const fn is_accepting(&self) -> bool {
+        self.accepting
+    }
+
+    /// Validate and record one input. On success the seq becomes
+    /// unconfirmed until [`InputGate::confirm`]; the caller injects
+    /// only after this returns Ok. Rejection has no side effects.
+    pub fn accept(&mut self, input: &SequencedInput) -> AgentResult<()> {
+        if !self.accepting {
+            return Err(AgentError::Input(
+                "input channel closed (transport lost / session ended)".into(),
+            ));
+        }
+        if input.generation != self.generation {
+            return Err(AgentError::Input(format!(
+                "generation mismatch: got {}, current {}",
+                input.generation, self.generation
+            )));
+        }
+        if input.input_seq != self.expected_seq {
+            return Err(AgentError::Input(format!(
+                "sequence violation: got {}, expected {}",
+                input.input_seq, self.expected_seq
+            )));
+        }
+        self.unconfirmed.insert(input.input_seq);
+        self.expected_seq += 1;
+        Ok(())
+    }
+
+    /// Mark an accepted input confirmed (injected + acknowledged).
+    pub fn confirm(&mut self, input_seq: u64) -> bool {
+        self.unconfirmed.remove(&input_seq)
+    }
+
+    /// Transport lost: stop accepting, drop every unconfirmed input
+    /// (counted, never replayed). Returns how many were dropped.
+    pub fn on_transport_lost(&mut self) -> u64 {
+        self.accepting = false;
+        let dropped = self.unconfirmed.len() as u64;
+        self.dropped_unconfirmed_total += dropped;
+        self.unconfirmed.clear();
+        dropped
+    }
+
+    /// Recovery after successful re-authentication: new generation,
+    /// sequence restarts at 1, nothing from the old generation is
+    /// replayed (it was already dropped at transport loss).
+    pub fn on_recovered(&mut self, new_generation: u64) -> AgentResult<()> {
+        if new_generation <= self.generation {
+            return Err(AgentError::Input(format!(
+                "recovery generation {new_generation} must exceed {}",
+                self.generation
+            )));
+        }
+        self.generation = new_generation;
+        self.expected_seq = 1;
+        self.unconfirmed.clear();
+        self.accepting = true;
+        Ok(())
+    }
+
+    /// Session ended for good: stop accepting, drop unconfirmed.
+    pub fn close(&mut self) -> u64 {
+        self.on_transport_lost()
+    }
+}

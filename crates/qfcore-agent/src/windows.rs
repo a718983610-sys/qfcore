@@ -1,0 +1,983 @@
+//! Windows backends: DXGI Desktop Duplication capture, `SendInput`
+//! injection, monitor-power privacy screen.
+//!
+//! **UNVERIFIED （未验证）**: this module is `#[cfg(windows)]` only. It
+//! has never been compiled or run on Windows — development and CI for
+//! this crate are Linux. It is written as complete, real Win32/DXGI
+//! code (raw FFI, no `windows` crate dependency) so the Windows line
+//! starts from an implementation, not a stub, but every claim here
+//! needs on-device verification before it counts as working:
+//! COM vtable layouts, GUIDs, struct packing, DXGI access-lost
+//! recovery, SendInput absolute-coordinate normalization, and
+//! monitor-power behaviour all included.
+//!
+//! TODO(agent-windows): compile with the windows target, run the
+//! G3 closed-loop on an isolated Windows machine, fix what breaks,
+//! then remove this banner.
+
+#![allow(non_snake_case, non_camel_case_types, dead_code)]
+
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+
+use crate::capture::{DisplayId, DisplayInfo, Scale};
+
+use crate::capture::{CaptureBackend, RawFrame};
+use crate::error::{AgentError, AgentResult};
+use crate::input::{InputBackend, InputEvent, KeyCode, MouseButton};
+use crate::privacy::ScreenPowerBackend;
+
+type HRESULT = i32;
+const S_OK: HRESULT = 0;
+const DXGI_ERROR_NOT_FOUND: HRESULT = 0x887A_0002u32 as i32;
+const DXGI_ERROR_ACCESS_LOST: HRESULT = 0x887A_0026u32 as i32;
+const DXGI_ERROR_WAIT_TIMEOUT: HRESULT = 0x887A_0027u32 as i32;
+
+fn check(hr: HRESULT, what: &str) -> AgentResult<()> {
+    if hr == S_OK {
+        Ok(())
+    } else {
+        Err(AgentError::Capture(format!(
+            "{what} failed: HRESULT 0x{:08x}",
+            hr as u32
+        )))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GUID {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
+    GUID {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: d4,
+    }
+}
+
+const IID_IDXGI_DEVICE: GUID = guid(
+    0x54ec_77fa,
+    0x1377,
+    0x44e6,
+    [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+);
+const IID_IDXGI_OUTPUT1: GUID = guid(
+    0x00cd_dea8,
+    0x939b,
+    0x4b83,
+    [0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc],
+);
+const IID_ID3D11_TEXTURE2D: GUID = guid(
+    0x6f15_aaf2,
+    0xd208,
+    0x4e89,
+    [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c],
+);
+
+// ---- COM vtable shapes (only the slots we call are typed; the rest
+// are opaque placeholders so offsets stay honest) ----
+
+type ComFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+
+#[repr(C)]
+struct IUnknownVtbl {
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    Release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+unsafe fn com_release(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        let vtbl = *(ptr as *const *const IUnknownVtbl);
+        ((*vtbl).Release)(ptr);
+    }
+}
+
+unsafe fn com_query(ptr: *mut c_void, iid: &GUID) -> AgentResult<*mut c_void> {
+    let vtbl = *(ptr as *const *const IUnknownVtbl);
+    let mut out: *mut c_void = null_mut();
+    check(
+        ((*vtbl).QueryInterface)(ptr, iid, &mut out),
+        "QueryInterface",
+    )?;
+    Ok(out)
+}
+
+// IDXGIDevice: IUnknown + IDXGIObject(4) + GetAdapter, CreateSurface,
+// QueryResourceResidency, SetGPUThreadPriority, GetGPUThreadPriority.
+#[repr(C)]
+struct IDXGIDeviceVtbl {
+    base: IUnknownVtbl,
+    _set_private_data: ComFn,
+    _set_private_data_interface: ComFn,
+    _get_private_data: ComFn,
+    _get_parent: ComFn,
+    GetAdapter: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+// IDXGIAdapter: IUnknown + IDXGIObject(4) + EnumOutputs, GetDesc,
+// CheckInterfaceSupport.
+#[repr(C)]
+struct IDXGIAdapterVtbl {
+    base: IUnknownVtbl,
+    _set_private_data: ComFn,
+    _set_private_data_interface: ComFn,
+    _get_private_data: ComFn,
+    _get_parent: ComFn,
+    EnumOutputs: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct DXGI_OUTPUT_DESC {
+    device_name: [u16; 32],
+    desktop_coordinates: RECT,
+    attached_to_desktop: i32,
+    rotation: u32,
+    monitor: *mut c_void,
+}
+
+// IDXGIOutput: IUnknown + IDXGIObject(4) + GetDesc, ...
+#[repr(C)]
+struct IDXGIOutputVtbl {
+    base: IUnknownVtbl,
+    _set_private_data: ComFn,
+    _set_private_data_interface: ComFn,
+    _get_private_data: ComFn,
+    _get_parent: ComFn,
+    GetDesc: unsafe extern "system" fn(*mut c_void, *mut DXGI_OUTPUT_DESC) -> HRESULT,
+}
+
+// IDXGIOutput1: IDXGIOutput(11 more slots after GetDesc) +
+// GetDisplayModeList1, FindClosestMatchingMode1,
+// GetDisplaySurfaceData1, DuplicateOutput.
+#[repr(C)]
+struct IDXGIOutput1Vtbl {
+    base: IUnknownVtbl,
+    _slots: [ComFn; 15],
+    DuplicateOutput:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DXGI_RATIONAL {
+    numerator: u32,
+    denominator: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DXGI_MODE_DESC {
+    width: u32,
+    height: u32,
+    refresh_rate: DXGI_RATIONAL,
+    format: u32,
+    scanline_ordering: u32,
+    scaling: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DXGI_OUTDUPL_DESC {
+    mode_desc: DXGI_MODE_DESC,
+    rotation: u32,
+    desktop_image_in_system_memory: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DXGI_OUTDUPL_POINTER_POSITION {
+    position: POINT,
+    visible: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DXGI_OUTDUPL_FRAME_INFO {
+    last_present_time: i64,
+    last_mouse_update_time: i64,
+    accumulated_frames: u32,
+    rects_coalesced: i32,
+    protected_content_masked_out: i32,
+    pointer_position: DXGI_OUTDUPL_POINTER_POSITION,
+    total_metadata_buffer_size: u32,
+    pointer_shape_buffer_size: u32,
+}
+
+// IDXGIOutputDuplication: IUnknown + IDXGIObject(4) + GetDesc,
+// AcquireNextFrame, GetFrameDirtyRects, GetFrameMoveRects,
+// GetFramePointerShape, MapDesktopSurface, UnMapDesktopSurface,
+// ReleaseFrame.
+#[repr(C)]
+struct IDXGIOutputDuplicationVtbl {
+    base: IUnknownVtbl,
+    _set_private_data: ComFn,
+    _set_private_data_interface: ComFn,
+    _get_private_data: ComFn,
+    _get_parent: ComFn,
+    GetDesc: unsafe extern "system" fn(*mut c_void, *mut DXGI_OUTDUPL_DESC),
+    AcquireNextFrame: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut DXGI_OUTDUPL_FRAME_INFO,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    _get_frame_dirty_rects: ComFn,
+    _get_frame_move_rects: ComFn,
+    _get_frame_pointer_shape: ComFn,
+    _map_desktop_surface: ComFn,
+    _unmap_desktop_surface: ComFn,
+    ReleaseFrame: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D3D11_TEXTURE2D_DESC {
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_size: u32,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    usage: u32,
+    bind_flags: u32,
+    cpu_access_flags: u32,
+    misc_flags: u32,
+}
+
+#[repr(C)]
+struct D3D11_MAPPED_SUBRESOURCE {
+    data: *mut c_void,
+    row_pitch: u32,
+    depth_pitch: u32,
+}
+
+// ID3D11Device: IUnknown + CreateBuffer, CreateTexture1D,
+// CreateTexture2D, ... (only CreateTexture2D is typed).
+#[repr(C)]
+struct ID3D11DeviceVtbl {
+    base: IUnknownVtbl,
+    _create_buffer: ComFn,
+    _create_texture1d: ComFn,
+    CreateTexture2D: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D11_TEXTURE2D_DESC,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+// ID3D11DeviceContext: IUnknown + ID3D11DeviceChild(4) + 7 slots to
+// Map, Unmap, then 31 slots to CopyResource. Slot order per
+// d3d11.h; counted in the module history — verify on device.
+#[repr(C)]
+struct ID3D11DeviceContextVtbl {
+    base: IUnknownVtbl,
+    _device_child: [ComFn; 4],
+    _to_map: [ComFn; 7],
+    Map: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        *mut D3D11_MAPPED_SUBRESOURCE,
+    ) -> HRESULT,
+    Unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32),
+    _to_copy_resource: [ComFn; 31],
+    CopyResource: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void),
+}
+
+#[link(name = "d3d11")]
+extern "system" {
+    fn D3D11CreateDevice(
+        adapter: *mut c_void,
+        driver_type: u32,
+        software: *mut c_void,
+        flags: u32,
+        feature_levels: *const u32,
+        feature_levels_count: u32,
+        sdk_version: u32,
+        device: *mut *mut c_void,
+        feature_level: *mut u32,
+        immediate_context: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+#[link(name = "shcore")]
+extern "system" {
+    fn GetDpiForMonitor(
+        monitor: *mut c_void,
+        dpi_type: u32,
+        dpi_x: *mut u32,
+        dpi_y: *mut u32,
+    ) -> HRESULT;
+}
+
+const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
+const D3D11_SDK_VERSION: u32 = 7;
+const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+const D3D11_USAGE_STAGING: u32 = 3;
+const D3D11_CPU_ACCESS_READ: u32 = 0x0002_0000;
+const D3D11_MAP_READ: u32 = 1;
+const MDT_EFFECTIVE_DPI: u32 = 0;
+
+/// DXGI Desktop Duplication capture backend. One duplication object
+/// per display, created lazily and recreated on access-lost.
+pub struct WindowsCaptureBackend {
+    device: *mut c_void,
+    context: *mut c_void,
+    adapter: *mut c_void,
+    outputs: Vec<*mut c_void>,
+    duplications: Vec<Option<*mut c_void>>,
+    infos: Vec<DisplayInfo>,
+    fps: u32,
+}
+
+// COM pointers are used only from the owning thread (&mut self APIs).
+unsafe impl Send for WindowsCaptureBackend {}
+
+impl WindowsCaptureBackend {
+    pub fn new() -> AgentResult<Self> {
+        unsafe {
+            let mut device: *mut c_void = null_mut();
+            let mut context: *mut c_void = null_mut();
+            check(
+                D3D11CreateDevice(
+                    null_mut(),
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    D3D11_SDK_VERSION,
+                    &mut device,
+                    null_mut(),
+                    &mut context,
+                ),
+                "D3D11CreateDevice",
+            )?;
+            let dxgi_device = com_query(device, &IID_IDXGI_DEVICE)?;
+            let vtbl = *(dxgi_device as *const *const IDXGIDeviceVtbl);
+            let mut adapter: *mut c_void = null_mut();
+            let hr = ((*vtbl).GetAdapter)(dxgi_device, &mut adapter);
+            com_release(dxgi_device);
+            check(hr, "IDXGIDevice::GetAdapter")?;
+
+            let mut backend = Self {
+                device,
+                context,
+                adapter,
+                outputs: Vec::new(),
+                duplications: Vec::new(),
+                infos: Vec::new(),
+                fps: 30,
+            };
+            backend.enumerate()?;
+            Ok(backend)
+        }
+    }
+
+    unsafe fn enumerate(&mut self) -> AgentResult<()> {
+        for output in self.outputs.drain(..) {
+            com_release(output);
+        }
+        for dup in self.duplications.drain(..).flatten() {
+            com_release(dup);
+        }
+        self.infos.clear();
+        let adapter_vtbl = *(self.adapter as *const *const IDXGIAdapterVtbl);
+        let mut index = 0u32;
+        loop {
+            let mut output: *mut c_void = null_mut();
+            let hr = ((*adapter_vtbl).EnumOutputs)(self.adapter, index, &mut output);
+            if hr == DXGI_ERROR_NOT_FOUND {
+                break;
+            }
+            check(hr, "IDXGIAdapter::EnumOutputs")?;
+            let output_vtbl = *(output as *const *const IDXGIOutputVtbl);
+            let mut desc = DXGI_OUTPUT_DESC {
+                device_name: [0; 32],
+                desktop_coordinates: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                attached_to_desktop: 0,
+                rotation: 0,
+                monitor: null_mut(),
+            };
+            check(
+                ((*output_vtbl).GetDesc)(output, &mut desc),
+                "IDXGIOutput::GetDesc",
+            )?;
+            if desc.attached_to_desktop != 0 {
+                let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+                // Best effort: failure keeps 100% rather than failing
+                // enumeration; DPI is a coordinate concern, not a
+                // capture blocker.
+                let _ = GetDpiForMonitor(desc.monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+                let scale = Scale::new(dpi_x.max(1), 96).unwrap_or_else(|_| Scale::unity());
+                self.infos.push(DisplayInfo {
+                    id: DisplayId(self.infos.len() as u32),
+                    origin_x: desc.desktop_coordinates.left,
+                    origin_y: desc.desktop_coordinates.top,
+                    width_px: (desc.desktop_coordinates.right - desc.desktop_coordinates.left)
+                        .max(0) as u32,
+                    height_px: (desc.desktop_coordinates.bottom - desc.desktop_coordinates.top)
+                        .max(0) as u32,
+                    scale,
+                });
+                self.outputs.push(output);
+                self.duplications.push(None);
+            } else {
+                com_release(output);
+            }
+            index += 1;
+        }
+        if self.infos.is_empty() {
+            return Err(AgentError::Capture("no attached DXGI outputs".into()));
+        }
+        Ok(())
+    }
+
+    unsafe fn duplication(&mut self, slot: usize) -> AgentResult<*mut c_void> {
+        if let Some(dup) = self.duplications[slot] {
+            return Ok(dup);
+        }
+        let output1 = com_query(self.outputs[slot], &IID_IDXGI_OUTPUT1)?;
+        let vtbl = *(output1 as *const *const IDXGIOutput1Vtbl);
+        let mut dup: *mut c_void = null_mut();
+        let hr = ((*vtbl).DuplicateOutput)(output1, self.device, &mut dup);
+        com_release(output1);
+        check(hr, "IDXGIOutput1::DuplicateOutput")?;
+        self.duplications[slot] = Some(dup);
+        Ok(dup)
+    }
+
+    unsafe fn capture_slot(&mut self, slot: usize, now_ms: u64) -> AgentResult<RawFrame> {
+        let dup = self.duplication(slot)?;
+        let dup_vtbl = *(dup as *const *const IDXGIOutputDuplicationVtbl);
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO {
+            last_present_time: 0,
+            last_mouse_update_time: 0,
+            accumulated_frames: 0,
+            rects_coalesced: 0,
+            protected_content_masked_out: 0,
+            pointer_position: DXGI_OUTDUPL_POINTER_POSITION {
+                position: POINT { x: 0, y: 0 },
+                visible: 0,
+            },
+            total_metadata_buffer_size: 0,
+            pointer_shape_buffer_size: 0,
+        };
+        let mut resource: *mut c_void = null_mut();
+        // 100 ms wait: a static desktop times out, which the caller
+        // treats as "no new frame" via the error kind below.
+        let hr = ((*dup_vtbl).AcquireNextFrame)(dup, 100, &mut frame_info, &mut resource);
+        if hr == DXGI_ERROR_WAIT_TIMEOUT {
+            return Err(AgentError::Capture("DXGI frame wait timeout".into()));
+        }
+        if hr == DXGI_ERROR_ACCESS_LOST {
+            // Mode change / secure desktop / driver reset: drop the
+            // duplication so the next call recreates it.
+            com_release(dup);
+            self.duplications[slot] = None;
+            return Err(AgentError::Capture(
+                "DXGI access lost; duplication will be recreated".into(),
+            ));
+        }
+        check(hr, "AcquireNextFrame")?;
+
+        let result = (|| -> AgentResult<RawFrame> {
+            let texture = com_query(resource, &IID_ID3D11_TEXTURE2D)?;
+            let mut out_desc = DXGI_OUTDUPL_DESC {
+                mode_desc: DXGI_MODE_DESC {
+                    width: 0,
+                    height: 0,
+                    refresh_rate: DXGI_RATIONAL {
+                        numerator: 0,
+                        denominator: 0,
+                    },
+                    format: 0,
+                    scanline_ordering: 0,
+                    scaling: 0,
+                },
+                rotation: 0,
+                desktop_image_in_system_memory: 0,
+            };
+            ((*dup_vtbl).GetDesc)(dup, &mut out_desc);
+            let (width, height) = (out_desc.mode_desc.width, out_desc.mode_desc.height);
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                width,
+                height,
+                mip_levels: 1,
+                array_size: 1,
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                sample_count: 1,
+                sample_quality: 0,
+                usage: D3D11_USAGE_STAGING,
+                bind_flags: 0,
+                cpu_access_flags: D3D11_CPU_ACCESS_READ,
+                misc_flags: 0,
+            };
+            let device_vtbl = *(self.device as *const *const ID3D11DeviceVtbl);
+            let mut staging: *mut c_void = null_mut();
+            let hr = ((*device_vtbl).CreateTexture2D)(
+                self.device,
+                &staging_desc,
+                std::ptr::null(),
+                &mut staging,
+            );
+            if let Err(e) = check(hr, "CreateTexture2D(staging)") {
+                com_release(texture);
+                return Err(e);
+            }
+
+            let ctx_vtbl = *(self.context as *const *const ID3D11DeviceContextVtbl);
+            ((*ctx_vtbl).CopyResource)(self.context, staging, texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE {
+                data: null_mut(),
+                row_pitch: 0,
+                depth_pitch: 0,
+            };
+            let hr = ((*ctx_vtbl).Map)(self.context, staging, 0, D3D11_MAP_READ, 0, &mut mapped);
+            if let Err(e) = check(hr, "ID3D11DeviceContext::Map") {
+                com_release(staging);
+                com_release(texture);
+                return Err(e);
+            }
+            let stride = mapped.row_pitch as usize;
+            let bytes =
+                std::slice::from_raw_parts(mapped.data as *const u8, stride * height as usize)
+                    .to_vec();
+            ((*ctx_vtbl).Unmap)(self.context, staging, 0);
+            com_release(staging);
+            com_release(texture);
+
+            let frame = RawFrame {
+                display: self.infos[slot].id,
+                width,
+                height,
+                stride,
+                bgra: bytes,
+                captured_at_ms: now_ms,
+            };
+            frame.validate()?;
+            Ok(frame)
+        })();
+
+        com_release(resource);
+        let _ = ((*dup_vtbl).ReleaseFrame)(dup);
+        result
+    }
+}
+
+impl Drop for WindowsCaptureBackend {
+    fn drop(&mut self) {
+        unsafe {
+            for dup in self.duplications.drain(..).flatten() {
+                com_release(dup);
+            }
+            for output in self.outputs.drain(..) {
+                com_release(output);
+            }
+            com_release(self.adapter);
+            com_release(self.context);
+            com_release(self.device);
+        }
+    }
+}
+
+impl CaptureBackend for WindowsCaptureBackend {
+    fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>> {
+        // Re-enumerate so hot-plug / mode changes are visible; this
+        // drops duplication objects, recreated lazily on capture.
+        unsafe { self.enumerate()? };
+        Ok(self.infos.clone())
+    }
+
+    fn capture(&mut self, display: DisplayId, now_ms: u64) -> AgentResult<RawFrame> {
+        let slot = self
+            .infos
+            .iter()
+            .position(|info| info.id == display)
+            .ok_or_else(|| AgentError::Capture(format!("unknown display {display}")))?;
+        unsafe { self.capture_slot(slot, now_ms) }
+    }
+
+    fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()> {
+        crate::capture::FrameRateLimiter::new(fps)?;
+        self.fps = fps;
+        Ok(())
+    }
+
+    fn frame_rate(&self) -> u32 {
+        self.fps
+    }
+}
+
+// ---- SendInput ----
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MOUSEINPUT {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KEYBDINPUT {
+    vk: u16,
+    scan: u16,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+#[repr(C)]
+union INPUT_UNION {
+    mouse: MOUSEINPUT,
+    keyboard: KEYBDINPUT,
+    _pad: [u64; 4],
+}
+
+#[repr(C)]
+struct INPUT {
+    input_type: u32,
+    _padding: u32,
+    union: INPUT_UNION,
+}
+
+const INPUT_MOUSE: u32 = 0;
+const INPUT_KEYBOARD: u32 = 1;
+const MOUSEEVENTF_MOVE: u32 = 0x0001;
+const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+const MOUSEEVENTF_XUP: u32 = 0x0100;
+const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+const XBUTTON1: u32 = 0x0001;
+const XBUTTON2: u32 = 0x0002;
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+const KEYEVENTF_UNICODE: u32 = 0x0004;
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
+const WHEEL_DELTA: i32 = 120;
+
+#[link(name = "user32")]
+extern "system" {
+    fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+}
+
+fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
+    INPUT {
+        input_type: INPUT_MOUSE,
+        _padding: 0,
+        union: INPUT_UNION {
+            mouse: MOUSEINPUT {
+                dx,
+                dy,
+                mouse_data: data,
+                flags,
+                time: 0,
+                extra_info: 0,
+            },
+        },
+    }
+}
+
+fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        input_type: INPUT_KEYBOARD,
+        _padding: 0,
+        union: INPUT_UNION {
+            keyboard: KEYBDINPUT {
+                vk,
+                scan,
+                flags,
+                time: 0,
+                extra_info: 0,
+            },
+        },
+    }
+}
+
+fn is_extended_key(key: KeyCode) -> bool {
+    // Arrows, navigation cluster, right modifiers, numpad divide.
+    matches!(
+        key.0,
+        0x21..=0x28 | 0x2d | 0x2e | 0xa3 | 0xa5 | 0x6f | 0x5b | 0x5c | 0x5d
+    )
+}
+
+/// `SendInput` injection backend. Tracks pressed keys/buttons so
+/// `release_all` can always unstick the desktop.
+#[derive(Default)]
+pub struct WindowsInputBackend {
+    pressed_keys: BTreeSet<KeyCode>,
+    pressed_buttons: BTreeSet<&'static str>,
+}
+
+impl WindowsInputBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn send(&self, inputs: &[INPUT]) -> AgentResult<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent as usize != inputs.len() {
+            return Err(AgentError::Input(format!(
+                "SendInput inserted {sent} of {} events (UIPI / secure desktop?)",
+                inputs.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn key_event(&self, key: KeyCode, down: bool) -> INPUT {
+        let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+        if is_extended_key(key) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        key_input(key.0, 0, flags)
+    }
+
+    fn button_event(&self, button: MouseButton, down: bool) -> INPUT {
+        let (flag, data) = match (button, down) {
+            (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+            (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (MouseButton::X1, true) => (MOUSEEVENTF_XDOWN, XBUTTON1),
+            (MouseButton::X1, false) => (MOUSEEVENTF_XUP, XBUTTON1),
+            (MouseButton::X2, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
+            (MouseButton::X2, false) => (MOUSEEVENTF_XUP, XBUTTON2),
+        };
+        mouse_input(0, 0, data, flag)
+    }
+}
+
+fn button_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        MouseButton::X1 => "x1",
+        MouseButton::X2 => "x2",
+    }
+}
+
+impl InputBackend for WindowsInputBackend {
+    fn inject(&mut self, event: &InputEvent) -> AgentResult<()> {
+        match event {
+            InputEvent::MouseMove { x, y } => {
+                // Normalize to the 0..=65535 absolute space over the
+                // whole virtual desktop (multi-monitor correct).
+                let (vx, vy, vw, vh) = unsafe {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                    )
+                };
+                let nx = (((*x - vx) as i64 * 65535) / (vw as i64 - 1).max(1)) as i32;
+                let ny = (((*y - vy) as i64 * 65535) / (vh as i64 - 1).max(1)) as i32;
+                self.send(&[mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )])
+            }
+            InputEvent::MouseButton { button, down } => {
+                self.send(&[self.button_event(*button, *down)])?;
+                if *down {
+                    self.pressed_buttons.insert(button_name(*button));
+                } else {
+                    self.pressed_buttons.remove(button_name(*button));
+                }
+                Ok(())
+            }
+            InputEvent::Wheel { dx, dy } => {
+                let mut inputs = Vec::new();
+                if *dy != 0 {
+                    inputs.push(mouse_input(
+                        0,
+                        0,
+                        (dy * WHEEL_DELTA) as u32,
+                        MOUSEEVENTF_WHEEL,
+                    ));
+                }
+                if *dx != 0 {
+                    inputs.push(mouse_input(
+                        0,
+                        0,
+                        (dx * WHEEL_DELTA) as u32,
+                        MOUSEEVENTF_HWHEEL,
+                    ));
+                }
+                self.send(&inputs)
+            }
+            InputEvent::Key { key, down } => {
+                self.send(&[self.key_event(*key, *down)])?;
+                if *down {
+                    self.pressed_keys.insert(*key);
+                } else {
+                    self.pressed_keys.remove(key);
+                }
+                Ok(())
+            }
+            InputEvent::Combo { keys } => {
+                let mut inputs: Vec<INPUT> =
+                    keys.iter().map(|k| self.key_event(*k, true)).collect();
+                inputs.extend(keys.iter().rev().map(|k| self.key_event(*k, false)));
+                self.send(&inputs)
+            }
+            InputEvent::Text { text } => {
+                let mut inputs = Vec::new();
+                for unit in text.encode_utf16() {
+                    inputs.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                    inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+                self.send(&inputs)
+            }
+        }
+    }
+
+    fn release_all(&mut self) -> AgentResult<()> {
+        let mut inputs: Vec<INPUT> = self
+            .pressed_keys
+            .iter()
+            .map(|k| self.key_event(*k, false))
+            .collect();
+        for name in &self.pressed_buttons {
+            let button = match *name {
+                "left" => MouseButton::Left,
+                "right" => MouseButton::Right,
+                "middle" => MouseButton::Middle,
+                "x1" => MouseButton::X1,
+                _ => MouseButton::X2,
+            };
+            inputs.push(self.button_event(button, false));
+        }
+        self.pressed_keys.clear();
+        self.pressed_buttons.clear();
+        self.send(&inputs)
+    }
+}
+
+// ---- Monitor power (privacy screen) ----
+
+const HWND_BROADCAST: usize = 0xffff;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_MONITORPOWER: usize = 0xf170;
+
+/// Physical panel off/on via `SC_MONITORPOWER` broadcast. There is
+/// no reliable query for panel state, so the backend tracks what it
+/// last commanded; reconciliation therefore catches command failure,
+/// not external wake (mouse/keyboard wake is a known gap —
+/// TODO(agent-windows): pair with an input hook / power-setting
+/// notification to detect external wake and re-blank).
+#[derive(Debug)]
+pub struct WindowsScreenPower {
+    on: bool,
+}
+
+impl Default for WindowsScreenPower {
+    fn default() -> Self {
+        Self { on: true }
+    }
+}
+
+impl WindowsScreenPower {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn set_power(&mut self, on: bool) -> AgentResult<()> {
+        // lParam: 2 = power off, -1 = power on.
+        let lparam: isize = if on { -1 } else { 2 };
+        unsafe {
+            SendMessageW(
+                HWND_BROADCAST as *mut c_void,
+                WM_SYSCOMMAND,
+                SC_MONITORPOWER,
+                lparam,
+            );
+        }
+        self.on = on;
+        Ok(())
+    }
+}
+
+impl ScreenPowerBackend for WindowsScreenPower {
+    fn screen_off(&mut self) -> AgentResult<()> {
+        self.set_power(false)
+    }
+
+    fn screen_on(&mut self) -> AgentResult<()> {
+        self.set_power(true)
+    }
+
+    fn is_screen_on(&mut self) -> AgentResult<bool> {
+        Ok(self.on)
+    }
+}

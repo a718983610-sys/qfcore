@@ -1107,6 +1107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qfcore-agent"
+version = "0.1.0-alpha"
+dependencies = [
+ "qfcore-protocol",
+ "qfcore-transport",
+ "tokio",
+]
+
+[[package]]
 name = "qfcore-protocol"
 version = "0.1.0-alpha"
 dependencies = [
