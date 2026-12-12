@@ -63,28 +63,71 @@ pub enum ControllerError {
     Transport(TransportError),
     Session(SessionError),
     Handshake(HandshakeError),
-    Decode(String),
+    /// Peer bytes failed structural decode; `code` is the §8 code
+    /// (MALFORMED_FRAME, or INCOMPATIBLE_VERSION — never downgraded).
+    Decode {
+        code: &'static str,
+        detail: String,
+    },
     FrameGap {
         expected: u64,
         got: u64,
     },
-    /// Hash verification failed; never silently accepted.
+    /// Hash verification failed (integrity family); never silently
+    /// accepted, never merged with authorization or I/O failures.
     HashMismatch(String),
+    /// Local file I/O failure (io family; no wire meaning).
     Io(std::io::Error),
+    /// Local caller input rejected before anything was sent.
     InvalidInput(String),
 }
 impl ControllerError {
     pub fn decode(detail: impl Into<String>) -> Self {
-        Self::Decode(detail.into())
+        Self::Decode {
+            code: "MALFORMED_FRAME",
+            detail: detail.into(),
+        }
     }
-    pub fn code(&self) -> &str {
+    /// PROTOCOL-v1 §8 semantics for every variant (裁决 6.4 registry
+    /// in `docs/ERROR-CODE-MAPPING.md`). No generic bucket: identity
+    /// refusal, Closed terminal, lease expiry, network failure,
+    /// sequence error, illegal protocol and file families stay
+    /// distinct. `ERROR_CODE_UNSPECIFIED` = local-only failure.
+    pub fn protocol_code(&self) -> &str {
         match self {
-            Self::Remote { code, .. } => code,
+            // Peer code passes through only if it is a frozen §8 code
+            // or a registered QFCT matchmaking extension; anything
+            // else is contained, never trusted as-is.
+            Self::Remote { code, .. } => {
+                if qfcore_protocol::frame::is_protocol_error_code(code)
+                    || matches!(
+                        code.as_str(),
+                        "DEVICE_OFFLINE"
+                            | "UNAUTHORIZED"
+                            | "DEVICE_BUSY"
+                            | "AGENT_REJECTED"
+                            | "REVOKED"
+                            | "REGISTRATION_DENIED"
+                    )
+                {
+                    code
+                } else {
+                    "POLICY_DENIED"
+                }
+            }
+            Self::Transport(e) => e.protocol_code(),
+            Self::Session(e) => e.protocol_code(),
+            Self::Handshake(e) => e.code,
+            Self::Decode { code, .. } => code,
             Self::FrameGap { .. } => "SEQUENCE_VIOLATION",
             Self::HashMismatch(_) => "MALFORMED_FRAME",
-            Self::Handshake(e) => e.code,
-            _ => "INTERNAL_ERROR",
+            Self::Io(_) => "ERROR_CODE_UNSPECIFIED",
+            Self::InvalidInput(_) => "POLICY_DENIED",
         }
+    }
+    /// Back-compat alias: the §8 code (see `protocol_code`).
+    pub fn code(&self) -> &str {
+        self.protocol_code()
     }
 }
 impl std::fmt::Display for ControllerError {
@@ -98,7 +141,7 @@ impl std::fmt::Display for ControllerError {
             Self::Transport(e) => write!(f, "transport: {e:?}"),
             Self::Session(e) => write!(f, "session: {e}"),
             Self::Handshake(e) => write!(f, "handshake {}: {}", e.code, e.detail),
-            Self::Decode(d) => write!(f, "decode: {d}"),
+            Self::Decode { code, detail } => write!(f, "decode {code}: {detail}"),
             Self::FrameGap { expected, got } => write!(
                 f,
                 "desktop frame gap: expected seq {expected}, got {got}; keyframe required"
@@ -122,7 +165,10 @@ impl From<SessionError> for ControllerError {
 }
 impl From<WireError> for ControllerError {
     fn from(e: WireError) -> Self {
-        Self::Decode(e.0)
+        Self::Decode {
+            code: e.protocol_code(),
+            detail: e.detail,
+        }
     }
 }
 impl From<HandshakeError> for ControllerError {

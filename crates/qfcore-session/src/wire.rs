@@ -118,19 +118,55 @@ pub mod msg {
     pub const LEASE_RENEW_OK: u8 = 32;
 }
 
+/// QFCT decode failure class, mapped to PROTOCOL-v1 §8 semantics.
+/// Unknown types/fields and version mismatch are rejected, never
+/// defaulted or downgraded (P0-08).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum WireErrorKind {
+    /// Structural violation (bad magic, truncation, trailing bytes,
+    /// unknown type/capability, bad bool/UTF-8).
+    Malformed,
+    /// Version byte is not 1: no downgrade path exists.
+    IncompatibleVersion,
+}
+
+impl WireErrorKind {
+    pub const fn protocol_code(self) -> &'static str {
+        match self {
+            WireErrorKind::Malformed => "MALFORMED_FRAME",
+            WireErrorKind::IncompatibleVersion => "INCOMPATIBLE_VERSION",
+        }
+    }
+}
+
 /// QFCT decode failure. Detail strings are log-safe (no payload echo).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireError(pub String);
+pub struct WireError {
+    pub kind: WireErrorKind,
+    pub detail: String,
+}
 
 impl WireError {
     pub fn new(detail: impl Into<String>) -> Self {
-        Self(detail.into())
+        Self {
+            kind: WireErrorKind::Malformed,
+            detail: detail.into(),
+        }
+    }
+    pub fn incompatible_version(version: u8) -> Self {
+        Self {
+            kind: WireErrorKind::IncompatibleVersion,
+            detail: format!("unsupported QFCT version {version}"),
+        }
+    }
+    pub const fn protocol_code(&self) -> &'static str {
+        self.kind.protocol_code()
     }
 }
 
 impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "QFCT decode: {}", self.0)
+        write!(f, "QFCT decode: {}", self.detail)
     }
 }
 
@@ -232,16 +268,30 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
+/// True for defined QFCT v1 message types (1..=30). Unknown types
+/// are rejected at parse, never ignored or forwarded.
+pub const fn is_known_type(kind: u8) -> bool {
+    kind >= msg::AUTH_REQ && kind <= msg::SESSION_CLOSED
+}
+
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8]) -> WireResult<(u8, Self)> {
+        let (kind, reader) = Self::new_unchecked_type(buf)?;
+        if !is_known_type(kind) {
+            return Err(WireError::new(format!("unknown QFCT message type {kind}")));
+        }
+        Ok((kind, reader))
+    }
+
+    /// Header parse without the known-type gate. Internal only: the
+    /// credential-blob framing reuses the header shape with type 0;
+    /// peer bytes must go through [`Reader::new`].
+    fn new_unchecked_type(buf: &'a [u8]) -> WireResult<(u8, Self)> {
         if buf.len() < 6 || &buf[0..4] != MAGIC {
             return Err(WireError::new("bad QFCT magic"));
         }
         if buf[4] != VERSION {
-            return Err(WireError::new(format!(
-                "unsupported QFCT version {}",
-                buf[4]
-            )));
+            return Err(WireError::incompatible_version(buf[4]));
         }
         Ok((buf[5], Reader { buf, pos: 6 }))
     }
@@ -405,7 +455,7 @@ pub fn credential_from_bytes(bytes: &[u8]) -> WireResult<IssuedAuthorization> {
     framed.push(VERSION);
     framed.push(0);
     framed.extend_from_slice(bytes);
-    let (_, mut r) = Reader::new(&framed)?;
+    let (_, mut r) = Reader::new_unchecked_type(&framed)?;
     let issued = read_credential(&mut r)?;
     r.finish()?;
     Ok(issued)
@@ -482,7 +532,11 @@ pub fn read_error(r: &mut Reader) -> WireResult<(String, String, bool)> {
 /// The QFCT type number of an encoded message, if it is one. Relays
 /// use this to sanity-check tag/type agreement without full parsing.
 pub fn message_type(payload: &[u8]) -> Option<u8> {
-    if payload.len() >= 6 && &payload[0..4] == MAGIC && payload[4] == VERSION {
+    if payload.len() >= 6
+        && &payload[0..4] == MAGIC
+        && payload[4] == VERSION
+        && is_known_type(payload[5])
+    {
         Some(payload[5])
     } else {
         None
@@ -526,5 +580,39 @@ mod tests {
         assert!(r.capabilities().is_err());
         assert!(Reader::new(b"XXXX\x01\x01").is_err());
         assert!(Reader::new(b"QFCT\x02\x01").is_err());
+    }
+
+    #[test]
+    fn unknown_type_and_version_rejected_never_downgraded() {
+        // Unknown type byte: malformed, not ignored/forwarded.
+        let err = Reader::new(b"QFCT\x01\x63").err().expect("unknown type");
+        assert_eq!(err.protocol_code(), "MALFORMED_FRAME");
+        assert_eq!(message_type(b"QFCT\x01\x63"), None);
+        // Version mismatch: incompatible, no downgrade path.
+        let err = Reader::new(b"QFCT\x02\x01").err().expect("version");
+        assert_eq!(err.protocol_code(), "INCOMPATIBLE_VERSION");
+        assert_eq!(err.kind, WireErrorKind::IncompatibleVersion);
+        // Truncated field and trailing bytes stay malformed.
+        let mut w = Writer::new(msg::HEARTBEAT);
+        w.u64(1);
+        let mut bytes = w.finish();
+        bytes.truncate(bytes.len() - 1);
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        assert_eq!(
+            r.u64().expect_err("truncated").protocol_code(),
+            "MALFORMED_FRAME"
+        );
+        let mut w = Writer::new(msg::HEARTBEAT);
+        w.u64(1).u8(9);
+        let bytes = w.finish();
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        r.u64().unwrap();
+        assert!(r.finish().is_err(), "trailing unknown field rejected");
+        // Oversize declared string length cannot over-read.
+        let mut w = Writer::new(msg::AUTH_REQ);
+        w.u32(u32::MAX);
+        let bytes = w.finish();
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        assert!(r.str().is_err());
     }
 }

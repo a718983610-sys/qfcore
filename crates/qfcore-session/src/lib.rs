@@ -34,13 +34,17 @@
 //! align with the protocol limits: control payloads are capped at
 //! `CONTROL_PAYLOAD_MAX_BYTES` (64 KiB), every other channel at the
 //! envelope cap minus this header, so the wire frame never exceeds
-//! `MAX_MESSAGE_BYTES` (1 MiB). An oversize message is **rejected, not
-//! fatal**: the sender refuses it before enqueueing, and a receiver
-//! that gets one (peer using a larger cap) discards exactly that
-//! message, counts it, and keeps the channel alive. Partial reads and
-//! coalesced writes are handled by the transport's exact-read framing;
-//! [`MessageDecoder`] additionally provides an incremental decoder for
-//! byte-stream sources that deliver arbitrary chunk boundaries.
+//! `MAX_MESSAGE_BYTES` (1 MiB). Local send oversize is refused
+//! before enqueueing and the channel stays alive; a *received*
+//! oversize or otherwise illegal frame is a terminal protocol
+//! violation (P0-08): the channel ends, a
+//! [`SessionEvent::ProtocolViolation`] propagates to the coordinator,
+//! and the session responsibility must close — never
+//! discard-and-continue. Sequence numbers are enforced (start 1,
+//! strictly increasing; gaps only on lossy desktop). Partial reads
+//! and coalesced writes are handled by the transport's exact-read
+//! framing; [`MessageDecoder`] additionally provides a
+//! budget-bounded incremental decoder for byte-stream sources.
 //!
 //! # Flow control / backpressure
 //!
@@ -198,60 +202,167 @@ pub fn decode_message(envelope: &[u8]) -> Result<Message, SessionError> {
 /// transport LP4 frame around [`encode_message`] output. The QUIC path
 /// does not need this (the transport exact-reads whole frames); it is
 /// provided for stream sources above/below that deliver raw chunks and
-/// is unit-tested for split and sticky frames. An oversize declared
-/// length is rejected from the prefix alone, before buffering payload.
+/// is unit-tested for split and sticky frames.
+///
+/// P0-08 hardening: the declared length is validated from the 4-byte
+/// prefix **before** any payload is buffered; total buffered bytes
+/// never exceed one maximum frame (`4 + MAX_ENVELOPE_BYTES`), no
+/// matter how large a chunk the caller feeds — input is consumed
+/// frame-by-frame and surplus bytes beyond a complete frame are
+/// parsed as the next frame, never accumulated unboundedly. Any
+/// illegal structure **poisons** the decoder terminally: every later
+/// `feed`/`finish` returns the same class of error and nothing is
+/// ever delivered after a violation. A truncated tail at EOF is an
+/// error via [`MessageDecoder::finish`], never a partial delivery.
 #[derive(Debug, Default)]
 pub struct MessageDecoder {
     buf: Vec<u8>,
+    poisoned: Option<&'static str>,
 }
+
+/// Hard receive-window budget for [`MessageDecoder`]: one maximum
+/// wire frame. A peer can never make the receiver hold more.
+pub const DECODER_MAX_BUFFERED_BYTES: usize = 4 + MAX_ENVELOPE_BYTES;
 
 impl MessageDecoder {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Bytes currently buffered (never exceeds
+    /// [`DECODER_MAX_BUFFERED_BYTES`]).
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// True after any illegal frame: terminal, discard the decoder
+    /// and close the session responsibility.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some()
+    }
+
+    fn poison(&mut self, why: &'static str) -> SessionError {
+        self.poisoned = Some(why);
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        SessionError::ProtocolViolation {
+            kind: None,
+            code: if why == "declared frame length exceeds cap" {
+                "FRAME_TOO_LARGE"
+            } else {
+                "MALFORMED_FRAME"
+            },
+            detail: why,
+        }
+    }
+
     /// Feed one chunk; returns every message completed by it (possibly
-    /// none, possibly several). On error the decoder is unusable and
-    /// must be discarded (the byte stream is desynchronised).
+    /// none, possibly several). On error the decoder is poisoned
+    /// terminally and must be discarded with the session.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Result<Message, SessionError>> {
-        self.buf.extend_from_slice(chunk);
+        if let Some(why) = self.poisoned {
+            return vec![Err(SessionError::ProtocolViolation {
+                kind: None,
+                code: "MALFORMED_FRAME",
+                detail: why,
+            })];
+        }
         let mut out = Vec::new();
+        let mut rest = chunk;
         loop {
-            if self.buf.len() < 4 {
+            // Top up only what the current frame still needs: first
+            // the 4-byte prefix, then exactly the declared payload.
+            // The buffer therefore never grows past one max frame,
+            // however large `chunk` is.
+            let want = if self.buf.len() < 4 {
+                4 - self.buf.len()
+            } else {
+                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
+                    as usize;
+                // Length validated before payload buffering.
+                if len == 0 {
+                    out.push(Err(self.poison("zero-length frame prefix")));
+                    return out;
+                }
+                if len > MAX_ENVELOPE_BYTES {
+                    out.push(Err(self.poison("declared frame length exceeds cap")));
+                    return out;
+                }
+                4 + len - self.buf.len()
+            };
+            if want > 0 {
+                if rest.is_empty() {
+                    break;
+                }
+                let take = want.min(rest.len());
+                self.buf.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                continue;
+            }
+            // Complete frame buffered: decode and deliver, or poison.
+            let frame: Vec<u8> = self.buf.drain(..).skip(4).collect();
+            match decode_message(&frame) {
+                Ok(message) => out.push(Ok(message)),
+                Err(_) => {
+                    out.push(Err(self.poison("message shorter than header")));
+                    return out;
+                }
+            }
+            if rest.is_empty() {
                 break;
             }
-            let len =
-                u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
-            if len == 0 || len > MAX_ENVELOPE_BYTES {
-                out.push(Err(SessionError::Malformed(
-                    "declared frame length out of range",
-                )));
-                self.buf.clear();
-                break;
-            }
-            if self.buf.len() < 4 + len {
-                break;
-            }
-            let frame: Vec<u8> = self.buf.drain(..4 + len).skip(4).collect();
-            out.push(decode_message(&frame));
         }
         out
+    }
+
+    /// EOF: a clean end has nothing buffered. A truncated tail is a
+    /// protocol violation — the partial frame is never delivered.
+    pub fn finish(mut self) -> Result<(), SessionError> {
+        if let Some(why) = self.poisoned {
+            return Err(SessionError::ProtocolViolation {
+                kind: None,
+                code: "MALFORMED_FRAME",
+                detail: why,
+            });
+        }
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(self.poison("truncated frame at end of stream"))
+        }
     }
 }
 
 /// Errors of the session channel layer.
+///
+/// Local vs peer responsibility (P0-08): [`SessionError::Oversize`]
+/// and [`SessionError::ReservedTag`] are *local send* refusals — the
+/// channel stays alive. [`SessionError::ProtocolViolation`] is a
+/// *received* illegal frame — terminal: the channel is ended, a
+/// [`SessionEvent::ProtocolViolation`] is emitted, and the running
+/// coordinator must close the corresponding session responsibility.
+/// The two are never merged.
 #[derive(Debug)]
 pub enum SessionError {
-    /// Payload exceeds the channel cap. The channel stays alive.
+    /// Local payload exceeds the channel cap; refused before
+    /// enqueueing. The channel stays alive.
     Oversize {
         kind: ChannelKind,
         size: usize,
         cap: usize,
     },
-    /// Tag 0 is reserved for the channel hello.
+    /// Tag 0 is reserved for the channel hello (local send refusal).
     ReservedTag,
-    /// Malformed wire data from the peer.
+    /// Malformed data constructed locally (never peer bytes).
     Malformed(&'static str),
+    /// Received illegal frame (oversize, malformed structure, hello
+    /// after open, sequence violation): terminal for the channel and
+    /// the session responsibility. `code` is the PROTOCOL-v1 §8 code.
+    ProtocolViolation {
+        kind: Option<ChannelKind>,
+        code: &'static str,
+        detail: &'static str,
+    },
     /// Channel sender was closed (locally half-closed or aborted).
     ChannelClosed { kind: ChannelKind },
     /// The underlying QUIC transport failed / connection is gone.
@@ -262,6 +373,34 @@ pub enum SessionError {
     OpenRejected(&'static str),
 }
 
+impl SessionError {
+    /// PROTOCOL-v1 §8 semantics (裁决 6.4 registry in
+    /// `docs/ERROR-CODE-MAPPING.md`).
+    pub fn protocol_code(&self) -> &'static str {
+        match self {
+            SessionError::Oversize { .. } => "FRAME_TOO_LARGE",
+            SessionError::ReservedTag | SessionError::Malformed(_) => "MALFORMED_FRAME",
+            SessionError::ProtocolViolation { code, .. } => code,
+            SessionError::ChannelClosed { .. } => "SESSION_EXPIRED",
+            SessionError::Transport(e) => e.protocol_code(),
+            SessionError::OpenTimeout => "FRAME_TIMEOUT",
+            SessionError::OpenRejected(_) => "MALFORMED_FRAME",
+        }
+    }
+
+    /// True when the session responsibility must close terminally:
+    /// received illegal frames and illegal open handshakes. Local
+    /// send refusals and ordinary transport loss are not protocol
+    /// violations (transport loss follows the recovery path).
+    pub fn is_terminal_violation(&self) -> bool {
+        match self {
+            SessionError::ProtocolViolation { .. } | SessionError::OpenRejected(_) => true,
+            SessionError::Transport(e) => e.is_protocol_violation(),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -270,6 +409,9 @@ impl fmt::Display for SessionError {
             }
             SessionError::ReservedTag => f.write_str("tag 0 is reserved for channel hello"),
             SessionError::Malformed(why) => write!(f, "malformed message: {why}"),
+            SessionError::ProtocolViolation { kind, code, detail } => {
+                write!(f, "protocol violation {code} on {kind:?}: {detail}")
+            }
             SessionError::ChannelClosed { kind } => write!(f, "{kind} channel is closed"),
             SessionError::Transport(e) => write!(f, "transport error: {e}"),
             SessionError::OpenTimeout => f.write_str("channel open timed out"),
@@ -338,6 +480,34 @@ impl FrameReceiver for QuicRecvStream {
     }
 }
 
+/// In-memory pipe depth per channel direction. With the per-frame
+/// envelope cap enforced below, the receive window is bounded by
+/// `MEMORY_PIPE_CAPACITY * MAX_ENVELOPE_BYTES` — a peer cannot grow
+/// it (P0-08 receive-window budget, same discipline as QUIC flow
+/// control on the production path).
+pub const MEMORY_PIPE_CAPACITY: usize = 16;
+
+/// Validate one envelope at a real receive/send entry: non-empty and
+/// within the frozen envelope cap, checked before any further
+/// allocation or delivery.
+fn check_envelope(frame: &[u8]) -> Result<(), SessionError> {
+    if frame.is_empty() {
+        return Err(SessionError::ProtocolViolation {
+            kind: None,
+            code: "MALFORMED_FRAME",
+            detail: "empty frame",
+        });
+    }
+    if frame.len() > MAX_ENVELOPE_BYTES {
+        return Err(SessionError::ProtocolViolation {
+            kind: None,
+            code: "FRAME_TOO_LARGE",
+            detail: "frame exceeds envelope cap",
+        });
+    }
+    Ok(())
+}
+
 /// In-memory framed channel (bounded: backpressure is real, a slow
 /// receiver fills the bound instead of unbounded memory).
 struct MemoryFrameSender {
@@ -346,6 +516,10 @@ struct MemoryFrameSender {
 
 impl FrameSender for MemoryFrameSender {
     fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()> {
+        // Local send refusal, same caps as the QUIC path.
+        if let Err(e) = check_envelope(frame) {
+            return Box::pin(async move { Err(e) });
+        }
         let frame = frame.to_vec();
         Box::pin(async move {
             match &self.tx {
@@ -369,7 +543,14 @@ struct MemoryFrameReceiver {
 
 impl FrameReceiver for MemoryFrameReceiver {
     fn recv_frame<'a>(&'a mut self) -> FrameFuture<'a, Option<Vec<u8>>> {
-        Box::pin(async move { Ok(self.rx.recv().await) })
+        Box::pin(async move {
+            match self.rx.recv().await {
+                // Received bytes are validated exactly like the QUIC
+                // path; an illegal frame is terminal, never delivered.
+                Some(frame) => check_envelope(&frame).map(|()| Some(frame)),
+                None => Ok(None),
+            }
+        })
     }
 }
 
@@ -413,12 +594,13 @@ pub enum SessionEvent {
     },
     /// Upper layer must release any logically-held keys/buttons now.
     ReleaseLogicalKeys,
-    /// A peer message over the channel cap was discarded; the channel
-    /// remains alive.
-    OversizeRejected {
+    /// A received illegal frame ended the channel terminally
+    /// (P0-08). The coordinator must close the session
+    /// responsibility; this is not a discard-and-continue signal.
+    ProtocolViolation {
         kind: ChannelKind,
-        size: usize,
-        cap: usize,
+        code: &'static str,
+        detail: &'static str,
     },
 }
 
@@ -444,7 +626,7 @@ pub struct ChannelStatsSnapshot {
     pub messages_received: u64,
     /// Desktop frames dropped by the drop-oldest policy (sender side).
     pub dropped_oldest: u64,
-    /// Oversize messages rejected (send-side refusal + recv discard).
+    /// Oversize messages rejected (local send refusal + received violation).
     pub oversize_rejected: u64,
     /// Missing sequence numbers observed by the receiver.
     pub seq_gap_messages: u64,
@@ -809,10 +991,25 @@ impl ChannelReceiver {
         self.stats.snapshot()
     }
 
-    /// Receive the next message. An oversize peer message is discarded
-    /// and reported as [`SessionError::Oversize`] (plus an
-    /// [`SessionEvent::OversizeRejected`]); call again for the next
-    /// message — the channel is still alive.
+    /// True once the receive direction ended (EOF, transport loss or
+    /// terminal protocol violation). An ended receiver must never be
+    /// pooled for a later session.
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Receive the next message.
+    ///
+    /// Received illegal frames are **terminal** (P0-08): oversize
+    /// payload, malformed structure, hello tag after open, sequence
+    /// zero/duplicate/regression, or a gap on a reliable channel end
+    /// the channel, emit [`SessionEvent::ProtocolViolation`] plus a
+    /// non-graceful `ChannelClosed`, and return
+    /// [`SessionError::ProtocolViolation`] once; later calls return
+    /// `Ok(None)`. Nothing illegal is delivered or silently
+    /// discarded-and-continued. (Local send oversize is the opposite
+    /// responsibility: refused, channel alive — see
+    /// [`ChannelSender::send`].)
     pub async fn recv(&mut self) -> Result<Option<Message>, SessionError> {
         if self.ended {
             return Ok(None);
@@ -833,6 +1030,16 @@ impl ChannelReceiver {
             }
             Err(e) => {
                 self.ended = true;
+                if e.is_terminal_violation() {
+                    emit(
+                        &self.events,
+                        SessionEvent::ProtocolViolation {
+                            kind: self.kind,
+                            code: e.protocol_code(),
+                            detail: "illegal frame from transport",
+                        },
+                    );
+                }
                 emit(
                     &self.events,
                     SessionEvent::ChannelClosed {
@@ -844,30 +1051,20 @@ impl ChannelReceiver {
                 return Err(e);
             }
         };
-        let message = decode_message(&envelope)?;
+        let message = match decode_message(&envelope) {
+            Ok(message) => message,
+            Err(_) => return Err(self.violate("MALFORMED_FRAME", "message shorter than header")),
+        };
         if message.tag == TAG_CHANNEL_HELLO {
-            return Err(SessionError::Malformed("hello tag after channel open"));
+            return Err(self.violate("MALFORMED_FRAME", "hello tag after channel open"));
         }
         if message.payload.len() > self.cap {
             self.stats.oversize_rejected.fetch_add(1, Ordering::Relaxed);
-            emit(
-                &self.events,
-                SessionEvent::OversizeRejected {
-                    kind: self.kind,
-                    size: message.payload.len(),
-                    cap: self.cap,
-                },
-            );
-            // Still advance seq tracking so the discard is not later
-            // miscounted as a sequence gap.
-            self.observe_seq(message.seq);
-            return Err(SessionError::Oversize {
-                kind: self.kind,
-                size: message.payload.len(),
-                cap: self.cap,
-            });
+            return Err(self.violate("FRAME_TOO_LARGE", "payload exceeds channel cap"));
         }
-        self.observe_seq(message.seq);
+        if let Err(detail) = self.check_seq(message.seq) {
+            return Err(self.violate("SEQUENCE_VIOLATION", detail));
+        }
         self.stats
             .bytes_received
             .fetch_add(message.payload.len() as u64, Ordering::Relaxed);
@@ -875,17 +1072,68 @@ impl ChannelReceiver {
         Ok(Some(message))
     }
 
-    fn observe_seq(&mut self, seq: u64) {
-        if let Some(last) = self.last_seq {
-            if seq > last + 1 {
-                self.stats
-                    .seq_gap_messages
-                    .fetch_add(seq - last - 1, Ordering::Relaxed);
+    /// Terminal protocol violation: end the channel, notify the
+    /// coordinator, and build the error to return exactly once.
+    fn violate(&mut self, code: &'static str, detail: &'static str) -> SessionError {
+        self.ended = true;
+        emit(
+            &self.events,
+            SessionEvent::ProtocolViolation {
+                kind: self.kind,
+                code,
+                detail,
+            },
+        );
+        emit(
+            &self.events,
+            SessionEvent::ChannelClosed {
+                kind: self.kind,
+                direction: Direction::Recv,
+                graceful: false,
+            },
+        );
+        SessionError::ProtocolViolation {
+            kind: Some(self.kind),
+            code,
+            detail,
+        }
+    }
+
+    /// Sequence discipline: starts at 1, strictly increasing.
+    /// Gaps are legal only on the lossy desktop channel (counted);
+    /// zero, duplicates, regressions and reliable-channel gaps are
+    /// sequence violations.
+    fn check_seq(&mut self, seq: u64) -> Result<(), &'static str> {
+        if seq == 0 {
+            return Err("sequence number zero");
+        }
+        match self.last_seq {
+            None => {
+                if seq != 1 && !self.kind.is_lossy() {
+                    return Err("first sequence number is not 1");
+                }
+                if seq > 1 {
+                    self.stats
+                        .seq_gap_messages
+                        .fetch_add(seq - 1, Ordering::Relaxed);
+                }
+            }
+            Some(last) => {
+                if seq <= last {
+                    return Err("duplicate or regressing sequence number");
+                }
+                if seq > last + 1 {
+                    if !self.kind.is_lossy() {
+                        return Err("sequence gap on reliable channel");
+                    }
+                    self.stats
+                        .seq_gap_messages
+                        .fetch_add(seq - last - 1, Ordering::Relaxed);
+                }
             }
         }
-        if self.last_seq.is_none_or(|last| seq > last) {
-            self.last_seq = Some(seq);
-        }
+        self.last_seq = Some(seq);
+        Ok(())
     }
 }
 
@@ -988,8 +1236,8 @@ impl Session {
         let mut a_streams: [Option<StreamPair>; 4] = [None, None, None, None];
         let mut b_streams: [Option<StreamPair>; 4] = [None, None, None, None];
         for kind in ChannelKind::ALL {
-            let (a_tx, b_rx) = mpsc::channel::<Vec<u8>>(64);
-            let (b_tx, a_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (a_tx, b_rx) = mpsc::channel::<Vec<u8>>(MEMORY_PIPE_CAPACITY);
+            let (b_tx, a_rx) = mpsc::channel::<Vec<u8>>(MEMORY_PIPE_CAPACITY);
             a_streams[kind.index()] = Some((
                 Box::new(MemoryFrameSender { tx: Some(a_tx) }),
                 Box::new(MemoryFrameReceiver { rx: a_rx }),
@@ -1330,7 +1578,7 @@ mod tests {
         let bad = ((MAX_ENVELOPE_BYTES + 1) as u32).to_be_bytes();
         assert!(matches!(
             decoder.feed(&bad).as_slice(),
-            [Err(SessionError::Malformed(_))]
+            [Err(SessionError::ProtocolViolation { .. })]
         ));
     }
 
@@ -1366,6 +1614,192 @@ mod tests {
         }
         assert!(saw_closed);
         assert_eq!(b.state(), SessionState::Closed);
+    }
+
+    // ---- P0-08 attack-class tests ----
+
+    #[test]
+    fn decoder_oversize_header_terminal_and_poisoned() {
+        let mut decoder = MessageDecoder::new();
+        // Declared length far beyond cap: rejected from prefix alone.
+        let out = decoder.feed(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            out.as_slice(),
+            [Err(SessionError::ProtocolViolation {
+                code: "FRAME_TOO_LARGE",
+                ..
+            })]
+        ));
+        assert!(decoder.is_poisoned());
+        assert_eq!(decoder.buffered_len(), 0);
+        // Poisoned: even a valid frame afterwards is never delivered.
+        let body = encode_message(1, 1, b"ok");
+        let mut wire = (body.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(&body);
+        let out = decoder.feed(&wire);
+        assert!(matches!(
+            out.as_slice(),
+            [Err(SessionError::ProtocolViolation { .. })]
+        ));
+        // Zero-length prefix is malformed, also terminal.
+        let mut decoder = MessageDecoder::new();
+        let out = decoder.feed(&0u32.to_be_bytes());
+        assert!(matches!(
+            out.as_slice(),
+            [Err(SessionError::ProtocolViolation {
+                code: "MALFORMED_FRAME",
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn decoder_window_budget_never_exceeded() {
+        // Window exhaustion attack: one gigantic chunk declaring a
+        // max-size frame that never completes within the chunk, then
+        // endless continuation bytes. Buffered bytes stay within one
+        // max frame; surplus parses as next frames and poisons.
+        let mut decoder = MessageDecoder::new();
+        let mut chunk = (MAX_ENVELOPE_BYTES as u32).to_be_bytes().to_vec();
+        chunk.resize(4 + MAX_ENVELOPE_BYTES, 0xAB);
+        let out = decoder.feed(&chunk);
+        // Frame completed but body is garbage header-wise? tag/seq
+        // decode succeeds structurally; payload delivered once.
+        assert_eq!(out.len(), 1);
+        assert!(decoder.buffered_len() <= DECODER_MAX_BUFFERED_BYTES);
+        // Incomplete max frame: buffer caps at budget, no growth
+        // beyond it however much is fed.
+        let mut decoder = MessageDecoder::new();
+        let mut chunk = (MAX_ENVELOPE_BYTES as u32).to_be_bytes().to_vec();
+        chunk.resize(1024, 1);
+        assert!(decoder.feed(&chunk).is_empty());
+        assert_eq!(decoder.buffered_len(), 1024);
+        // Feed 4 MiB more: first completes the frame, the rest is
+        // parsed as following frames (illegal) — never buffered whole.
+        let out = decoder.feed(&vec![0xFFu8; 4 * 1024 * 1024]);
+        assert!(decoder.buffered_len() <= DECODER_MAX_BUFFERED_BYTES);
+        assert!(out
+            .iter()
+            .any(|r| matches!(r, Err(SessionError::ProtocolViolation { .. }))));
+        assert!(decoder.is_poisoned());
+    }
+
+    #[test]
+    fn decoder_truncated_tail_never_delivered() {
+        let body = encode_message(1, 1, b"hello");
+        let mut wire = (body.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(&body[..5]); // truncated payload
+        let mut decoder = MessageDecoder::new();
+        assert!(
+            decoder.feed(&wire).is_empty(),
+            "partial frame not delivered"
+        );
+        let err = decoder.finish().expect_err("truncated tail must error");
+        assert_eq!(err.protocol_code(), "MALFORMED_FRAME");
+        // Clean EOF is fine.
+        let decoder = MessageDecoder::new();
+        assert!(decoder.finish().is_ok());
+    }
+
+    fn raw_receiver(
+        kind: ChannelKind,
+        cap: usize,
+    ) -> (
+        mpsc::Sender<Vec<u8>>,
+        ChannelReceiver,
+        mpsc::UnboundedReceiver<SessionEvent>,
+    ) {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(MEMORY_PIPE_CAPACITY);
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let receiver = ChannelReceiver {
+            kind,
+            stream: Box::new(MemoryFrameReceiver { rx }),
+            stats: Arc::new(ChannelStats::default()),
+            cap,
+            last_seq: None,
+            ended: false,
+            events: events_tx,
+        };
+        (tx, receiver, events_rx)
+    }
+
+    #[tokio::test]
+    async fn receiver_illegal_frames_terminal_with_event() {
+        // Oversize payload from peer.
+        let (tx, mut recv, mut events) = raw_receiver(ChannelKind::File, 16);
+        tx.send(encode_message(2, 1, &[1u8; 100])).await.unwrap();
+        tx.send(encode_message(2, 2, b"ok")).await.unwrap();
+        let err = recv.recv().await.expect_err("oversize is terminal");
+        assert_eq!(err.protocol_code(), "FRAME_TOO_LARGE");
+        assert!(recv.is_ended());
+        assert!(
+            recv.recv().await.unwrap().is_none(),
+            "nothing after violation"
+        );
+        let mut saw_violation = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                SessionEvent::ProtocolViolation {
+                    code: "FRAME_TOO_LARGE",
+                    ..
+                }
+            ) {
+                saw_violation = true;
+            }
+        }
+        assert!(saw_violation, "coordinator must be notified");
+
+        // Hello tag after open, short header, seq violations.
+        for (frame, code) in [
+            (
+                encode_message(TAG_CHANNEL_HELLO, 1, &[0]),
+                "MALFORMED_FRAME",
+            ),
+            (vec![0u8; 5], "MALFORMED_FRAME"),
+            (encode_message(2, 0, b"x"), "SEQUENCE_VIOLATION"),
+            (encode_message(2, 7, b"x"), "SEQUENCE_VIOLATION"),
+        ] {
+            let (tx, mut recv, _events) = raw_receiver(ChannelKind::Control, 1024);
+            tx.send(frame).await.unwrap();
+            let err = recv.recv().await.expect_err("illegal frame terminal");
+            assert_eq!(err.protocol_code(), code);
+            assert!(recv.is_ended());
+        }
+        // Duplicate seq on reliable channel; gap on reliable channel.
+        let (tx, mut recv, _e) = raw_receiver(ChannelKind::Input, 1024);
+        tx.send(encode_message(2, 1, b"a")).await.unwrap();
+        tx.send(encode_message(2, 1, b"b")).await.unwrap();
+        assert!(recv.recv().await.unwrap().is_some());
+        assert_eq!(
+            recv.recv()
+                .await
+                .expect_err("duplicate seq")
+                .protocol_code(),
+            "SEQUENCE_VIOLATION"
+        );
+        let (tx, mut recv, _e) = raw_receiver(ChannelKind::Input, 1024);
+        tx.send(encode_message(2, 1, b"a")).await.unwrap();
+        tx.send(encode_message(2, 3, b"b")).await.unwrap();
+        assert!(recv.recv().await.unwrap().is_some());
+        assert_eq!(
+            recv.recv().await.expect_err("reliable gap").protocol_code(),
+            "SEQUENCE_VIOLATION"
+        );
+        // Desktop gap is legal (drop-oldest) and counted.
+        let (tx, mut recv, _e) = raw_receiver(ChannelKind::Desktop, 1024);
+        tx.send(encode_message(2, 1, b"a")).await.unwrap();
+        tx.send(encode_message(2, 5, b"b")).await.unwrap();
+        assert!(recv.recv().await.unwrap().is_some());
+        assert!(recv.recv().await.unwrap().is_some());
+        assert_eq!(recv.stats().seq_gap_messages, 3);
+        // Envelope beyond frozen cap at the memory entry.
+        let (tx, mut recv, _e) = raw_receiver(ChannelKind::File, usize::MAX);
+        tx.send(vec![0u8; MAX_ENVELOPE_BYTES + 1]).await.unwrap();
+        assert_eq!(
+            recv.recv().await.expect_err("envelope cap").protocol_code(),
+            "FRAME_TOO_LARGE"
+        );
     }
 
     #[tokio::test]

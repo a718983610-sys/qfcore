@@ -243,7 +243,7 @@ async fn reliable_channel_backpressures_without_loss() {
 
 #[tokio::test]
 #[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
-async fn oversize_rejected_without_disconnect() {
+async fn local_oversize_refused_received_oversize_terminal() {
     require_udp!();
     // Server cap deliberately tiny; client keeps protocol defaults.
     let server_config = SessionConfig {
@@ -271,8 +271,9 @@ async fn oversize_rejected_without_disconnect() {
     let msg = server_control.recv().await.expect("recv").expect("present");
     assert_eq!(msg.payload, b"ping");
 
-    // Receive-side discard: client sends 100 B file message (within
-    // client cap), server cap is 16 B -> discarded, channel alive.
+    // Receive-side violation (P0-08): client sends 100 B file message
+    // (within client cap), server cap is 16 B -> terminal protocol
+    // violation, channel ended, nothing further delivered.
     let file = client.sender(ChannelKind::File);
     file.send(2, vec![1u8; 100]).await.expect("file send");
     file.send(2, b"ok".to_vec()).await.expect("file send 2");
@@ -282,10 +283,19 @@ async fn oversize_rejected_without_disconnect() {
     let err = server_file
         .recv()
         .await
-        .expect_err("oversize peer message must be discarded");
-    assert!(matches!(err, SessionError::Oversize { .. }));
-    let msg = server_file.recv().await.expect("recv").expect("present");
-    assert_eq!(msg.payload, b"ok", "channel alive after oversize discard");
+        .expect_err("oversize peer message must be a terminal violation");
+    assert!(matches!(err, SessionError::ProtocolViolation { .. }));
+    assert_eq!(err.protocol_code(), "FRAME_TOO_LARGE");
+    assert!(err.is_terminal_violation());
+    assert!(server_file.is_ended());
+    assert!(
+        server_file
+            .recv()
+            .await
+            .expect("recv after violation")
+            .is_none(),
+        "nothing delivered after terminal violation"
+    );
     assert_eq!(server.stats(ChannelKind::File).oversize_rejected, 1);
 }
 

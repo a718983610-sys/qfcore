@@ -59,8 +59,9 @@ pub enum ServerError {
     Revoked,
     /// Registration proof or identity check failed.
     RegistrationDenied(String),
-    /// Malformed control message.
-    Protocol(String),
+    /// Illegal peer protocol data; `code` is the PROTOCOL-v1 §8
+    /// code (MALFORMED_FRAME / INCOMPATIBLE_VERSION / ...).
+    Protocol { code: &'static str, detail: String },
     /// Error reported by the peer over the wire.
     Remote { code: String, detail: String },
     /// Transport failure.
@@ -70,6 +71,8 @@ pub enum ServerError {
 }
 
 impl ServerError {
+    /// QFCT wire code sent to the peer. Matchmaking codes are QFCT
+    /// extensions, registered in `docs/ERROR-CODE-MAPPING.md`.
     pub fn code(&self) -> &str {
         match self {
             Self::DeviceOffline => "DEVICE_OFFLINE",
@@ -79,10 +82,49 @@ impl ServerError {
             Self::Timeout => "TIMEOUT",
             Self::Revoked => "REVOKED",
             Self::RegistrationDenied(_) => "REGISTRATION_DENIED",
-            Self::Protocol(_) => "PROTOCOL",
+            Self::Protocol { code, .. } => code,
             Self::Remote { code, .. } => code,
             Self::Transport(_) => "TRANSPORT",
             Self::Config(_) => "CONFIG",
+        }
+    }
+
+    /// Illegal peer protocol data (default §8 code MALFORMED_FRAME).
+    pub fn protocol(detail: impl Into<String>) -> Self {
+        Self::Protocol {
+            code: "MALFORMED_FRAME",
+            detail: detail.into(),
+        }
+    }
+
+    /// PROTOCOL-v1 §8 semantics for every variant (裁决 6.4 registry
+    /// in `docs/ERROR-CODE-MAPPING.md`). QFCT matchmaking extensions
+    /// keep their distinct wire codes via `code()` and register
+    /// against the nearest §8 meaning here; identity refusal, Closed
+    /// terminal, lease/timeout, network failure and illegal protocol
+    /// are never merged.
+    pub fn protocol_code(&self) -> &str {
+        match self {
+            // Device unreachable: no live transport to it.
+            Self::DeviceOffline => "TRANSPORT_LOST",
+            // Authenticated but not allowed / busy / agent refused:
+            // policy, not identity absence.
+            Self::Unauthorized | Self::DeviceBusy | Self::AgentRejected => "POLICY_DENIED",
+            Self::Timeout => "FRAME_TIMEOUT",
+            Self::Revoked => "DEVICE_REVOKED",
+            // Registration identity proof failed: authentication
+            // required/failed, distinct from policy denial.
+            Self::RegistrationDenied(_) => "AUTH_REQUIRED",
+            Self::Protocol { code, .. } => code,
+            Self::Remote { code, .. } => {
+                if qfcore_protocol::frame::is_protocol_error_code(code) {
+                    code
+                } else {
+                    "POLICY_DENIED"
+                }
+            }
+            Self::Transport(_) => "TRANSPORT_LOST",
+            Self::Config(_) => "ERROR_CODE_UNSPECIFIED",
         }
     }
 }
@@ -97,7 +139,7 @@ impl fmt::Display for ServerError {
             Self::Timeout => write!(f, "operation timed out"),
             Self::Revoked => write!(f, "revoked"),
             Self::RegistrationDenied(m) => write!(f, "registration denied: {m}"),
-            Self::Protocol(m) => write!(f, "protocol error: {m}"),
+            Self::Protocol { code, detail } => write!(f, "protocol error {code}: {detail}"),
             Self::Remote { code, detail } => write!(f, "{code}: {detail}"),
             Self::Transport(e) => write!(f, "transport error: {e}"),
             Self::Config(m) => write!(f, "config error: {m}"),
@@ -115,7 +157,10 @@ impl From<TransportError> for ServerError {
 
 impl From<wire::WireError> for ServerError {
     fn from(error: wire::WireError) -> Self {
-        Self::Protocol(error.to_string())
+        Self::Protocol {
+            code: error.protocol_code(),
+            detail: error.to_string(),
+        }
     }
 }
 
@@ -716,7 +761,7 @@ fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
 
 async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
     let (conn, mut control_recv) = conn_state(&session)
-        .ok_or_else(|| ServerError::Protocol("channel receivers already taken".into()))?;
+        .ok_or_else(|| ServerError::protocol("channel receivers already taken"))?;
     let first = match tokio::time::timeout(shared.channel_timeout, control_recv.recv()).await {
         Ok(Ok(Some(message))) => message,
         Ok(Ok(None)) => return Err(ServerError::Transport("control channel closed".into())),
@@ -728,9 +773,8 @@ async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
         msg::REGISTER_REQ => handle_agent(session, conn, control_recv, reader, shared).await,
         msg::AUTH_REQ => handle_controller(session, conn, control_recv, reader, shared).await,
         _ => {
-            let err = ServerError::Protocol(
-                "first control message must be REGISTER_REQ or AUTH_REQ".into(),
-            );
+            let err =
+                ServerError::protocol("first control message must be REGISTER_REQ or AUTH_REQ");
             send_error(&conn.control_send, &err).await;
             Err(err)
         }
@@ -958,7 +1002,7 @@ async fn register_agent(
     };
     let (kind, mut proof_reader) = Reader::new(&message.payload)?;
     if kind != msg::REGISTER_PROOF {
-        return Err(ServerError::Protocol("expected registration proof".into()));
+        return Err(ServerError::protocol("expected registration proof"));
     }
     let proof = proof_reader.bytes()?;
     proof_reader.finish()?;
@@ -1242,16 +1286,16 @@ async fn open_session(
             has_unknown_security_field: false,
         };
         let issued = IssuedAuthorization::issue(payload, &shared.issuer_signing_key)
-            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+            .map_err(|e| ServerError::protocol(e.reason()))?;
         let verified = verify_issued_authorization(
             &issued,
             &shared.issuer_signing_key.verifying_key(),
             now,
             &mut inner.credential_registry,
         )
-        .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+        .map_err(|e| ServerError::protocol(e.reason()))?;
         let snapshot = AuthorizationSnapshot::verified(&verified)
-            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+            .map_err(|e| ServerError::protocol(e.reason()))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(None);
         inner.sessions.insert(
@@ -1463,7 +1507,12 @@ fn spawn_relay_supervisor(
             controller_conn.sender(index).clear_pending();
             agent_conn.sender(index).clear_pending();
         }
-        if controller_back.iter().all(|r| r.is_some()) {
+        // P0-08: a receiver ended by EOF/violation is never pooled
+        // for the next session; only live receivers return.
+        if controller_back
+            .iter()
+            .all(|r| r.as_ref().is_some_and(|r| !r.is_ended()))
+        {
             controller_conn
                 .return_receivers([
                     controller_back[0].take().expect("checked"),
@@ -1472,7 +1521,10 @@ fn spawn_relay_supervisor(
                 ])
                 .await;
         }
-        if agent_back.iter().all(|r| r.is_some()) {
+        if agent_back
+            .iter()
+            .all(|r| r.as_ref().is_some_and(|r| !r.is_ended()))
+        {
             agent_conn
                 .return_receivers([
                     agent_back[0].take().expect("checked"),

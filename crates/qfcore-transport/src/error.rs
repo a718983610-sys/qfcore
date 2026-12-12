@@ -80,6 +80,35 @@ impl fmt::Display for TransportError {
     }
 }
 
+impl TransportError {
+    /// PROTOCOL-v1 §8 semantics (裁决 6.4 registry in
+    /// `docs/ERROR-CODE-MAPPING.md`). Illegal peer frames keep their
+    /// own codes; network failure is `TRANSPORT_LOST`, never merged
+    /// with protocol violations. Local configuration failures
+    /// (certificate generation, invalid values) have no wire meaning.
+    pub const fn protocol_code(&self) -> &'static str {
+        match self {
+            Self::FrameTooLarge { .. } => "FRAME_TOO_LARGE",
+            Self::MalformedFrame(_) => "MALFORMED_FRAME",
+            Self::HandshakeTimeout { .. } => "FRAME_TIMEOUT",
+            Self::Io(_)
+            | Self::Connect(_)
+            | Self::Connection(_)
+            | Self::Tls(_)
+            | Self::UnexpectedEndOfStream
+            | Self::StreamClosed
+            | Self::ZeroRttRejected => "TRANSPORT_LOST",
+            Self::Certificate(_) | Self::InvalidValue(_) => "ERROR_CODE_UNSPECIFIED",
+        }
+    }
+
+    /// True when the peer sent an illegal frame: the session
+    /// responsibility must close terminally (P0-08), not retry/discard.
+    pub const fn is_protocol_violation(&self) -> bool {
+        matches!(self, Self::FrameTooLarge { .. } | Self::MalformedFrame(_))
+    }
+}
+
 impl Error for TransportError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {

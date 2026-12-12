@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use qfcore_protocol::file_transfer::{read_chunk_at, ConfirmedBitmap, FileReceiver, Manifest};
 use qfcore_protocol::path_policy::{PathAccess, PathAllowlist};
 
-use crate::error::{AgentError, AgentResult};
+use crate::error::{AgentError, AgentResult, FileFailure};
 
 /// Decides whether a controller-supplied relative path may be used,
 /// and resolves it to a real filesystem path.
@@ -54,8 +54,11 @@ pub struct AllowlistPathPolicy {
 
 impl AllowlistPathPolicy {
     pub fn new(read_roots: &[PathBuf], write_roots: &[PathBuf]) -> AgentResult<Self> {
-        let allowlist = PathAllowlist::new(read_roots, write_roots)
-            .map_err(|e| AgentError::File(format!("allowlist roots unusable: {e}")))?;
+        let allowlist = PathAllowlist::new(read_roots, write_roots).map_err(|e| {
+            AgentError::File(FileFailure::Policy(format!(
+                "allowlist roots unusable: {e}"
+            )))
+        })?;
         Ok(Self { allowlist })
     }
 
@@ -75,10 +78,10 @@ impl AllowlistPathPolicy {
             PathAccess::Write => self.allowlist.write_roots(),
         };
         if roots.is_empty() {
-            return Err(AgentError::File(format!(
+            return Err(AgentError::File(FileFailure::Policy(format!(
                 "path denied ({} PATH_NOT_ALLOWLISTED): {relative}",
                 access.as_str()
-            )));
+            ))));
         }
         let mut last_err = None;
         for root in roots {
@@ -95,11 +98,11 @@ impl AllowlistPathPolicy {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(AgentError::File(
+        Err(AgentError::File(FileFailure::Policy(
             last_err
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "path denied".into()),
-        ))
+        )))
     }
 }
 
@@ -111,7 +114,9 @@ impl PathPolicy for AllowlistPathPolicy {
     fn resolve_write_dir(&self, relative: &str) -> AgentResult<PathBuf> {
         let resolved = self.resolve(PathAccess::Write, relative)?;
         if !resolved.is_dir() {
-            return Err(AgentError::File("upload target is not a directory".into()));
+            return Err(AgentError::File(FileFailure::Resource(
+                "upload target is not a directory".into(),
+            )));
         }
         Ok(resolved)
     }
@@ -235,7 +240,9 @@ impl<P: PathPolicy> FileService<P> {
     pub fn list_dir(&self, relative: &str) -> AgentResult<Vec<DirEntryInfo>> {
         let dir = self.policy.resolve_read(relative)?;
         if !dir.is_dir() {
-            return Err(AgentError::File("not a directory".into()));
+            return Err(AgentError::File(FileFailure::Resource(
+                "not a directory".into(),
+            )));
         }
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
@@ -257,12 +264,14 @@ impl<P: PathPolicy> FileService<P> {
     pub fn begin_download(&mut self, relative: &str) -> AgentResult<Manifest> {
         let path = self.policy.resolve_read(relative)?;
         if !path.is_file() {
-            return Err(AgentError::File("not a regular file".into()));
+            return Err(AgentError::File(FileFailure::Resource(
+                "not a regular file".into(),
+            )));
         }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| AgentError::File("file has no name".into()))?;
+            .ok_or_else(|| AgentError::File(FileFailure::Resource("file has no name".into())))?;
         let manifest = match self.policy.allowlist() {
             Some(allowlist) => Manifest::from_file_authorized(&path, &name, allowlist)?,
             None => Manifest::from_file(&path, &name)?,
@@ -280,14 +289,13 @@ impl<P: PathPolicy> FileService<P> {
     /// Read one download chunk. Out-of-range index is an error here
     /// (the protocol helper returns empty; the service is stricter).
     pub fn download_chunk(&self, transfer_id: [u8; 16], index: u32) -> AgentResult<Vec<u8>> {
-        let state = self
-            .downloads
-            .get(&transfer_id)
-            .ok_or_else(|| AgentError::File("unknown download transfer".into()))?;
+        let state = self.downloads.get(&transfer_id).ok_or_else(|| {
+            AgentError::File(FileFailure::Resource("unknown download transfer".into()))
+        })?;
         if index >= state.manifest.chunk_count() {
-            return Err(AgentError::File(format!(
+            return Err(AgentError::File(FileFailure::Resource(format!(
                 "chunk index {index} out of range"
-            )));
+            ))));
         }
         let mut file = File::open(&state.path)?;
         Ok(read_chunk_at(&mut file, state.manifest.file_len, index)?)
@@ -309,9 +317,9 @@ impl<P: PathPolicy> FileService<P> {
                 || current.file_len != manifest.file_len
                 || current.file_name != manifest.file_name
             {
-                return Err(AgentError::File(
+                return Err(AgentError::File(FileFailure::Integrity(
                     "transfer id reused with a different manifest".into(),
-                ));
+                )));
             }
             return Ok(existing.bitmap.missing());
         }
@@ -342,10 +350,9 @@ impl<P: PathPolicy> FileService<P> {
         index: u32,
         data: &[u8],
     ) -> AgentResult<u32> {
-        let state = self
-            .uploads
-            .get_mut(&transfer_id)
-            .ok_or_else(|| AgentError::File("unknown upload transfer".into()))?;
+        let state = self.uploads.get_mut(&transfer_id).ok_or_else(|| {
+            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
+        })?;
         state.receiver.write_chunk(index, data)?;
         state.bitmap.set(index);
         Ok(state.bitmap.missing().len() as u32)
@@ -353,20 +360,18 @@ impl<P: PathPolicy> FileService<P> {
 
     /// Confirmed-chunk bitmap for resume negotiation.
     pub fn upload_bitmap(&self, transfer_id: [u8; 16]) -> AgentResult<ConfirmedBitmap> {
-        let state = self
-            .uploads
-            .get(&transfer_id)
-            .ok_or_else(|| AgentError::File("unknown upload transfer".into()))?;
+        let state = self.uploads.get(&transfer_id).ok_or_else(|| {
+            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
+        })?;
         Ok(state.bitmap.clone())
     }
 
     /// Finish: all chunks confirmed + whole-file hash verified by the
     /// receiver, then atomic rename into place.
     pub fn finish_upload(&mut self, transfer_id: [u8; 16]) -> AgentResult<[u8; 32]> {
-        let mut state = self
-            .uploads
-            .remove(&transfer_id)
-            .ok_or_else(|| AgentError::File("unknown upload transfer".into()))?;
+        let mut state = self.uploads.remove(&transfer_id).ok_or_else(|| {
+            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
+        })?;
         Ok(state.receiver.finish()?)
     }
 
