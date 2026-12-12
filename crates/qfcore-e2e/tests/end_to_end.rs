@@ -404,6 +404,9 @@ async fn exercise_flow(
         .await
         .expect("close within timeout")
         .expect("close session");
+    // A caller may close the connection immediately after the close
+    // future resolves. The terminal decision must already be delivered.
+    controller.close();
     for _ in 0..100 {
         if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
             break;

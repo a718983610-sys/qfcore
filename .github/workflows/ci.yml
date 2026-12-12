@@ -54,7 +54,7 @@ on:
   push:
     branches: [feat/s01-foundation, feat/s02-auth, 'feat/s02-*', feat/s03-quic, 'feat/s03-*', feat/s04-win, 'feat/s04-*', 'feat/s05-*', 'feat/k-*']
   pull_request:
-    branches: [main]
+    branches: [main, 'feat/k-integration']
   workflow_dispatch:
 
 permissions:

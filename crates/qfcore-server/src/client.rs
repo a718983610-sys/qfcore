@@ -49,14 +49,11 @@ impl Channel {
     }
 
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>> {
-        let mut recv = self
-            .recv
-            .lock()
-            .await
-            .take()
+        let mut guard = self.recv.lock().await;
+        let recv = guard
+            .as_mut()
             .ok_or_else(|| ServerError::protocol("channel receiver in use"))?;
         let result = recv.recv().await;
-        *self.recv.lock().await = Some(recv);
         match result {
             Ok(Some(m)) => Ok(m.payload),
             Ok(None) => Err(ServerError::Transport("channel closed".into())),
@@ -304,6 +301,7 @@ pub struct ControllerClient;
 pub struct SessionChannels {
     session: Session,
     control_send: ChannelSender,
+    control_recv: ChannelReceiver,
     pub session_id: [u8; 16],
     pub generation: u64,
     /// Single-use recovery token (P0-11), rotated per recovery.
@@ -325,18 +323,33 @@ impl SessionChannels {
     }
 
     /// Explicit clean close: SESSION_CLOSE must be written to the
-    /// stream before the connection closes. Fire-and-forget raced
-    /// teardown, the queued message was discarded, and the server
-    /// parked the session for recovery instead of freeing the
-    /// device (CI fix9).
-    pub async fn close(self) {
+    /// stream and acknowledged by the server before the connection
+    /// closes. Fire-and-forget raced teardown, the queued message
+    /// was discarded, and the server parked the session for
+    /// recovery instead of freeing the device (CI fix9).
+    pub async fn close(mut self) -> Result<()> {
         let mut w = Writer::new(msg::SESSION_CLOSE);
         w.str("controller helper closing");
-        if let Ok(seq) = self.control_send.send_qfct(w.finish()).await {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), self.control_send.flush(seq)).await;
-        }
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let seq = self
+                .control_send
+                .send_qfct(w.finish())
+                .await
+                .map_err(|e| ServerError::Transport(e.to_string()))?;
+            self.control_send
+                .flush(seq)
+                .await
+                .map_err(|e| ServerError::Transport(e.to_string()))?;
+            let bytes = recv_qfct(&mut self.control_recv).await?;
+            let mut reader = expect_ok(&bytes, msg::SESSION_CLOSED)?;
+            reader.str()?;
+            reader.finish()?;
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(ServerError::Timeout));
         self.session.close();
+        result
     }
 }
 
@@ -458,10 +471,45 @@ impl ControllerClient {
             file: make(ChannelKind::File)?,
             session,
             control_send,
+            control_recv,
             session_id,
             generation,
             recovery_token,
             granted,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_helper_receive_keeps_channel_available() {
+        let (session, peer) = Session::pair_memory(SessionConfig::default());
+        let mut channel = Channel {
+            send: session.sender(ChannelKind::File),
+            recv: Arc::new(Mutex::new(Some(
+                session.take_receiver(ChannelKind::File).unwrap(),
+            ))),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), channel.recv_frame())
+                .await
+                .is_err()
+        );
+        peer.sender(ChannelKind::File)
+            .send(HELPER_TAG, b"after timeout".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), channel.recv_frame())
+                .await
+                .expect("receive after cancellation")
+                .expect("channel was preserved"),
+            b"after timeout"
+        );
+        session.close();
+        peer.close();
     }
 }
