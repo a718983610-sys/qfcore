@@ -39,6 +39,7 @@ const ALL_CAPS: &[Capability] = &[
     Capability::FileWrite,
     Capability::ClipboardRead,
     Capability::ClipboardWrite,
+    Capability::AudioListen,
 ];
 
 /// Input backend that records into shared state the test can read
@@ -463,6 +464,85 @@ async fn exercise_flow(
         .expect("write-only set");
     assert_eq!(clipboard.text(), "write-only-ok");
     write_only.close().await.expect("write-only close");
+    for _ in 0..100 {
+        if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Audio (P1-07): independent `audio.listen` capability.
+    // A session without it is refused UNAUTHORIZED at the agent
+    // gate; with it, 20 ms PCM frames stream in seq order;
+    // reserved Opus format is refused explicitly.
+    let mut alice4 = connect_controller(handle, "alice").await;
+    let mut no_audio = tokio::time::timeout(
+        Duration::from_secs(10),
+        alice4.open_session("dev-1", &[Capability::ViewDesktop]),
+    )
+    .await
+    .expect("no-audio open within timeout")
+    .expect("no-audio open");
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        no_audio.desktop.start_audio_default(),
+    )
+    .await
+    .expect("no-audio start within timeout")
+    .expect_err("session without audio.listen must not start audio");
+    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+    no_audio.close().await.expect("no-audio close");
+    for _ in 0..100 {
+        if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut alice5 = connect_controller(handle, "alice").await;
+    let mut audio = tokio::time::timeout(
+        Duration::from_secs(10),
+        alice5.open_session("dev-1", &[Capability::ViewDesktop, Capability::AudioListen]),
+    )
+    .await
+    .expect("audio open within timeout")
+    .expect("audio open");
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        audio
+            .desktop
+            .start_audio_raw(qfcore_session::wire::AudioConfig {
+                format: qfcore_session::wire::audio_format::OPUS,
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+    )
+    .await
+    .expect("opus start within timeout")
+    .expect_err("reserved Opus format must be refused");
+    assert_eq!(err.code(), "AUDIO_FORMAT_UNSUPPORTED", "got {err}");
+    let running =
+        tokio::time::timeout(Duration::from_secs(10), audio.desktop.start_audio_default())
+            .await
+            .expect("audio start within timeout")
+            .expect("audio start");
+    assert_eq!(running.sample_rate, 48_000);
+    assert_eq!(running.channels, 2);
+    let mut last_seq: Option<u64> = None;
+    for _ in 0..5 {
+        let frame = tokio::time::timeout(Duration::from_secs(10), audio.next_audio_frame())
+            .await
+            .expect("audio frame within timeout")
+            .expect("audio frame");
+        assert_eq!(frame.pcm.len(), 3840, "20 ms 48 kHz stereo s16le");
+        assert_eq!(frame.timestamp_ms, frame.seq * 20);
+        if let Some(last) = last_seq {
+            assert_eq!(frame.seq, last + 1, "audio seq in order");
+        }
+        last_seq = Some(frame.seq);
+    }
+    audio.stop_audio().await.expect("audio stop");
+    audio.close().await.expect("audio close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

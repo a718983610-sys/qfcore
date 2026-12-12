@@ -3,7 +3,8 @@
 //! A verified handshake (`authorized`) is only the entry ticket:
 //! every protected operation the agent executes — desktop view,
 //! keyboard, pointer, file read, file write, clipboard read/write,
-//! session recovery — must pass [`authorize`] immediately before
+//! audio listen, session recovery — must pass [`authorize`]
+//! immediately before
 //! execution. The check consumes the live session facts: agent
 //! state, revocation, handshake authorization, lease validity,
 //! generation and granted capability. Lease expiry, revocation or
@@ -11,9 +12,8 @@
 //! if no teardown notice ever arrives; there is no execution path
 //! that bypasses this gate.
 //!
-//! Clipboard has no channel yet; its operations are defined here
-//! so the future channel inherits the same gate (direction-split
-//! capabilities, never a combined clipboard grant).
+//! Clipboard directions and audio listen are independent
+//! capabilities, never combined into a broader grant.
 
 use qfcore_protocol::Capability;
 
@@ -33,6 +33,7 @@ pub enum ProtectedOp {
     FileWrite,
     ClipboardRead,
     ClipboardWrite,
+    AudioListen,
     Recover,
 }
 
@@ -46,6 +47,7 @@ impl ProtectedOp {
             ProtectedOp::FileWrite => Some(Capability::FileWrite),
             ProtectedOp::ClipboardRead => Some(Capability::ClipboardRead),
             ProtectedOp::ClipboardWrite => Some(Capability::ClipboardWrite),
+            ProtectedOp::AudioListen => Some(Capability::AudioListen),
             ProtectedOp::Recover => None,
         }
     }

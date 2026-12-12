@@ -10,6 +10,7 @@
 //! `agent` module docs for TODOs).
 
 pub mod agent;
+pub mod audio;
 pub mod authz;
 pub mod capture;
 pub mod clipboard;
@@ -26,6 +27,7 @@ pub use agent::{
     run_client, run_session, Agent, AgentConfig, AgentIdentity, AgentState, CleanupItem,
     CleanupReport, CleanupStatus,
 };
+pub use audio::{AudioSource, MockAudioSource};
 pub use authz::{authorize, AuthzDeny, ProtectedOp, SessionAuthorization};
 pub use capture::{
     CaptureBackend, DisplayId, DisplayInfo, FrameRateLimiter, MockCaptureBackend, RawFrame, Scale,

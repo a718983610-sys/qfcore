@@ -75,6 +75,7 @@ enum Capability {
   CAPABILITY_FILE_READ = 6;
   CAPABILITY_FILE_WRITE = 7;
   reserved 8; // AUTOMATION_EXECUTE：未来独立自动化授权域保留，v1 禁止
+  CAPABILITY_AUDIO_LISTEN = 9; // audio.listen（P1-07，2026-12-12 整改新增）
 }
 
 // 输入事件类型。

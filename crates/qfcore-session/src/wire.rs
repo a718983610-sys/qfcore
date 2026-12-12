@@ -77,6 +77,16 @@
 //! 38 CLIPBOARD_SET_REQ {format, data}
 //! 39 CLIPBOARD_DATA    {format, data}
 //! 40 CLIPBOARD_SET_OK  {}
+//! 41 AUDIO_START_REQ {format, sample_rate, channels}
+//!                      (controller -> agent, desktop channel;
+//!                      needs `audio.listen`)
+//! 42 AUDIO_STOP_REQ  {} (controller -> agent, desktop channel)
+//! 43 AUDIO_FRAME     {seq, timestamp_ms, format, sample_rate,
+//!                      channels, pcm} (agent -> controller,
+//!                      desktop channel, 20 ms PCM frames)
+//! 44 AUDIO_START_OK  {format, sample_rate, channels}
+//!                      (agent -> controller: stream running with
+//!                      this negotiated shape; refusal is ERROR)
 //! ```
 //! Frames whose encoded payload fits one message keep the legacy
 //! DESKTOP_FRAME shape; larger frames (P1-03) are split into
@@ -92,6 +102,12 @@
 //! (implemented, capped at [`CLIPBOARD_TEXT_MAX_BYTES`]), formats
 //! 2 (image) and 3 (file list) are reserved and explicitly refused
 //! with `CLIPBOARD_FORMAT_UNSUPPORTED` until implemented.
+//! Audio (P1-07) rides the desktop (media) channel under the
+//! independent `audio.listen` capability: format 1 = PCM s16le
+//! (implemented, 20 ms frames), format 2 (Opus) is reserved and
+//! refused with `AUDIO_FORMAT_UNSUPPORTED`; an unavailable device
+//! source refuses with `AUDIO_UNAVAILABLE`. No capability is
+//! `UNAUTHORIZED` at the agent gate, never a silent stream.
 //! File paths are strings interpreted by the agent against its
 //! allow-list roots (relative paths resolve under a root; see the
 //! agent file service). Desktop codec 1 payload is the agent's
@@ -176,6 +192,17 @@ pub mod msg {
     pub const CLIPBOARD_DATA: u8 = 39;
     /// Agent -> controller: clipboard write applied.
     pub const CLIPBOARD_SET_OK: u8 = 40;
+    /// Controller -> agent: start audio {format, sample_rate,
+    /// channels} (desktop channel; needs `audio.listen`, P1-07).
+    pub const AUDIO_START_REQ: u8 = 41;
+    /// Controller -> agent: stop audio {} (desktop channel).
+    pub const AUDIO_STOP_REQ: u8 = 42;
+    /// Agent -> controller: one 20 ms audio frame {seq,
+    /// timestamp_ms, format, sample_rate, channels, pcm}.
+    pub const AUDIO_FRAME: u8 = 43;
+    /// Agent -> controller: audio running {format, sample_rate,
+    /// channels} (negotiated shape; refusal is ERROR).
+    pub const AUDIO_START_OK: u8 = 44;
 }
 
 /// Unified desktop-frame memory budget (P1-03), shared by agent,
@@ -207,6 +234,82 @@ pub mod clipboard_format {
 /// pre-checked by the controller on write; refusal code is
 /// `FRAME_TOO_LARGE`.
 pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 256 * 1024;
+
+/// Audio formats. Only PCM s16le is implemented; Opus is reserved
+/// so peers can probe it and get an explicit
+/// `AUDIO_FORMAT_UNSUPPORTED`, never a silent ignore (P1-07).
+pub mod audio_format {
+    pub const PCM_S16LE: u8 = 1;
+    pub const OPUS: u8 = 2;
+}
+
+/// One audio frame's duration: 20 ms of PCM per AUDIO_FRAME.
+pub const AUDIO_FRAME_MS: u32 = 20;
+/// Hard cap on one frame's PCM payload. 48 kHz stereo s16le at
+/// 20 ms is 3,840 B; the cap leaves headroom for higher rates
+/// while bounding a hostile/buggy sender. Oversize is
+/// `FRAME_TOO_LARGE`, never truncated audio.
+pub const AUDIO_FRAME_MAX_BYTES: usize = 64 * 1024;
+/// Supported PCM sample rates (Hz); anything else is
+/// `AUDIO_FORMAT_UNSUPPORTED`.
+pub const AUDIO_SAMPLE_RATES: [u32; 4] = [8_000, 16_000, 44_100, 48_000];
+/// Supported channel counts (mono/stereo).
+pub const AUDIO_MAX_CHANNELS: u8 = 2;
+
+/// Negotiated audio stream shape, shared by both ends so the
+/// validation rules cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub format: u8,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+impl AudioConfig {
+    /// `Err(code)` carries the wire refusal code for an
+    /// unsupported shape.
+    pub fn validate(self) -> Result<Self, &'static str> {
+        if self.format != audio_format::PCM_S16LE
+            || !AUDIO_SAMPLE_RATES.contains(&self.sample_rate)
+            || self.channels == 0
+            || self.channels > AUDIO_MAX_CHANNELS
+        {
+            return Err("AUDIO_FORMAT_UNSUPPORTED");
+        }
+        if self.frame_bytes() > AUDIO_FRAME_MAX_BYTES {
+            return Err("FRAME_TOO_LARGE");
+        }
+        Ok(self)
+    }
+
+    /// PCM bytes in one 20 ms frame of this shape.
+    pub const fn frame_bytes(self) -> usize {
+        (self.sample_rate as usize * AUDIO_FRAME_MS as usize / 1000) * self.channels as usize * 2
+    }
+}
+
+/// One decoded AUDIO_FRAME.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFrame {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub config: AudioConfig,
+    pub pcm: Vec<u8>,
+}
+
+pub fn write_audio_config(w: &mut Writer, config: AudioConfig) {
+    w.u8(config.format);
+    w.u32(config.sample_rate);
+    w.u8(config.channels);
+}
+
+pub fn read_audio_config(r: &mut Reader) -> WireResult<AudioConfig> {
+    Ok(AudioConfig {
+        format: r.u8()?,
+        sample_rate: r.u32()?,
+        channels: r.u8()?,
+    })
+}
 
 /// QFCT decode failure class, mapped to PROTOCOL-v1 §8 semantics.
 /// Unknown types/fields and version mismatch are rejected, never
@@ -358,10 +461,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=40). Unknown types
+/// True for defined QFCT v1 message types (1..=44). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::CLIPBOARD_SET_OK
+    kind >= msg::AUTH_REQ && kind <= msg::AUDIO_START_OK
 }
 
 impl<'a> Reader<'a> {
@@ -471,6 +574,7 @@ pub fn capability_to_u8(c: Capability) -> u8 {
         Capability::FileRead => 6,
         Capability::FileWrite => 7,
         Capability::AutomationExecute => 8,
+        Capability::AudioListen => 9,
     }
 }
 
@@ -487,6 +591,7 @@ pub fn capability_from_u8(v: u8) -> WireResult<Capability> {
         // reject it as UNAUTHORIZED / forbidden (never grantable in v1);
         // rejecting here would misreport it as a malformed frame.
         8 => Capability::AutomationExecute,
+        9 => Capability::AudioListen,
         _ => return Err(WireError::new(format!("unknown capability {v}"))),
     })
 }
@@ -680,7 +785,7 @@ mod tests {
         r.finish().unwrap();
 
         let mut w = Writer::new(msg::OPEN_REQ);
-        w.str("dev-1").u32(1).u8(9); // unknown capability
+        w.str("dev-1").u32(1).u8(10); // unknown capability
         let bytes = w.finish();
         let (_, mut r) = Reader::new(&bytes).unwrap();
         let _ = r.str().unwrap();

@@ -234,6 +234,7 @@ pub fn proto_capability_to_capability(
         5 => Ok(Capability::ClipboardWrite),
         6 => Ok(Capability::FileRead),
         7 => Ok(Capability::FileWrite),
+        9 => Ok(Capability::AudioListen),
         _ => Err(FrameRejection::new(
             FrameError::PolicyDenied,
             RejectLayer::EnumCheck,

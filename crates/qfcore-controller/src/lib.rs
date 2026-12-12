@@ -20,6 +20,7 @@
 
 /// Display mapping: the protocol crate's model, re-exported.
 pub use qfcore_protocol::display_compat;
+pub mod audio;
 pub mod frame_codec;
 /// QFCT v1 wire format (defined in the session crate, shared by all
 /// three ends).
@@ -45,7 +46,9 @@ use qfcore_protocol::resume::{
 };
 use qfcore_protocol::signature::device_kid_from_uncompressed_point;
 use qfcore_session::wire::{
-    clipboard_format, msg, Reader, WireError, Writer, CLIPBOARD_TEXT_MAX_BYTES, TAG_HANDSHAKE_FRAME,
+    audio_format, clipboard_format, msg, read_audio_config, write_audio_config, AudioConfig,
+    AudioFrame, Reader, WireError, Writer, AUDIO_FRAME_MAX_BYTES, CLIPBOARD_TEXT_MAX_BYTES,
+    TAG_HANDSHAKE_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
@@ -115,6 +118,9 @@ impl ControllerError {
                             // QFCT clipboard extensions (P1-06).
                             | "CLIPBOARD_FORMAT_UNSUPPORTED"
                             | "CLIPBOARD_UNAVAILABLE"
+                            // QFCT audio extensions (P1-07).
+                            | "AUDIO_FORMAT_UNSUPPORTED"
+                            | "AUDIO_UNAVAILABLE"
                     )
                 {
                     code
@@ -573,6 +579,8 @@ impl Controller {
                 recv: desktop_recv,
                 decoder: FrameDecoder::new(),
                 reassembler: FrameReassembler::new(),
+                jitter: audio::JitterBuffer::default(),
+                pending_frames: std::collections::VecDeque::new(),
             },
             input: InputChannel::new(input_send, display_set, generation),
             file: FileChannel {
@@ -618,6 +626,26 @@ impl Session {
     /// Write text to the agent clipboard (needs `clipboard.write`).
     pub async fn clipboard_set_text(&mut self, text: &str) -> Result<()> {
         self.file.clipboard_set_text(text).await
+    }
+
+    /// Start the device audio stream (needs `audio.listen`;
+    /// rides the desktop/media channel). Returns the negotiated
+    /// shape; refusal is a Remote error with the exact code
+    /// (`UNAUTHORIZED`, `AUDIO_FORMAT_UNSUPPORTED`,
+    /// `AUDIO_UNAVAILABLE`, `FRAME_TOO_LARGE`).
+    pub async fn start_audio(&mut self, config: AudioConfig) -> Result<AudioConfig> {
+        self.desktop.start_audio(config).await
+    }
+
+    /// Next audio frame in seq order from the jitter buffer
+    /// (see `audio::JitterBuffer` drop/gap policy).
+    pub async fn next_audio_frame(&mut self) -> Result<AudioFrame> {
+        self.desktop.next_audio_frame().await
+    }
+
+    /// Stop the audio stream. Idempotent.
+    pub async fn stop_audio(&mut self) -> Result<()> {
+        self.desktop.stop_audio().await
     }
 
     /// Tell the agent the first desktop frame decoded (protocol
@@ -699,6 +727,21 @@ pub struct DesktopChannel {
     recv: ChannelReceiver,
     decoder: FrameDecoder,
     reassembler: FrameReassembler,
+    /// Audio frames demuxed off the media channel (P1-07).
+    jitter: audio::JitterBuffer,
+    /// Desktop frames decoded while waiting for audio (or the
+    /// reverse); bounded, oldest dropped — the decoder already
+    /// consumed them, so seq continuity is unaffected.
+    pending_frames: std::collections::VecDeque<DecodedFrame>,
+}
+
+/// One demuxed media-channel message.
+enum MediaEvent {
+    Desktop(DecodedFrame),
+    Audio,
+    AudioStarted(AudioConfig),
+    /// Chunk of an incomplete desktop frame; keep reading.
+    Pending,
 }
 impl DesktopChannel {
     pub fn decoder(&self) -> &FrameDecoder {
@@ -712,83 +755,208 @@ impl DesktopChannel {
         w.u64(self.decoder.last_seq().unwrap_or(u64::MAX));
         send_msg(&self.send, w.finish()).await
     }
-    /// Receive and decode the next frame, delivering it to `sink`.
-    /// Chunked frames (P1-03) are reassembled first; an incomplete
-    /// frame superseded by a newer seq surfaces as `FrameGap` and
-    /// the caller should `request_keyframe()` — a partial picture
-    /// is never delivered.
-    pub async fn next_frame(&mut self, sink: &mut dyn FrameSink) -> Result<DecodedFrame> {
-        loop {
-            let bytes = recv_msg(&mut self.recv).await?;
-            let (kind, mut r) = Reader::new(&bytes)?;
-            expect_not_error(kind, &mut r)?;
-            let encoded = match kind {
-                msg::DESKTOP_FRAME => {
-                    let seq = r.u64()?;
-                    let width = r.u32()?;
-                    let height = r.u32()?;
-                    let keyframe = r.bool()?;
-                    let base = r.u64()?;
-                    let codec = r.u8()?;
-                    let payload = r.bytes()?;
-                    r.finish()?;
-                    if payload.len() > wire::MAX_DESKTOP_ENCODED_BYTES {
-                        return Err(ControllerError::decode(format!(
-                            "desktop frame payload {} over encoded cap",
-                            payload.len()
-                        )));
-                    }
-                    EncodedFrame {
-                        seq,
-                        width,
-                        height,
-                        keyframe,
-                        base_seq: if base == u64::MAX { None } else { Some(base) },
-                        codec,
-                        payload,
-                    }
-                }
-                msg::DESKTOP_FRAME_CHUNK => {
-                    let seq = r.u64()?;
-                    let width = r.u32()?;
-                    let height = r.u32()?;
-                    let keyframe = r.bool()?;
-                    let base = r.u64()?;
-                    let codec = r.u8()?;
-                    let chunk_index = r.u32()?;
-                    let chunk_count = r.u32()?;
-                    let total_payload_len = r.u32()?;
-                    let payload = r.bytes()?;
-                    r.finish()?;
-                    let chunk = FrameChunk {
-                        seq,
-                        width,
-                        height,
-                        keyframe,
-                        base_seq: if base == u64::MAX { None } else { Some(base) },
-                        codec,
-                        chunk_index: u16::try_from(chunk_index)
-                            .map_err(|_| ControllerError::decode("frame chunk_index over u16"))?,
-                        chunk_count: u16::try_from(chunk_count)
-                            .map_err(|_| ControllerError::decode("frame chunk_count over u16"))?,
-                        total_payload_len,
-                        payload,
-                    };
-                    match self.reassembler.push(chunk)? {
-                        Some(frame) => frame,
-                        None => continue,
-                    }
-                }
-                _ => {
+    /// Receive and demux one media-channel message: desktop
+    /// frames decode, audio frames enter the jitter buffer,
+    /// AUDIO_START_OK surfaces to `start_audio`.
+    async fn recv_media(&mut self) -> Result<MediaEvent> {
+        let bytes = recv_msg(&mut self.recv).await?;
+        let (kind, mut r) = Reader::new(&bytes)?;
+        expect_not_error(kind, &mut r)?;
+        let encoded = match kind {
+            msg::AUDIO_FRAME => {
+                let seq = r.u64()?;
+                let timestamp_ms = r.u64()?;
+                let config = read_audio_config(&mut r)?;
+                let pcm = r.bytes()?;
+                r.finish()?;
+                if pcm.len() > AUDIO_FRAME_MAX_BYTES {
                     return Err(ControllerError::decode(format!(
-                        "expected DESKTOP_FRAME, got {kind}"
+                        "audio frame payload {} over cap",
+                        pcm.len()
                     )));
                 }
-            };
-            let decoded = self.decoder.decode(&encoded)?;
-            sink.on_frame(&decoded);
-            return Ok(decoded);
+                self.jitter.push(AudioFrame {
+                    seq,
+                    timestamp_ms,
+                    config,
+                    pcm,
+                });
+                return Ok(MediaEvent::Audio);
+            }
+            msg::AUDIO_START_OK => {
+                let config = read_audio_config(&mut r)?;
+                r.finish()?;
+                return Ok(MediaEvent::AudioStarted(config));
+            }
+            msg::DESKTOP_FRAME => {
+                let seq = r.u64()?;
+                let width = r.u32()?;
+                let height = r.u32()?;
+                let keyframe = r.bool()?;
+                let base = r.u64()?;
+                let codec = r.u8()?;
+                let payload = r.bytes()?;
+                r.finish()?;
+                if payload.len() > wire::MAX_DESKTOP_ENCODED_BYTES {
+                    return Err(ControllerError::decode(format!(
+                        "desktop frame payload {} over encoded cap",
+                        payload.len()
+                    )));
+                }
+                EncodedFrame {
+                    seq,
+                    width,
+                    height,
+                    keyframe,
+                    base_seq: if base == u64::MAX { None } else { Some(base) },
+                    codec,
+                    payload,
+                }
+            }
+            msg::DESKTOP_FRAME_CHUNK => {
+                let seq = r.u64()?;
+                let width = r.u32()?;
+                let height = r.u32()?;
+                let keyframe = r.bool()?;
+                let base = r.u64()?;
+                let codec = r.u8()?;
+                let chunk_index = r.u32()?;
+                let chunk_count = r.u32()?;
+                let total_payload_len = r.u32()?;
+                let payload = r.bytes()?;
+                r.finish()?;
+                let chunk = FrameChunk {
+                    seq,
+                    width,
+                    height,
+                    keyframe,
+                    base_seq: if base == u64::MAX { None } else { Some(base) },
+                    codec,
+                    chunk_index: u16::try_from(chunk_index)
+                        .map_err(|_| ControllerError::decode("frame chunk_index over u16"))?,
+                    chunk_count: u16::try_from(chunk_count)
+                        .map_err(|_| ControllerError::decode("frame chunk_count over u16"))?,
+                    total_payload_len,
+                    payload,
+                };
+                match self.reassembler.push(chunk)? {
+                    Some(frame) => frame,
+                    None => return Ok(MediaEvent::Pending),
+                }
+            }
+            _ => {
+                return Err(ControllerError::decode(format!(
+                    "expected media message, got {kind}"
+                )));
+            }
+        };
+        let decoded = self.decoder.decode(&encoded)?;
+        Ok(MediaEvent::Desktop(decoded))
+    }
+
+    fn queue_frame(&mut self, frame: DecodedFrame) {
+        const PENDING_FRAME_CAPACITY: usize = 8;
+        if self.pending_frames.len() >= PENDING_FRAME_CAPACITY {
+            self.pending_frames.pop_front();
         }
+        self.pending_frames.push_back(frame);
+    }
+
+    /// Receive and decode the next desktop frame, delivering it
+    /// to `sink`. Audio frames arriving meanwhile are buffered
+    /// in the jitter buffer, never lost or mistaken for video.
+    pub async fn next_frame(&mut self, sink: &mut dyn FrameSink) -> Result<DecodedFrame> {
+        if let Some(frame) = self.pending_frames.pop_front() {
+            sink.on_frame(&frame);
+            return Ok(frame);
+        }
+        loop {
+            match self.recv_media().await? {
+                MediaEvent::Desktop(frame) => {
+                    sink.on_frame(&frame);
+                    return Ok(frame);
+                }
+                MediaEvent::Audio | MediaEvent::Pending => continue,
+                MediaEvent::AudioStarted(_) => continue,
+            }
+        }
+    }
+
+    /// Start audio (P1-07): local shape pre-check, then
+    /// AUDIO_START_REQ; waits for AUDIO_START_OK, demuxing
+    /// desktop/audio traffic meanwhile. Refusal surfaces as
+    /// the agent's exact ERROR code.
+    pub async fn start_audio(&mut self, config: AudioConfig) -> Result<AudioConfig> {
+        if let Err(code) = config.validate() {
+            return Err(ControllerError::Remote {
+                code: code.to_string(),
+                detail: "audio shape refused locally before sending".into(),
+                retryable: false,
+            });
+        }
+        self.start_audio_raw(config).await
+    }
+
+    /// Raw-shape start without the local pre-check: reserved
+    /// formats reach the agent, which refuses them explicitly
+    /// (the agent enforces independently either way).
+    pub async fn start_audio_raw(&mut self, config: AudioConfig) -> Result<AudioConfig> {
+        self.jitter.reset();
+        let mut w = Writer::new(msg::AUDIO_START_REQ);
+        write_audio_config(&mut w, config);
+        send_msg(&self.send, w.finish()).await?;
+        loop {
+            match self.recv_media().await? {
+                MediaEvent::AudioStarted(running) => return Ok(running),
+                MediaEvent::Desktop(frame) => self.queue_frame(frame),
+                MediaEvent::Audio | MediaEvent::Pending => continue,
+            }
+        }
+    }
+
+    /// Convenience: 48 kHz stereo PCM, the default shape.
+    pub async fn start_audio_default(&mut self) -> Result<AudioConfig> {
+        self.start_audio(AudioConfig {
+            format: audio_format::PCM_S16LE,
+            sample_rate: 48_000,
+            channels: 2,
+        })
+        .await
+    }
+
+    /// Next audio frame in seq order. Desktop frames arriving
+    /// meanwhile queue for `next_frame` (bounded). A missing
+    /// seq is skipped (counted in jitter stats) only once
+    /// several later frames are buffered, so a merely
+    /// reordered frame is not declared lost.
+    pub async fn next_audio_frame(&mut self) -> Result<AudioFrame> {
+        loop {
+            if let Some(frame) = self.jitter.pop() {
+                return Ok(frame);
+            }
+            if self.jitter.len() >= 5 {
+                if let Some(frame) = self.jitter.pop_skip_gap() {
+                    return Ok(frame);
+                }
+            }
+            match self.recv_media().await? {
+                MediaEvent::Desktop(frame) => self.queue_frame(frame),
+                MediaEvent::Audio | MediaEvent::Pending => continue,
+                MediaEvent::AudioStarted(_) => continue,
+            }
+        }
+    }
+
+    pub fn jitter_stats(&self) -> audio::JitterStats {
+        self.jitter.stats()
+    }
+
+    /// Stop audio. Idempotent; buffered frames are dropped.
+    pub async fn stop_audio(&mut self) -> Result<()> {
+        let w = Writer::new(msg::AUDIO_STOP_REQ);
+        send_msg(&self.send, w.finish()).await?;
+        self.jitter.reset();
+        Ok(())
     }
 }
 

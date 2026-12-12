@@ -202,6 +202,7 @@ fn main() -> ExitCode {
     if !args.mock {
         use qfcore_agent::windows::{
             WindowsCaptureBackend, WindowsClipboard, WindowsInputBackend, WindowsScreenPower,
+            WindowsWasapiSource,
         };
         let capture = match WindowsCaptureBackend::new() {
             Ok(capture) => capture,
@@ -225,6 +226,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        agent.set_audio_source(Box::new(WindowsWasapiSource::new()));
         let result = runtime.block_on(run_client(&mut agent, identity, &tls));
         agent.shutdown_files();
         return match result {

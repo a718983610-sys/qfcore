@@ -80,7 +80,12 @@ Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；
 Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
 InputClosed/State/Cleanup→SESSION_EXPIRED（Closed 终态/清理账本）；
 Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST；
-Clipboard→CLIPBOARD_UNAVAILABLE（QFCT 扩展码，P1-06）。
+Clipboard→CLIPBOARD_UNAVAILABLE（QFCT 扩展码，P1-06）；
+Audio→AUDIO_UNAVAILABLE（QFCT 扩展码，P1-07）。
+音频 runner 拒绝码：无 audio.listen 能力→UNAUTHORIZED（扩展码）；
+保留格式（Opus）/不支持采样率/声道→AUDIO_FORMAT_UNSUPPORTED
+（扩展码）；单帧 PCM 超 64 KiB 上限→FRAME_TOO_LARGE（§8）；
+音源不可用→AUDIO_UNAVAILABLE（扩展码）。
 持续授权 `Unauthorized(AuthzDeny)`（P0-04）：LeaseExpired→LEASE_EXPIRED；
 NoSession/WrongState→SESSION_EXPIRED；
 NotAuthorized/Revoked/StaleGeneration/CapabilityMissing→UNAUTHORIZED。
