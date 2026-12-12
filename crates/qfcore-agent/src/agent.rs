@@ -25,6 +25,7 @@ use std::time::Duration;
 use crate::audio::{stamp_frame, AudioSource, MockAudioSource};
 use crate::authz::{authorize_op, ProtectedOp, SessionAuthorization};
 use crate::capture::{DisplayId, DisplayInfo};
+use qfcore_protocol::diag::{diagnostic_bundle, HealthSnapshot, Metrics, MetricsSnapshot};
 use qfcore_protocol::display_compat::{DisplaySet, PhysicalPoint};
 use std::collections::{BTreeSet, HashMap};
 
@@ -246,6 +247,8 @@ where
     cleanup: Option<CleanupReport>,
     heartbeats_sent: u64,
     frames_sent: u64,
+    metrics: Metrics,
+    started: std::time::Instant,
     last_heartbeat_ms: Option<u64>,
 }
 
@@ -290,12 +293,40 @@ where
             cleanup: None,
             heartbeats_sent: 0,
             frames_sent: 0,
+            metrics: Metrics::new(),
+            started: std::time::Instant::now(),
             last_heartbeat_ms: None,
         })
     }
 
     pub const fn state(&self) -> AgentState {
         self.state
+    }
+
+    /// P1-13: metric counters snapshot.
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// P1-13: health snapshot; sessions_active is 1 only InSession.
+    pub fn health_snapshot(&self) -> HealthSnapshot {
+        HealthSnapshot {
+            component: "agent".into(),
+            version: qfcore_protocol::build_identity::version_line("agent", env!("CARGO_PKG_VERSION")),
+            uptime_ms: self.started.elapsed().as_millis() as u64,
+            devices_online: u64::from(self.state != AgentState::Idle),
+            devices_total: 1,
+            sessions_active: u64::from(self.state == AgentState::InSession),
+            metrics: self.metrics.snapshot(),
+        }
+    }
+
+    /// P1-13: redacted diagnostic bundle (no keys/tokens/content).
+    pub fn diagnostic_bundle(&self) -> String {
+        diagnostic_bundle(
+            &self.health_snapshot(),
+            &[("device_name", &self.config.device_name)],
+        )
     }
 
     pub fn config(&self) -> &AgentConfig {

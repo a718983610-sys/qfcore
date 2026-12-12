@@ -23,6 +23,9 @@ use qfcore_protocol::credential::{
     verify_issued_authorization, IssuedAuthorization, SingleUseCredential, SingleUseRegistry,
     CONNECT_CREDENTIAL_MAX_MS,
 };
+use qfcore_protocol::diag::{
+    diagnostic_bundle, HealthSnapshot, LogEvent, Metrics, MetricsSnapshot,
+};
 use qfcore_protocol::display_compat::DisplayInfo;
 use qfcore_protocol::handshake::{now_unix_ms, random_challenge};
 use qfcore_protocol::signature::{
@@ -389,6 +392,8 @@ struct Shared {
     /// accepted connection spawns a task, so an unbounded accept
     /// loop is a task/memory exhaustion vector.
     conn_permits: Arc<Semaphore>,
+    metrics: Metrics,
+    started: Instant,
 }
 
 /// Max concurrent connection handlers (P1-11).
@@ -401,12 +406,9 @@ pub const MAX_REGISTERED_DEVICES: usize = 100_000;
 impl Shared {
     fn log(&self, event: &str, detail: &str) {
         if self.verbose_logs {
-            let detail = detail.replace('\\', "\\\\").replace('"', "\\\"");
             eprintln!(
-                "{{\"ts_ms\":{},\"event\":\"{}\",\"detail\":\"{}\"}}",
-                now_unix_ms(),
-                event,
-                detail
+                "{}",
+                LogEvent::new(now_unix_ms(), event).detail(detail).render()
             );
         }
     }
@@ -744,6 +746,7 @@ impl Shared {
     fn release_session(&self, session_id: [u8; 16]) {
         let mut inner = self.inner.lock().expect("state mutex");
         if let Some(mut session) = inner.sessions.remove(&session_id) {
+            self.metrics.inc_sessions_closed();
             session.phase = SessionPhase::Released;
             Self::clear_busy_markers(&mut inner, session_id, &session);
             Self::tombstone(&mut inner, session_id);
@@ -768,6 +771,33 @@ impl ServerHandle {
     /// All registered devices (operator view, unfiltered).
     pub fn list_devices(&self) -> Vec<DeviceInfo> {
         self.shared.list_devices(None)
+    }
+
+    /// P1-13: metric counters snapshot.
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.shared.metrics.snapshot()
+    }
+
+    /// P1-13: health snapshot (component/version/uptime/counts).
+    pub fn health_snapshot(&self) -> HealthSnapshot {
+        let devices = self.shared.list_devices(None);
+        HealthSnapshot {
+            component: "server".into(),
+            version: qfcore_protocol::build_identity::version_line("server", env!("CARGO_PKG_VERSION")),
+            uptime_ms: self.shared.started.elapsed().as_millis() as u64,
+            devices_online: devices.iter().filter(|d| d.online).count() as u64,
+            devices_total: devices.len() as u64,
+            sessions_active: self.active_sessions() as u64,
+            metrics: self.shared.metrics.snapshot(),
+        }
+    }
+
+    /// P1-13: redacted diagnostic bundle (no keys/tokens/content).
+    pub fn diagnostic_bundle(&self) -> String {
+        diagnostic_bundle(
+            &self.health_snapshot(),
+            &[("issuer_id", &self.shared.issuer_id)],
+        )
     }
 
     /// Sessions not yet Released: Active plus Closing/Draining
@@ -944,6 +974,8 @@ impl Server {
             lease_renewal_enabled: config.lease_renewal_enabled,
             verbose_logs: config.verbose_logs,
             conn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            metrics: Metrics::new(),
+            started: Instant::now(),
         }))
     }
 
@@ -1090,6 +1122,7 @@ fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
 }
 
 async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
+    shared.metrics.inc_connections();
     let (conn, mut control_recv) = conn_state(&session)
         .ok_or_else(|| ServerError::protocol("channel receivers already taken"))?;
     let first = match tokio::time::timeout(shared.channel_timeout, control_recv.recv()).await {
@@ -1520,6 +1553,7 @@ async fn handle_controller(
                         {
                             Ok(()) => {}
                             Err(err) => {
+                                shared.metrics.inc_rejection(err.code());
                                 shared.log(
                                     "session_rejected",
                                     &format!(
@@ -1546,6 +1580,7 @@ async fn handle_controller(
                         if let Err(err) =
                             recover_session(&shared, &conn, &account_id, session_id, token).await
                         {
+                            shared.metrics.inc_rejection(err.code());
                             shared.log(
                                 "session_recovery_rejected",
                                 &format!("account={account_id} code={}", err.code()),
@@ -1669,6 +1704,7 @@ async fn open_session(
             .map_err(|e| ServerError::protocol(e.reason()))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(None);
+        shared.metrics.inc_sessions_opened();
         inner.sessions.insert(
             session_id,
             SessionRecord {
@@ -2318,6 +2354,22 @@ mod tests {
         );
         config.session_bandwidth_bytes_per_sec = bandwidth;
         Server::start_detached(config).expect("detached server")
+    }
+
+    #[tokio::test]
+    async fn health_metrics_and_redacted_bundle() {
+        let handle = test_handle(0);
+        let health = handle.health_snapshot();
+        assert_eq!(health.component, "server");
+        assert!(!health.version.is_empty());
+        assert_eq!(health.sessions_active, 0);
+        assert_eq!(health.metrics.connections_total, 0);
+        let bundle = handle.diagnostic_bundle();
+        assert!(bundle.contains("\"bundle\":\"qfcore-diagnostic-v1\""));
+        assert!(bundle.contains("\"issuer_id\""));
+        // Signing-key material (seed 0x07) must never appear.
+        assert!(!bundle.contains("0707070707070707"));
+        handle.shutdown();
     }
 
     fn insert_session(
