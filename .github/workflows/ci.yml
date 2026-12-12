@@ -187,3 +187,21 @@ jobs:
         env:
           QFCORE_REQUIRE_UDP: "1"
         run: cargo test --workspace --locked -- --include-ignored
+
+  macos-check:
+    # P1-12: compile-only gate. macOS has no native desktop backend
+    # yet (mock-only, see docs/PLATFORM-COMPAT.md); this job proves
+    # the workspace compiles there and nothing more.
+    name: "macOS compile check"
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+      - name: Install protoc (if missing)
+        run: command -v protoc >/dev/null || brew install protobuf
+      - name: Toolchain versions
+        run: rustc --version && cargo --version
+      - name: macOS check (workspace, all targets, locked)
+        run: cargo check --workspace --all-targets --locked

@@ -19,8 +19,11 @@
 //! sharing it (in-process tests).
 //!
 //! On Windows the real backends are used (DXGI / SendInput / monitor
-//! power — unverified, see lib docs); elsewhere, or with `--mock`,
-//! synthetic backends run so the loop can be exercised on Linux.
+//! power — unverified, see lib docs). Elsewhere there is no native
+//! desktop backend yet: the binary refuses to start with
+//! `PLATFORM_UNSUPPORTED` rather than silently substituting mocks
+//! (P1-12); `--mock` selects synthetic backends explicitly for
+//! development. The capability report is printed at startup.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -219,6 +222,16 @@ fn main() -> ExitCode {
         }
     };
 
+    // P1-12: probe first, refuse explicitly. No native desktop
+    // backend + no explicit --mock = PLATFORM_UNSUPPORTED exit,
+    // never a silent mock session presented as real.
+    let report = qfcore_agent::CapabilityReport::probe(args.mock);
+    eprintln!("qfcore-agent capabilities:\n{}", report.render());
+    if let Err(e) = report.require_desktop() {
+        eprintln!("qfcore-agent: {e}");
+        return ExitCode::from(2);
+    }
+
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -267,9 +280,8 @@ fn main() -> ExitCode {
         };
     }
 
-    if !args.mock {
-        eprintln!("qfcore-agent: no native backend on this platform; using mock backends");
-    }
+    // Reached only with explicit --mock (the capability gate above
+    // refused otherwise on platforms without native backends).
     let mut agent = match Agent::new(
         config,
         MockCaptureBackend::new(),
