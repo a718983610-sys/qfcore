@@ -23,7 +23,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::authz::{authorize_op, ProtectedOp, SessionAuthorization};
-use crate::capture::DisplayId;
+use crate::capture::{DisplayId, DisplayInfo};
+use qfcore_protocol::display_compat::{DisplaySet, PhysicalPoint};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::capture::{CaptureBackend, FrameRateLimiter};
 use crate::clipboard::ClipboardBackend;
@@ -189,6 +191,18 @@ impl CleanupReport {
     }
 }
 
+/// Display-set change event (P1-08): hotplug, resolution or DPI
+/// scale change. `generation` is the new snapshot generation;
+/// affected displays restart from a keyframe baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplaysChanged {
+    pub generation: u64,
+    pub displays: Vec<DisplayInfo>,
+    pub added: Vec<DisplayId>,
+    pub removed: Vec<DisplayId>,
+    pub changed: Vec<DisplayId>,
+}
+
 pub struct Agent<C, I, E, S, P, B>
 where
     C: CaptureBackend,
@@ -201,11 +215,20 @@ where
     config: AgentConfig,
     capture: C,
     input: I,
-    encoder: E,
+    /// Per-display encoders (P1-08): independent seq + baseline
+    /// per stream; created on selection, dropped on hot-unplug or
+    /// geometry/scale change (baseline rebuild).
+    encoders: HashMap<DisplayId, E>,
     privacy: PrivacyLock<S>,
     files: FileService<P>,
     clipboard: B,
-    limiter: FrameRateLimiter,
+    /// Per-display frame-rate limiters (one screen's pacing never
+    /// starves another's).
+    limiters: HashMap<DisplayId, FrameRateLimiter>,
+    /// Current display snapshot; `None` until first enumeration.
+    display_set: Option<DisplaySet>,
+    /// Displays with a live frame stream (default: configured one).
+    selected: BTreeSet<DisplayId>,
     gate: Option<InputGate>,
     /// Live per-operation authorization facts (P0-04); `None`
     /// outside a session, pending until the handshake verifies.
@@ -221,7 +244,7 @@ impl<C, I, E, S, P, B> Agent<C, I, E, S, P, B>
 where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -237,15 +260,18 @@ where
     ) -> AgentResult<Self> {
         capture.set_frame_rate(config.fps)?;
         let limiter = FrameRateLimiter::new(config.fps)?;
+        let default_display = config.display;
         Ok(Self {
             config,
             capture,
             input,
-            encoder,
+            encoders: HashMap::from([(default_display, encoder)]),
             privacy,
             files,
             clipboard,
-            limiter,
+            limiters: HashMap::from([(default_display, limiter)]),
+            display_set: None,
+            selected: BTreeSet::from([default_display]),
             gate: None,
             authz: None,
             state: AgentState::Idle,
@@ -262,6 +288,10 @@ where
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    pub fn capture_mut(&mut self) -> &mut C {
+        &mut self.capture
     }
 
     pub fn input_backend(&self) -> &I {
@@ -310,13 +340,140 @@ where
     }
 
     /// Current display snapshot from the capture backend.
-    pub fn displays(&mut self) -> AgentResult<Vec<crate::capture::DisplayInfo>> {
-        self.capture.displays()
+    /// Refreshes the tracked set (hotplug-aware, P1-08).
+    pub fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>> {
+        let _ = self.refresh_displays()?;
+        Ok(self
+            .display_set
+            .as_ref()
+            .map(|set| set.displays().to_vec())
+            .unwrap_or_default())
     }
 
-    /// Force the next desktop frame to be a keyframe.
+    /// Tracked display snapshot, if enumerated yet.
+    pub fn display_set(&self) -> Option<&DisplaySet> {
+        self.display_set.as_ref()
+    }
+
+    /// Displays with a live frame stream.
+    pub fn selected_displays(&self) -> Vec<DisplayId> {
+        self.selected.iter().copied().collect()
+    }
+
+    /// Re-enumerate displays and reconcile streams (P1-08
+    /// hotplug / resolution / DPI scale change). Returns the
+    /// change event when the set actually changed: removed or
+    /// geometry/scale-changed displays lose their encoder and
+    /// limiter (next frame is a fresh keyframe baseline), newly
+    /// appearing displays are not auto-selected, and if every
+    /// selected display vanished the primary takes over so the
+    /// session never streams nothing.
+    pub fn refresh_displays(&mut self) -> AgentResult<Option<DisplaysChanged>> {
+        let fresh = self.capture.displays()?;
+        let new_set = match &self.display_set {
+            None => DisplaySet::new(fresh)
+                .map_err(|e| AgentError::Capture(format!("invalid display set: {e:?}")))?,
+            Some(current) => {
+                if current.displays() == fresh.as_slice() {
+                    return Ok(None);
+                }
+                current
+                    .replacing(fresh)
+                    .ok_or_else(|| AgentError::Capture("display set generation exhausted".into()))?
+                    .map_err(|e| AgentError::Capture(format!("invalid display set: {e:?}")))?
+            }
+        };
+        let old: Vec<DisplayInfo> = self
+            .display_set
+            .as_ref()
+            .map(|set| set.displays().to_vec())
+            .unwrap_or_default();
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut changed = Vec::new();
+        for d in new_set.displays() {
+            match old.iter().find(|o| o.id == d.id) {
+                None => added.push(d.id),
+                Some(o) if o != d => changed.push(d.id),
+                _ => {}
+            }
+        }
+        for o in &old {
+            if new_set.display(o.id).is_none() {
+                removed.push(o.id);
+            }
+        }
+        for id in removed.iter().chain(&changed) {
+            self.encoders.remove(id);
+            self.limiters.remove(id);
+        }
+        self.selected.retain(|id| new_set.display(*id).is_some());
+        if self.selected.is_empty() {
+            self.selected.insert(new_set.primary().id);
+        }
+        let event = DisplaysChanged {
+            generation: new_set.generation(),
+            displays: new_set.displays().to_vec(),
+            added,
+            removed,
+            changed,
+        };
+        self.display_set = Some(new_set);
+        Ok(Some(event))
+    }
+
+    /// Start/stop one display's independent frame stream
+    /// (controller `SELECT_DISPLAY`). Enabling a display starts
+    /// its seq at 0 with a keyframe; unknown ids are refused.
+    pub fn select_display(&mut self, display: DisplayId, enabled: bool) -> AgentResult<()> {
+        let _ = self.refresh_displays()?;
+        let known = self
+            .display_set
+            .as_ref()
+            .is_some_and(|set| set.display(display).is_some());
+        if !known {
+            return Err(AgentError::Capture(format!("unknown display {display}")));
+        }
+        if enabled {
+            self.selected.insert(display);
+            self.encoders.entry(display).or_insert_with(|| {
+                let mut encoder = E::default();
+                encoder.reset();
+                encoder
+            });
+            if let Ok(limiter) = FrameRateLimiter::new(self.config.fps) {
+                self.limiters.entry(display).or_insert(limiter);
+            }
+        } else {
+            self.selected.remove(&display);
+            self.encoders.remove(&display);
+            self.limiters.remove(&display);
+        }
+        Ok(())
+    }
+
+    /// Force the next desktop frame of every selected display to
+    /// be a keyframe.
     pub fn request_keyframe(&mut self) {
-        self.encoder.request_keyframe();
+        for encoder in self.encoders.values_mut() {
+            encoder.request_keyframe();
+        }
+    }
+
+    /// Force one display's next frame to be a keyframe.
+    pub fn request_keyframe_display(&mut self, display: DisplayId) {
+        if let Some(encoder) = self.encoders.get_mut(&display) {
+            encoder.request_keyframe();
+        }
+    }
+
+    fn reset_streams(&mut self) {
+        for encoder in self.encoders.values_mut() {
+            encoder.reset();
+        }
+        for limiter in self.limiters.values_mut() {
+            limiter.reset();
+        }
     }
 
     /// Heartbeat due? Produces the payload and records the send.
@@ -365,8 +522,8 @@ where
         ));
         self.cleanup = None;
         self.gate = Some(InputGate::new(generation));
-        self.encoder.reset();
-        self.limiter.reset();
+        let _ = self.refresh_displays();
+        self.reset_streams();
         self.state = AgentState::InSession;
         Ok(())
     }
@@ -534,18 +691,47 @@ where
         self.files.shutdown();
     }
 
-    /// One desktop-loop tick: capture (rate-limited) → encode.
-    /// `Ok(None)` = not due yet. Capture/encode failure produces no
-    /// frame and does not advance `frame_seq`.
-    pub fn pump_frame(&mut self, now_ms: u64) -> AgentResult<Option<EncodedFrame>> {
+    /// One desktop-loop tick for every selected display (P1-08):
+    /// each stream captures/encodes on its own limiter, seq space
+    /// and baseline. A display whose capture/encode fails yields
+    /// no frame for that display only and does not advance its
+    /// seq; other displays still flow.
+    pub fn pump_frames(&mut self, now_ms: u64) -> AgentResult<Vec<EncodedFrame>> {
         self.authorize_op(ProtectedOp::ViewDesktop, None, now_ms)?;
-        if !self.limiter.try_acquire(now_ms) {
-            return Ok(None);
+        let _ = self.refresh_displays()?;
+        let mut out = Vec::new();
+        for display in self.selected.iter().copied().collect::<Vec<_>>() {
+            let limiter = match self.limiters.get_mut(&display) {
+                Some(limiter) => limiter,
+                None => {
+                    let limiter = FrameRateLimiter::new(self.config.fps)?;
+                    self.limiters.entry(display).or_insert(limiter)
+                }
+            };
+            if !limiter.try_acquire(now_ms) {
+                continue;
+            }
+            let raw = match self.capture.capture(display, now_ms) {
+                Ok(raw) => raw,
+                Err(_) => continue,
+            };
+            let encoder = self.encoders.entry(display).or_insert_with(|| {
+                let mut encoder = E::default();
+                encoder.reset();
+                encoder
+            });
+            if let Ok(encoded) = encoder.encode(&raw) {
+                self.frames_sent += 1;
+                out.push(encoded);
+            }
         }
-        let raw = self.capture.capture(self.config.display, now_ms)?;
-        let encoded = self.encoder.encode(&raw)?;
-        self.frames_sent += 1;
-        Ok(Some(encoded))
+        Ok(out)
+    }
+
+    /// Single-frame convenience over [`Agent::pump_frames`]
+    /// (first due frame; multi-display callers use pump_frames).
+    pub fn pump_frame(&mut self, now_ms: u64) -> AgentResult<Option<EncodedFrame>> {
+        Ok(self.pump_frames(now_ms)?.into_iter().next())
     }
 
     /// Handle one sequenced controller input: gate first (generation
@@ -574,6 +760,25 @@ where
                 self.authorize_op(other, Some(input.generation), now_ms)?;
             }
             Err(e) => return Err(e),
+        }
+        // P1-08 landing validation: a pointer event claiming a
+        // display must land inside that display's *current*
+        // rectangle (negative origins included). A stale display
+        // (hot-unplugged) or an out-of-rectangle landing is
+        // refused before the sequence gate, never injected at a
+        // guessed position.
+        if let (Some(display), Some((x, y))) = (input.display, input.event.landing()) {
+            let _ = self.refresh_displays();
+            let inside = self
+                .display_set
+                .as_ref()
+                .and_then(|set| set.display(display))
+                .is_some_and(|d| d.contains(PhysicalPoint { x, y }));
+            if !inside {
+                return Err(AgentError::Input(format!(
+                    "pointer landing ({x},{y}) outside {display}"
+                )));
+            }
         }
         let gate = self
             .gate
@@ -676,8 +881,7 @@ where
             authz.authorized = false;
             authz.granted.clear();
         }
-        self.encoder.reset();
-        self.limiter.reset();
+        self.reset_streams();
         // Reconcile the physical screen with the lock's desired
         // state before resuming; drift faults fail-closed.
         self.privacy.reconcile()?;
@@ -840,7 +1044,7 @@ fn poll_authorization<C, I, E, S, P, B>(
 where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -913,7 +1117,7 @@ pub async fn run_client<C, I, E, S, P, B>(
 where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -940,7 +1144,7 @@ pub async fn run_session<C, I, E, S, P, B>(
 where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -1170,8 +1374,29 @@ where
             incoming = desktop_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        if message.tag == u16::from(msg::KEYFRAME_REQ) {
-                            agent.request_keyframe();
+                        // Desktop-channel control from the
+                        // controller (P1-08): per-display keyframe
+                        // requests and stream selection. Only
+                        // honored inside an authorized session.
+                        if active.as_ref().is_some_and(|s| s.authorized) {
+                            if let Ok((kind, mut reader)) = Reader::new(&message.payload) {
+                                match kind {
+                                    msg::KEYFRAME_REQ => {
+                                        if let Ok(display) = reader.u32() {
+                                            agent.request_keyframe_display(DisplayId(display));
+                                        }
+                                    }
+                                    msg::SELECT_DISPLAY => {
+                                        if let (Ok(display), Ok(enabled)) =
+                                            (reader.u32(), reader.bool())
+                                        {
+                                            let _ =
+                                                agent.select_display(DisplayId(display), enabled);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -1273,8 +1498,18 @@ where
                     }
                 }
                 if agent.state() == AgentState::InSession {
-                    match agent.pump_frame(now_ms) {
-                        Ok(Some(frame)) => {
+                    // Hotplug / resolution / scale change (P1-08):
+                    // announce the new set before frames from it;
+                    // affected displays restart as keyframes.
+                    if let Ok(Some(changed)) = agent.refresh_displays() {
+                        let mut w = Writer::new(msg::DISPLAYS_CHANGED);
+                        w.u64(changed.generation);
+                        w.displays(&changed.displays);
+                        let _ = send_qfct(&desktop_send, w.finish()).await;
+                    }
+                    match agent.pump_frames(now_ms) {
+                        Ok(frames) => {
+                          for frame in frames {
                             let base_seq = if frame.keyframe {
                                 frame.frame_seq
                             } else {
@@ -1284,9 +1519,10 @@ where
                                 // Over the unified encoded cap (P1-03):
                                 // drop whole, never truncate; next
                                 // frame goes out as a keyframe.
-                                agent.request_keyframe();
+                                agent.request_keyframe_display(frame.display);
                             } else if frame.payload.len() <= DESKTOP_CHUNK_DATA_MAX_BYTES {
                                 let mut w = Writer::new(msg::DESKTOP_FRAME);
+                                w.u32(frame.display.as_u32());
                                 w.u64(frame.frame_seq);
                                 w.u32(frame.width);
                                 w.u32(frame.height);
@@ -1310,6 +1546,7 @@ where
                                     .enumerate()
                                 {
                                     let mut w = Writer::new(msg::DESKTOP_FRAME_CHUNK);
+                                    w.u32(frame.display.as_u32());
                                     w.u64(frame.frame_seq);
                                     w.u32(frame.width);
                                     w.u32(frame.height);
@@ -1325,11 +1562,11 @@ where
                                     }
                                 }
                             }
+                          }
                         }
-                        Ok(None) => {}
                         Err(_) => {
-                            // Capture/encode failure drops the frame;
-                            // frame_seq does not advance.
+                            // Authorization/capture failure drops
+                            // this tick's frames; seqs do not advance.
                         }
                     }
                 }
@@ -1347,7 +1584,7 @@ async fn register<C, I, E, S, P, B>(
 where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -1444,7 +1681,7 @@ fn spawn_handshake<C, I, E, S, P, B>(
 where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -1491,7 +1728,7 @@ async fn handle_offer<C, I, E, S, P, B>(
 ) where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -1640,7 +1877,7 @@ async fn end_active<C, I, E, S, P, B>(
 ) where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -1670,7 +1907,7 @@ fn handle_input_message<C, I, E, S, P, B>(
 ) where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -1686,20 +1923,22 @@ fn handle_input_message<C, I, E, S, P, B>(
             let Ok(generation) = reader.u64() else { return };
             let Ok(input_seq) = reader.u64() else { return };
             let Ok(event_kind) = reader.u8() else { return };
+            let mut display = None;
             let event = match event_kind {
                 1 => {
-                    let Ok(_display) = reader.u32() else { return };
+                    let Ok(d) = reader.u32() else { return };
+                    display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
                         return;
                     };
                     InputEvent::MouseMove { x, y }
                 }
                 2 => {
-                    let Ok(_display) = reader.u32() else { return };
+                    let Ok(d) = reader.u32() else { return };
+                    display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
                         return;
                     };
-                    let _ = (x, y);
                     let Ok(button) = reader.u8() else { return };
                     let Ok(down) = reader.bool() else { return };
                     let button = match button {
@@ -1710,17 +1949,18 @@ fn handle_input_message<C, I, E, S, P, B>(
                         4 => MouseButton::X2,
                         _ => return,
                     };
-                    InputEvent::MouseButton { button, down }
+                    InputEvent::MouseButton { x, y, button, down }
                 }
                 3 => {
-                    let Ok(_display) = reader.u32() else { return };
-                    let (Ok(_x), Ok(_y)) = (reader.i32(), reader.i32()) else {
+                    let Ok(d) = reader.u32() else { return };
+                    display = Some(DisplayId(d));
+                    let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
                         return;
                     };
                     let (Ok(dx), Ok(dy)) = (reader.i32(), reader.i32()) else {
                         return;
                     };
-                    InputEvent::Wheel { dx, dy }
+                    InputEvent::Wheel { x, y, dx, dy }
                 }
                 4 => {
                     let Ok(code) = reader.u32() else { return };
@@ -1742,6 +1982,7 @@ fn handle_input_message<C, I, E, S, P, B>(
             SequencedInput {
                 generation,
                 input_seq,
+                display,
                 event,
             }
         }
@@ -1751,6 +1992,7 @@ fn handle_input_message<C, I, E, S, P, B>(
             SequencedInput {
                 generation,
                 input_seq,
+                display: None,
                 event: InputEvent::ReleaseAll,
             }
         }
@@ -1770,7 +2012,7 @@ async fn handle_file_message<C, I, E, S, P, B>(
 ) where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,
@@ -2081,7 +2323,7 @@ async fn finish_upload<C, I, E, S, P, B>(
 ) where
     C: CaptureBackend,
     I: InputBackend,
-    E: FrameEncoder,
+    E: FrameEncoder + Default,
     S: ScreenPowerBackend,
     P: PathPolicy,
     B: ClipboardBackend,

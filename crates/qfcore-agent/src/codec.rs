@@ -19,12 +19,15 @@
 //! `0x01 <len:u32 BE> <byte>` (run). Keyframes encode the packed BGRA
 //! directly; delta frames encode `current XOR previous`.
 
-use crate::capture::RawFrame;
+use crate::capture::{DisplayId, RawFrame};
 use crate::error::{AgentError, AgentResult};
 
 /// One encoded frame ready for the transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedFrame {
+    /// Display this frame belongs to (P1-08): each display is an
+    /// independent stream with its own seq space and baseline.
+    pub display: DisplayId,
     /// Independent frame sequence space (first frame of a generation
     /// is 0; never shared with `input_seq`).
     pub frame_seq: u64,
@@ -183,6 +186,7 @@ impl FrameEncoder for DiffRleEncoder {
             rle_encode(&diff)
         };
         let encoded = EncodedFrame {
+            display: frame.display,
             frame_seq: self.next_seq,
             width: frame.width,
             height: frame.height,
@@ -213,8 +217,9 @@ impl FrameEncoder for DiffRleEncoder {
 /// tests (and a future loopback mode) can verify pixel-exactness.
 #[derive(Debug, Default)]
 pub struct DiffRleDecoder {
-    prev_packed: Option<Vec<u8>>,
-    prev_dims: Option<(u32, u32)>,
+    /// Per-display reference frames (P1-08): interleaved streams
+    /// never share a baseline.
+    prev: std::collections::HashMap<DisplayId, ((u32, u32), Vec<u8>)>,
 }
 
 impl DiffRleDecoder {
@@ -231,14 +236,15 @@ impl DiffRleDecoder {
             body
         } else {
             let prev = self
-                .prev_packed
-                .as_ref()
-                .filter(|_| self.prev_dims == Some((frame.width, frame.height)))
+                .prev
+                .get(&frame.display)
+                .filter(|(dims, _)| *dims == (frame.width, frame.height))
+                .map(|(_, packed)| packed)
                 .ok_or_else(|| AgentError::Encode("delta frame without reference".into()))?;
             body.iter().zip(prev).map(|(a, b)| a ^ b).collect()
         };
-        self.prev_packed = Some(packed.clone());
-        self.prev_dims = Some((frame.width, frame.height));
+        self.prev
+            .insert(frame.display, ((frame.width, frame.height), packed.clone()));
         Ok(packed)
     }
 }

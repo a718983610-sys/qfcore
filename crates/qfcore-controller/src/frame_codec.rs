@@ -10,6 +10,9 @@
 //! [`FrameReassembler`] before decoding; a partial frame is never
 //! decoded or presented as a complete picture.
 
+use std::collections::HashMap;
+
+use qfcore_protocol::display_compat::DisplayId;
 use qfcore_session::wire::{
     DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_CHUNKS, MAX_DESKTOP_ENCODED_BYTES,
     MAX_DESKTOP_RAW_BYTES,
@@ -24,6 +27,8 @@ pub const MAX_FRAME_BYTES: usize = MAX_DESKTOP_RAW_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedFrame {
+    /// Display stream this frame belongs to (P1-08).
+    pub display: DisplayId,
     pub seq: u64,
     pub width: u32,
     pub height: u32,
@@ -36,6 +41,7 @@ pub struct EncodedFrame {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedFrame {
+    pub display: DisplayId,
     pub seq: u64,
     pub width: u32,
     pub height: u32,
@@ -146,6 +152,7 @@ fn decompress(payload: &[u8], expected: usize) -> Result<Vec<u8>, ControllerErro
 
 /// Encode a keyframe (agent/mock side; also used by tests).
 pub fn encode_keyframe(
+    display: DisplayId,
     seq: u64,
     width: u32,
     height: u32,
@@ -157,6 +164,7 @@ pub fn encode_keyframe(
         ));
     }
     Ok(EncodedFrame {
+        display,
         seq,
         width,
         height,
@@ -169,6 +177,7 @@ pub fn encode_keyframe(
 
 /// Encode a delta against `prev` (same dimensions).
 pub fn encode_delta(
+    display: DisplayId,
     seq: u64,
     base_seq: u64,
     width: u32,
@@ -184,6 +193,7 @@ pub fn encode_delta(
     }
     let xor: Vec<u8> = prev.iter().zip(cur).map(|(a, b)| a ^ b).collect();
     Ok(EncodedFrame {
+        display,
         seq,
         width,
         height,
@@ -198,12 +208,22 @@ pub fn encode_delta(
 /// delta without its base) it refuses further deltas until a keyframe
 /// arrives; the caller should send a keyframe request.
 #[derive(Debug, Default)]
-pub struct FrameDecoder {
+struct DisplayDecoder {
     last_seq: Option<u64>,
     width: u32,
     height: u32,
     prev: Vec<u8>,
     needs_keyframe: bool,
+}
+
+/// Stateful decoder with per-display sequence-gap detection
+/// (P1-08): interleaved display streams each keep their own seq
+/// space and baseline; a gap or resolution/scale change on one
+/// display never poisons another. After a gap it refuses further
+/// deltas for that display until a keyframe arrives.
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    displays: HashMap<DisplayId, DisplayDecoder>,
     pub frames_decoded: u64,
     pub gaps_detected: u64,
     pub keyframes_decoded: u64,
@@ -213,11 +233,18 @@ impl FrameDecoder {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn last_seq(&self) -> Option<u64> {
-        self.last_seq
+    pub fn last_seq(&self, display: DisplayId) -> Option<u64> {
+        self.displays.get(&display).and_then(|d| d.last_seq)
     }
-    pub fn needs_keyframe(&self) -> bool {
-        self.needs_keyframe || self.last_seq.is_none()
+    pub fn needs_keyframe(&self, display: DisplayId) -> bool {
+        self.displays
+            .get(&display)
+            .is_none_or(|d| d.needs_keyframe || d.last_seq.is_none())
+    }
+    /// Drop one display's baseline (hot-unplug / geometry change):
+    /// its next frame must be a keyframe.
+    pub fn forget_display(&mut self, display: DisplayId) {
+        self.displays.remove(&display);
     }
 
     pub fn decode(&mut self, frame: &EncodedFrame) -> Result<DecodedFrame, ControllerError> {
@@ -228,11 +255,12 @@ impl FrameDecoder {
             )));
         }
         let n = check_dims(frame.width, frame.height)?;
-        if let Some(last) = self.last_seq {
+        let state = self.displays.entry(frame.display).or_default();
+        if let Some(last) = state.last_seq {
             if frame.seq != last + 1 {
                 self.gaps_detected += 1;
                 if !frame.keyframe {
-                    self.needs_keyframe = true;
+                    state.needs_keyframe = true;
                     return Err(ControllerError::FrameGap {
                         expected: last + 1,
                         got: frame.seq,
@@ -245,30 +273,31 @@ impl FrameDecoder {
         let bgra = if frame.keyframe {
             xor
         } else {
-            if self.needs_keyframe
-                || self.last_seq.is_none()
-                || frame.base_seq != self.last_seq
-                || frame.width != self.width
-                || frame.height != self.height
+            if state.needs_keyframe
+                || state.last_seq.is_none()
+                || frame.base_seq != state.last_seq
+                || frame.width != state.width
+                || frame.height != state.height
             {
-                self.needs_keyframe = true;
+                state.needs_keyframe = true;
                 return Err(ControllerError::FrameGap {
-                    expected: self.last_seq.map_or(0, |s| s + 1),
+                    expected: state.last_seq.map_or(0, |s| s + 1),
                     got: frame.seq,
                 });
             }
-            self.prev.iter().zip(&xor).map(|(a, b)| a ^ b).collect()
+            state.prev.iter().zip(&xor).map(|(a, b)| a ^ b).collect()
         };
-        self.prev = bgra.clone();
-        self.width = frame.width;
-        self.height = frame.height;
-        self.last_seq = Some(frame.seq);
-        self.needs_keyframe = false;
+        state.prev = bgra.clone();
+        state.width = frame.width;
+        state.height = frame.height;
+        state.last_seq = Some(frame.seq);
+        state.needs_keyframe = false;
         self.frames_decoded += 1;
         if frame.keyframe {
             self.keyframes_decoded += 1;
         }
         Ok(DecodedFrame {
+            display: frame.display,
             seq: frame.seq,
             width: frame.width,
             height: frame.height,
@@ -281,6 +310,7 @@ impl FrameDecoder {
 /// One DESKTOP_FRAME_CHUNK as parsed off the wire (P1-03).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameChunk {
+    pub display: DisplayId,
     pub seq: u64,
     pub width: u32,
     pub height: u32,
@@ -294,6 +324,7 @@ pub struct FrameChunk {
 }
 
 struct PartialFrame {
+    display: DisplayId,
     seq: u64,
     width: u32,
     height: u32,
@@ -313,7 +344,8 @@ struct PartialFrame {
 /// past the budget are rejected before any allocation.
 #[derive(Default)]
 pub struct FrameReassembler {
-    partial: Option<PartialFrame>,
+    /// At most one partial per display, bounded display count.
+    partials: HashMap<DisplayId, PartialFrame>,
     pub frames_abandoned: u64,
     pub chunks_received: u64,
 }
@@ -323,7 +355,11 @@ impl FrameReassembler {
         Self::default()
     }
     pub fn has_partial(&self) -> bool {
-        self.partial.is_some()
+        !self.partials.is_empty()
+    }
+    /// Drop one display's partial (hot-unplug / geometry change).
+    pub fn forget_display(&mut self, display: DisplayId) {
+        self.partials.remove(&display);
     }
 
     /// Feed one chunk. `Ok(Some(frame))` when the frame completes,
@@ -368,7 +404,7 @@ impl FrameReassembler {
         }
         self.chunks_received += 1;
         let mut abandoned = None;
-        match &self.partial {
+        match self.partials.get(&chunk.display) {
             Some(p) if p.seq == chunk.seq => {
                 if p.width != chunk.width
                     || p.height != chunk.height
@@ -391,21 +427,28 @@ impl FrameReassembler {
             Some(p) => {
                 abandoned = Some(p.seq);
                 self.frames_abandoned += 1;
-                self.partial = None;
+                self.partials.remove(&chunk.display);
             }
             None => {}
         }
-        let partial = self.partial.get_or_insert_with(|| PartialFrame {
-            seq: chunk.seq,
-            width: chunk.width,
-            height: chunk.height,
-            keyframe: chunk.keyframe,
-            base_seq: chunk.base_seq,
-            codec: chunk.codec,
-            total_payload_len: total,
-            chunks: (0..count).map(|_| None).collect(),
-            received_bytes: 0,
-        });
+        if !self.partials.contains_key(&chunk.display) && self.partials.len() >= 16 {
+            return Err(ControllerError::decode("too many partial display frames"));
+        }
+        let partial = self
+            .partials
+            .entry(chunk.display)
+            .or_insert_with(|| PartialFrame {
+                display: chunk.display,
+                seq: chunk.seq,
+                width: chunk.width,
+                height: chunk.height,
+                keyframe: chunk.keyframe,
+                base_seq: chunk.base_seq,
+                codec: chunk.codec,
+                total_payload_len: total,
+                chunks: (0..count).map(|_| None).collect(),
+                received_bytes: 0,
+            });
         if partial.chunks[index].is_none() {
             partial.received_bytes += chunk.payload.len();
             partial.chunks[index] = Some(chunk.payload);
@@ -419,13 +462,17 @@ impl FrameReassembler {
                 None => Ok(None),
             };
         }
-        let done = self.partial.take().expect("partial present");
+        let done = self
+            .partials
+            .remove(&chunk.display)
+            .expect("partial present");
         let mut payload = Vec::with_capacity(total);
         for part in done.chunks {
             payload.extend_from_slice(&part.expect("complete frame has every chunk"));
         }
         debug_assert_eq!(payload.len(), total);
         Ok(Some(EncodedFrame {
+            display: done.display,
             seq: done.seq,
             width: done.width,
             height: done.height,
@@ -450,11 +497,11 @@ mod tests {
         b[100..200].fill(0xAB);
         let mut dec = FrameDecoder::new();
         let d0 = dec
-            .decode(&encode_keyframe(0, 64, 48, &a).unwrap())
+            .decode(&encode_keyframe(DisplayId(0), 0, 64, 48, &a).unwrap())
             .unwrap();
         assert_eq!(d0.bgra, a);
         let d1 = dec
-            .decode(&encode_delta(1, 0, 64, 48, &a, &b).unwrap())
+            .decode(&encode_delta(DisplayId(0), 1, 0, 64, 48, &a, &b).unwrap())
             .unwrap();
         assert_eq!(d1.bgra, b);
     }
@@ -462,10 +509,10 @@ mod tests {
     fn gap_then_keyframe_recovers() {
         let a = frame_bytes(1, 16 * 16 * 4);
         let mut dec = FrameDecoder::new();
-        dec.decode(&encode_keyframe(0, 16, 16, &a).unwrap())
+        dec.decode(&encode_keyframe(DisplayId(0), 0, 16, 16, &a).unwrap())
             .unwrap();
         let err = dec
-            .decode(&encode_delta(2, 1, 16, 16, &a, &a).unwrap())
+            .decode(&encode_delta(DisplayId(0), 2, 1, 16, 16, &a, &a).unwrap())
             .unwrap_err();
         assert!(matches!(
             err,
@@ -474,20 +521,50 @@ mod tests {
                 got: 2
             }
         ));
-        assert!(dec.needs_keyframe());
+        assert!(dec.needs_keyframe(DisplayId(0)));
         // Delta after gap still refused even with next seq number.
         assert!(dec
-            .decode(&encode_delta(1, 0, 16, 16, &a, &a).unwrap())
+            .decode(&encode_delta(DisplayId(0), 1, 0, 16, 16, &a, &a).unwrap())
             .is_err());
         let d = dec
-            .decode(&encode_keyframe(3, 16, 16, &a).unwrap())
+            .decode(&encode_keyframe(DisplayId(0), 3, 16, 16, &a).unwrap())
             .unwrap();
         assert_eq!(d.bgra, a);
         assert_eq!(dec.gaps_detected, 2);
     }
     #[test]
+    fn interleaved_displays_decode_independently() {
+        // P1-08: two displays, same seq numbers, different sizes;
+        // neither baseline poisons the other, and forgetting one
+        // (hot-unplug) forces its next frame to be a keyframe.
+        let a = frame_bytes(3, 64 * 48 * 4);
+        let b = frame_bytes(9, 32 * 32 * 4);
+        let mut dec = FrameDecoder::new();
+        let d = dec
+            .decode(&encode_keyframe(DisplayId(0), 0, 64, 48, &a).unwrap())
+            .unwrap();
+        assert_eq!((d.display, d.bgra), (DisplayId(0), a.clone()));
+        let d = dec
+            .decode(&encode_keyframe(DisplayId(2), 0, 32, 32, &b).unwrap())
+            .unwrap();
+        assert_eq!((d.display, d.bgra), (DisplayId(2), b.clone()));
+        let mut a2 = a.clone();
+        a2[0] ^= 0xFF;
+        let d = dec
+            .decode(&encode_delta(DisplayId(0), 1, 0, 64, 48, &a, &a2).unwrap())
+            .unwrap();
+        assert_eq!(d.bgra, a2);
+        dec.forget_display(DisplayId(2));
+        assert!(dec.needs_keyframe(DisplayId(2)));
+        assert!(!dec.needs_keyframe(DisplayId(0)));
+        assert!(dec
+            .decode(&encode_delta(DisplayId(2), 1, 0, 32, 32, &b, &b).unwrap())
+            .is_err());
+    }
+
+    #[test]
     fn corrupt_payload_rejected() {
-        let mut f = encode_keyframe(0, 16, 16, &frame_bytes(9, 16 * 16 * 4)).unwrap();
+        let mut f = encode_keyframe(DisplayId(0), 0, 16, 16, &frame_bytes(9, 16 * 16 * 4)).unwrap();
         f.payload.truncate(4);
         assert!(FrameDecoder::new().decode(&f).is_err());
     }
@@ -500,6 +577,7 @@ mod tests {
             .chunks(DESKTOP_CHUNK_DATA_MAX_BYTES)
             .enumerate()
             .map(|(i, part)| FrameChunk {
+                display: frame.display,
                 seq: frame.seq,
                 width: frame.width,
                 height: frame.height,
@@ -528,7 +606,7 @@ mod tests {
                 state as u8
             })
             .collect();
-        let frame = encode_keyframe(0, w, h, &bgra).unwrap();
+        let frame = encode_keyframe(DisplayId(0), 0, w, h, &bgra).unwrap();
         assert!(frame.payload.len() > DESKTOP_CHUNK_DATA_MAX_BYTES);
         let chunks = chunked(&frame);
         assert!(chunks.len() >= 2);
@@ -549,7 +627,7 @@ mod tests {
     #[test]
     fn lost_chunk_abandons_frame_and_keyframe_recovers() {
         let a = frame_bytes(5, 64 * 48 * 4);
-        let big = encode_keyframe(0, 64, 48, &a).unwrap();
+        let big = encode_keyframe(DisplayId(0), 0, 64, 48, &a).unwrap();
         // Force multi-chunk geometry by hand: split payload in two
         // full-size pieces is impossible here, so use a real large
         // frame instead.
@@ -564,7 +642,7 @@ mod tests {
                 state as u8
             })
             .collect();
-        let frame0 = encode_keyframe(0, w, h, &bgra).unwrap();
+        let frame0 = encode_keyframe(DisplayId(0), 0, w, h, &bgra).unwrap();
         let chunks = chunked(&frame0);
         assert!(chunks.len() >= 2);
         let mut re = FrameReassembler::new();
@@ -576,7 +654,7 @@ mod tests {
         assert!(re.has_partial());
         // Next frame (keyframe, seq 1) supersedes: gap surfaces,
         // partial discarded whole, no fabricated picture.
-        let frame1 = encode_keyframe(1, w, h, &bgra).unwrap();
+        let frame1 = encode_keyframe(DisplayId(0), 1, w, h, &bgra).unwrap();
         let chunks1 = chunked(&frame1);
         let err = re.push(chunks1[0].clone()).unwrap_err();
         assert!(matches!(
@@ -595,7 +673,7 @@ mod tests {
         }
         let decoded = dec.decode(&done.expect("keyframe completes")).unwrap();
         assert_eq!(decoded.bgra, bgra);
-        assert!(!dec.needs_keyframe());
+        assert!(!dec.needs_keyframe(DisplayId(0)));
     }
 
     #[test]
@@ -603,22 +681,22 @@ mod tests {
         let a = frame_bytes(2, 64 * 48 * 4);
         let b = frame_bytes(7, 32 * 32 * 4);
         let mut dec = FrameDecoder::new();
-        dec.decode(&encode_keyframe(0, 64, 48, &a).unwrap())
+        dec.decode(&encode_keyframe(DisplayId(0), 0, 64, 48, &a).unwrap())
             .unwrap();
         // Delta at new dimensions against the old baseline: refused.
         assert!(dec
-            .decode(&encode_delta(1, 0, 32, 32, &b, &b).unwrap())
+            .decode(&encode_delta(DisplayId(0), 1, 0, 32, 32, &b, &b).unwrap())
             .is_err());
-        assert!(dec.needs_keyframe());
+        assert!(dec.needs_keyframe(DisplayId(0)));
         // Keyframe at new dimensions rebuilds the baseline.
         let d = dec
-            .decode(&encode_keyframe(2, 32, 32, &b).unwrap())
+            .decode(&encode_keyframe(DisplayId(0), 2, 32, 32, &b).unwrap())
             .unwrap();
         assert_eq!(d.bgra, b);
         let mut b2 = b.clone();
         b2[0] ^= 0xFF;
         let d = dec
-            .decode(&encode_delta(3, 2, 32, 32, &b, &b2).unwrap())
+            .decode(&encode_delta(DisplayId(0), 3, 2, 32, 32, &b, &b2).unwrap())
             .unwrap();
         assert_eq!(d.bgra, b2);
     }
@@ -627,6 +705,7 @@ mod tests {
     fn chunk_header_over_budget_rejected_before_alloc() {
         let mut re = FrameReassembler::new();
         let chunk = FrameChunk {
+            display: DisplayId(0),
             seq: 0,
             width: 640,
             height: 480,

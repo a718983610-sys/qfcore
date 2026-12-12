@@ -150,6 +150,7 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
             SequencedInput {
                 generation: 1,
                 input_seq: 1,
+                display: None,
                 event: InputEvent::MouseMove { x: 120, y: 45 },
             },
             0,
@@ -160,7 +161,10 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
             SequencedInput {
                 generation: 1,
                 input_seq: 2,
+                display: None,
                 event: InputEvent::MouseButton {
+                    x: 120,
+                    y: 45,
                     button: MouseButton::Left,
                     down: true,
                 },
@@ -173,6 +177,7 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
             SequencedInput {
                 generation: 1,
                 input_seq: 3,
+                display: None,
                 event: InputEvent::Combo {
                     keys: vec![KeyCode::CONTROL, KeyCode::letter('C')],
                 },
@@ -194,6 +199,7 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
             SequencedInput {
                 generation: 1,
                 input_seq: 5,
+                display: None,
                 event: InputEvent::MouseMove { x: 0, y: 0 },
             },
             0
@@ -204,6 +210,7 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
             SequencedInput {
                 generation: 0,
                 input_seq: 4,
+                display: None,
                 event: InputEvent::MouseMove { x: 0, y: 0 },
             },
             0
@@ -232,6 +239,7 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
                 SequencedInput {
                     generation: 1,
                     input_seq: seq,
+                    display: None,
                     event: InputEvent::Key {
                         key: KeyCode::SHIFT,
                         down: true,
@@ -254,6 +262,7 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
             SequencedInput {
                 generation: 1,
                 input_seq: 3,
+                display: None,
                 event: InputEvent::MouseMove { x: 1, y: 1 },
             },
             0
@@ -270,6 +279,7 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
             SequencedInput {
                 generation: 1,
                 input_seq: 3,
+                display: None,
                 event: InputEvent::MouseMove { x: 1, y: 1 },
             },
             0
@@ -281,6 +291,7 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
             SequencedInput {
                 generation: 2,
                 input_seq: 1,
+                display: None,
                 event: InputEvent::MouseMove { x: 9, y: 9 },
             },
             0,
@@ -308,6 +319,7 @@ fn gate_counts_dropped_unconfirmed() {
         gate.accept(&SequencedInput {
             generation: 1,
             input_seq: seq,
+            display: None,
             event: InputEvent::MouseMove { x: 0, y: 0 },
         })
         .unwrap();
@@ -552,6 +564,7 @@ fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
             SequencedInput {
                 generation: 1,
                 input_seq: 1,
+                display: None,
                 event: InputEvent::Key {
                     key: KeyCode(0x41),
                     down: true,

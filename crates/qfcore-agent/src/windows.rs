@@ -862,7 +862,9 @@ impl InputBackend for WindowsInputBackend {
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 )])
             }
-            InputEvent::MouseButton { button, down } => {
+            InputEvent::MouseButton { x, y, button, down } => {
+                // Land on the claimed display first (P1-08).
+                self.inject(&InputEvent::MouseMove { x: *x, y: *y })?;
                 self.send(&[self.button_event(*button, *down)])?;
                 if *down {
                     self.pressed_buttons.insert(button_name(*button));
@@ -871,7 +873,8 @@ impl InputBackend for WindowsInputBackend {
                 }
                 Ok(())
             }
-            InputEvent::Wheel { dx, dy } => {
+            InputEvent::Wheel { x, y, dx, dy } => {
+                self.inject(&InputEvent::MouseMove { x: *x, y: *y })?;
                 let mut inputs = Vec::new();
                 if *dy != 0 {
                     inputs.push(mouse_input(
