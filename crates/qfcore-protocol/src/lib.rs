@@ -104,6 +104,7 @@ pub mod handshake;
 pub mod input;
 pub mod ksp_verify;
 pub mod nonce;
+pub mod path_policy;
 pub mod proto;
 pub mod ratelimit;
 pub mod recovery;
@@ -118,6 +119,9 @@ pub use frame::{FrameError, CONTROL_PAYLOAD_MAX_BYTES, MAX_MESSAGE_BYTES};
 pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
 pub use ksp_verify::{KspError, ECC_PUBLIC_BLOB_LEN, SEC1_UNCOMPRESSED_LEN};
 pub use nonce::{Nonce128, PersistentNonceStore, SequenceTracker};
+pub use path_policy::{
+    AuthorizedPath, PathAccess, PathAllowlist, PathDecision, PathDenyKind, PathPolicyError,
+};
 pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
 pub use recovery::{RecoveryAction, RecoveryCloseReason, RecoveryController};
 pub use revocation::{Coordinator, DeviceEndpoint, Lease, RevocationNotice, RevocationReason};

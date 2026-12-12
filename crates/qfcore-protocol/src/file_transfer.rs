@@ -57,13 +57,14 @@
 //! SHA-256 matches the manifest; the rename is atomic within one
 //! directory, so the destination never observes a partial file.
 //!
-//! This module performs no authorization and no path-policy check:
-//! capability (`file.read` / `file.write`) and allow-listed
-//! destination directories are the P0-3 line's job. Callers must
-//! validate the destination directory before constructing a
-//! receiver, and must never pass an unvalidated `file_name` —
-//! `validate_file_name` rejects every name containing a path
-//! separator, `..`, or a NUL / control character.
+//! Path authorization (P0-3): use [`FileReceiver::new_authorized`]
+//! / [`Manifest::from_file_authorized`] with a
+//! [`crate::path_policy::PathAllowlist`] — the destination / source
+//! must resolve inside an allow-listed root or construction is
+//! denied before any file is created. The unauthenticated
+//! constructors remain for model tests only. Capability
+//! (`file.read` / `file.write`) checks stay with the session layer
+//! (`authorization.rs`); both gates are required.
 
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -161,6 +162,9 @@ pub enum FileTransferError {
     Cancelled,
     /// Operation on an already-finished transfer.
     AlreadyFinished,
+    /// Path denied by the P0-3 allow-list; carries the stable
+    /// `path_policy` deny code (maps to wire `POLICY_DENIED`).
+    PathDenied(&'static str),
     /// Underlying I/O error (message only, no path contents beyond
     /// what the OS error already carries).
     Io(String),
@@ -209,6 +213,9 @@ impl std::fmt::Display for FileTransferError {
             FileTransferError::AlreadyFinished => {
                 write!(f, "transfer already finished")
             }
+            FileTransferError::PathDenied(code) => {
+                write!(f, "path denied by allow-list: {code}")
+            }
             FileTransferError::Io(detail) => write!(f, "I/O error: {detail}"),
         }
     }
@@ -256,6 +263,15 @@ pub fn validate_file_name(name: &str) -> FileTransferResult<()> {
             "file name must not contain control characters".to_string(),
         ));
     }
+    // P0-3 / FILE-TRANSFER-v1 §9.2: Windows semantics on every
+    // platform — reserved names, ADS colon, drive/UNC fragments,
+    // trailing dot/space and 8.3 short names are not bare names.
+    crate::path_policy::validate_component(name).map_err(|kind| {
+        FileTransferError::InvalidFileName(format!(
+            "file name rejected by path policy: {}",
+            kind.code()
+        ))
+    })?;
     Ok(())
 }
 
@@ -439,6 +455,20 @@ impl Manifest {
             file_sha256,
             chunks,
         )
+    }
+
+    /// [`Self::from_file`] gated by the P0-3 read allow-list: the
+    /// source path must resolve inside a read root before the file
+    /// is opened.
+    pub fn from_file_authorized(
+        path: &Path,
+        file_name: &str,
+        allowlist: &crate::path_policy::PathAllowlist,
+    ) -> FileTransferResult<Self> {
+        let authorized = allowlist
+            .check_read(path)
+            .map_err(|e| FileTransferError::PathDenied(e.code()))?;
+        Self::from_file(&authorized.resolved, file_name)
     }
 
     /// Number of chunks in this manifest.
@@ -795,6 +825,28 @@ impl FileReceiver {
             cancelled: false,
             finished: false,
         })
+    }
+
+    /// [`Self::new`] gated by the P0-3 write allow-list: the final
+    /// destination (`dest_dir` + manifest `file_name`) must resolve
+    /// inside a write root before any temp file is created, so a
+    /// denied transfer has no file side effects (§9.3).
+    pub fn new_authorized(
+        manifest: Manifest,
+        dest_dir: &Path,
+        allowlist: &crate::path_policy::PathAllowlist,
+    ) -> FileTransferResult<Self> {
+        validate_file_name(&manifest.file_name)?;
+        let dest = dest_dir.join(&manifest.file_name);
+        let authorized = allowlist
+            .check_write(&dest)
+            .map_err(|e| FileTransferError::PathDenied(e.code()))?;
+        let authorized_dir = authorized
+            .resolved
+            .parent()
+            .ok_or(FileTransferError::PathDenied("PATH_NOT_ALLOWLISTED"))?
+            .to_path_buf();
+        Self::new(manifest, &authorized_dir)
     }
 
     /// The manifest this receiver is fulfilling.
@@ -1226,5 +1278,36 @@ mod tests {
         assert_eq!(digest, sha256_of(&[]));
         assert_eq!(std::fs::read(receiver.final_path()).unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorized_receiver_enforces_write_allowlist() {
+        use crate::path_policy::PathAllowlist;
+        let base =
+            std::env::temp_dir().join(format!("qfcore-s05-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let allowlist = PathAllowlist::new(&[], std::slice::from_ref(&inside)).unwrap();
+        let data = pattern_bytes(100);
+        // Denied: no temp/final file side effects outside the root.
+        let manifest = manifest_for(&data, "ok.bin");
+        assert!(matches!(
+            FileReceiver::new_authorized(manifest, &outside, &allowlist),
+            Err(FileTransferError::PathDenied("PATH_NOT_ALLOWLISTED"))
+        ));
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        // Allowed inside the write root, end to end.
+        let manifest = manifest_for(&data, "ok.bin");
+        let mut receiver = FileReceiver::new_authorized(manifest, &inside, &allowlist).unwrap();
+        receiver.write_chunk(0, &data).unwrap();
+        receiver.finish().unwrap();
+        assert_eq!(std::fs::read(inside.join("ok.bin")).unwrap(), data);
+        // Reserved Windows name is not a bare file name.
+        assert!(validate_file_name("NUL.txt").is_err());
+        assert!(validate_file_name("file.txt:hidden").is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
