@@ -83,7 +83,14 @@ pub async fn relay_direction(
                 _ => break,
             },
         };
-        bucket.acquire(message.payload.len()).await;
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            _ = bucket.acquire(message.payload.len()) => {}
+        }
+        if *cancel.borrow() {
+            break;
+        }
         let bytes = message.payload.len() as u64;
         let send_result = tokio::select! {
             _ = cancel.changed() => break,
@@ -95,4 +102,66 @@ pub async fn relay_direction(
         forwarded += bytes;
     }
     (recv, forwarded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qfcore_session::{ChannelKind, Session, SessionConfig};
+
+    #[tokio::test]
+    async fn cancel_interrupts_bandwidth_wait_and_returns_receiver() {
+        let (source, relay_source) = Session::pair_memory(SessionConfig::default());
+        let (relay_dest, dest) = Session::pair_memory(SessionConfig::default());
+        let recv = relay_source.take_receiver(ChannelKind::File).unwrap();
+        let send = relay_dest.sender(ChannelKind::File);
+        let bucket = Arc::new(TokenBucket::new(Some(1)));
+        let (cancel, cancel_rx) = watch::channel(false);
+        source
+            .sender(ChannelKind::File)
+            .send(17, vec![7; 100])
+            .await
+            .unwrap();
+        let task = tokio::spawn(relay_direction(recv, send, Arc::clone(&bucket), cancel_rx));
+
+        // Wait until the relay is actually inside its ~99 second
+        // bandwidth wait, rather than racing cancellation with recv.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bucket.state.lock().await.0 < 0.0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("relay entered bandwidth wait");
+        cancel.send(true).unwrap();
+        let (mut recv, forwarded) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancellation must interrupt the wait")
+            .expect("relay task");
+        assert_eq!(forwarded, 0);
+        assert!(!recv.is_ended(), "receiver remains available for pooling");
+        assert_eq!(dest.stats(ChannelKind::File).messages_received, 0);
+
+        source
+            .sender(ChannelKind::File)
+            .send(17, b"next".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), recv.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .payload,
+            b"next"
+        );
+        source.close();
+        relay_source.close();
+        relay_dest.close();
+        dest.close();
+    }
 }

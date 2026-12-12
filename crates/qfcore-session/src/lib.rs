@@ -739,6 +739,9 @@ struct Queued {
 #[derive(Default)]
 struct QueueState {
     items: VecDeque<Queued>,
+    /// Last admitted sequence. Assigned under the queue lock so a
+    /// cancelled/backpressured send never consumes a wire sequence.
+    last_seq: u64,
     /// Local half-close: writer drains, then FIN.
     closed: bool,
     /// Transport gone: items discarded, sends fail.
@@ -771,7 +774,7 @@ impl BoundedQueue {
     }
 
     /// Reliable enqueue: awaits space (backpressure to the caller).
-    async fn push_reliable(&self, item: Queued) -> Result<(), ()> {
+    async fn push_reliable(&self, item: Queued) -> Result<u64, ()> {
         let mut item = item;
         loop {
             let notified = self.not_full.notified();
@@ -782,10 +785,13 @@ impl BoundedQueue {
                     return Err(());
                 }
                 if state.items.len() < self.capacity {
+                    let seq = state.last_seq.checked_add(1).ok_or(())?;
+                    item.seq = seq;
+                    state.last_seq = seq;
                     state.items.push_back(item);
                     drop(state);
                     self.not_empty.notify_waiters();
-                    return Ok(());
+                    return Ok(seq);
                 }
                 // Register for wakeup while still holding the lock so
                 // a concurrent pop cannot slip its notify past us.
@@ -798,12 +804,15 @@ impl BoundedQueue {
     }
 
     /// Lossy enqueue (desktop): never blocks; drops the oldest queued
-    /// item when full. Returns how many items were dropped (0 or 1).
-    fn push_lossy(&self, item: Queued) -> Result<u64, ()> {
+    /// item when full. Returns (sequence, items dropped).
+    fn push_lossy(&self, mut item: Queued) -> Result<(u64, u64), ()> {
         let mut state = self.state.lock().expect("queue lock");
         if state.closed || state.aborted {
             return Err(());
         }
+        let seq = state.last_seq.checked_add(1).ok_or(())?;
+        item.seq = seq;
+        state.last_seq = seq;
         let mut dropped = 0;
         while state.items.len() >= self.capacity {
             state.items.pop_front();
@@ -812,7 +821,7 @@ impl BoundedQueue {
         state.items.push_back(item);
         drop(state);
         self.not_empty.notify_waiters();
-        Ok(dropped)
+        Ok((seq, dropped))
     }
 
     /// Writer side: next item, or `None` when closed-and-drained or
@@ -1027,7 +1036,6 @@ fn emit(events: &EventTx, event: SessionEvent) {
 pub struct ChannelSender {
     kind: ChannelKind,
     queue: Arc<BoundedQueue>,
-    seq: Arc<AtomicU64>,
     stats: Arc<ChannelStats>,
     cap: usize,
 }
@@ -1050,6 +1058,11 @@ impl ChannelSender {
     /// frames must not leak into the next session on this channel).
     pub fn clear_pending(&self) {
         let mut state = self.queue.state.lock().expect("queue lock");
+        if !self.kind.is_lossy() {
+            // Only the queued tail is discarded. The writer may
+            // already own an earlier item, whose sequence is kept.
+            state.last_seq -= state.items.len() as u64;
+        }
         state.discarded += state.items.len() as u64;
         state.items.clear();
         drop(state);
@@ -1089,26 +1102,27 @@ impl ChannelSender {
                 cap: self.cap,
             });
         }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let item = Queued { tag, seq, payload };
+        let item = Queued {
+            tag,
+            seq: 0,
+            payload,
+        };
         let result = if self.kind.is_lossy() {
             match self.queue.push_lossy(item) {
-                Ok(dropped) => {
+                Ok((seq, dropped)) => {
                     if dropped > 0 {
                         self.stats
                             .dropped_oldest
                             .fetch_add(dropped, Ordering::Relaxed);
                     }
-                    Ok(())
+                    Ok(seq)
                 }
                 Err(()) => Err(()),
             }
         } else {
             self.queue.push_reliable(item).await
         };
-        result
-            .map(|()| seq)
-            .map_err(|()| SessionError::ChannelClosed { kind: self.kind })
+        result.map_err(|()| SessionError::ChannelClosed { kind: self.kind })
     }
 
     /// Send one QFCT message: the session tag is the QFCT type
@@ -1460,7 +1474,6 @@ impl Session {
             senders.push(ChannelSender {
                 kind,
                 queue: Arc::clone(&queue),
-                seq: Arc::new(AtomicU64::new(0)),
                 stats: Arc::clone(&stats),
                 cap: config.cap_for(kind),
             });
@@ -2041,9 +2054,9 @@ mod tests {
             seq,
             payload: vec![0; 4],
         };
-        assert_eq!(queue.push_lossy(item(1)).expect("push"), 0);
-        assert_eq!(queue.push_lossy(item(2)).expect("push"), 0);
-        assert_eq!(queue.push_lossy(item(3)).expect("push"), 1);
+        assert_eq!(queue.push_lossy(item(1)).expect("push"), (1, 0));
+        assert_eq!(queue.push_lossy(item(2)).expect("push"), (2, 0));
+        assert_eq!(queue.push_lossy(item(3)).expect("push"), (3, 1));
         assert_eq!(queue.pop().await.expect("pop").seq, 2);
         assert_eq!(queue.pop().await.expect("pop").seq, 3);
 
@@ -2059,5 +2072,55 @@ mod tests {
         assert_eq!(queue.pop().await.expect("pop").seq, 1);
         waiter.await.expect("join").expect("push after space");
         assert_eq!(queue.pop().await.expect("pop").seq, 2);
+    }
+
+    fn queued_test_sender(kind: ChannelKind, capacity: usize) -> ChannelSender {
+        ChannelSender {
+            kind,
+            queue: Arc::new(BoundedQueue::new(capacity)),
+            stats: Arc::new(ChannelStats::default()),
+            cap: kind.default_max_payload_bytes(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_reliable_send_does_not_consume_sequence() {
+        // No writer: the first send fills the queue deterministically.
+        let sender = queued_test_sender(ChannelKind::Input, 1);
+        assert_eq!(sender.send(7, b"first".to_vec()).await.unwrap(), 1);
+        let clone = sender.clone();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(10),
+            clone.send(7, b"cancelled".to_vec())
+        )
+        .await
+        .is_err());
+        assert_eq!(sender.queue.pop().await.unwrap().seq, 1);
+        assert_eq!(sender.send(7, b"next".to_vec()).await.unwrap(), 2);
+        let next = sender.queue.pop().await.unwrap();
+        assert_eq!(next.seq, 2);
+        assert_eq!(next.payload, b"next");
+    }
+
+    #[tokio::test]
+    async fn clearing_reliable_pending_tail_keeps_wire_sequence_contiguous() {
+        for kind in [ChannelKind::Control, ChannelKind::Input, ChannelKind::File] {
+            let sender = queued_test_sender(kind, 4);
+            sender.send(7, b"in flight".to_vec()).await.unwrap();
+            let in_flight = sender.queue.pop().await.unwrap();
+            sender.send(7, b"stale 1".to_vec()).await.unwrap();
+            sender.send(7, b"stale 2".to_vec()).await.unwrap();
+            sender.clear_pending();
+            assert_eq!(sender.send(7, b"new session".to_vec()).await.unwrap(), 2);
+            let next = sender.queue.pop().await.unwrap();
+            assert_eq!(in_flight.seq, 1);
+            assert_eq!(next.seq, 2);
+            assert_eq!(next.payload, b"new session");
+        }
+        // Desktop drops remain visible as sequence gaps.
+        let desktop = queued_test_sender(ChannelKind::Desktop, 4);
+        desktop.send(7, b"stale".to_vec()).await.unwrap();
+        desktop.clear_pending();
+        assert_eq!(desktop.send(7, b"new".to_vec()).await.unwrap(), 2);
     }
 }

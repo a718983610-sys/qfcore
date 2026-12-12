@@ -28,7 +28,7 @@ pub use qfcore_session::wire;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::display_compat::{DisplayId, DisplaySet, LogicalPoint, PhysicalPoint};
@@ -49,6 +49,7 @@ use qfcore_session::wire::{
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
+use tokio::sync::Mutex;
 
 use frame_codec::{
     DecodedFrame, EncodedFrame, FrameChunk, FrameDecoder, FrameReassembler, FrameSink,
@@ -257,10 +258,9 @@ fn expect_not_error(kind: u8, r: &mut Reader) -> Result<()> {
 /// one prefix on the wire).
 struct SessionHandshakeChannel {
     send: ChannelSender,
-    /// Shared slot: the protocol session owns this adapter after the
-    /// handshake, so the receiver must be recoverable by the
-    /// controller for later control messages.
-    recv: Arc<Mutex<Option<ChannelReceiver>>>,
+    /// Keep the receiver in its mutex across awaits: cancellation
+    /// releases the guard without dropping the channel receiver.
+    recv: Arc<Mutex<ChannelReceiver>>,
     handle: tokio::runtime::Handle,
 }
 impl std::fmt::Debug for SessionHandshakeChannel {
@@ -295,16 +295,9 @@ impl HandshakeChannel for SessionHandshakeChannel {
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, HandshakeError> {
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let mut recv = self
-            .recv
-            .lock()
-            .expect("control receiver lock")
-            .take()
-            .ok_or_else(|| HandshakeError::new("TRANSPORT_LOST", "control receiver in use"))?;
-        let result = self
-            .handle
-            .block_on(tokio::time::timeout(timeout, recv.recv()));
-        *self.recv.lock().expect("control receiver lock") = Some(recv);
+        let result = self.handle.block_on(tokio::time::timeout(timeout, async {
+            self.recv.lock().await.recv().await
+        }));
         match result {
             Ok(Ok(Some(message))) if message.tag == TAG_HANDSHAKE_FRAME => Ok(message.payload),
             Ok(Ok(Some(_))) => Err(HandshakeError::new(
@@ -327,7 +320,7 @@ impl HandshakeChannel for SessionHandshakeChannel {
 pub struct Controller {
     session: qfcore_session::Session,
     control_send: ChannelSender,
-    control_recv: Arc<Mutex<Option<ChannelReceiver>>>,
+    control_recv: Arc<Mutex<ChannelReceiver>>,
     pub account_id: String,
 }
 
@@ -381,7 +374,7 @@ impl Controller {
         Ok(Self {
             session,
             control_send,
-            control_recv: Arc::new(Mutex::new(Some(control_recv))),
+            control_recv: Arc::new(Mutex::new(control_recv)),
             account_id: auth.account_id,
         })
     }
@@ -393,12 +386,7 @@ impl Controller {
     /// is skipped here. A teardown that fails a pending request
     /// still sends its ERROR after the notice.
     async fn recv_control(&self) -> Result<Vec<u8>> {
-        let mut recv = self
-            .control_recv
-            .lock()
-            .expect("control receiver lock")
-            .take()
-            .ok_or_else(|| ControllerError::decode("control receiver in use"))?;
+        let mut recv = self.control_recv.lock().await;
         let result = loop {
             match recv_msg(&mut recv).await {
                 Err(ControllerError::Remote { ref code, .. }) if code == "SESSION_CLOSED" => {
@@ -407,7 +395,6 @@ impl Controller {
                 other => break other,
             }
         };
-        *self.control_recv.lock().expect("control receiver lock") = Some(recv);
         result
     }
 
@@ -561,6 +548,7 @@ impl Controller {
         let (file_send, file_recv) = take(ChannelKind::File)?;
         Ok(Session {
             control_send: self.control_send.clone(),
+            control_recv: Arc::clone(&self.control_recv),
             device_id: device_id.to_string(),
             session_id,
             generation,
@@ -592,6 +580,7 @@ impl Controller {
 
 pub struct Session {
     control_send: ChannelSender,
+    control_recv: Arc<Mutex<ChannelReceiver>>,
     pub device_id: String,
     pub session_id: [u8; 16],
     pub generation: u64,
@@ -653,7 +642,31 @@ impl Session {
         }
         let mut w = Writer::new(msg::SESSION_CLOSE);
         w.str("controller closing");
-        let _ = send_msg(&self.control_send, w.finish()).await;
+        // Enqueueing is not delivery. Wait for the terminal server
+        // acknowledgement before callers may close the connection
+        // (which discards queued messages).
+        let close_result = tokio::time::timeout(Duration::from_secs(5), async {
+            send_msg(&self.control_send, w.finish()).await?;
+            let mut recv = self.control_recv.lock().await;
+            loop {
+                match recv_msg(&mut recv).await {
+                    Err(ControllerError::Remote { code, .. }) if code == "SESSION_CLOSED" => {
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(ControllerError::Remote {
+                code: "FRAME_TIMEOUT".into(),
+                detail: "session close acknowledgement timed out".into(),
+                retryable: false,
+            })
+        });
+        first_err = first_err.or(close_result.err());
         self.desktop.send.close();
         self.file.send.close();
         match first_err {
@@ -1373,3 +1386,43 @@ fn encode_bitmap(bits: &[bool]) -> Vec<u8> {
 
 /// Convenience: connect timeout used by the CLI.
 pub const CONNECT_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_control_receive_keeps_receiver_available() {
+        let (session, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
+        let control_send = session.sender(ChannelKind::Control);
+        let control_recv = session.take_receiver(ChannelKind::Control).unwrap();
+        let controller = Controller {
+            session,
+            control_send,
+            control_recv: Arc::new(Mutex::new(control_recv)),
+            account_id: "alice".into(),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), controller.recv_control())
+                .await
+                .is_err()
+        );
+
+        let mut reply = Writer::new(msg::LIST_RESP);
+        reply.u32(0);
+        let reply = reply.finish();
+        peer.sender(ChannelKind::Control)
+            .send_qfct(reply.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), controller.recv_control())
+                .await
+                .expect("receive after cancellation")
+                .expect("receiver was preserved"),
+            reply
+        );
+        controller.close();
+        peer.close();
+    }
+}
