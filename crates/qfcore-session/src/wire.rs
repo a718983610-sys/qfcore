@@ -77,6 +77,9 @@
 //! 38 CLIPBOARD_SET_REQ {format, data}
 //! 39 CLIPBOARD_DATA    {format, data}
 //! 40 CLIPBOARD_SET_OK  {}
+//! 41 INPUT_RECEIPT   {generation, input_seq, status, code, detail}
+//!                      (agent -> controller, input channel; status
+//!                      1 executed, 2 rejected with §8 code; P1-09)
 //! ```
 //! Frames whose encoded payload fits one message keep the legacy
 //! DESKTOP_FRAME shape; larger frames (P1-03) are split into
@@ -176,6 +179,91 @@ pub mod msg {
     pub const CLIPBOARD_DATA: u8 = 39;
     /// Agent -> controller: clipboard write applied.
     pub const CLIPBOARD_SET_OK: u8 = 40;
+    /// Agent -> controller: input effect receipt (P1-09)
+    /// {generation, input_seq, status, code, detail} on the input
+    /// channel. Every sequenced input batch (INPUT_EVENT /
+    /// RELEASE_ALL) gets exactly one receipt: executed, or
+    /// rejected with the §8 code — never silence that a caller
+    /// could mistake for success.
+    pub const INPUT_RECEIPT: u8 = 41;
+}
+
+/// Input receipt status values (P1-09).
+pub mod input_receipt_status {
+    pub const EXECUTED: u8 = 1;
+    pub const REJECTED: u8 = 2;
+}
+
+/// One input effect receipt (P1-09). `code` is empty when
+/// executed; when rejected it is the PROTOCOL-v1 §8 code and
+/// `detail` is log-safe (no payload echo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputReceipt {
+    pub generation: u64,
+    pub input_seq: u64,
+    pub executed: bool,
+    pub code: String,
+    pub detail: String,
+}
+
+impl InputReceipt {
+    pub fn executed(generation: u64, input_seq: u64) -> Self {
+        Self {
+            generation,
+            input_seq,
+            executed: true,
+            code: String::new(),
+            detail: String::new(),
+        }
+    }
+    pub fn rejected(generation: u64, input_seq: u64, code: &str, detail: &str) -> Self {
+        Self {
+            generation,
+            input_seq,
+            executed: false,
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new(msg::INPUT_RECEIPT);
+        w.u64(self.generation);
+        w.u64(self.input_seq);
+        w.u8(if self.executed {
+            input_receipt_status::EXECUTED
+        } else {
+            input_receipt_status::REJECTED
+        });
+        w.str(&self.code);
+        w.str(&self.detail);
+        w.finish()
+    }
+    /// Decode from a reader positioned after the type byte.
+    pub fn decode(r: &mut Reader<'_>) -> WireResult<Self> {
+        let generation = r.u64()?;
+        let input_seq = r.u64()?;
+        let executed = match r.u8()? {
+            input_receipt_status::EXECUTED => true,
+            input_receipt_status::REJECTED => false,
+            other => return Err(WireError::new(format!("bad input receipt status {other}"))),
+        };
+        let code = r.str()?;
+        let detail = r.str()?;
+        r.finish_ref()?;
+        if executed && !code.is_empty() {
+            return Err(WireError::new("executed receipt carries a code"));
+        }
+        if !executed && code.is_empty() {
+            return Err(WireError::new("rejected receipt without a code"));
+        }
+        Ok(Self {
+            generation,
+            input_seq,
+            executed,
+            code,
+            detail,
+        })
+    }
 }
 
 /// Unified desktop-frame memory budget (P1-03), shared by agent,
@@ -358,10 +446,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=40). Unknown types
+/// True for defined QFCT v1 message types (1..=41). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::CLIPBOARD_SET_OK
+    kind >= msg::AUTH_REQ && kind <= msg::INPUT_RECEIPT
 }
 
 impl<'a> Reader<'a> {
@@ -454,6 +542,11 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     pub fn finish(self) -> WireResult<()> {
+        self.finish_ref()
+    }
+    /// Borrowing form of [`Reader::finish`] for decoders that
+    /// receive `&mut Reader`.
+    pub fn finish_ref(&self) -> WireResult<()> {
         if self.pos != self.buf.len() {
             return Err(WireError::new("trailing bytes in QFCT message"));
         }

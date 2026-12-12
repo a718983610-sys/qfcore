@@ -714,8 +714,8 @@ use qfcore_protocol::signature::{
 };
 use qfcore_protocol::Capability;
 use qfcore_session::wire::{
-    clipboard_format, msg, Reader, Writer, CLIPBOARD_TEXT_MAX_BYTES, DESKTOP_CHUNK_DATA_MAX_BYTES,
-    MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME,
+    clipboard_format, msg, InputReceipt, Reader, Writer, CLIPBOARD_TEXT_MAX_BYTES,
+    DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
 use qfcore_transport::{QuicEndpoint, TestTls};
@@ -953,6 +953,7 @@ where
     let mut desktop_recv = session
         .take_receiver(ChannelKind::Desktop)
         .ok_or_else(|| AgentError::Transport("desktop receiver taken".into()))?;
+    let input_send = session.sender(ChannelKind::Input);
     let mut input_recv = session
         .take_receiver(ChannelKind::Input)
         .ok_or_else(|| AgentError::Transport("input receiver taken".into()))?;
@@ -1186,7 +1187,7 @@ where
             incoming = input_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        handle_input_message(agent, active.as_ref(), &message, started.elapsed().as_millis() as u64);
+                        handle_input_message(agent, active.as_ref(), &input_send, &message, started.elapsed().as_millis() as u64).await;
                     }
                     _ => {
                         if active.is_some() {
@@ -1662,9 +1663,10 @@ async fn end_active<C, I, E, S, P, B>(
     }
 }
 
-fn handle_input_message<C, I, E, S, P, B>(
+async fn handle_input_message<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: Option<&ActiveSession>,
+    input_send: &ChannelSender,
     message: &Message,
     now_ms: u64,
 ) where
@@ -1675,57 +1677,172 @@ fn handle_input_message<C, I, E, S, P, B>(
     P: PathPolicy,
     B: ClipboardBackend,
 {
-    let Some(_session_state) = active else { return };
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
         return;
     };
+    if !matches!(kind, msg::INPUT_EVENT | msg::RELEASE_ALL) {
+        return;
+    }
+    // P1-09: every sequenced input gets exactly one effect
+    // receipt. Generation+seq parse first so even a malformed
+    // body or a missing session is answered, never silence.
+    let (Ok(generation), Ok(input_seq)) = (reader.u64(), reader.u64()) else {
+        return;
+    };
+    let receipt = |executed: bool, code: &str, detail: &str| {
+        if executed {
+            InputReceipt::executed(generation, input_seq)
+        } else {
+            InputReceipt::rejected(generation, input_seq, code, detail)
+        }
+        .encode()
+    };
+    if active.is_none() {
+        let _ = send_qfct(
+            input_send,
+            receipt(false, "SESSION_EXPIRED", "no active session"),
+        )
+        .await;
+        return;
+    }
     // Generation rides the wire (P0-11): stale-generation input
     // is rejected by the gate, never re-stamped as current.
     let event = match kind {
         msg::INPUT_EVENT => {
-            let Ok(generation) = reader.u64() else { return };
-            let Ok(input_seq) = reader.u64() else { return };
-            let Ok(event_kind) = reader.u8() else { return };
+            let Ok(event_kind) = reader.u8() else {
+                let _ = send_qfct(
+                    input_send,
+                    receipt(false, "MALFORMED_FRAME", "bad input event"),
+                )
+                .await;
+                let _ = send_qfct(
+                    input_send,
+                    receipt(false, "MALFORMED_FRAME", "bad input event"),
+                )
+                .await;
+                return;
+            };
             let event = match event_kind {
                 1 => {
-                    let Ok(_display) = reader.u32() else { return };
+                    let Ok(_display) = reader.u32() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
                         return;
                     };
                     InputEvent::MouseMove { x, y }
                 }
                 2 => {
-                    let Ok(_display) = reader.u32() else { return };
+                    let Ok(_display) = reader.u32() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
                         return;
                     };
                     let _ = (x, y);
-                    let Ok(button) = reader.u8() else { return };
-                    let Ok(down) = reader.bool() else { return };
+                    let Ok(button) = reader.u8() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
+                    let Ok(down) = reader.bool() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
                     let button = match button {
                         0 => MouseButton::Left,
                         1 => MouseButton::Right,
                         2 => MouseButton::Middle,
                         3 => MouseButton::X1,
                         4 => MouseButton::X2,
-                        _ => return,
+                        _ => {
+                            let _ = send_qfct(
+                                input_send,
+                                receipt(false, "MALFORMED_FRAME", "bad input event"),
+                            )
+                            .await;
+                            return;
+                        }
                     };
                     InputEvent::MouseButton { button, down }
                 }
                 3 => {
-                    let Ok(_display) = reader.u32() else { return };
+                    let Ok(_display) = reader.u32() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
                     let (Ok(_x), Ok(_y)) = (reader.i32(), reader.i32()) else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
                         return;
                     };
                     let (Ok(dx), Ok(dy)) = (reader.i32(), reader.i32()) else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
                         return;
                     };
                     InputEvent::Wheel { dx, dy }
                 }
                 4 => {
-                    let Ok(code) = reader.u32() else { return };
-                    let Ok(down) = reader.bool() else { return };
+                    let Ok(code) = reader.u32() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
+                    let Ok(down) = reader.bool() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
                     let Ok(code) = u16::try_from(code) else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
                         return;
                     };
                     InputEvent::Key {
@@ -1734,10 +1851,24 @@ fn handle_input_message<C, I, E, S, P, B>(
                     }
                 }
                 5 => {
-                    let Ok(text) = reader.str() else { return };
+                    let Ok(text) = reader.str() else {
+                        let _ = send_qfct(
+                            input_send,
+                            receipt(false, "MALFORMED_FRAME", "bad input event"),
+                        )
+                        .await;
+                        return;
+                    };
                     InputEvent::Text { text }
                 }
-                _ => return,
+                _ => {
+                    let _ = send_qfct(
+                        input_send,
+                        receipt(false, "MALFORMED_FRAME", "bad input event"),
+                    )
+                    .await;
+                    return;
+                }
             };
             SequencedInput {
                 generation,
@@ -1745,20 +1876,23 @@ fn handle_input_message<C, I, E, S, P, B>(
                 event,
             }
         }
-        msg::RELEASE_ALL => {
-            let Ok(generation) = reader.u64() else { return };
-            let Ok(input_seq) = reader.u64() else { return };
-            SequencedInput {
-                generation,
-                input_seq,
-                event: InputEvent::ReleaseAll,
-            }
-        }
-        _ => return,
+        msg::RELEASE_ALL => SequencedInput {
+            generation,
+            input_seq,
+            event: InputEvent::ReleaseAll,
+        },
+        _ => unreachable!("kind gated above"),
     };
-    // A rejected input (bad seq/generation) is dropped, not fatal.
-    // Core gate (P0-04) decides; a denial drops the input.
-    let _ = agent.handle_input(event, now_ms);
+    // A rejected input (bad seq/generation/authz) is dropped, not
+    // fatal — and answered with a rejected receipt carrying the
+    // §8 code (P1-09), so the controller never mistakes silence
+    // for success. Receipt send failure = transport loss; the
+    // controller's unconfirmed timeout reports it.
+    let bytes = match agent.handle_input(event, now_ms) {
+        Ok(()) => receipt(true, "", ""),
+        Err(e) => receipt(false, e.protocol_code(), &e.to_string()),
+    };
+    let _ = send_qfct(input_send, bytes).await;
 }
 
 async fn handle_file_message<C, I, E, S, P, B>(

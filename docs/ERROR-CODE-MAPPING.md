@@ -88,6 +88,10 @@ NotAuthorized/Revoked/StaleGeneration/CapabilityMissing→UNAUTHORIZED。
 保留格式（图片/文件列表）未实现→CLIPBOARD_FORMAT_UNSUPPORTED
 （扩展码）；文本超 256 KiB 上限→FRAME_TOO_LARGE（§8）；
 非 UTF-8 文本→MALFORMED_FRAME（§8）。
+输入效果回执（P1-09，QFCT 41 INPUT_RECEIPT）：agent 拒绝回执带
+§8 码（UNAUTHORIZED/SEQUENCE_VIOLATION/SESSION_EXPIRED/
+MALFORMED_FRAME/INPUT_NOT_READY）；controller 回执超时本地上报
+INPUT_UNCONFIRMED（QFCT 扩展码，非对端声称，不假定已执行）。
 文件 `FileFailure`：Policy（授权）→POLICY_DENIED；
 Integrity（完整性）→MALFORMED_FRAME；Resource（资源/状态）→SESSION_EXPIRED；
 Io→ERROR_CODE_UNSPECIFIED（本地）；Protocol（结构）→MALFORMED_FRAME。
