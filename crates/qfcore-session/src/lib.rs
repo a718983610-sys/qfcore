@@ -1,3 +1,4 @@
+//! QFCore session channel layer: four logical channels over one QUIC
 //! connection, shared by the server / agent / controller crates.
 //!
 //! # Channel mapping (selection, with reasons)
@@ -94,14 +95,14 @@ pub const MESSAGE_HEADER_BYTES: usize = 10;
 /// Reserved message tag: channel hello, first frame on every stream.
 pub const TAG_CHANNEL_HELLO: u16 = 0;
 /// Default bounded-queue capacity for control / input / file senders.
-pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
+pub const DEFAULT_QUEUE_CAPACITY: usize = qfcore_protocol::budget::CHANNEL_QUEUE_CAPACITY;
 /// Default bounded-queue capacity for the lossy desktop sender.
-pub const DEFAULT_DESKTOP_QUEUE_CAPACITY: usize = 8;
+pub const DEFAULT_DESKTOP_QUEUE_CAPACITY: usize = qfcore_protocol::budget::DESKTOP_QUEUE_CAPACITY;
 /// Default capacity of the bounded lifecycle-event queue. Events are
 /// small and infrequent; a hostile
 /// peer can trigger at line rate; the bound caps that memory and the
 /// eviction policy (see [`EventReceiver`]) keeps lifecycle truth.
-pub const DEFAULT_EVENT_CAPACITY: usize = 128;
+pub const DEFAULT_EVENT_CAPACITY: usize = qfcore_protocol::budget::EVENT_QUEUE_CAPACITY;
 /// Default deadline for opening / accepting the four channel streams.
 pub const DEFAULT_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -507,7 +508,7 @@ impl FrameReceiver for QuicRecvStream {
 /// `MEMORY_PIPE_CAPACITY * MAX_ENVELOPE_BYTES` — a peer cannot grow
 /// it (P0-08 receive-window budget, same discipline as QUIC flow
 /// control on the production path).
-pub const MEMORY_PIPE_CAPACITY: usize = 16;
+pub const MEMORY_PIPE_CAPACITY: usize = qfcore_protocol::budget::MEMORY_PIPE_CAPACITY;
 
 /// Validate one envelope at a real receive/send entry: non-empty and
 /// within the frozen envelope cap, checked before any further
