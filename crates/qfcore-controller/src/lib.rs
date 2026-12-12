@@ -308,11 +308,9 @@ impl HandshakeChannel for SessionHandshakeChannel {
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, HandshakeError> {
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let result = self
-            .handle
-            .block_on(tokio::time::timeout(timeout, async {
-                self.recv.lock().await.recv().await
-            }));
+        let result = self.handle.block_on(tokio::time::timeout(timeout, async {
+            self.recv.lock().await.recv().await
+        }));
         match result {
             Ok(Ok(Some(message))) if message.tag == TAG_HANDSHAKE_FRAME => Ok(message.payload),
             Ok(Ok(Some(_))) => Err(HandshakeError::new(
