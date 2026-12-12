@@ -76,7 +76,11 @@ IncompatibleVersion→INCOMPATIBLE_VERSION。
 
 ## qfcore-agent `AgentError::protocol_code`
 
-Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；
+Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；Encode 另带显式
+本地码前缀（P1-03，`media_pipeline::EncodeErrorCode`）：
+ENCODER_UNAVAILABLE（无可用编码器候选）/ ENCODER_INIT_FAILED /
+ENCODE_FAILED（单帧失败、序号不推进）/ ENCODE_OUTPUT_INVALID /
+BITRATE_UNSUPPORTED（无损编码器无码率控制）；
 Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
 InputClosed/State/Cleanup→SESSION_EXPIRED（Closed 终态/清理账本）；
 Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST；
