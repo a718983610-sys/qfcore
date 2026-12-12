@@ -12,11 +12,6 @@ use std::process::ExitCode;
 use qfcore_controller::frame_codec::FrameSink;
 use qfcore_controller::{Controller, DownloadState, ServerAuth};
 use qfcore_protocol::authorization::Capability;
-use qfcore_protocol::credential::{test_only_issuer_signing_key, IssuedAuthorization};
-use qfcore_protocol::handshake::{now_unix_ms, random_challenge, ControllerParams};
-use qfcore_protocol::signature::{
-    test_device_kid, test_device_verifying_key, AuthorizationPayloadV1,
-};
 use qfcore_transport::TestTls;
 
 struct Args {
@@ -27,6 +22,7 @@ struct Args {
     frames: usize,
     remote: Option<String>,
     local: Option<PathBuf>,
+    server_cert_der: Option<PathBuf>,
     test_keys: bool,
 }
 
@@ -44,6 +40,7 @@ fn parse_args() -> Result<Args, String> {
         frames: 10,
         remote: None,
         local: None,
+        server_cert_der: None,
         test_keys: false,
     };
     let mut i = 1;
@@ -62,6 +59,7 @@ fn parse_args() -> Result<Args, String> {
             "--frames" => a.frames = value()?.parse().map_err(|_| "bad --frames")?,
             "--remote" => a.remote = Some(value()?),
             "--local" => a.local = Some(PathBuf::from(value()?)),
+            "--server-cert-der" => a.server_cert_der = Some(PathBuf::from(value()?)),
             "--test-keys" => a.test_keys = true,
             other => return Err(format!("unknown argument {other}\n{}", usage())),
         }
@@ -78,41 +76,26 @@ fn parse_args() -> Result<Args, String> {
 fn usage() -> String {
     "usage: qfcore-controller <list-devices|connect|get|put> --test-keys \
      [--server IP:PORT] [--account ID] [--device ID] [--frames N] \
-     [--remote PATH] [--local PATH]"
+     [--remote PATH] [--local PATH] [--server-cert-der PATH]"
         .into()
 }
 
-fn issue(account: &str, device: &str, session_id: [u8; 16]) -> IssuedAuthorization {
-    let now = now_unix_ms();
-    let payload = AuthorizationPayloadV1 {
-        issuer: "qf-coordinator-1".into(),
-        kid: "key-2026-11-a".into(),
-        account_id: account.into(),
-        device_id: device.into(),
-        session_id,
-        generation: 1,
-        capabilities: vec![
-            Capability::ViewDesktop,
-            Capability::InputKeyboard,
-            Capability::InputPointer,
-            Capability::FileRead,
-            Capability::FileWrite,
-        ],
-        issued_at_ms: now,
-        not_before_ms: now,
-        expires_at_ms: now + 120_000,
-        credential_id: random_challenge(),
-        has_unknown_security_field: false,
-    };
-    IssuedAuthorization::issue(payload, &test_only_issuer_signing_key())
-        .expect("test credential issuance")
-}
-
 async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let tls = TestTls::generate().map_err(|e| format!("test TLS: {e}"))?;
+    // Pin the server certificate when given; otherwise generate a
+    // TEST-ONLY identity (only matches a server sharing it, e.g.
+    // in-process tests).
+    let tls = match &a.server_cert_der {
+        Some(path) => {
+            let cert = std::fs::read(path)?;
+            let dummy = TestTls::generate().map_err(|e| format!("test TLS: {e}"))?;
+            TestTls::from_parts(cert, dummy.to_parts().1)
+                .map_err(|e| format!("server cert: {e}"))?
+        }
+        None => TestTls::generate().map_err(|e| format!("test TLS: {e}"))?,
+    };
     let auth = ServerAuth {
         account_id: a.account.clone(),
-        credential: issue(&a.account, "qfcore-server", random_challenge()),
+        credential: None,
     };
     let mut controller = Controller::connect(a.server, &tls, auth).await?;
     if a.command == "list-devices" {
@@ -128,28 +111,14 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let device = a.device.clone().ok_or("--device is required")?;
-    let session_id = random_challenge();
-    let params = ControllerParams {
-        account_id: a.account.clone(),
-        device_id: device.clone(),
-        session_id,
-        generation: 1,
-        requested_capabilities: vec![
-            Capability::ViewDesktop,
-            Capability::InputKeyboard,
-            Capability::InputPointer,
-            Capability::FileRead,
-            Capability::FileWrite,
-        ],
-        challenge: random_challenge(),
-        device_verifying_key: test_device_verifying_key(),
-        device_kid: test_device_kid(),
-        issued: issue(&a.account, &device, session_id),
-        attempt_zero_rtt: false,
-        early_data: Vec::new(),
-        tls_cert_kid: None,
-    };
-    let mut session = controller.open_session(&device, params).await?;
+    let requested = [
+        Capability::ViewDesktop,
+        Capability::InputKeyboard,
+        Capability::InputPointer,
+        Capability::FileRead,
+        Capability::FileWrite,
+    ];
+    let mut session = controller.open_session(&device, &requested).await?;
     println!(
         "session open: device={} generation={} granted={:?}",
         session.device_id, session.generation, session.granted_capabilities
@@ -173,7 +142,12 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
             let mut got = 0;
             while got < a.frames {
                 match session.desktop.next_frame(&mut sink).await {
-                    Ok(_) => got += 1,
+                    Ok(_) => {
+                        got += 1;
+                        if got == 1 {
+                            session.send_first_frame_marker().await?;
+                        }
+                    }
                     Err(qfcore_controller::ControllerError::FrameGap { expected, got: g }) => {
                         eprintln!("frame gap expected={expected} got={g}; requesting keyframe");
                         session.desktop.request_keyframe().await?;

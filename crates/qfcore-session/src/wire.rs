@@ -1,0 +1,524 @@
+//! QFCT v1 — the unified application wire format (kernel integration).
+//!
+//! One format for all three ends, defined here in the session crate
+//! (the layer server / agent / controller all share) instead of each
+//! end inventing its own: the controller line's QFCT v1 is the trunk,
+//! extended with the agent-registration and session-offer messages the
+//! server line previously carried in its own tag format, and the
+//! agent's bring-up tag format is deleted. The frozen protocol
+//! (`proto/qfcore/v1/core.proto`) still owns identity, credentials and
+//! the session handshake: handshake Envelope frames ride the control
+//! channel under the reserved session tag [`TAG_HANDSHAKE_FRAME`]
+//! (payload = bare Envelope bytes, no QFCT magic — the protocol layer
+//! parses them through its trusted receive path, never this module).
+//!
+//! Payload layout: magic `QFCT` | version u8 (=1) | type u8 | fields.
+//! Integers are big-endian; strings/byte blobs are u32-length-prefixed
+//! UTF-8 / raw bytes; capability lists are `u32 count || u8 each`
+//! (numbers below). Unknown type or version is rejected, never
+//! silently ignored. Error codes reuse PROTOCOL-v1 §8 names plus the
+//! server matchmaking codes (`DEVICE_OFFLINE`, `UNAUTHORIZED`,
+//! `DEVICE_BUSY`, `AGENT_REJECTED`, `REVOKED`, `REGISTRATION_DENIED`).
+//!
+//! On a session channel the message tag equals the QFCT type number,
+//! so a relay can forward by tag without parsing payloads.
+//!
+//! Message table (type: fields):
+//! ```text
+//!  1 AUTH_REQ        {account_id, credential: opt<credential>}
+//!  2 AUTH_OK         {account_id}
+//!  3 ERROR           {code, detail, retryable}
+//!  4 LIST_REQ        {}
+//!  5 LIST_RESP       {devices[]}
+//!  6 OPEN_REQ        {device_id, requested_capabilities[]}
+//!  7 OPEN_OK         {device_id, session_id, generation, credential,
+//!                      device_public_key, displays[]}
+//!  8 CHANNEL_HELLO   reserved (superseded by the session-layer hello)
+//!  9 DESKTOP_FRAME   {seq, width, height, keyframe, base_seq, codec, payload}
+//! 10 KEYFRAME_REQ    {last_good_seq}
+//! 11 INPUT_EVENT     {input_seq, kind, fields}  kinds: 1 move, 2 button,
+//!                      3 wheel, 4 key, 5 text (see controller/agent code)
+//! 12 RELEASE_ALL     {input_seq, keys[], buttons[]}
+//! 13 FILE_LIST_REQ   {path}
+//! 14 FILE_LIST_RESP  {entries[]}
+//! 15 FILE_GET_REQ    {path, manifest: opt<bytes>, bitmap: opt<bytes>}
+//! 16 FILE_MANIFEST   {manifest}
+//! 17 FILE_CHUNK      {chunk_frame}
+//! 18 FILE_DONE       {}
+//! 19 FILE_PUT_REQ    {path, manifest}
+//! 20 FILE_BITMAP     {bitmap}
+//! 21 FILE_ACK        {index}
+//! 22 REGISTER_REQ    {device_id, name, platform, capabilities[], public_key}
+//! 23 REGISTER_CHALLENGE {nonce, expires_at_ms}
+//! 24 REGISTER_PROOF  {proof}
+//! 25 REGISTER_OK     {device_id}
+//! 26 HEARTBEAT       {counter}
+//! 27 SESSION_OFFER   {session_id, account_id, generation,
+//!                      capabilities[], lock_required}
+//! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
+//! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
+//! 30 SESSION_CLOSED  {reason}   (server -> both ends: session is over)
+//! ```
+//! File paths are strings interpreted by the agent against its
+//! allow-list roots (relative paths resolve under a root; see the
+//! agent file service). Desktop codec 1 payload is the agent's
+//! XOR-diff + op-RLE format (`0x00 <len:u32> <literal>` /
+//! `0x01 <len:u32> <byte>`); keyframes encode packed BGRA directly,
+//! deltas encode `current XOR previous`.
+
+use qfcore_protocol::authorization::Capability;
+use qfcore_protocol::credential::IssuedAuthorization;
+use qfcore_protocol::display_compat::{DisplayId, DisplayInfo, Scale};
+use qfcore_protocol::signature::AuthorizationPayloadV1;
+
+pub const MAGIC: &[u8; 4] = b"QFCT";
+pub const VERSION: u8 = 1;
+
+/// Session tag for protocol handshake Envelope frames on the control
+/// channel. Not a QFCT message: payload is the bare Envelope.
+pub const TAG_HANDSHAKE_FRAME: u16 = 100;
+
+pub mod msg {
+    pub const AUTH_REQ: u8 = 1;
+    pub const AUTH_OK: u8 = 2;
+    pub const ERROR: u8 = 3;
+    pub const LIST_REQ: u8 = 4;
+    pub const LIST_RESP: u8 = 5;
+    pub const OPEN_REQ: u8 = 6;
+    pub const OPEN_OK: u8 = 7;
+    /// Reserved: channel identification is the session-layer hello.
+    pub const CHANNEL_HELLO: u8 = 8;
+    pub const DESKTOP_FRAME: u8 = 9;
+    pub const KEYFRAME_REQ: u8 = 10;
+    pub const INPUT_EVENT: u8 = 11;
+    pub const RELEASE_ALL: u8 = 12;
+    pub const FILE_LIST_REQ: u8 = 13;
+    pub const FILE_LIST_RESP: u8 = 14;
+    pub const FILE_GET_REQ: u8 = 15;
+    pub const FILE_MANIFEST: u8 = 16;
+    pub const FILE_CHUNK: u8 = 17;
+    pub const FILE_DONE: u8 = 18;
+    pub const FILE_PUT_REQ: u8 = 19;
+    pub const FILE_BITMAP: u8 = 20;
+    pub const FILE_ACK: u8 = 21;
+    pub const REGISTER_REQ: u8 = 22;
+    pub const REGISTER_CHALLENGE: u8 = 23;
+    pub const REGISTER_PROOF: u8 = 24;
+    pub const REGISTER_OK: u8 = 25;
+    pub const HEARTBEAT: u8 = 26;
+    pub const SESSION_OFFER: u8 = 27;
+    pub const OFFER_RESPONSE: u8 = 28;
+    pub const SESSION_CLOSE: u8 = 29;
+    pub const SESSION_CLOSED: u8 = 30;
+}
+
+/// QFCT decode failure. Detail strings are log-safe (no payload echo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireError(pub String);
+
+impl WireError {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self(detail.into())
+    }
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "QFCT decode: {}", self.0)
+    }
+}
+
+impl std::error::Error for WireError {}
+
+pub type WireResult<T> = Result<T, WireError>;
+
+/// One device as listed to a controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+    pub busy: bool,
+    pub capabilities: Vec<Capability>,
+}
+
+/// One remote directory entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Default)]
+pub struct Writer(pub Vec<u8>);
+
+impl Writer {
+    pub fn new(kind: u8) -> Self {
+        let mut w = Writer(Vec::new());
+        w.0.extend_from_slice(MAGIC);
+        w.0.push(VERSION);
+        w.0.push(kind);
+        w
+    }
+    pub fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+    pub fn bool(&mut self, v: bool) -> &mut Self {
+        self.u8(u8::from(v))
+    }
+    pub fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    pub fn i32(&mut self, v: i32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    pub fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    pub fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+        self
+    }
+    pub fn fixed(&mut self, v: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(v);
+        self
+    }
+    pub fn str(&mut self, v: &str) -> &mut Self {
+        self.bytes(v.as_bytes())
+    }
+    pub fn opt_bytes(&mut self, v: Option<&[u8]>) -> &mut Self {
+        match v {
+            Some(b) => {
+                self.bool(true);
+                self.bytes(b)
+            }
+            None => self.bool(false),
+        }
+    }
+    pub fn capabilities(&mut self, caps: &[Capability]) -> &mut Self {
+        self.u32(caps.len() as u32);
+        for cap in caps {
+            self.u8(capability_to_u8(*cap));
+        }
+        self
+    }
+    pub fn displays(&mut self, displays: &[DisplayInfo]) -> &mut Self {
+        self.u32(displays.len() as u32);
+        for d in displays {
+            write_display(self, d);
+        }
+        self
+    }
+    pub fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+pub struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(buf: &'a [u8]) -> WireResult<(u8, Self)> {
+        if buf.len() < 6 || &buf[0..4] != MAGIC {
+            return Err(WireError::new("bad QFCT magic"));
+        }
+        if buf[4] != VERSION {
+            return Err(WireError::new(format!(
+                "unsupported QFCT version {}",
+                buf[4]
+            )));
+        }
+        Ok((buf[5], Reader { buf, pos: 6 }))
+    }
+    fn take(&mut self, n: usize) -> WireResult<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|end| *end <= self.buf.len())
+            .ok_or_else(|| WireError::new("truncated QFCT message"))?;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    pub fn u8(&mut self) -> WireResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn bool(&mut self) -> WireResult<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(WireError::new("bad bool")),
+        }
+    }
+    pub fn u32(&mut self) -> WireResult<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    pub fn i32(&mut self) -> WireResult<i32> {
+        Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    pub fn u64(&mut self) -> WireResult<u64> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    pub fn bytes(&mut self) -> WireResult<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    pub fn fixed<const N: usize>(&mut self) -> WireResult<[u8; N]> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+    pub fn str(&mut self) -> WireResult<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| WireError::new("invalid UTF-8 string"))
+    }
+    pub fn opt_bytes(&mut self) -> WireResult<Option<Vec<u8>>> {
+        if self.bool()? {
+            Ok(Some(self.bytes()?))
+        } else {
+            Ok(None)
+        }
+    }
+    pub fn capabilities(&mut self) -> WireResult<Vec<Capability>> {
+        let n = self.u32()?;
+        if n > 16 {
+            return Err(WireError::new("too many capabilities"));
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            out.push(capability_from_u8(self.u8()?)?);
+        }
+        Ok(out)
+    }
+    pub fn displays(&mut self) -> WireResult<Vec<DisplayInfo>> {
+        let n = self.u32()?;
+        if n > 64 {
+            return Err(WireError::new("too many displays"));
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            out.push(read_display(self)?);
+        }
+        Ok(out)
+    }
+    pub fn finish(self) -> WireResult<()> {
+        if self.pos != self.buf.len() {
+            return Err(WireError::new("trailing bytes in QFCT message"));
+        }
+        Ok(())
+    }
+}
+
+pub fn capability_to_u8(c: Capability) -> u8 {
+    match c {
+        Capability::ViewDesktop => 1,
+        Capability::InputKeyboard => 2,
+        Capability::InputPointer => 3,
+        Capability::ClipboardRead => 4,
+        Capability::ClipboardWrite => 5,
+        Capability::FileRead => 6,
+        Capability::FileWrite => 7,
+        Capability::AutomationExecute => 8,
+    }
+}
+
+pub fn capability_from_u8(v: u8) -> WireResult<Capability> {
+    Ok(match v {
+        1 => Capability::ViewDesktop,
+        2 => Capability::InputKeyboard,
+        3 => Capability::InputPointer,
+        4 => Capability::ClipboardRead,
+        5 => Capability::ClipboardWrite,
+        6 => Capability::FileRead,
+        7 => Capability::FileWrite,
+        // 8 = automation.execute, reserved/forbidden in v1: reject.
+        _ => return Err(WireError::new(format!("unknown capability {v}"))),
+    })
+}
+
+/// Encode an issued credential (payload fields + COSE_Sign1 bytes),
+/// mirroring the Authorization proto fields 1..12.
+pub fn write_credential(w: &mut Writer, issued: &IssuedAuthorization) {
+    let p = issued.payload();
+    w.str(&p.issuer);
+    w.str(&p.kid);
+    w.str(&p.account_id);
+    w.str(&p.device_id);
+    w.fixed(&p.session_id);
+    w.u64(p.generation);
+    w.capabilities(&p.capabilities);
+    w.u64(p.issued_at_ms);
+    w.u64(p.not_before_ms);
+    w.u64(p.expires_at_ms);
+    w.fixed(&p.credential_id);
+    w.bytes(issued.sign1_bytes());
+}
+
+pub fn read_credential(r: &mut Reader) -> WireResult<IssuedAuthorization> {
+    let issuer = r.str()?;
+    let kid = r.str()?;
+    let account_id = r.str()?;
+    let device_id = r.str()?;
+    let session_id = r.fixed::<16>()?;
+    let generation = r.u64()?;
+    let capabilities = r.capabilities()?;
+    let payload = AuthorizationPayloadV1 {
+        issuer,
+        kid,
+        account_id,
+        device_id,
+        session_id,
+        generation,
+        capabilities,
+        issued_at_ms: r.u64()?,
+        not_before_ms: r.u64()?,
+        expires_at_ms: r.u64()?,
+        credential_id: r.fixed::<16>()?,
+        has_unknown_security_field: false,
+    };
+    let sign1 = r.bytes()?;
+    Ok(IssuedAuthorization::from_signed_parts(payload, sign1))
+}
+
+/// Credential as a self-contained blob (for `opt_bytes` fields).
+pub fn credential_to_bytes(issued: &IssuedAuthorization) -> Vec<u8> {
+    let mut w = Writer::new(0);
+    write_credential(&mut w, issued);
+    w.finish()[6..].to_vec()
+}
+
+pub fn credential_from_bytes(bytes: &[u8]) -> WireResult<IssuedAuthorization> {
+    let mut framed = Vec::with_capacity(6 + bytes.len());
+    framed.extend_from_slice(MAGIC);
+    framed.push(VERSION);
+    framed.push(0);
+    framed.extend_from_slice(bytes);
+    let (_, mut r) = Reader::new(&framed)?;
+    let issued = read_credential(&mut r)?;
+    r.finish()?;
+    Ok(issued)
+}
+
+pub fn write_device(w: &mut Writer, d: &DeviceInfo) {
+    w.str(&d.id);
+    w.str(&d.name);
+    w.str(&d.platform);
+    w.bool(d.online);
+    w.bool(d.busy);
+    w.capabilities(&d.capabilities);
+}
+
+pub fn read_device(r: &mut Reader) -> WireResult<DeviceInfo> {
+    Ok(DeviceInfo {
+        id: r.str()?,
+        name: r.str()?,
+        platform: r.str()?,
+        online: r.bool()?,
+        busy: r.bool()?,
+        capabilities: r.capabilities()?,
+    })
+}
+
+pub fn write_display(w: &mut Writer, d: &DisplayInfo) {
+    w.u32(d.id.as_u32());
+    w.i32(d.origin_x);
+    w.i32(d.origin_y);
+    w.u32(d.width_px);
+    w.u32(d.height_px);
+    w.u32(d.scale.num);
+    w.u32(d.scale.den);
+}
+
+pub fn read_display(r: &mut Reader) -> WireResult<DisplayInfo> {
+    Ok(DisplayInfo {
+        id: DisplayId(r.u32()?),
+        origin_x: r.i32()?,
+        origin_y: r.i32()?,
+        width_px: r.u32()?,
+        height_px: r.u32()?,
+        scale: Scale::new(r.u32()?, r.u32()?).map_err(|e| WireError::new(e.as_str()))?,
+    })
+}
+
+pub fn write_entry(w: &mut Writer, e: &RemoteEntry) {
+    w.str(&e.name);
+    w.bool(e.is_dir);
+    w.u64(e.size);
+}
+
+pub fn read_entry(r: &mut Reader) -> WireResult<RemoteEntry> {
+    Ok(RemoteEntry {
+        name: r.str()?,
+        is_dir: r.bool()?,
+        size: r.u64()?,
+    })
+}
+
+pub fn error_message(code: &str, detail: &str, retryable: bool) -> Vec<u8> {
+    let mut w = Writer::new(msg::ERROR);
+    w.str(code);
+    w.str(detail);
+    w.bool(retryable);
+    w.finish()
+}
+
+/// Decode an ERROR body into `(code, detail, retryable)`.
+pub fn read_error(r: &mut Reader) -> WireResult<(String, String, bool)> {
+    Ok((r.str()?, r.str()?, r.bool()?))
+}
+
+/// The QFCT type number of an encoded message, if it is one. Relays
+/// use this to sanity-check tag/type agreement without full parsing.
+pub fn message_type(payload: &[u8]) -> Option<u8> {
+    if payload.len() >= 6 && &payload[0..4] == MAGIC && payload[4] == VERSION {
+        Some(payload[5])
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_and_offer_round_trip() {
+        let mut w = Writer::new(msg::REGISTER_REQ);
+        w.str("dev-1")
+            .str("PC")
+            .str("windows")
+            .capabilities(&[Capability::ViewDesktop, Capability::FileRead])
+            .bytes(&[7u8; 65]);
+        let bytes = w.finish();
+        assert_eq!(message_type(&bytes), Some(msg::REGISTER_REQ));
+        let (kind, mut r) = Reader::new(&bytes).unwrap();
+        assert_eq!(kind, msg::REGISTER_REQ);
+        assert_eq!(r.str().unwrap(), "dev-1");
+        assert_eq!(r.str().unwrap(), "PC");
+        assert_eq!(r.str().unwrap(), "windows");
+        assert_eq!(
+            r.capabilities().unwrap(),
+            vec![Capability::ViewDesktop, Capability::FileRead]
+        );
+        assert_eq!(r.bytes().unwrap(), vec![7u8; 65]);
+        r.finish().unwrap();
+    }
+
+    #[test]
+    fn strictness_unknown_capability_and_trailing() {
+        let mut w = Writer::new(msg::OPEN_REQ);
+        w.str("dev-1").u32(1).u8(8); // automation.execute forbidden
+        let bytes = w.finish();
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        let _ = r.str().unwrap();
+        assert!(r.capabilities().is_err());
+        assert!(Reader::new(b"XXXX\x01\x01").is_err());
+        assert!(Reader::new(b"QFCT\x02\x01").is_err());
+    }
+}

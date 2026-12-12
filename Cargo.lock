@@ -1121,6 +1121,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "p256",
  "qfcore-protocol",
+ "qfcore-session",
  "qfcore-transport",
  "tokio",
 ]

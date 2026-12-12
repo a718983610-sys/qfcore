@@ -80,9 +80,14 @@ use std::{
     time::Duration,
 };
 
+use std::future::Future;
+use std::pin::Pin;
+
 use qfcore_protocol::{frame::MAX_ENVELOPE_BYTES, SessionState, CONTROL_PAYLOAD_MAX_BYTES};
 use qfcore_transport::{QuicConnection, QuicRecvStream, QuicSendStream, TransportError};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
+
+pub mod wire;
 
 /// Bytes of the in-envelope message header (tag u16 + seq u64).
 pub const MESSAGE_HEADER_BYTES: usize = 10;
@@ -281,6 +286,103 @@ impl std::error::Error for SessionError {}
 impl From<TransportError> for SessionError {
     fn from(e: TransportError) -> Self {
         SessionError::Transport(e)
+    }
+}
+
+/// One framed byte channel, sending half. The QUIC implementation is
+/// the production path; the in-memory implementation
+/// ([`Session::pair_memory`]) exists so the full server/agent/
+/// controller stack can run end-to-end in one process without UDP
+/// (sandbox/CI evidence). Both carry the same LP4-framed envelopes:
+/// `send_frame` takes the bare envelope (header + payload), exactly
+/// like `QuicSendStream::send_frame`.
+pub trait FrameSender: Send {
+    fn send_frame<'a>(
+        &'a mut self,
+        frame: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>>;
+    /// Half-close: no more frames; the peer receiver sees EOF after
+    /// the last queued frame.
+    fn finish<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>>;
+}
+
+/// One framed byte channel, receiving half. `Ok(None)` = peer
+/// half-close (EOF after the last frame).
+pub trait FrameReceiver: Send {
+    fn recv_frame<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, SessionError>> + Send + 'a>>;
+}
+
+impl FrameSender for QuicSendStream {
+    fn send_frame<'a>(
+        &'a mut self,
+        frame: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        Box::pin(async move { QuicSendStream::send_frame(self, frame).await.map_err(Into::into) })
+    }
+    fn finish<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        Box::pin(async move { QuicSendStream::finish(self).await.map_err(Into::into) })
+    }
+}
+
+impl FrameReceiver for QuicRecvStream {
+    fn recv_frame<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, SessionError>> + Send + 'a>> {
+        Box::pin(async move {
+            match QuicRecvStream::recv_frame(self).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(TransportError::UnexpectedEndOfStream) => Ok(None),
+                Err(e) => Err(SessionError::Transport(e)),
+            }
+        })
+    }
+}
+
+/// In-memory framed channel (bounded: backpressure is real, a slow
+/// receiver fills the bound instead of unbounded memory).
+struct MemoryFrameSender {
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+}
+
+impl FrameSender for MemoryFrameSender {
+    fn send_frame<'a>(
+        &'a mut self,
+        frame: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        let frame = frame.to_vec();
+        Box::pin(async move {
+            match &self.tx {
+                Some(tx) => tx
+                    .send(frame)
+                    .await
+                    .map_err(|_| SessionError::Malformed("memory channel closed")),
+                None => Err(SessionError::Malformed("memory channel finished")),
+            }
+        })
+    }
+    fn finish<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        self.tx = None;
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct MemoryFrameReceiver {
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl FrameReceiver for MemoryFrameReceiver {
+    fn recv_frame<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, SessionError>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.rx.recv().await) })
     }
 }
 
@@ -600,6 +702,12 @@ impl ChannelSender {
         self.kind
     }
 
+    /// True after local half-close or transport abort.
+    pub fn is_closed(&self) -> bool {
+        let state = self.queue.state.lock().expect("queue lock");
+        state.closed || state.aborted
+    }
+
     /// Messages currently queued unwritten.
     pub fn queued_len(&self) -> usize {
         self.queue.len()
@@ -649,6 +757,14 @@ impl ChannelSender {
             .map_err(|()| SessionError::ChannelClosed { kind: self.kind })
     }
 
+    /// Send one QFCT message: the session tag is the QFCT type
+    /// number, so relays forward by tag without parsing payloads.
+    pub async fn send_qfct(&self, payload: Vec<u8>) -> Result<u64, SessionError> {
+        let kind = wire::message_type(&payload)
+            .ok_or(SessionError::Malformed("payload is not a QFCT message"))?;
+        self.send(u16::from(kind), payload).await
+    }
+
     /// Half-close this channel's send direction: queued messages are
     /// still written, then FIN. Later sends fail with
     /// [`SessionError::ChannelClosed`]. Idempotent.
@@ -662,7 +778,7 @@ impl ChannelSender {
 /// unaffected.
 pub struct ChannelReceiver {
     kind: ChannelKind,
-    stream: QuicRecvStream,
+    stream: Box<dyn FrameReceiver>,
     stats: Arc<ChannelStats>,
     cap: usize,
     last_seq: Option<u64>,
@@ -697,8 +813,8 @@ impl ChannelReceiver {
             return Ok(None);
         }
         let envelope = match self.stream.recv_frame().await {
-            Ok(bytes) => bytes,
-            Err(TransportError::UnexpectedEndOfStream) => {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 self.ended = true;
                 emit(
                     &self.events,
@@ -720,7 +836,7 @@ impl ChannelReceiver {
                         graceful: false,
                     },
                 );
-                return Err(SessionError::Transport(e));
+                return Err(e);
             }
         };
         let message = decode_message(&envelope)?;
@@ -776,14 +892,21 @@ enum Lifecycle {
     Closed,
 }
 
-/// One session: four channels over one QUIC connection.
+type StreamPair = (Box<dyn FrameSender>, Box<dyn FrameReceiver>);
+
+/// One session: four channels over one QUIC connection (or, for
+/// in-process tests, over in-memory frame pipes).
 ///
 /// Construct with [`Session::open`] (initiator) or [`Session::accept`]
 /// (responder) over an established [`QuicConnection`]. The connection
 /// must be dedicated to this session: the four channel streams are the
 /// only streams opened/accepted on it.
 pub struct Session {
-    conn: QuicConnection,
+    conn: Option<QuicConnection>,
+    /// Local close signal: `Some(graceful)` once close()/abort() ran.
+    /// For memory sessions this is also how the peer learns of the
+    /// ending (QUIC sessions observe it via the connection).
+    close_tx: watch::Sender<Option<bool>>,
     senders: [ChannelSender; 4],
     receivers: Mutex<[Option<ChannelReceiver>; 4]>,
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
@@ -806,27 +929,27 @@ impl Session {
     /// with its hello frame.
     pub async fn open(conn: QuicConnection, config: SessionConfig) -> Result<Self, SessionError> {
         let deadline = config.channel_open_timeout;
-        let mut streams: [Option<(QuicSendStream, QuicRecvStream)>; 4] = [None, None, None, None];
+        let mut streams: [Option<StreamPair>; 4] = [None, None, None, None];
         let open_all = async {
             for kind in ChannelKind::ALL {
                 let (mut send, recv) = conn.open_bi().await?;
                 let hello = encode_message(TAG_CHANNEL_HELLO, 0, &[kind.as_u8()]);
                 send.send_frame(&hello).await?;
-                streams[kind.index()] = Some((send, recv));
+                streams[kind.index()] = Some((Box::new(send), Box::new(recv)));
             }
             Ok::<(), SessionError>(())
         };
         tokio::time::timeout(deadline, open_all)
             .await
             .map_err(|_| SessionError::OpenTimeout)??;
-        Ok(Self::assemble(conn, config, streams))
+        Ok(Self::assemble(Some(conn), None, config, streams))
     }
 
     /// Responder side: accept four streams and classify each by its
     /// hello frame. A bad or duplicate hello rejects the session.
     pub async fn accept(conn: QuicConnection, config: SessionConfig) -> Result<Self, SessionError> {
         let deadline = config.channel_open_timeout;
-        let mut streams: [Option<(QuicSendStream, QuicRecvStream)>; 4] = [None, None, None, None];
+        let mut streams: [Option<StreamPair>; 4] = [None, None, None, None];
         let accept_all = async {
             for _ in 0..4 {
                 let (send, mut recv) = conn.accept_bi().await?;
@@ -840,24 +963,62 @@ impl Session {
                 if streams[kind.index()].is_some() {
                     return Err(SessionError::OpenRejected("duplicate channel hello"));
                 }
-                streams[kind.index()] = Some((send, recv));
+                streams[kind.index()] = Some((Box::new(send), Box::new(recv)));
             }
             Ok::<(), SessionError>(())
         };
         tokio::time::timeout(deadline, accept_all)
             .await
             .map_err(|_| SessionError::OpenTimeout)??;
-        Ok(Self::assemble(conn, config, streams))
+        Ok(Self::assemble(Some(conn), None, config, streams))
+    }
+
+    /// Two sessions wired back-to-back in memory (no UDP): the same
+    /// channel layer, queues, caps and lifecycle events as QUIC, over
+    /// bounded in-process frame channels. This is the transport the
+    /// end-to-end integration test runs on; it is not a production
+    /// transport and grants no capability by itself.
+    pub fn pair_memory(config: SessionConfig) -> (Self, Self) {
+        // Per channel: a->b and b->a bounded frame pipes.
+        let mut a_streams: [Option<StreamPair>; 4] = [None, None, None, None];
+        let mut b_streams: [Option<StreamPair>; 4] = [None, None, None, None];
+        for kind in ChannelKind::ALL {
+            let (a_tx, b_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (b_tx, a_rx) = mpsc::channel::<Vec<u8>>(64);
+            a_streams[kind.index()] = Some((
+                Box::new(MemoryFrameSender { tx: Some(a_tx) }),
+                Box::new(MemoryFrameReceiver { rx: a_rx }),
+            ));
+            b_streams[kind.index()] = Some((
+                Box::new(MemoryFrameSender { tx: Some(b_tx) }),
+                Box::new(MemoryFrameReceiver { rx: b_rx }),
+            ));
+        }
+        // Cross close signals: each side's monitor watches the peer's
+        // close_tx so close()/abort() surface on both ends.
+        let (a_close_tx, a_close_rx) = watch::channel::<Option<bool>>(None);
+        let (b_close_tx, b_close_rx) = watch::channel::<Option<bool>>(None);
+        let a = Self::assemble(None, Some((a_close_tx, b_close_rx)), config, a_streams);
+        let b = Self::assemble(None, Some((b_close_tx, a_close_rx)), config, b_streams);
+        (a, b)
     }
 
     fn assemble(
-        conn: QuicConnection,
+        conn: Option<QuicConnection>,
+        memory_close: Option<(
+            watch::Sender<Option<bool>>,
+            watch::Receiver<Option<bool>>,
+        )>,
         config: SessionConfig,
-        streams: [Option<(QuicSendStream, QuicRecvStream)>; 4],
+        streams: [Option<StreamPair>; 4],
     ) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let lifecycle = Arc::new(Mutex::new(Lifecycle::Open));
         let graceful_close = Arc::new(AtomicBool::new(false));
+        let (close_tx, peer_close_rx) = match memory_close {
+            Some((tx, rx)) => (tx, Some(rx)),
+            None => (watch::channel::<Option<bool>>(None).0, None),
+        };
 
         let mut senders: Vec<ChannelSender> = Vec::with_capacity(4);
         let mut receivers: [Option<ChannelReceiver>; 4] = [None, None, None, None];
@@ -906,21 +1067,50 @@ impl Session {
             let events = events_tx.clone();
             let lifecycle = Arc::clone(&lifecycle);
             let graceful = Arc::clone(&graceful_close);
+            let mut own_close_rx = close_tx.subscribe();
             tokio::spawn(async move {
-                let reason = conn.closed().await;
+                // Wait for the ending, whichever transport: QUIC
+                // connection closed, peer memory close, or local
+                // close()/abort(). Returns (graceful, reason).
+                let (was_graceful, reason) = tokio::select! {
+                    reason = async {
+                        match &conn {
+                            Some(conn) => Some(conn.closed().await),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let reason = reason.expect("quic branch");
+                        // Graceful = we closed locally, or the peer
+                        // closed with application code 0
+                        // (Session::close). Any other ending (timeout,
+                        // reset, abort code) is transport loss.
+                        let peer_graceful = matches!(
+                            &reason,
+                            quinn::ConnectionError::ApplicationClosed(close)
+                                if close.error_code == quinn::VarInt::from_u32(0)
+                        );
+                        (
+                            graceful.load(Ordering::Relaxed) || peer_graceful,
+                            reason.to_string(),
+                        )
+                    }
+                    peer = async {
+                        match peer_close_rx {
+                            Some(mut rx) => {
+                                let _ = rx.wait_for(|v| v.is_some()).await;
+                                *rx.borrow()
+                            }
+                            None => std::future::pending().await,
+                        }
+                    } => (peer.unwrap_or(false), "peer closed".to_string()),
+                    own = async {
+                        let _ = own_close_rx.wait_for(|v| v.is_some()).await;
+                        *own_close_rx.borrow()
+                    } => (own.unwrap_or(false), "local close".to_string()),
+                };
                 for queue in &queues {
                     queue.abort();
                 }
-                // Graceful = we closed locally, or the peer closed
-                // with application code 0 (Session::close). Any other
-                // ending (timeout, reset, abort code) is transport
-                // loss.
-                let peer_graceful = matches!(
-                    &reason,
-                    quinn::ConnectionError::ApplicationClosed(close)
-                        if close.error_code == quinn::VarInt::from_u32(0)
-                );
-                let was_graceful = graceful.load(Ordering::Relaxed) || peer_graceful;
                 {
                     let mut state = lifecycle.lock().expect("lifecycle lock");
                     *state = if was_graceful {
@@ -934,12 +1124,7 @@ impl Session {
                 if was_graceful {
                     emit(&events, SessionEvent::Closed);
                 } else {
-                    emit(
-                        &events,
-                        SessionEvent::TransportLost {
-                            reason: reason.to_string(),
-                        },
-                    );
+                    emit(&events, SessionEvent::TransportLost { reason });
                 }
             });
         }
@@ -947,6 +1132,7 @@ impl Session {
         emit(&events_tx, SessionEvent::Opened);
         Self {
             conn,
+            close_tx,
             senders,
             receivers: Mutex::new(receivers),
             events_rx: Mutex::new(Some(events_rx)),
@@ -1009,19 +1195,26 @@ impl Session {
     /// `TransportLost`. Queued unwritten messages are discarded.
     pub fn close(&self) {
         self.graceful_close.store(true, Ordering::Relaxed);
-        self.conn.close(0, b"session closed");
+        let _ = self.close_tx.send(Some(true));
+        if let Some(conn) = &self.conn {
+            conn.close(0, b"session closed");
+        }
     }
 
     /// Abrupt close (simulates / performs a hard teardown): the peer
     /// observes transport loss. This side also reports
     /// `TransportLost` unless `close()` was called first.
     pub fn abort(&self) {
-        self.conn.close(1, b"session aborted");
+        let _ = self.close_tx.send(Some(false));
+        if let Some(conn) = &self.conn {
+            conn.close(1, b"session aborted");
+        }
     }
 
-    /// The underlying connection (address / stable id for logging).
-    pub fn connection(&self) -> &QuicConnection {
-        &self.conn
+    /// The underlying QUIC connection, if any (address / stable id
+    /// for logging). `None` for in-memory sessions.
+    pub fn connection(&self) -> Option<&QuicConnection> {
+        self.conn.as_ref()
     }
 }
 
@@ -1029,7 +1222,7 @@ impl Session {
 /// accounting: it alone knows queued + in-flight unwritten counts.
 async fn writer_task(
     kind: ChannelKind,
-    mut stream: QuicSendStream,
+    mut stream: Box<dyn FrameSender>,
     queue: Arc<BoundedQueue>,
     stats: Arc<ChannelStats>,
     events: EventTx,
@@ -1137,6 +1330,40 @@ mod tests {
             decoder.feed(&bad).as_slice(),
             [Err(SessionError::Malformed(_))]
         ));
+    }
+
+    #[tokio::test]
+    async fn memory_pair_channels_and_close_events() {
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let mut b_control = b.take_receiver(ChannelKind::Control).unwrap();
+        let mut b_events = b.take_event_receiver().unwrap();
+        a.sender(ChannelKind::Control)
+            .send_qfct(wire::error_message("X", "y", false))
+            .await
+            .unwrap();
+        let msg = b_control.recv().await.unwrap().unwrap();
+        assert_eq!(msg.tag, u16::from(wire::msg::ERROR));
+        // Desktop drop-oldest still applies over memory pipes.
+        let desktop = a.sender(ChannelKind::Desktop);
+        for _ in 0..20 {
+            desktop.send(9, vec![1u8; 8]).await.unwrap();
+        }
+        assert!(desktop.stats().dropped_oldest > 0);
+        a.close();
+        // Peer observes graceful Closed + ReleaseLogicalKeys.
+        let mut saw_closed = false;
+        while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), b_events.recv()).await {
+            match event {
+                Some(SessionEvent::Closed) => {
+                    saw_closed = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert!(saw_closed);
+        assert_eq!(b.state(), SessionState::Closed);
     }
 
     #[tokio::test]

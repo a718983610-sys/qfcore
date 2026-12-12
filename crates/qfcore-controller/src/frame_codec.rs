@@ -1,14 +1,12 @@
-//! Desktop frame codec: XOR-delta + zero-run compression over BGRA.
+//! Desktop frame codec: XOR-delta + op-RLE over BGRA (codec 1).
 //!
-//! New format defined by this crate (see `WIRE.md`): a keyframe is the
-//! XOR of the BGRA buffer against zeros (i.e. itself); a delta frame
-//! is the XOR against the previous decoded frame of the same size.
-//! The XOR stream is compressed as repeated
-//! `(zero_run: u32 BE, literal_len: u32 BE, literal bytes)` groups.
-//! This is a correctness-first codec, not a video codec.
-//! TODO(agent-line): replace/extend with tile-based or real video
-//! encoding once the agent encoder is specified; frames whose encoded
-//! form exceeds the 1 MiB transport cap must be tiled by the sender.
+//! The unified QFCT codec-1 payload, identical to the agent encoder
+//! (`qfcore-agent` codec): a sequence of ops
+//! `0x00 <len:u32 BE> <literal bytes>` or `0x01 <len:u32 BE> <byte>`
+//! (run). Keyframes encode the packed BGRA directly; delta frames
+//! encode `current XOR previous`. Correctness-first, lossless; not a
+//! video codec. TODO(codec): tile-based or real video encoding for
+//! frames whose encoded form exceeds the 1 MiB transport cap.
 
 use crate::ControllerError;
 
@@ -57,68 +55,86 @@ fn check_dims(width: u32, height: u32) -> Result<usize, ControllerError> {
     Ok(bytes)
 }
 
-fn compress(xor: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+const OP_LITERAL: u8 = 0x00;
+const OP_RUN: u8 = 0x01;
+const MIN_RUN: usize = 8;
+
+fn compress(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 2 + 16);
     let mut i = 0;
-    while i < xor.len() {
-        let mut zeros = 0usize;
-        while i + zeros < xor.len() && xor[i + zeros] == 0 {
-            zeros += 1;
+    while i < data.len() {
+        let byte = data[i];
+        let mut run = 1;
+        while i + run < data.len() && data[i + run] == byte {
+            run += 1;
         }
-        let lit_start = i + zeros;
-        let mut lit = 0usize;
-        // Literal runs until a zero run of >= 8 (worth splitting) or end.
-        while lit_start + lit < xor.len() {
-            if xor[lit_start + lit] == 0 {
-                let mut z = 0;
-                while lit_start + lit + z < xor.len() && xor[lit_start + lit + z] == 0 {
-                    z += 1;
+        if run >= MIN_RUN {
+            out.push(OP_RUN);
+            out.extend_from_slice(&(run as u32).to_be_bytes());
+            out.push(byte);
+            i += run;
+        } else {
+            let start = i;
+            i += run;
+            while i < data.len() {
+                let b = data[i];
+                let mut r = 1;
+                while i + r < data.len() && data[i + r] == b && r < MIN_RUN {
+                    r += 1;
                 }
-                if z >= 8 {
+                if r >= MIN_RUN {
                     break;
                 }
-                lit += z;
-            } else {
-                lit += 1;
+                i += r;
             }
+            let literal = &data[start..i];
+            out.push(OP_LITERAL);
+            out.extend_from_slice(&(literal.len() as u32).to_be_bytes());
+            out.extend_from_slice(literal);
         }
-        out.extend_from_slice(&(zeros as u32).to_be_bytes());
-        out.extend_from_slice(&(lit as u32).to_be_bytes());
-        out.extend_from_slice(&xor[lit_start..lit_start + lit]);
-        i = lit_start + lit;
     }
     out
 }
 
 fn decompress(payload: &[u8], expected: usize) -> Result<Vec<u8>, ControllerError> {
-    let mut out = vec![0u8; expected];
-    let mut pos = 0usize; // in payload
-    let mut filled = 0usize; // in out
+    let mut out = Vec::with_capacity(expected);
+    let mut pos = 0;
     while pos < payload.len() {
-        if payload.len() - pos < 8 {
-            return Err(ControllerError::decode("truncated frame group header"));
+        if pos + 5 > payload.len() {
+            return Err(ControllerError::decode("truncated codec op"));
         }
-        let zeros = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
-        let lit = u32::from_be_bytes(payload[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        pos += 8;
-        filled = filled
-            .checked_add(zeros)
-            .filter(|f| *f <= expected)
-            .ok_or_else(|| ControllerError::decode("frame zero-run overruns buffer"))?;
-        if payload.len() - pos < lit {
-            return Err(ControllerError::decode("truncated frame literal"));
+        let op = payload[pos];
+        let len = u32::from_be_bytes(payload[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        pos += 5;
+        if len > expected.saturating_sub(out.len()) {
+            return Err(ControllerError::decode("codec op overruns frame"));
         }
-        let end = filled
-            .checked_add(lit)
-            .filter(|f| *f <= expected)
-            .ok_or_else(|| ControllerError::decode("frame literal overruns buffer"))?;
-        out[filled..end].copy_from_slice(&payload[pos..pos + lit]);
-        pos += lit;
-        filled = end;
+        match op {
+            OP_LITERAL => {
+                if pos + len > payload.len() {
+                    return Err(ControllerError::decode("truncated literal"));
+                }
+                out.extend_from_slice(&payload[pos..pos + len]);
+                pos += len;
+            }
+            OP_RUN => {
+                if pos >= payload.len() {
+                    return Err(ControllerError::decode("truncated run"));
+                }
+                out.resize(out.len() + len, payload[pos]);
+                pos += 1;
+            }
+            other => {
+                return Err(ControllerError::decode(format!(
+                    "unknown codec op {other}"
+                )))
+            }
+        }
     }
-    if filled != expected {
+    if out.len() != expected {
         return Err(ControllerError::decode(format!(
-            "frame payload expands to {filled} bytes, expected {expected}"
+            "decoded {} bytes, expected {expected}",
+            out.len()
         )));
     }
     Ok(out)

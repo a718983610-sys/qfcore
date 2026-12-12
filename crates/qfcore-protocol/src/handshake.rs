@@ -1372,7 +1372,20 @@ impl DeviceServer {
     /// Serve one connection: handshake, then the post-handshake frame
     /// loop, then the closed-session drain window. The channel may be
     /// a loopback `TcpStream` or a QUIC channel; the flow is the same.
-    pub fn serve_connection(&self, mut channel: impl HandshakeChannel) -> DeviceConnectionReport {
+    pub fn serve_connection(&self, channel: impl HandshakeChannel) -> DeviceConnectionReport {
+        self.serve_connection_observed(channel, |_| {})
+    }
+
+    /// Like [`Self::serve_connection`], but `on_authorized` runs once
+    /// the handshake has completed (credential verified, version
+    /// confirmed, `TransportReady`) — the point from which the agent
+    /// may start desktop/input/file traffic. Before that callback the
+    /// session is not authorized and no application data may flow.
+    pub fn serve_connection_observed(
+        &self,
+        mut channel: impl HandshakeChannel,
+        on_authorized: impl FnOnce(&AuthorizationSnapshot),
+    ) -> DeviceConnectionReport {
         let started = Instant::now();
         let connect_deadline = started + self.config.connect_timeout;
         let mut session = Session::new();
@@ -1389,6 +1402,9 @@ impl DeviceServer {
         match self.run_handshake(&mut channel, &mut session, &mut report, connect_deadline) {
             Ok((lease_deadline, first_frame_deadline, next_frame_seq)) => {
                 report.completed_handshake = true;
+                if let Some(snapshot) = &report.granted_snapshot {
+                    on_authorized(snapshot);
+                }
                 match self.run_post_handshake(
                     &mut channel,
                     &mut session,

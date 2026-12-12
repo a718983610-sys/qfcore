@@ -1,50 +1,56 @@
 //! QFCore controller (control end).
 //!
-//! Connects to a QFCore server over QUIC, authenticates with a
-//! protocol issued credential, lists devices, opens a session to a
-//! device (real protocol handshake on its own stream), then manages
-//! three separate channels: desktop frames in, input out, files both
-//! ways. Wire format for list/desktop/input/file messages is QFCT v1
-//! (new here, documented in `WIRE.md`); the handshake, credential,
-//! input sequencing, display mapping and file manifest/resume
-//! semantics are reused from `qfcore-protocol`, transport from
-//! `qfcore-transport`.
+//! Connects to a QFCore server, authenticates, lists devices, opens a
+//! session to a device (server matchmaking issues the credential; the
+//! real protocol handshake then runs against the agent), and manages
+//! the desktop / input / file channels. All application messages are
+//! QFCT v1 (`qfcore_session::wire`, the unified format) riding the
+//! `qfcore-session` channel layer (control/desktop/input/file);
+//! handshake Envelope frames ride the control channel under
+//! `TAG_HANDSHAKE_FRAME`. Credential, input sequencing, display
+//! mapping and file manifest/resume semantics are reused from
+//! `qfcore-protocol`.
 //!
-//! TODO(server-line): production server credential provisioning and
-//! device-key directory lookup are not defined yet; callers supply
-//! `ServerAuth` / `ControllerParams` explicitly. TLS currently uses
-//! the transport crate's pinned-certificate `TestTls` shape.
-//! TODO(agent-line): desktop tiling for frames over the 1 MiB
-//! transport cap; see `frame_codec`.
+//! TODO(account-auth): production account authentication is not
+//! defined yet; `ServerAuth` carries the account id and an optional
+//! issued credential, and the server authorizer decides. TLS
+//! currently uses the transport crate's pinned-certificate `TestTls`
+//! shape. TODO(codec): desktop tiling / real video codec for frames
+//! over the 1 MiB transport cap; see `frame_codec`.
 
 /// Display mapping: the protocol crate's model, re-exported.
 pub use qfcore_protocol::display_compat;
 pub mod frame_codec;
-pub mod wire;
+/// QFCT v1 wire format (defined in the session crate, shared by all
+/// three ends).
+pub use qfcore_session::wire;
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::display_compat::{DisplayId, DisplaySet, LogicalPoint, PhysicalPoint};
+use qfcore_protocol::authorization::Capability;
 use qfcore_protocol::credential::IssuedAuthorization;
 use qfcore_protocol::file_transfer::{random_transfer_id, Manifest};
 use qfcore_protocol::handshake::{
-    run_controller_handshake, ControllerParams, ControllerSession, HandshakeChannel,
-    HandshakeConfig, HandshakeError,
+    random_challenge, run_controller_handshake, ControllerParams, ControllerSession,
+    HandshakeChannel, HandshakeConfig, HandshakeError,
 };
 use qfcore_protocol::input::{InputKind, InputSequencer};
 use qfcore_protocol::resume::{
     decode_chunk_frame, encode_chunk_frame, ResumeError, ResumeReceiver, ResumeSender,
 };
-use qfcore_transport::{
-    QuicConnection, QuicEndpoint, QuicRecvStream, QuicSendStream, TestTls, TransportError,
-    DEFAULT_HANDSHAKE_TIMEOUT,
-};
+use qfcore_protocol::signature::device_kid_from_uncompressed_point;
+use qfcore_session::wire::{msg, Reader, WireError, Writer, TAG_HANDSHAKE_FRAME};
+use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
+use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
 
 use frame_codec::{DecodedFrame, EncodedFrame, FrameDecoder, FrameSink};
-use wire::{channel, msg, Reader, Writer};
+
+pub use qfcore_session::wire::{DeviceInfo, RemoteEntry};
 
 #[derive(Debug)]
 pub enum ControllerError {
@@ -55,6 +61,7 @@ pub enum ControllerError {
         retryable: bool,
     },
     Transport(TransportError),
+    Session(SessionError),
     Handshake(HandshakeError),
     Decode(String),
     FrameGap {
@@ -89,6 +96,7 @@ impl std::fmt::Display for ControllerError {
                 retryable,
             } => write!(f, "remote refusal {code} (retryable={retryable}): {detail}"),
             Self::Transport(e) => write!(f, "transport: {e:?}"),
+            Self::Session(e) => write!(f, "session: {e}"),
             Self::Handshake(e) => write!(f, "handshake {}: {}", e.code, e.detail),
             Self::Decode(d) => write!(f, "decode: {d}"),
             Self::FrameGap { expected, got } => write!(
@@ -105,6 +113,16 @@ impl std::error::Error for ControllerError {}
 impl From<TransportError> for ControllerError {
     fn from(e: TransportError) -> Self {
         Self::Transport(e)
+    }
+}
+impl From<SessionError> for ControllerError {
+    fn from(e: SessionError) -> Self {
+        Self::Session(e)
+    }
+}
+impl From<WireError> for ControllerError {
+    fn from(e: WireError) -> Self {
+        Self::Decode(e.0)
     }
 }
 impl From<HandshakeError> for ControllerError {
@@ -133,58 +151,72 @@ impl From<ResumeError> for ControllerError {
 }
 pub type Result<T> = std::result::Result<T, ControllerError>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceInfo {
-    pub id: String,
-    pub name: String,
-    pub platform: String,
-    pub online: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-}
-
-/// Server authentication: account plus an issued credential whose
-/// payload account must match. The server verifies the COSE_Sign1
-/// credential with `qfcore_protocol::credential` before listing.
+/// Server authentication: account id plus an optional issued
+/// credential. TODO(account-auth): bind to a real account session.
 pub struct ServerAuth {
     pub account_id: String,
-    pub credential: IssuedAuthorization,
+    pub credential: Option<IssuedAuthorization>,
 }
 
-async fn send_msg(send: &mut QuicSendStream, bytes: &[u8]) -> Result<()> {
-    send.send_frame(bytes).await?;
+async fn send_msg(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
+    send.send_qfct(bytes).await?;
     Ok(())
 }
-async fn recv_msg(recv: &mut QuicRecvStream) -> Result<Vec<u8>> {
-    Ok(recv.recv_frame().await?)
+
+async fn recv_msg(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
+    match recv.recv().await? {
+        Some(message) => {
+            if message.tag == u16::from(msg::SESSION_CLOSED) {
+                let (_, mut r) = Reader::new(&message.payload)?;
+                let reason = r.str().unwrap_or_else(|_| "session closed".into());
+                return Err(ControllerError::Remote {
+                    code: "SESSION_CLOSED".into(),
+                    detail: reason,
+                    retryable: true,
+                });
+            }
+            Ok(message.payload)
+        }
+        None => Err(ControllerError::Remote {
+            code: "TRANSPORT_LOST".into(),
+            detail: "channel closed by peer".into(),
+            retryable: true,
+        }),
+    }
 }
+
 fn expect_not_error(kind: u8, r: &mut Reader) -> Result<()> {
     if kind == msg::ERROR {
-        Err(wire::read_error(r)?)
+        let (code, detail, retryable) = wire::read_error(r)?;
+        Err(ControllerError::Remote {
+            code,
+            detail,
+            retryable,
+        })
     } else {
         Ok(())
     }
 }
 
-/// QUIC stream as a synchronous protocol `HandshakeChannel`
-/// (single-LP4: strip/add exactly one transport prefix).
-struct QuicHandshakeChannel {
-    send: QuicSendStream,
-    recv: QuicRecvStream,
+/// Control channel as a synchronous protocol `HandshakeChannel`:
+/// handshake Envelope frames ride tag `TAG_HANDSHAKE_FRAME` (payload
+/// = bare Envelope; the LP4 prefix is stripped/added here, exactly
+/// one prefix on the wire).
+struct SessionHandshakeChannel {
+    send: ChannelSender,
+    /// Shared slot: the protocol session owns this adapter after the
+    /// handshake, so the receiver must be recoverable by the
+    /// controller for later control messages.
+    recv: Arc<Mutex<Option<ChannelReceiver>>>,
     handle: tokio::runtime::Handle,
 }
-impl std::fmt::Debug for QuicHandshakeChannel {
+impl std::fmt::Debug for SessionHandshakeChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QuicHandshakeChannel")
+        f.debug_struct("SessionHandshakeChannel")
             .finish_non_exhaustive()
     }
 }
-impl HandshakeChannel for QuicHandshakeChannel {
+impl HandshakeChannel for SessionHandshakeChannel {
     fn write_wire_frame(&mut self, wire: &[u8]) -> std::result::Result<(), HandshakeError> {
         if wire.len() <= 4 {
             return Err(HandshakeError::new(
@@ -201,20 +233,36 @@ impl HandshakeChannel for QuicHandshakeChannel {
         }
         let payload = wire[4..].to_vec();
         self.handle
-            .block_on(self.send.send_frame(&payload))
-            .map_err(|e| HandshakeError::new("TRANSPORT_LOST", format!("{e:?}")))
+            .block_on(self.send.send(TAG_HANDSHAKE_FRAME, payload))
+            .map(|_| ())
+            .map_err(|e| HandshakeError::new("TRANSPORT_LOST", format!("{e}")))
     }
     fn read_wire_frame(
         &mut self,
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, HandshakeError> {
         let timeout = deadline.saturating_duration_since(Instant::now());
-        match self
+        let mut recv = self
+            .recv
+            .lock()
+            .expect("control receiver lock")
+            .take()
+            .ok_or_else(|| HandshakeError::new("TRANSPORT_LOST", "control receiver in use"))?;
+        let result = self
             .handle
-            .block_on(tokio::time::timeout(timeout, self.recv.recv_frame()))
-        {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(e)) => Err(HandshakeError::new("TRANSPORT_LOST", format!("{e:?}"))),
+            .block_on(tokio::time::timeout(timeout, recv.recv()));
+        *self.recv.lock().expect("control receiver lock") = Some(recv);
+        match result {
+            Ok(Ok(Some(message))) if message.tag == TAG_HANDSHAKE_FRAME => Ok(message.payload),
+            Ok(Ok(Some(_))) => Err(HandshakeError::new(
+                "MALFORMED_FRAME",
+                "non-handshake message during handshake",
+            )),
+            Ok(Ok(None)) => Err(HandshakeError::new(
+                "TRANSPORT_LOST",
+                "control channel closed during handshake",
+            )),
+            Ok(Err(e)) => Err(HandshakeError::new("TRANSPORT_LOST", format!("{e}"))),
             Err(_) => Err(HandshakeError::new(
                 "FRAME_TIMEOUT",
                 "handshake reply timed out",
@@ -224,14 +272,14 @@ impl HandshakeChannel for QuicHandshakeChannel {
 }
 
 pub struct Controller {
-    conn: QuicConnection,
-    control_send: QuicSendStream,
-    control_recv: QuicRecvStream,
+    session: qfcore_session::Session,
+    control_send: ChannelSender,
+    control_recv: Arc<Mutex<Option<ChannelReceiver>>>,
     pub account_id: String,
 }
 
 impl Controller {
-    /// Connect to the server and authenticate with the credential.
+    /// Connect to the server over QUIC and authenticate.
     pub async fn connect(server: SocketAddr, tls: &TestTls, auth: ServerAuth) -> Result<Self> {
         let bind: SocketAddr = if server.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
@@ -240,16 +288,32 @@ impl Controller {
         };
         let endpoint = QuicEndpoint::client(bind, tls, None)?;
         let conn = endpoint.connect(server, DEFAULT_HANDSHAKE_TIMEOUT).await?;
-        Self::from_connection(conn, auth).await
+        let session = qfcore_session::Session::open(conn, SessionConfig::default()).await?;
+        Self::from_session(session, auth).await
     }
 
-    pub async fn from_connection(conn: QuicConnection, auth: ServerAuth) -> Result<Self> {
-        let (mut send, mut recv) = conn.open_bi().await?;
+    /// Authenticate over an already-established session channel layer
+    /// (QUIC or in-memory pair; the latter is the e2e test transport).
+    pub async fn from_session(
+        session: qfcore_session::Session,
+        auth: ServerAuth,
+    ) -> Result<Self> {
+        let control_send = session.sender(ChannelKind::Control);
+        let mut control_recv = session
+            .take_receiver(ChannelKind::Control)
+            .ok_or_else(|| ControllerError::decode("control receiver already taken"))?;
         let mut w = Writer::new(msg::AUTH_REQ);
         w.str(&auth.account_id);
-        wire::write_credential(&mut w, &auth.credential);
-        send_msg(&mut send, &w.0).await?;
-        let bytes = recv_msg(&mut recv).await?;
+        match &auth.credential {
+            Some(credential) => {
+                w.opt_bytes(Some(&wire::credential_to_bytes(credential)));
+            }
+            None => {
+                w.opt_bytes(None);
+            }
+        }
+        send_msg(&control_send, w.finish()).await?;
+        let bytes = recv_msg(&mut control_recv).await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::AUTH_OK {
@@ -265,16 +329,29 @@ impl Controller {
             ));
         }
         Ok(Self {
-            conn,
-            control_send: send,
-            control_recv: recv,
+            session,
+            control_send,
+            control_recv: Arc::new(Mutex::new(Some(control_recv))),
             account_id: auth.account_id,
         })
     }
 
+    /// Receive one control message (sequential use only).
+    async fn recv_control(&self) -> Result<Vec<u8>> {
+        let mut recv = self
+            .control_recv
+            .lock()
+            .expect("control receiver lock")
+            .take()
+            .ok_or_else(|| ControllerError::decode("control receiver in use"))?;
+        let result = recv_msg(&mut recv).await;
+        *self.control_recv.lock().expect("control receiver lock") = Some(recv);
+        result
+    }
+
     pub async fn list_devices(&mut self) -> Result<Vec<DeviceInfo>> {
-        send_msg(&mut self.control_send, &Writer::new(msg::LIST_REQ).0).await?;
-        let bytes = recv_msg(&mut self.control_recv).await?;
+        send_msg(&self.control_send, Writer::new(msg::LIST_REQ).finish()).await?;
+        let bytes = self.recv_control().await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::LIST_RESP {
@@ -294,33 +371,21 @@ impl Controller {
         Ok(out)
     }
 
-    /// Open a session to `device_id`. Refusals surface as
-    /// `ControllerError::Remote` with the server's error code.
-    /// `params.device_id` must equal `device_id`; the protocol
-    /// handshake then runs against the agent on its own stream.
+    /// Open a session to `device_id` with the requested capabilities.
+    /// The server matchmakes (offline/unauthorized/busy/agent-rejected
+    /// surface as `ControllerError::Remote` with the server's code),
+    /// issues the short-term credential, and the protocol handshake
+    /// then runs against the agent over the control channel.
     pub async fn open_session(
         &mut self,
         device_id: &str,
-        params: ControllerParams,
+        requested: &[Capability],
     ) -> Result<Session> {
-        if params.device_id != device_id {
-            return Err(ControllerError::InvalidInput(
-                "ControllerParams.device_id does not match requested device".into(),
-            ));
-        }
-        if params.account_id != self.account_id {
-            return Err(ControllerError::InvalidInput(
-                "ControllerParams.account_id does not match authenticated account".into(),
-            ));
-        }
-        let session_id = params.session_id;
-        let generation = params.generation;
         let mut w = Writer::new(msg::OPEN_REQ);
         w.str(device_id);
-        w.fixed(&session_id);
-        w.u64(generation);
-        send_msg(&mut self.control_send, &w.0).await?;
-        let bytes = recv_msg(&mut self.control_recv).await?;
+        w.capabilities(requested);
+        send_msg(&self.control_send, w.finish()).await?;
+        let bytes = self.recv_control().await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::OPEN_OK {
@@ -329,133 +394,164 @@ impl Controller {
             )));
         }
         let opened = r.str()?;
-        let nd = r.u32()?;
-        if nd == 0 || nd > 64 {
-            return Err(ControllerError::decode("bad display count"));
-        }
-        let mut displays = Vec::new();
-        for _ in 0..nd {
-            displays.push(wire::read_display(&mut r)?);
-        }
+        let session_id = r.fixed::<16>()?;
+        let generation = r.u64()?;
+        let credential = wire::read_credential(&mut r)?;
+        let device_public_key = r.bytes()?;
+        let displays = r.displays()?;
         r.finish()?;
         if opened != device_id {
             return Err(ControllerError::decode("server opened a different device"));
         }
+        if displays.is_empty() {
+            return Err(ControllerError::decode("agent reported no displays"));
+        }
         let display_set = DisplaySet::new(displays)
             .map_err(|e| ControllerError::decode(format!("invalid display set: {e:?}")))?;
+        let device_verifying_key =
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(&device_public_key).map_err(|_| {
+                ControllerError::decode("server sent an invalid device public key")
+            })?;
+        let device_kid = device_kid_from_uncompressed_point(&device_public_key)
+            .map_err(|e| ControllerError::decode(e.reason()))?;
+        let granted = credential.payload().capabilities.clone();
+        let params = ControllerParams {
+            account_id: self.account_id.clone(),
+            device_id: device_id.to_string(),
+            session_id,
+            generation,
+            requested_capabilities: granted.clone(),
+            challenge: random_challenge(),
+            device_verifying_key,
+            device_kid,
+            issued: credential,
+            attempt_zero_rtt: false,
+            early_data: Vec::new(),
+            tls_cert_kid: None,
+        };
 
-        // Handshake stream: real protocol handshake with the agent.
-        let (mut hs_send, hs_recv) = self.conn.open_bi().await?;
-        send_msg(
-            &mut hs_send,
-            &channel_hello(channel::HANDSHAKE, session_id, generation),
-        )
-        .await?;
+        // Protocol handshake with the agent over the control channel.
         let handle = tokio::runtime::Handle::current();
+        let chan = SessionHandshakeChannel {
+            send: self.control_send.clone(),
+            recv: Arc::clone(&self.control_recv),
+            handle,
+        };
         let handshake = tokio::task::spawn_blocking(move || {
-            let chan = QuicHandshakeChannel {
-                send: hs_send,
-                recv: hs_recv,
-                handle,
-            };
             run_controller_handshake(chan, &params, HandshakeConfig::default())
         })
         .await
         .map_err(|e| ControllerError::decode(format!("handshake task failed: {e}")))??;
 
-        let desktop = self
-            .open_channel(channel::DESKTOP, session_id, generation)
-            .await?;
-        let input = self
-            .open_channel(channel::INPUT, session_id, generation)
-            .await?;
-        let file = self
-            .open_channel(channel::FILE, session_id, generation)
-            .await?;
+        let take = |kind: ChannelKind| -> Result<(ChannelSender, ChannelReceiver)> {
+            let recv = self
+                .session
+                .take_receiver(kind)
+                .ok_or_else(|| ControllerError::decode("channel receiver already taken"))?;
+            Ok((self.session.sender(kind), recv))
+        };
+        let (desktop_send, desktop_recv) = take(ChannelKind::Desktop)?;
+        let (input_send, _input_recv) = take(ChannelKind::Input)?;
+        let (file_send, file_recv) = take(ChannelKind::File)?;
         Ok(Session {
-            conn: self.conn.clone(),
+            control_send: self.control_send.clone(),
             device_id: device_id.to_string(),
             session_id,
             generation,
             granted_capabilities: handshake.granted_capabilities.clone(),
             handshake: Some(handshake),
+            first_frame_marked: false,
             desktop: DesktopChannel {
-                send: desktop.0,
-                recv: desktop.1,
+                send: desktop_send,
+                recv: desktop_recv,
                 decoder: FrameDecoder::new(),
             },
-            input: InputChannel::new(input.0, display_set),
+            input: InputChannel::new(input_send, display_set),
             file: FileChannel {
-                conn: self.conn.clone(),
+                send: file_send,
+                recv: file_recv,
                 session_id,
-                send: file.0,
-                recv: file.1,
                 generation,
             },
         })
     }
 
-    async fn open_channel(
-        &self,
-        kind: u8,
-        session_id: [u8; 16],
-        generation: u64,
-    ) -> Result<(QuicSendStream, QuicRecvStream)> {
-        let (mut send, recv) = self.conn.open_bi().await?;
-        send_msg(&mut send, &channel_hello(kind, session_id, generation)).await?;
-        Ok((send, recv))
+    /// Close the server connection.
+    pub fn close(self) {
+        self.session.close();
     }
 }
 
-fn channel_hello(kind: u8, session_id: [u8; 16], generation: u64) -> Vec<u8> {
-    let mut w = Writer::new(msg::CHANNEL_HELLO);
-    w.u8(kind);
-    w.fixed(&session_id);
-    w.u64(generation);
-    w.0
-}
-
 pub struct Session {
-    conn: QuicConnection,
+    control_send: ChannelSender,
     pub device_id: String,
     pub session_id: [u8; 16],
     pub generation: u64,
-    pub granted_capabilities: Vec<qfcore_protocol::authorization::Capability>,
+    pub granted_capabilities: Vec<Capability>,
     handshake: Option<ControllerSession>,
+    first_frame_marked: bool,
     pub desktop: DesktopChannel,
     pub input: InputChannel,
     pub file: FileChannel,
 }
 
 impl Session {
-    /// Release logical keys, close channels and the handshake.
+    /// Tell the agent the first desktop frame decoded (protocol
+    /// first-frame deadline). Call once after the first successful
+    /// `desktop.next_frame`.
+    pub async fn send_first_frame_marker(&mut self) -> Result<()> {
+        if self.first_frame_marked {
+            return Ok(());
+        }
+        if let Some(mut hs) = self.handshake.take() {
+            let (hs, result) = tokio::task::spawn_blocking(move || {
+                let result = hs.send_first_frame_marker();
+                (hs, result)
+            })
+            .await
+            .map_err(|e| ControllerError::decode(format!("marker task failed: {e}")))?;
+            self.handshake = Some(hs);
+            result?;
+        }
+        self.first_frame_marked = true;
+        Ok(())
+    }
+
+    /// Release logical keys, close the handshake and tell the server
+    /// to tear the relay down.
     pub async fn close(mut self) -> Result<()> {
         let mut first_err = self.input.release_all().await.err();
-        let _ = self.desktop.send.finish().await;
-        let _ = self.file.send.finish().await;
         if let Some(mut hs) = self.handshake.take() {
             let res = tokio::task::spawn_blocking(move || hs.send_close()).await;
             if let Ok(Err(e)) = res {
                 first_err = first_err.or(Some(e.into()));
             }
         }
-        self.conn.close(0, b"controller close");
+        let mut w = Writer::new(msg::SESSION_CLOSE);
+        w.str("controller closing");
+        let _ = send_msg(&self.control_send, w.finish()).await;
+        self.desktop.send.close();
+        self.file.send.close();
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
         }
     }
+
     /// Abrupt disconnect: logical keys are released locally at once
-    /// (protocol TransportLost semantics); nothing is replayed.
+    /// (protocol TransportLost semantics); nothing is replayed. The
+    /// server connection itself is closed by dropping the
+    /// `Controller` / calling `Controller::close`.
     pub fn disconnect(mut self) {
         self.input.release_local();
-        self.conn.close(1, b"controller disconnect");
+        self.desktop.send.close();
+        self.file.send.close();
     }
 }
 
 pub struct DesktopChannel {
-    send: QuicSendStream,
-    recv: QuicRecvStream,
+    send: ChannelSender,
+    recv: ChannelReceiver,
     decoder: FrameDecoder,
 }
 impl DesktopChannel {
@@ -465,7 +561,7 @@ impl DesktopChannel {
     pub async fn request_keyframe(&mut self) -> Result<()> {
         let mut w = Writer::new(msg::KEYFRAME_REQ);
         w.u64(self.decoder.last_seq().unwrap_or(u64::MAX));
-        send_msg(&mut self.send, &w.0).await
+        send_msg(&self.send, w.finish()).await
     }
     /// Receive and decode the next frame, delivering it to `sink`.
     /// On `FrameGap` the caller should `request_keyframe()`.
@@ -527,14 +623,14 @@ pub enum InputEvent {
 }
 
 pub struct InputChannel {
-    send: QuicSendStream,
+    send: ChannelSender,
     sequencer: InputSequencer,
     displays: DisplaySet,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u8>,
 }
 impl InputChannel {
-    fn new(send: QuicSendStream, displays: DisplaySet) -> Self {
+    fn new(send: ChannelSender, displays: DisplaySet) -> Self {
         Self {
             send,
             sequencer: InputSequencer::new(),
@@ -624,7 +720,7 @@ impl InputChannel {
                 w.str(text);
             }
         }
-        if let Err(e) = send_msg(&mut self.send, &w.0).await {
+        if let Err(e) = send_msg(&self.send, w.finish()).await {
             // Transport lost: release logical keys locally, never replay.
             self.release_local();
             return Err(e);
@@ -668,7 +764,7 @@ impl InputChannel {
         for b in &self.pressed_buttons {
             w.u8(*b);
         }
-        let res = send_msg(&mut self.send, &w.0).await;
+        let res = send_msg(&self.send, w.finish()).await;
         self.release_local();
         res
     }
@@ -702,30 +798,34 @@ impl DownloadState {
 }
 
 pub struct FileChannel {
-    conn: QuicConnection,
+    send: ChannelSender,
+    recv: ChannelReceiver,
     session_id: [u8; 16],
-    send: QuicSendStream,
-    recv: QuicRecvStream,
     generation: u64,
 }
 impl FileChannel {
-    /// Reopen the file stream after a drop (same session/generation;
-    /// download/upload resume state lives in the caller / receiver).
+    pub fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+    /// The file channel is part of the session channel layer and
+    /// persists for the session's life; resume state lives in the
+    /// caller / receiver. This only verifies the channel is still
+    /// open (a dropped session cannot be revived in place — open a
+    /// new session and resume by bitmap/manifest).
     pub async fn reconnect(&mut self) -> Result<()> {
-        let (mut send, recv) = self.conn.open_bi().await?;
-        send_msg(
-            &mut send,
-            &channel_hello(channel::FILE, self.session_id, self.generation),
-        )
-        .await?;
-        self.send = send;
-        self.recv = recv;
+        if self.send.is_closed() {
+            return Err(ControllerError::Remote {
+                code: "TRANSPORT_LOST".into(),
+                detail: "file channel closed; open a new session to resume".into(),
+                retryable: true,
+            });
+        }
         Ok(())
     }
     pub async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>> {
         let mut w = Writer::new(msg::FILE_LIST_REQ);
         w.str(path);
-        send_msg(&mut self.send, &w.0).await?;
+        send_msg(&self.send, w.finish()).await?;
         let bytes = recv_msg(&mut self.recv).await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
@@ -769,7 +869,7 @@ impl FileChannel {
                 w.opt_bytes(None);
             }
         }
-        send_msg(&mut self.send, &w.0).await?;
+        send_msg(&self.send, w.finish()).await?;
         let bytes = recv_msg(&mut self.recv).await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
@@ -873,7 +973,7 @@ impl FileChannel {
         let mut w = Writer::new(msg::FILE_PUT_REQ);
         w.str(remote_path);
         w.bytes(&manifest.encode());
-        send_msg(&mut self.send, &w.0).await?;
+        send_msg(&self.send, w.finish()).await?;
         let bytes = recv_msg(&mut self.recv).await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
@@ -895,7 +995,7 @@ impl FileChannel {
         while let Some((index, payload)) = sender.next_chunk() {
             let mut w = Writer::new(msg::FILE_CHUNK);
             w.bytes(&encode_chunk_frame(self.generation, index, &payload));
-            send_msg(&mut self.send, &w.0).await?;
+            send_msg(&self.send, w.finish()).await?;
             let bytes = recv_msg(&mut self.recv).await?;
             let (kind, mut r) = Reader::new(&bytes)?;
             expect_not_error(kind, &mut r)?;
