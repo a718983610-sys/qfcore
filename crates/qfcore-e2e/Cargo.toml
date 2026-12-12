@@ -13,6 +13,7 @@ qfcore-controller = { path = "../qfcore-controller" }
 qfcore-transport = { path = "../qfcore-transport" }
 tokio = { version = "1", features = ["full"] }
 ed25519-dalek = "2"
+p256 = "0.14"
 
 [lints.rust]
 warnings = "deny"

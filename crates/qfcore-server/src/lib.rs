@@ -59,15 +59,17 @@
 //!   TODO(production-tls): real CA-issued server certificate, frozen
 //!   ALPN `qfcore/1`, PEM loading and client-certificate policy belong
 //!   to the transport adapter; this crate must switch when they land.
-//! - **Registry is in-memory.** Restart loses registrations; agents
-//!   re-register (registration is cheap and idempotent for the same
-//!   device key). TODO(persistence): durable registry + ownership
-//!   binding records, shared revocation state across nodes.
-//! - **Lease renewal** (30 s lease / 10 s renewal in
-//!   `docs/SESSION-AUTHORIZATION-v1.md`) is modelled by session
-//!   max-duration + revocation here, not by a renewal protocol.
-//!   TODO(lease): agent-initiated renewal against the coordinator
-//!   before production; the max-duration cap is the interim bound.
+//! - **Registry + revocation persist** to `ServerConfig::state_path`
+//!   when set (P0-02/P0-10): restart restores device/key bindings
+//!   and revoked devices/accounts; a corrupt state file fails
+//!   startup closed. TODO(multi-node): shared revocation across
+//!   nodes needs the account-authority store.
+//! - **Lease renewal** (P0-09): the agent renews every 10 s
+//!   (`LEASE_RENEW_REQ`), each renewal grants at most the 30 s
+//!   lease; the server tears the session down at lease expiry and
+//!   the agent independently stops at its own deadline if renewals
+//!   stop being acknowledged. Session max-duration is a separate
+//!   hard cap and does not substitute for the device lease.
 //! - Wire format is QFCT v1 (`qfcore_session::wire`), the single
 //!   application format shared by server, agent and controller.
 //!   TODO(wire-schema): fold into `proto/qfcore/v1` when the schema
@@ -77,6 +79,7 @@ mod client;
 mod registry;
 mod relay;
 mod server;
+mod store;
 
 pub use client::{
     AgentClient, AgentRegistration, Channel, ControllerClient, IncomingChannel, SessionChannels,

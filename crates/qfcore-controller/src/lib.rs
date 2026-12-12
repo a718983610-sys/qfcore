@@ -417,7 +417,8 @@ impl Controller {
             session_id,
             generation,
             requested_capabilities: granted.clone(),
-            challenge: random_challenge(),
+            challenge: random_challenge()
+                .map_err(|e| ControllerError::decode(format!("secure random unavailable: {e}")))?,
             device_verifying_key,
             device_kid,
             issued: credential,
@@ -987,8 +988,15 @@ impl FileChannel {
         data: Vec<u8>,
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<()> {
-        self.upload_with_id(remote_path, file_name, data, random_transfer_id(), progress)
-            .await
+        self.upload_with_id(
+            remote_path,
+            file_name,
+            data,
+            random_transfer_id()
+                .map_err(|e| ControllerError::decode(format!("secure random unavailable: {e}")))?,
+            progress,
+        )
+        .await
     }
     /// Upload with a caller-chosen transfer id, so a retry after a
     /// drop re-presents the same manifest and resumes by bitmap.

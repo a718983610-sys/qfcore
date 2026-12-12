@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::registry::{DeviceInfo, SessionAuthorizer};
 use crate::relay::{relay_direction, TokenBucket};
+use crate::store::{self, StoredDevice, StoredState};
 
 /// Server-side failure with a stable wire error code.
 #[derive(Debug)]
@@ -145,6 +147,17 @@ pub struct ServerConfig {
     pub quic_idle_timeout: Duration,
     /// Require the agent to engage its privacy lock for sessions.
     pub require_privacy_lock: bool,
+    /// Durable registry + revocation state file (P0-02/P0-10).
+    /// `None` = in-memory only (tests / ephemeral runs); production
+    /// must set it so revocations survive restart.
+    pub state_path: Option<PathBuf>,
+    /// Session lease granted per renewal (P0-09; design max 30 s).
+    pub lease_duration: Duration,
+    /// Fault-injection seam for tests: when false the server never
+    /// acknowledges lease renewals, simulating a renewal-path
+    /// partition so agent-side independent expiry can be verified.
+    /// Production must leave this true.
+    pub lease_renewal_enabled: bool,
     /// Emit one JSON object per lifecycle event to stderr.
     pub verbose_logs: bool,
 }
@@ -170,6 +183,9 @@ impl ServerConfig {
             session_bandwidth_bytes_per_sec: 25_000_000,
             quic_idle_timeout: qfcore_transport::DEFAULT_MAX_IDLE_TIMEOUT,
             require_privacy_lock: false,
+            state_path: None,
+            lease_duration: Duration::from_secs(30),
+            lease_renewal_enabled: true,
             verbose_logs: false,
         }
     }
@@ -239,6 +255,10 @@ struct SessionRecord {
     snapshot: AuthorizationSnapshot,
     cancel: watch::Sender<Option<String>>,
     started: Instant,
+    generation: u64,
+    /// Lease deadline; extended only by an acknowledged renewal
+    /// from the session's agent (P0-09).
+    lease_deadline: Instant,
     agent_conn: Arc<ConnState>,
     controller_conn: Arc<ConnState>,
 }
@@ -273,6 +293,9 @@ struct Shared {
     session_max_duration: Duration,
     bandwidth: u64,
     require_privacy_lock: bool,
+    state_path: Option<PathBuf>,
+    lease_duration: Duration,
+    lease_renewal_enabled: bool,
     verbose_logs: bool,
 }
 
@@ -310,6 +333,37 @@ impl Shared {
             .collect();
         out.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         out
+    }
+
+    /// Snapshot durable state from `inner` and persist it if a
+    /// state path is configured. Callers hold no lock across IO
+    /// beyond this snapshot.
+    fn persist(&self, inner: &Inner) -> Result<()> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let state = StoredState {
+            devices: inner
+                .devices
+                .iter()
+                .map(|(id, d)| {
+                    (
+                        id.clone(),
+                        StoredDevice {
+                            device_id: id.clone(),
+                            name: d.name.clone(),
+                            platform: d.platform.clone(),
+                            capabilities: d.capabilities.clone(),
+                            kid: d.kid,
+                            public_key: d.public_key.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            revoked_devices: inner.revoked_devices.clone(),
+            revoked_accounts: inner.revoked_accounts.clone(),
+        };
+        store::save(path, &state)
     }
 
     /// Cancel a session (if present) and free the device. Idempotent.
@@ -381,6 +435,13 @@ impl ServerHandle {
         let sessions: Vec<[u8; 16]> = {
             let mut inner = self.shared.inner.lock().expect("state mutex");
             inner.revoked_devices.insert(device_id.to_owned());
+            // Persist before teardown: the revocation must survive
+            // restart (P0-10). On IO failure the in-memory
+            // revocation still applies (fail-closed locally) and
+            // the failure is logged, never silently dropped.
+            if let Err(e) = self.shared.persist(&inner) {
+                self.shared.log("revoke_persist_failed", &e.to_string());
+            }
             inner
                 .sessions
                 .iter()
@@ -400,6 +461,9 @@ impl ServerHandle {
         let sessions: Vec<[u8; 16]> = {
             let mut inner = self.shared.inner.lock().expect("state mutex");
             inner.revoked_accounts.insert(account_id.to_owned());
+            if let Err(e) = self.shared.persist(&inner) {
+                self.shared.log("revoke_persist_failed", &e.to_string());
+            }
             inner
                 .sessions
                 .iter()
@@ -473,8 +537,41 @@ impl Server {
                 "issuer id/kid must be non-empty".into(),
             ));
         }
+        if config.lease_duration.is_zero() || config.lease_duration > Duration::from_secs(30) {
+            return Err(ServerError::Config(
+                "lease_duration must be within 1..=30s (design lease max)".into(),
+            ));
+        }
+        // Restore durable registry + revocations (P0-02/P0-10).
+        // Restored devices are offline until they re-register and
+        // prove the bound device key again.
+        let mut inner = Inner::default();
+        if let Some(path) = &config.state_path {
+            let stored = store::load(path)?;
+            inner.revoked_devices = stored.revoked_devices;
+            inner.revoked_accounts = stored.revoked_accounts;
+            for (id, device) in stored.devices {
+                inner.devices.insert(
+                    id,
+                    DeviceRecord {
+                        name: device.name,
+                        platform: device.platform,
+                        capabilities: device.capabilities,
+                        displays: Vec::new(),
+                        kid: device.kid,
+                        public_key: device.public_key,
+                        last_seen: Instant::now()
+                            .checked_sub(config.heartbeat_timeout + Duration::from_secs(1))
+                            .unwrap_or_else(Instant::now),
+                        conn_id: 0,
+                        conn: None,
+                        busy_session: None,
+                    },
+                );
+            }
+        }
         Ok(Arc::new(Shared {
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(inner),
             authorizer: Arc::clone(&config.authorizer),
             issuer_signing_key: config.issuer_signing_key.clone(),
             issuer_id: config.issuer_id.clone(),
@@ -485,6 +582,9 @@ impl Server {
             session_max_duration: config.session_max_duration,
             bandwidth: config.session_bandwidth_bytes_per_sec,
             require_privacy_lock: config.require_privacy_lock,
+            state_path: config.state_path.clone(),
+            lease_duration: config.lease_duration,
+            lease_renewal_enabled: config.lease_renewal_enabled,
             verbose_logs: config.verbose_logs,
         }))
     }
@@ -507,6 +607,7 @@ impl Server {
                                 .is_none_or(|d| d.last_seen.elapsed() >= shared.heartbeat_timeout);
                             heartbeat_stale
                                 || session.started.elapsed() >= shared.session_max_duration
+                                || Instant::now() >= session.lease_deadline
                         })
                         .map(|(id, _)| *id)
                         .collect()
@@ -706,6 +807,53 @@ async fn handle_agent(
                     });
                 }
             }
+            msg::LEASE_RENEW_REQ => {
+                let Ok(session_id) = reader.fixed::<16>() else {
+                    break;
+                };
+                let Ok(generation) = reader.u64() else { break };
+                if !shared.lease_renewal_enabled {
+                    // Fault-injection seam (tests): never ack, so
+                    // the agent-side deadline is what stops it.
+                    continue;
+                }
+                let renewed = {
+                    let mut inner = shared.inner.lock().expect("state mutex");
+                    let account_revoked = inner
+                        .sessions
+                        .get(&session_id)
+                        .is_some_and(|s| inner.revoked_accounts.contains(&s.account_id));
+                    if inner.revoked_devices.contains(&device_id) || account_revoked {
+                        None
+                    } else if let Some(session) = inner.sessions.get_mut(&session_id) {
+                        if session.device_id == device_id && session.generation == generation {
+                            session.lease_deadline = Instant::now() + shared.lease_duration;
+                            Some(shared.lease_duration)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match renewed {
+                    Some(lease) => {
+                        let mut w = Writer::new(msg::LEASE_RENEW_OK);
+                        w.fixed(&session_id);
+                        w.u64(lease.as_millis() as u64);
+                        if send_qfct(&conn.control_send, w.finish()).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        // Unknown / revoked / mismatched lease:
+                        // refuse and tear the session down; the
+                        // agent also stops at its own deadline.
+                        send_error(&conn.control_send, &ServerError::Revoked).await;
+                        shared.teardown_session(session_id, "lease_renewal_refused");
+                    }
+                }
+            }
             msg::SESSION_CLOSE => {
                 let active = *conn.active_session.lock().expect("conn mutex");
                 if let Some(session_id) = active {
@@ -788,7 +936,8 @@ async fn register_agent(
 
     // Single-use registration challenge (60 s), existing device-proof
     // path: purpose=registration, generation=0.
-    let nonce = random_challenge();
+    let nonce = random_challenge()
+        .map_err(|e| ServerError::Protocol(format!("secure random unavailable: {e}")))?;
     let issued_at = now_unix_ms();
     let mut challenge = SingleUseCredential::registration_challenge(nonce, issued_at);
     let mut w = Writer::new(msg::REGISTER_CHALLENGE);
@@ -836,6 +985,7 @@ async fn register_agent(
             .get(&device_id)
             .map(|d| d.displays.clone())
             .unwrap_or_default();
+        let previous = inner.devices.remove(&device_id);
         inner.devices.insert(
             device_id.clone(),
             DeviceRecord {
@@ -851,6 +1001,16 @@ async fn register_agent(
                 busy_session: None,
             },
         );
+        // Persist the device/key binding before acknowledging:
+        // a restart must not forget which key owns this device id
+        // (P0-02). Failure rolls the registration back.
+        if let Err(e) = shared.persist(&inner) {
+            inner.devices.remove(&device_id);
+            if let Some(previous) = previous {
+                inner.devices.insert(device_id.clone(), previous);
+            }
+            return Err(e);
+        }
         conn_id
     };
     let mut w = Writer::new(msg::REGISTER_OK);
@@ -1063,7 +1223,8 @@ async fn open_session(
         // handshake requires hello.generation == 1.
         // TODO(lease-generation): session resume / lease renewal
         // generations are not implemented end-to-end yet.
-        let session_id = random_challenge();
+        let session_id = random_challenge()
+            .map_err(|e| ServerError::Protocol(format!("secure random unavailable: {e}")))?;
         let now = now_unix_ms();
         let payload = AuthorizationPayloadV1 {
             issuer: shared.issuer_id.clone(),
@@ -1076,7 +1237,8 @@ async fn open_session(
             issued_at_ms: now,
             not_before_ms: now,
             expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
-            credential_id: random_challenge(),
+            credential_id: random_challenge()
+                .map_err(|e| ServerError::Protocol(format!("secure random unavailable: {e}")))?,
             has_unknown_security_field: false,
         };
         let issued = IssuedAuthorization::issue(payload, &shared.issuer_signing_key)
@@ -1100,6 +1262,8 @@ async fn open_session(
                 snapshot,
                 cancel: cancel_tx,
                 started: Instant::now(),
+                generation: 1,
+                lease_deadline: Instant::now() + shared.lease_duration,
                 agent_conn: Arc::clone(&agent_conn),
                 controller_conn: Arc::clone(controller_conn),
             },

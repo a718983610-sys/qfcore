@@ -11,8 +11,13 @@
 //! transport crate's pinned self-signed shape; the server
 //! certificate is pinned via `--server-cert-der` in the binary.
 //! TODO(production-tls): CA-issued cert + frozen ALPN (transport).
-//! TODO(lease-renewal): sessions are bounded by the protocol lease
-//! (30 s) until the renewal protocol is implemented end-to-end.
+//! Lease (P0-09): the agent renews every `lease_renew_interval`
+//! (10 s) and independently stops media/input/file and releases
+//! keys at its local `lease_deadline` (30 s max) if renewals stop
+//! being acknowledged — network partition, server failure or a
+//! missing revocation notice cannot keep the session alive past
+//! the deadline. The server's max-duration cap is separate and
+//! never substitutes for this device-side lease.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,6 +41,11 @@ pub struct AgentConfig {
     pub fps: u32,
     pub heartbeat_interval: Duration,
     pub display: DisplayId,
+    /// Local lease maximum (design 30 s). Server-granted lease
+    /// values are capped at this; never extended beyond it.
+    pub lease_duration: Duration,
+    /// Lease renewal rhythm (design 10 s).
+    pub lease_renew_interval: Duration,
 }
 
 impl AgentConfig {
@@ -56,6 +66,8 @@ impl AgentConfig {
             fps: 30,
             heartbeat_interval: Duration::from_secs(10),
             display: DisplayId(0),
+            lease_duration: Duration::from_secs(30),
+            lease_renew_interval: Duration::from_secs(10),
         }
     }
 }
@@ -421,9 +433,12 @@ impl HandshakeChannel for HandshakeInboxChannel {
 }
 
 struct ActiveSession {
-    #[allow(dead_code)] // retained for audit/logging of the active session
     session_id: [u8; 16],
     generation: u64,
+    /// Independent device-side lease deadline (monotonic). Set at
+    /// offer acceptance, extended only by LEASE_RENEW_OK.
+    lease_deadline: std::time::Instant,
+    next_lease_renew: std::time::Instant,
     granted: Vec<Capability>,
     authorized: bool,
     handshake_inbox: Option<std_mpsc::Sender<Vec<u8>>>,
@@ -546,6 +561,31 @@ where
                     continue;
                 };
                 match kind {
+                    msg::LEASE_RENEW_OK => {
+                        let mut reader = reader;
+                        if let (Ok(lease_session), Ok(lease_ms)) =
+                            (reader.fixed::<16>(), reader.u64())
+                        {
+                            if let Some(session_state) = active.as_mut() {
+                                if session_state.session_id == lease_session {
+                                    // Cap at the local maximum: the
+                                    // server cannot extend the device
+                                    // lease beyond 30 s (design max).
+                                    let granted = Duration::from_millis(lease_ms)
+                                        .min(agent.config().lease_duration);
+                                    session_state.lease_deadline =
+                                        std::time::Instant::now() + granted;
+                                }
+                            }
+                        }
+                    }
+                    msg::ERROR => {
+                        // Lease renewal refused / revoked: stop now,
+                        // do not wait for the deadline.
+                        if active.is_some() {
+                            end_active(agent, &mut active).await;
+                        }
+                    }
                     msg::SESSION_OFFER => {
                         handle_offer(
                             agent, &identity, &control_send, reader, &mut active,
@@ -602,6 +642,33 @@ where
                 }
             }
             _ = tick.tick() => {
+                // Independent lease expiry (P0-09): checked before
+                // any frame/input/file work this tick.
+                if let Some(session_state) = active.as_ref() {
+                    if std::time::Instant::now() >= session_state.lease_deadline {
+                        end_active(agent, &mut active).await;
+                        let mut w = Writer::new(msg::SESSION_CLOSE);
+                        w.str("lease_expired");
+                        let _ = send_qfct(&control_send, w.finish()).await;
+                        continue;
+                    }
+                }
+                if let Some(session_state) = active.as_mut() {
+                    if std::time::Instant::now() >= session_state.next_lease_renew {
+                        session_state.next_lease_renew = std::time::Instant::now()
+                            + agent.config().lease_renew_interval;
+                        let mut w = Writer::new(msg::LEASE_RENEW_REQ);
+                        w.fixed(&session_state.session_id);
+                        w.u64(session_state.generation);
+                        if send_qfct(&control_send, w.finish()).await.is_err() {
+                            // Renewal path gone: do not extend the
+                            // deadline; expiry above stops the
+                            // session, transport loss ends the loop.
+                            session_state.next_lease_renew =
+                                std::time::Instant::now() + agent.config().lease_renew_interval;
+                        }
+                    }
+                }
                 let now_ms = started.elapsed().as_millis() as u64;
                 if let Some(counter) = agent.heartbeat(now_ms) {
                     let mut w = Writer::new(msg::HEARTBEAT);
@@ -823,6 +890,8 @@ async fn handle_offer<C, I, E, S, P>(
     *active = Some(ActiveSession {
         session_id,
         generation,
+        lease_deadline: std::time::Instant::now() + agent.config().lease_duration,
+        next_lease_renew: std::time::Instant::now(),
         granted,
         authorized: false,
         handshake_inbox: Some(inbox_tx),

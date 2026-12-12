@@ -70,6 +70,8 @@ fn parse_args() -> Result<Args, String> {
                     pass --test-keys for TEST-ONLY keys (loopback/mock only)"
             .into());
     }
+    // P0-03: test keys only in explicit development mode.
+    qfcore_protocol::dev_mode::test_keys_allowed(true)?;
     Ok(a)
 }
 

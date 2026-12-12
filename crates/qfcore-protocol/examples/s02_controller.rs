@@ -26,8 +26,8 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:18443".to_string());
     eprintln!("QFCORE S-02 experiment controller (TEST-ONLY keys, loopback TCP only)");
-    let session_id = random_challenge();
-    let credential_id = random_challenge();
+    let session_id = random_challenge().expect("OS CSPRNG required");
+    let credential_id = random_challenge().expect("OS CSPRNG required");
     let now = now_unix_ms();
     let payload = AuthorizationPayloadV1 {
         issuer: "qf-coordinator-1".to_string(),
@@ -64,7 +64,7 @@ fn main() {
             Capability::InputPointer,
             Capability::FileWrite,
         ],
-        challenge: random_challenge(),
+        challenge: random_challenge().expect("OS CSPRNG required"),
         device_verifying_key: test_device_verifying_key(),
         device_kid: test_device_kid(),
         issued,

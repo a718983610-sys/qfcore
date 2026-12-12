@@ -100,32 +100,13 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
     out
 }
 
-/// One fresh random 16-byte transfer id.
+/// One fresh random 16-byte transfer id from the OS CSPRNG.
 ///
-/// Reads the OS CSPRNG (`/dev/urandom`); if that is unavailable,
-/// falls back to a time-seeded xorshift (same fallback shape as
-/// `handshake::random_challenge` — the fallback is NOT production
-/// randomness and must not be relied on where the OS CSPRNG works).
-pub fn random_transfer_id() -> [u8; 16] {
-    if let Ok(mut file) = File::open("/dev/urandom") {
-        let mut id = [0u8; 16];
-        if file.read_exact(&mut id).is_ok() {
-            return id;
-        }
-    }
-    let mut state = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9);
-    let mut id = [0u8; 16];
-    for chunk in id.as_chunks_mut::<8>().0 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        chunk.copy_from_slice(&state.to_be_bytes());
-    }
-    id
+/// Fail-closed (total-review P0-03): no predictable fallback; if
+/// the OS CSPRNG is unavailable the caller must abort the transfer
+/// rather than mint an id from time/PID mixing.
+pub fn random_transfer_id() -> std::io::Result<[u8; 16]> {
+    Ok(crate::nonce::Nonce128::try_random()?.0)
 }
 
 /// Errors from file-transfer operations. No variant carries file
@@ -406,7 +387,7 @@ impl Manifest {
         chunks: Vec<Chunk>,
     ) -> FileTransferResult<Self> {
         Self::new(
-            random_transfer_id(),
+            random_transfer_id()?,
             file_name,
             file_len,
             file_sha256,
@@ -449,7 +430,7 @@ impl Manifest {
         }
         let file_sha256: [u8; 32] = whole.finalize().into();
         Self::new(
-            random_transfer_id(),
+            random_transfer_id()?,
             file_name,
             file_len,
             file_sha256,
