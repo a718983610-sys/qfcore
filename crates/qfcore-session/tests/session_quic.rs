@@ -6,9 +6,10 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use qfcore_session::{ChannelKind, Session, SessionConfig, SessionError, SessionEvent};
+use qfcore_session::{
+    ChannelKind, EventReceiver, Session, SessionConfig, SessionError, SessionEvent,
+};
 use qfcore_transport::{QuicEndpoint, TestTls, DEFAULT_HANDSHAKE_TIMEOUT};
-use tokio::sync::mpsc;
 
 async fn udp_available() -> bool {
     let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
@@ -68,10 +69,7 @@ async fn session_pair(
     (client, server, (client_ep, server_ep))
 }
 
-async fn next_event(
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
-    timeout: Duration,
-) -> Option<SessionEvent> {
+async fn next_event(rx: &mut EventReceiver, timeout: Duration) -> Option<SessionEvent> {
     tokio::time::timeout(timeout, rx.recv())
         .await
         .ok()

@@ -120,6 +120,8 @@ pub struct MockInputBackend {
     pub pressed_keys: BTreeSet<KeyCode>,
     pub pressed_buttons: BTreeSet<&'static str>,
     pub release_all_calls: u64,
+    /// Test hook: next `release_all` fails (keys stay pressed).
+    pub fail_next_release: bool,
 }
 
 fn button_name(button: MouseButton) -> &'static str {
@@ -170,9 +172,13 @@ impl InputBackend for MockInputBackend {
     }
 
     fn release_all(&mut self) -> AgentResult<()> {
+        self.release_all_calls += 1;
+        if self.fail_next_release {
+            self.fail_next_release = false;
+            return Err(AgentError::Input("mock release_all failure".into()));
+        }
         self.pressed_keys.clear();
         self.pressed_buttons.clear();
-        self.release_all_calls += 1;
         Ok(())
     }
 }

@@ -22,6 +22,9 @@ pub enum AgentError {
     Transport(String),
     /// Operation attempted in the wrong agent/session state.
     State(String),
+    /// Session cleanup partially failed; the per-item ledger is
+    /// retained on the agent (`cleanup_report`) for retry.
+    Cleanup(String),
 }
 
 impl AgentError {
@@ -35,6 +38,7 @@ impl AgentError {
             AgentError::Privacy(_) => "PRIVACY_LOCK",
             AgentError::Transport(_) => "TRANSPORT",
             AgentError::State(_) => "STATE",
+            AgentError::Cleanup(_) => "CLEANUP",
         }
     }
 }
@@ -48,7 +52,8 @@ impl fmt::Display for AgentError {
             | AgentError::File(d)
             | AgentError::Privacy(d)
             | AgentError::Transport(d)
-            | AgentError::State(d) => d,
+            | AgentError::State(d)
+            | AgentError::Cleanup(d) => d,
         };
         write!(f, "{}: {detail}", self.reason())
     }
