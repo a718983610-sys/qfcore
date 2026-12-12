@@ -8,18 +8,32 @@
 //!
 //! Two validation layers, both always applied:
 //! 1. String layer (platform-independent, so Windows semantics are
-//!    testable on Linux): rejects `..` traversal, UNC / device paths
-//!    (`\\?\`, `\\.\`, `\\server\share`), drive-relative paths
-//!    (`C:foo`), alternate data streams (`file:stream`), reserved
-//!    device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
-//!    `LPT1`..`LPT9`, also with an extension or trailing dot/space),
-//!    trailing dots/spaces, 8.3 short names (`PROGRA~1`), and
-//!    Windows-invalid characters / control characters.
-//! 2. Resolution layer: the candidate is canonicalized (nearest
-//!    existing ancestor for not-yet-created write targets) so
-//!    symlinks / junctions are resolved, and the resolved path must
-//!    still be inside an allow-listed root. A path that is lexically
-//!    inside a root but resolves outside it is `LinkEscape`.
+//!    testable on Linux): peer-supplied relative paths and file
+//!    names reject `..` traversal, UNC / device paths (`\\?\`,
+//!    `\\.\`, `\\server\share`), drive-relative paths (`C:foo`),
+//!    alternate data streams (`file:stream`), reserved device
+//!    names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
+//!    `LPT1`..`LPT9`, also with an extension or trailing
+//!    dot/space), trailing dots/spaces, 8.3 short names
+//!    (`PROGRA~1`), and Windows-invalid characters / control
+//!    characters. Host paths (owner-configured roots and
+//!    candidates derived from them) use the same checks except
+//!    that a drive-absolute path is the legitimate host-absolute
+//!    form on Windows, and 8.3 short-name components are judged
+//!    only after canonicalization expands them (`RUNNER~1` in a
+//!    temp/user directory must not make a legitimate root
+//!    unusable); containment is always decided on the canonical
+//!    form, so a short name can never alias its way out of a root.
+//! 2. Resolution layer: roots are canonicalized at construction
+//!    and the candidate is canonicalized (nearest existing
+//!    ancestor for not-yet-created write targets) so symlinks /
+//!    junctions and 8.3 aliases are resolved, and the resolved
+//!    path must still be inside an allow-listed root. A path that
+//!    is lexically inside a root but resolves outside it is
+//!    `LinkEscape`. Windows canonicalization returns the
+//!    extended-length `\\?\` prefix; it is stripped so roots,
+//!    resolved candidates and handle final paths compare in one
+//!    form.
 //!
 //! Object layer (P0-16): authorization is not finished at the path
 //! check. [`PathAllowlist::open_read`] /
@@ -321,8 +335,22 @@ const RESERVED: &[&str] = &[
 ];
 
 /// Validate one path component under Windows semantics (string
-/// layer; runs identically on every platform).
+/// layer; runs identically on every platform). This is the strict
+/// form for peer-supplied names: 8.3 short names are rejected.
 pub fn validate_component(component: &str) -> Result<(), PathDenyKind> {
+    validate_component_inner(component, false)
+}
+
+/// Host-path component validation: identical to
+/// [`validate_component`] except 8.3 short-name-shaped components
+/// pass this layer — they are judged after canonicalization
+/// expands the alias, with containment decided on the canonical
+/// form (see module docs).
+fn validate_component_host(component: &str) -> Result<(), PathDenyKind> {
+    validate_component_inner(component, true)
+}
+
+fn validate_component_inner(component: &str, allow_short_name: bool) -> Result<(), PathDenyKind> {
     if component.is_empty() {
         return Err(PathDenyKind::InvalidComponent);
     }
@@ -353,7 +381,7 @@ pub fn validate_component(component: &str) -> Result<(), PathDenyKind> {
     if is_reserved(component) {
         return Err(PathDenyKind::ReservedName);
     }
-    if is_short_name(component) {
+    if !allow_short_name && is_short_name(component) {
         return Err(PathDenyKind::ShortName);
     }
     Ok(())
@@ -427,6 +455,68 @@ pub fn validate_path_string(raw: &str) -> Result<(), PathDenyKind> {
         validate_component(component)?;
     }
     Ok(())
+}
+
+/// String-layer validation of a *host* path: an owner-configured
+/// root or a candidate derived from one (never a raw peer string —
+/// those go through [`validate_path_string`]). Differences: a
+/// drive-absolute path (`C:\...`) is the legitimate host-absolute
+/// form when `host_windows` (production passes `cfg!(windows)`;
+/// the parameter keeps the semantics testable on Linux), and 8.3
+/// short-name components pass pending canonicalization. UNC,
+/// device, drive-relative, traversal, ADS, reserved-name,
+/// trailing dot/space and invalid-character checks are unchanged.
+fn validate_host_path_string(raw: &str, host_windows: bool) -> Result<(), PathDenyKind> {
+    if raw.is_empty() {
+        return Err(PathDenyKind::EmptyPath);
+    }
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return Err(PathDenyKind::InvalidComponent);
+    }
+    let normalized = raw.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//") {
+        if rest.starts_with("?/") || rest.starts_with("./") || rest == "?" || rest == "." {
+            return Err(PathDenyKind::DevicePath);
+        }
+        return Err(PathDenyKind::UncPath);
+    }
+    let bytes = normalized.as_bytes();
+    let mut rest = normalized.as_str();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        if bytes.len() == 2 || bytes[2] != b'/' {
+            return Err(PathDenyKind::DevicePath);
+        }
+        if !host_windows {
+            // A Windows drive path on a non-Windows host is never a
+            // legitimate host path; never reinterpret it.
+            return Err(PathDenyKind::AbsolutePath);
+        }
+        rest = &normalized[2..];
+    }
+    for component in rest.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        validate_component_host(component)?;
+    }
+    Ok(())
+}
+
+/// Strip the Windows extended-length prefix that
+/// `std::fs::canonicalize` returns (`\\?\C:\...`,
+/// `\\?\UNC\server\share\...`) so canonical roots, resolved
+/// candidates and handle final paths share one comparable form.
+/// Purely lexical and platform-independent (testable on Linux);
+/// a no-op for ordinary POSIX paths.
+fn normalize_canonical(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 /// Lexical containment with optional Windows case-folding. Kept
@@ -549,10 +639,12 @@ impl PathAllowlist {
             allowed: false,
             deny_code: Some(kind.code()),
         };
-        if let Err(kind) = validate_path_string(&requested) {
-            // A host-absolute POSIX path passes the string layer; a
-            // Windows drive-absolute string is classified Absolute
-            // and denied here (never silently reinterpreted).
+        // Host-path layer: on Windows a drive-absolute candidate
+        // is the normal form, and short-name components are
+        // expanded by resolution below before containment is
+        // judged. UNC/device/drive-relative/traversal/ADS/
+        // reserved checks still deny here.
+        if let Err(kind) = validate_host_path_string(&requested, cfg!(windows)) {
             return deny(kind, None);
         }
         if !candidate.is_absolute() {
@@ -562,6 +654,14 @@ impl PathAllowlist {
             Ok(p) => p,
             Err(kind) => return deny(kind, None),
         };
+        // The canonical form itself must be clean (e.g. a symlink
+        // inside a root pointing at an ADS-shaped name): short
+        // names have been expanded by now, everything else is
+        // re-checked on the resolved truth.
+        if let Err(kind) = validate_host_path_string(&resolved.display().to_string(), cfg!(windows))
+        {
+            return deny(kind, Some(resolved));
+        }
         let case_insensitive = cfg!(windows);
         for root in self.roots(access) {
             if lexically_within(&resolved, root, case_insensitive) {
@@ -577,12 +677,15 @@ impl PathAllowlist {
         }
         // Distinguish link escape from plain outside: lexically the
         // (unresolved) candidate sat inside a root, resolution left.
+        // The lexical check alone misses candidates spelled through
+        // a short-name alias of the root (`RUNNER~1\...\read\...`
+        // vs the canonical root), so also accept any existing
+        // ancestor whose canonical form is inside a root.
         let lexical = lexical_normalize(candidate);
-        if self
-            .roots(access)
-            .iter()
-            .any(|root| lexically_within(&lexical, root, case_insensitive))
-        {
+        if self.roots(access).iter().any(|root| {
+            lexically_within(&lexical, root, case_insensitive)
+                || has_ancestor_within(candidate, root, case_insensitive)
+        }) {
             return deny(PathDenyKind::LinkEscape, Some(resolved));
         }
         deny(PathDenyKind::NotAllowlisted, Some(resolved))
@@ -687,9 +790,11 @@ impl PathAllowlist {
                 return Err(err(PathDenyKind::ObjectMismatch, None));
             }
         }
-        let final_path =
-            handle_final_path(file).ok_or_else(|| err(PathDenyKind::ObjectMismatch, None))?;
+        let final_path = normalize_canonical(
+            handle_final_path(file).ok_or_else(|| err(PathDenyKind::ObjectMismatch, None))?,
+        );
         if let Some(expected_path) = expected_path {
+            let expected_path = normalize_canonical(expected_path.to_path_buf());
             let same = if cfg!(windows) {
                 final_path
                     .display()
@@ -1002,8 +1107,15 @@ fn canonical_roots(roots: &[PathBuf], access: PathAccess) -> Result<Vec<PathBuf>
             requested: root.display().to_string(),
             resolved: None,
         };
-        validate_path_string(&root.display().to_string()).map_err(err)?;
-        let canonical = std::fs::canonicalize(root).map_err(|_| err(PathDenyKind::InvalidRoot))?;
+        // Host-path layer: drive-absolute roots are legitimate on
+        // Windows and short-name components (e.g. `RUNNER~1` in a
+        // temp path) are expanded by canonicalization below, then
+        // the canonical form is validated and stored.
+        validate_host_path_string(&root.display().to_string(), cfg!(windows)).map_err(err)?;
+        let canonical = normalize_canonical(
+            std::fs::canonicalize(root).map_err(|_| err(PathDenyKind::InvalidRoot))?,
+        );
+        validate_host_path_string(&canonical.display().to_string(), cfg!(windows)).map_err(err)?;
         if !canonical.is_dir() {
             return Err(err(PathDenyKind::InvalidRoot));
         }
@@ -1022,7 +1134,10 @@ fn resolve_candidate(candidate: &Path) -> Result<PathBuf, PathDenyKind> {
     let mut remainder: Vec<std::ffi::OsString> = Vec::new();
     loop {
         match std::fs::canonicalize(ancestor) {
-            Ok(mut resolved) => {
+            Ok(resolved) => {
+                // Expand 8.3 aliases / links and strip the Windows
+                // `\\?\` prefix before appending the remainder.
+                let mut resolved = normalize_canonical(resolved);
                 for part in remainder.iter().rev() {
                     resolved.push(part);
                 }
@@ -1039,6 +1154,22 @@ fn resolve_candidate(candidate: &Path) -> Result<PathBuf, PathDenyKind> {
             }
         }
     }
+}
+
+/// True when some existing ancestor of `candidate` canonicalizes
+/// to inside `root` (the candidate was spelled through an alias —
+/// short name, symlink — of a path inside the root).
+fn has_ancestor_within(candidate: &Path, root: &Path, case_insensitive: bool) -> bool {
+    let mut ancestor = candidate.parent();
+    while let Some(path) = ancestor {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if lexically_within(&normalize_canonical(canonical), root, case_insensitive) {
+                return true;
+            }
+        }
+        ancestor = path.parent();
+    }
+    false
 }
 
 /// Lexical normalization (`.` dropped; `..` already rejected by the
@@ -1262,6 +1393,132 @@ mod tests {
                 .kind,
             PathDenyKind::InvalidRoot
         );
+    }
+
+    #[test]
+    fn host_path_string_windows_semantics() {
+        // Drive-absolute + short-name ancestor: the CI temp path
+        // shape. Legitimate host path on Windows, judged after
+        // canonicalization expands `RUNNER~1`.
+        assert_eq!(
+            validate_host_path_string(r"C:\Users\RUNNER~1\AppData\Local\Temp\root", true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_host_path_string("C:/Users/runneradmin/Temp/root", true),
+            Ok(())
+        );
+        // Same string on a non-Windows host: never reinterpreted.
+        assert_eq!(
+            validate_host_path_string(r"C:\Users\RUNNER~1\Temp", false),
+            Err(PathDenyKind::AbsolutePath)
+        );
+        // Everything else stays denied on Windows too.
+        for (raw, kind) in [
+            ("C:foo", PathDenyKind::DevicePath),
+            (r"\\server\share\f", PathDenyKind::UncPath),
+            (r"\\?\C:\f", PathDenyKind::DevicePath),
+            (r"\\.\PhysicalDrive0", PathDenyKind::DevicePath),
+            (r"C:\root\..\secret", PathDenyKind::Traversal),
+            (
+                r"C:\root\file.txt:hidden",
+                PathDenyKind::AlternateDataStream,
+            ),
+            (r"C:\root\NUL.txt", PathDenyKind::ReservedName),
+            (r"C:\root\file.txt.", PathDenyKind::TrailingDotOrSpace),
+        ] {
+            assert_eq!(
+                validate_host_path_string(raw, true),
+                Err(kind),
+                "case {raw:?}"
+            );
+        }
+        // Extended-length prefix stripping (canonicalize output).
+        assert_eq!(
+            normalize_canonical(PathBuf::from(r"\\?\C:\Users\runneradmin\Temp")),
+            PathBuf::from(r"C:\Users\runneradmin\Temp")
+        );
+        assert_eq!(
+            normalize_canonical(PathBuf::from(r"\\?\UNC\server\share\f")),
+            PathBuf::from(r"\\server\share\f")
+        );
+        assert_eq!(
+            normalize_canonical(PathBuf::from("/tmp/plain")),
+            PathBuf::from("/tmp/plain")
+        );
+    }
+
+    #[test]
+    fn short_name_style_root_and_candidate_allowed() {
+        // Simulate the Windows temp shape on any platform: a real
+        // directory whose name looks like an 8.3 alias. As an
+        // owner-configured root (and in candidate paths under it)
+        // it must be usable; containment is decided canonically.
+        let base =
+            std::env::temp_dir().join(format!("qfcore-path-policy-short-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let read_root = base.join("RUNNER~1/read");
+        let write_root = base.join("RUNNER~1/write");
+        fs::create_dir_all(read_root.join("sub")).unwrap();
+        fs::create_dir_all(&write_root).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::write(read_root.join("sub/file.txt"), b"hi").unwrap();
+        fs::write(base.join("outside/secret.txt"), b"no").unwrap();
+        let list = PathAllowlist::new(
+            std::slice::from_ref(&read_root),
+            std::slice::from_ref(&write_root),
+        )
+        .unwrap();
+        assert!(list.check_read(&read_root.join("sub/file.txt")).is_ok());
+        assert!(list.check_write(&write_root.join("new.bin")).is_ok());
+        // Read/write separation and outside denial unchanged.
+        assert_eq!(
+            list.check_write(&read_root.join("sub/file.txt"))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::NotAllowlisted
+        );
+        assert_eq!(
+            list.check_read(&base.join("outside/secret.txt"))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::NotAllowlisted
+        );
+        // Peer-supplied relative paths still reject short names:
+        // only host paths get canonicalize-then-judge.
+        assert_eq!(
+            list.resolve_relative(PathAccess::Read, &read_root, "PROGRA~1/file.txt")
+                .unwrap_err()
+                .kind,
+            PathDenyKind::ShortName
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_name_root_link_escape_still_denied() {
+        // Canonicalize-then-judge must not become allow-by-alias:
+        // a symlink under a short-name-style root that resolves
+        // outside is still LinkEscape.
+        let base = std::env::temp_dir().join(format!(
+            "qfcore-path-policy-short-escape-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let read_root = base.join("RUNNER~1/read");
+        fs::create_dir_all(&read_root).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        fs::write(base.join("outside/secret.txt"), b"no").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), read_root.join("escape")).unwrap();
+        let list = PathAllowlist::new(std::slice::from_ref(&read_root), &[]).unwrap();
+        assert_eq!(
+            list.check_read(&read_root.join("escape/secret.txt"))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::LinkEscape
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
