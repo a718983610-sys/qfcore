@@ -47,7 +47,9 @@
 //! 18 FILE_DONE       {}
 //! 19 FILE_PUT_REQ    {path, manifest}
 //! 20 FILE_BITMAP     {bitmap}
-//! 21 FILE_ACK        {index}
+//! 21 FILE_ACK        {bitmap}  selective ack, batched (P1-04):
+//!                      agent -> controller every 16 accepted
+//!                      upload chunks; FILE_DONE is the final ack
 //! 22 REGISTER_REQ    {device_id, name, platform, capabilities[], public_key}
 //! 23 REGISTER_CHALLENGE {nonce, expires_at_ms}
 //! 24 REGISTER_PROOF  {proof}

@@ -137,6 +137,12 @@ pub struct ResumeReceiver {
     state: ReceiverState,
     manifest: Option<FileManifest>,
     confirmed: Vec<bool>,
+    /// Incremental whole-file hash over the contiguous confirmed
+    /// prefix (P1-04): verification never re-hashes (or clones) the
+    /// whole buffer. Bytes enter exactly once when the prefix
+    /// reaches them, including pre-confirmed resume chunks.
+    hasher: Sha256,
+    hashed_prefix: usize,
     /// Reassembly buffer, allocated once at manifest time from the
     /// validated `file_len` (bounded by `MAX_FILE_LEN`).
     received: Vec<u8>,
@@ -151,6 +157,8 @@ impl ResumeReceiver {
             state: ReceiverState::AwaitingManifest,
             manifest: None,
             confirmed: Vec::new(),
+            hasher: Sha256::new(),
+            hashed_prefix: 0,
             received: Vec::new(),
             rejected_total: 0,
         }
@@ -309,6 +317,16 @@ impl ResumeReceiver {
         let start = idx * CHUNK_SIZE as usize;
         self.received[start..start + data.len()].copy_from_slice(data);
         self.confirmed[idx] = true;
+        // Advance the incremental whole-file hash over the newly
+        // contiguous prefix (resume pre-confirmed chunks included,
+        // each hashed exactly once).
+        while self.hashed_prefix < self.confirmed.len() && self.confirmed[self.hashed_prefix] {
+            let chunk = manifest.chunks[self.hashed_prefix];
+            let from = self.hashed_prefix * CHUNK_SIZE as usize;
+            self.hasher
+                .update(&self.received[from..from + chunk.len as usize]);
+            self.hashed_prefix += 1;
+        }
         if self.confirmed.iter().all(|b| *b) {
             self.state = ReceiverState::Complete;
         }
@@ -322,19 +340,22 @@ impl ResumeReceiver {
             return None;
         }
         let manifest = self.manifest.as_ref()?;
-        let digest: [u8; 32] = Sha256::digest(&self.received).into();
+        let digest: [u8; 32] = self.hasher.clone().finalize().into();
         if digest != manifest.file_sha256 {
             return None;
         }
         Some(self.received.clone())
     }
 
-    /// Verify the whole-file hash without returning the bytes.
+    /// Verify the whole-file hash without returning (or cloning)
+    /// the bytes: compares the incremental prefix digest (P1-04).
     pub fn verify_file_hash(&self) -> Result<(), ResumeError> {
         if self.state != ReceiverState::Complete {
             return Err(ResumeError::NotReady);
         }
-        if self.assemble().is_none() {
+        let manifest = self.manifest.as_ref().ok_or(ResumeError::NotReady)?;
+        let digest: [u8; 32] = self.hasher.clone().finalize().into();
+        if digest != manifest.file_sha256 {
             return Err(ResumeError::FileHashMismatch);
         }
         Ok(())
@@ -399,10 +420,9 @@ impl ResumeSender {
         if data.len() as u64 != manifest.file_len {
             return Err(ResumeError::ManifestInvalid);
         }
-        let digest: [u8; 32] = Sha256::digest(&data).into();
-        if digest != manifest.file_sha256 {
-            return Err(ResumeError::ManifestInvalid);
-        }
+        // Single pass: per-chunk hashes and the whole-file hash are
+        // verified together (P1-04), never two full scans.
+        let mut whole = Sha256::new();
         for chunk in &manifest.chunks {
             let start = chunk.index as usize * CHUNK_SIZE as usize;
             let piece = &data[start..start + chunk.len as usize];
@@ -410,6 +430,11 @@ impl ResumeSender {
             if piece_digest != chunk.sha256 {
                 return Err(ResumeError::ManifestInvalid);
             }
+            whole.update(piece);
+        }
+        let digest: [u8; 32] = whole.finalize().into();
+        if digest != manifest.file_sha256 {
+            return Err(ResumeError::ManifestInvalid);
         }
         let count = manifest.chunks.len();
         Ok(Self {
@@ -495,6 +520,23 @@ impl ResumeSender {
             self.sent_unconfirmed_total += 1;
         }
         Some((index, piece))
+    }
+
+    /// Payload of one unconfirmed chunk by index, for pipelined
+    /// senders that keep a window of chunks in flight (P1-04).
+    /// Confirmed or out-of-range indices return `None` — a
+    /// confirmed chunk is never handed out again. Records the send
+    /// in the same counters as [`Self::next_chunk`].
+    pub fn chunk_payload(&mut self, index: u32) -> Option<Vec<u8>> {
+        if self.confirmed.get(index as usize).copied().unwrap_or(true) {
+            return None;
+        }
+        let chunk = self.manifest.chunks[index as usize];
+        let start = index as usize * CHUNK_SIZE as usize;
+        let piece = self.data[start..start + chunk.len as usize].to_vec();
+        self.sent_total += 1;
+        self.sent_unconfirmed_total += 1;
+        Some(piece)
     }
 
     /// Re-bind to the new generation after a successful re-handshake

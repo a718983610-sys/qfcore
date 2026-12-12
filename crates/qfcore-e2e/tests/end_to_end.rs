@@ -668,3 +668,97 @@ async fn end_to_end_quic_loopback() {
     agent_task.abort();
     handle.shutdown();
 }
+
+/// P1-04: a >=16 MiB file streams up (pipelined window + batched
+/// selective ACKs) and back down (streaming to disk) over the
+/// in-memory transport, byte-exact both ways. Missing-only resume
+/// counting is proven in the controller window unit tests; a
+/// finished transfer id re-presented here is a fresh transfer
+/// (P0-17) and must still land byte-exact.
+#[tokio::test]
+async fn big_file_streaming_round_trip_and_resume() {
+    let root = temp_root("bigfile-agent");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let handle = start_server();
+    let (_input, _clipboard, agent_task) = start_agent(&handle, root.clone()).await;
+    let mut controller = connect_controller(&handle, "alice").await;
+    let mut session = controller
+        .open_session("dev-1", ALL_CAPS)
+        .await
+        .expect("open session");
+
+    // 16 MiB + a partial tail chunk, deterministic pattern.
+    let local_dir = temp_root("bigfile-local");
+    let local_src = local_dir.join("big.bin");
+    let size = 16 * 1024 * 1024 + 12_345usize;
+    let data: Vec<u8> = (0..size)
+        .map(|i| ((i * 31 + (i >> 13)) % 251) as u8)
+        .collect();
+    std::fs::write(&local_src, &data).unwrap();
+    let total_chunks = size.div_ceil(32_768) as u32;
+
+    let mut reports = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        session
+            .file
+            .upload_file_with_id(&local_src, "sub", [42u8; 16], &mut |p| {
+                reports.push((p.confirmed_chunks, p.confirmed_bytes))
+            }),
+    )
+    .await
+    .expect("big upload within timeout")
+    .expect("big upload");
+    assert_eq!(
+        std::fs::read(root.join("sub/big.bin")).unwrap(),
+        data,
+        "agent copy byte-exact"
+    );
+    // Batched ACKs: far fewer progress reports than chunks, final
+    // report complete.
+    assert!(
+        reports.len() < (total_chunks / 4) as usize,
+        "ACK batching: {} reports for {total_chunks} chunks",
+        reports.len()
+    );
+    assert_eq!(reports.last(), Some(&(total_chunks, size as u64)));
+
+    // Re-present the same transfer id after finish: fresh
+    // transfer under P0-17, lands byte-exact again.
+    let mut resume_reports = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        session
+            .file
+            .upload_file_with_id(&local_src, "sub", [42u8; 16], &mut |p| {
+                resume_reports.push((p.confirmed_chunks, p.confirmed_bytes))
+            }),
+    )
+    .await
+    .expect("resume upload within timeout")
+    .expect("resume upload");
+    assert_eq!(resume_reports.last(), Some(&(total_chunks, size as u64)));
+    assert_eq!(
+        std::fs::read(root.join("sub/big.bin")).unwrap(),
+        data,
+        "re-upload byte-exact"
+    );
+
+    // Streaming download back to a differently-named local file.
+    let local_dst = local_dir.join("downloaded.bin");
+    let mut state = DownloadState::new();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        session
+            .file
+            .download_to_file("sub/big.bin", &local_dst, &mut state, &mut |_| {}),
+    )
+    .await
+    .expect("big download within timeout")
+    .expect("big download");
+    assert_eq!(std::fs::read(&local_dst).unwrap(), data);
+
+    session.close().await.expect("close session");
+    agent_task.abort();
+    handle.shutdown();
+}

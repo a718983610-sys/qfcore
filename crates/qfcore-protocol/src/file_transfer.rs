@@ -456,6 +456,17 @@ impl Manifest {
     /// The handle must already be the authorized object (see
     /// `path_policy::OpenedObject`); this never re-opens by path.
     pub fn from_opened_file(file: &mut File, file_name: &str) -> FileTransferResult<Self> {
+        Self::from_opened_file_with_id(file, file_name, random_transfer_id()?)
+    }
+
+    /// [`Self::from_opened_file`] with a caller-chosen transfer id,
+    /// so a streaming upload retry re-presents the same manifest
+    /// identity and resumes by bitmap (P1-04).
+    pub fn from_opened_file_with_id(
+        file: &mut File,
+        file_name: &str,
+        transfer_id: [u8; 16],
+    ) -> FileTransferResult<Self> {
         validate_file_name(file_name)?;
         file.seek(SeekFrom::Start(0))?;
         let metadata = file.metadata()?;
@@ -485,13 +496,7 @@ impl Manifest {
             index += 1;
         }
         let file_sha256: [u8; 32] = whole.finalize().into();
-        Self::new(
-            random_transfer_id()?,
-            file_name,
-            file_len,
-            file_sha256,
-            chunks,
-        )
+        Self::new(transfer_id, file_name, file_len, file_sha256, chunks)
     }
 
     /// [`Self::from_file`] gated by the read allow-list with
@@ -877,6 +882,16 @@ pub struct FileReceiver {
     cancelled: bool,
     finished: bool,
     authorization: Option<ReceiverAuthorization>,
+    /// Incremental whole-file hash over the contiguous confirmed
+    /// prefix (P1-04): each chunk's bytes enter the hasher exactly
+    /// once, when the prefix reaches them, so `finish` does not
+    /// re-read the whole temp file. `hash_dirty` is set when resume
+    /// re-verification invalidates a chunk inside the hashed
+    /// prefix; `finish` then falls back to a full streamed re-read
+    /// through the verified handle.
+    hasher: Sha256,
+    hashed_prefix: u32,
+    hash_dirty: bool,
 }
 
 impl FileReceiver {
@@ -916,6 +931,9 @@ impl FileReceiver {
             cancelled: false,
             finished: false,
             authorization: None,
+            hasher: Sha256::new(),
+            hashed_prefix: 0,
+            hash_dirty: false,
         })
     }
 
@@ -972,6 +990,9 @@ impl FileReceiver {
             cancelled: false,
             finished: false,
             authorization: Some(authorization),
+            hasher: Sha256::new(),
+            hashed_prefix: 0,
+            hash_dirty: false,
         })
     }
 
@@ -1094,7 +1115,47 @@ impl FileReceiver {
         file.write_all(data)?;
         file.flush()?;
         self.bitmap.set(index);
+        self.advance_hash_prefix(index, data)?;
         Ok(true)
+    }
+
+    /// Feed newly contiguous confirmed chunks into the incremental
+    /// whole-file hasher. The just-written chunk's bytes are used
+    /// directly; earlier out-of-order chunks are read back once
+    /// through the same verified handle when the prefix reaches
+    /// them. Total read-back over a transfer is bounded by the
+    /// out-of-order span, never the whole file per finish.
+    fn advance_hash_prefix(&mut self, written: u32, data: &[u8]) -> FileTransferResult<()> {
+        if self.hash_dirty {
+            return Ok(());
+        }
+        while self.hashed_prefix < self.manifest.chunk_count()
+            && self.bitmap.is_confirmed(self.hashed_prefix)
+        {
+            let index = self.hashed_prefix;
+            if index == written {
+                self.hasher.update(data);
+            } else {
+                let entry = self.manifest.chunks[index as usize];
+                let mut buf = vec![0u8; entry.len as usize];
+                let file = self.file.as_mut().ok_or_else(|| {
+                    FileTransferError::Io("receiver file handle is gone".to_string())
+                })?;
+                file.seek(SeekFrom::Start(u64::from(index) * CHUNK_SIZE as u64))?;
+                file.read_exact(&mut buf)?;
+                // The bytes read back must still be the verified
+                // chunk; a mismatch means the temp object changed
+                // under us — fail closed instead of hashing foreign
+                // bytes into the whole-file digest.
+                if sha256_of(&buf) != entry.sha256 {
+                    self.hash_dirty = true;
+                    return Ok(());
+                }
+                self.hasher.update(&buf);
+            }
+            self.hashed_prefix += 1;
+        }
+        Ok(())
     }
 
     /// Resume re-verification (P0-17): a confirmed bit is a claim,
@@ -1125,6 +1186,11 @@ impl FileReceiver {
             let ok = file.read_exact(&mut buf).is_ok() && sha256_of(&buf) == entry.sha256;
             if !ok {
                 self.bitmap.clear(index);
+                if index < self.hashed_prefix {
+                    // The incremental digest already consumed bytes
+                    // that no longer verify; it cannot be unwound.
+                    self.hash_dirty = true;
+                }
                 invalidated.push(index);
             }
         }
@@ -1180,9 +1246,17 @@ impl FileReceiver {
         // object and destination directory must still be the
         // authorized objects.
         self.verify_objects()?;
-        // Hash through the verified handle, never by re-opening
-        // the path (a path swap must not substitute hashed bytes).
-        let actual = {
+        // Whole-file digest: the incremental prefix hasher already
+        // consumed every chunk's verified bytes exactly once
+        // (P1-04), so finish does not re-read the temp file. Only
+        // a dirty prefix (resume invalidation / read-back mismatch)
+        // falls back to streaming through the verified handle —
+        // never re-opening by path (a path swap must not substitute
+        // hashed bytes). Object identity was re-verified above.
+        let actual = if !self.hash_dirty && self.hashed_prefix == total {
+            let digest: [u8; 32] = self.hasher.clone().finalize().into();
+            digest
+        } else {
             let file = self
                 .file
                 .as_mut()
