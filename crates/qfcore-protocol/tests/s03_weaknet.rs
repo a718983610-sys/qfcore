@@ -506,7 +506,12 @@ fn w10b_real_udp_to_unlistened_port_is_silently_dropped() {
         .expect("set timeout");
     let mut buf = [0u8; 64];
     match receiver.recv_from(&mut buf) {
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        // Unix reports WouldBlock, Windows WSAETIMEDOUT (TimedOut).
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
         other => panic!("expected a 300 ms receive timeout, got {other:?}"),
     }
 }
