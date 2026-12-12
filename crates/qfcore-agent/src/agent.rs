@@ -1115,6 +1115,12 @@ async fn handle_offer<C, I, E, S, P>(
         let _ = send_qfct(control_send, reply(false, &[], "agent busy")).await;
         return;
     }
+    // automation.execute (and any non-grantable capability) can never
+    // be granted; refuse the offer instead of recording it.
+    if !granted.iter().all(|c| c.is_grantable_in_v1()) {
+        let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
+        return;
+    }
     if let Err(e) = agent.accept_session(generation, lock_required) {
         let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
         return;

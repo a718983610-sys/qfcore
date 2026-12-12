@@ -127,7 +127,14 @@ pub fn load(path: &Path) -> Result<StoredState> {
                     caps.split(',')
                         .map(|c| {
                             let v: u8 = c.parse().map_err(|_| corrupt("bad capability"))?;
-                            capability_from_u8(v).map_err(|_| corrupt("bad capability"))
+                            let cap =
+                                capability_from_u8(v).map_err(|_| corrupt("bad capability"))?;
+                            // Persisted state must never carry a
+                            // non-grantable capability (e.g. 8).
+                            if !cap.is_grantable_in_v1() {
+                                return Err(corrupt("non-grantable capability"));
+                            }
+                            Ok(cap)
                         })
                         .collect::<Result<Vec<_>>>()?
                 };
@@ -264,6 +271,19 @@ mod tests {
 
         std::fs::write(&path, "garbage\n").unwrap();
         assert!(load(&path).is_err(), "corrupt state must fail closed");
+
+        // Capability 8 (automation.execute) in persisted state is
+        // corrupt: registration never writes it, load must not revive it.
+        let kid_hex = "07".repeat(32);
+        std::fs::write(
+            &path,
+            format!("QFCORE-SERVER-STATE 1\ndevice dev-1 PC windows 1,8 {kid_hex} 04010203\n"),
+        )
+        .unwrap();
+        assert!(
+            load(&path).is_err(),
+            "non-grantable capability must fail closed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
