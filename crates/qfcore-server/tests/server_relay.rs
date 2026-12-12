@@ -1,4 +1,3 @@
-//! Real-QUIC loopback integration tests for the coordination server.
 //! Every test binds real UDP sockets on 127.0.0.1 and drives the
 //! server through the public agent/controller client helpers.
 //!
@@ -312,7 +311,7 @@ async fn matchmaking_rejections_offline_unauthorized_busy() {
     // Closing the session frees the device for the next controller.
     session.desktop.send_frame(b"ping").await.expect("send");
     assert_eq!(session.desktop.recv_frame().await.expect("echo"), b"ping");
-    session.close().await;
+    session.close().await.expect("acknowledged close");
     wait_until(
         || fixture.handle.active_sessions() == 0 && !fixture.handle.list_devices()[0].busy,
         "device freed",
@@ -327,7 +326,7 @@ async fn matchmaking_rejections_offline_unauthorized_busy() {
     )
     .await
     .expect("second session after free");
-    session2.close().await;
+    session2.close().await.expect("acknowledged second close");
     fixture.handle.shutdown();
 }
 
@@ -368,7 +367,7 @@ async fn relay_forwarding_integrity_all_channels() {
             assert_eq!(echoed, payload, "channel {kind:?} size {size}");
         }
     }
-    session.close().await;
+    session.close().await.expect("acknowledged close");
     fixture.handle.shutdown();
 }
 
