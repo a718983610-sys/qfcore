@@ -783,7 +783,10 @@ impl ServerHandle {
         let devices = self.shared.list_devices(None);
         HealthSnapshot {
             component: "server".into(),
-            version: qfcore_protocol::build_identity::version_line("server", env!("CARGO_PKG_VERSION")),
+            version: qfcore_protocol::build_identity::version_line(
+                "server",
+                env!("CARGO_PKG_VERSION"),
+            ),
             uptime_ms: self.shared.started.elapsed().as_millis() as u64,
             devices_online: devices.iter().filter(|d| d.online).count() as u64,
             devices_total: devices.len() as u64,

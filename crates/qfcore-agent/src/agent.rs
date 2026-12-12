@@ -312,7 +312,10 @@ where
     pub fn health_snapshot(&self) -> HealthSnapshot {
         HealthSnapshot {
             component: "agent".into(),
-            version: qfcore_protocol::build_identity::version_line("agent", env!("CARGO_PKG_VERSION")),
+            version: qfcore_protocol::build_identity::version_line(
+                "agent",
+                env!("CARGO_PKG_VERSION"),
+            ),
             uptime_ms: self.started.elapsed().as_millis() as u64,
             devices_online: u64::from(self.state != AgentState::Idle),
             devices_total: 1,
