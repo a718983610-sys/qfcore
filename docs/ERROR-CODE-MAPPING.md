@@ -81,7 +81,9 @@ Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
 InputClosed/State/Cleanup→SESSION_EXPIRED（Closed 终态/清理账本）；
 Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST；
 Clipboard→CLIPBOARD_UNAVAILABLE（QFCT 扩展码，P1-06）；
-Audio→AUDIO_UNAVAILABLE（QFCT 扩展码，P1-07）。
+Audio→AUDIO_UNAVAILABLE（QFCT 扩展码，P1-07）；
+PlatformUnsupported→PLATFORM_UNSUPPORTED（QFCT 扩展码，P1-12：
+无原生后端且未显式 --mock 时启动拒绝，绝不静默 mock 冒充）。
 音频 runner 拒绝码：无 audio.listen 能力→UNAUTHORIZED（扩展码）；
 保留格式（Opus）/不支持采样率/声道→AUDIO_FORMAT_UNSUPPORTED
 （扩展码）；单帧 PCM 超 64 KiB 上限→FRAME_TOO_LARGE（§8）；

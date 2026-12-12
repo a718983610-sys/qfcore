@@ -111,6 +111,10 @@ pub enum AgentError {
     /// Session cleanup partially failed; the per-item ledger is
     /// retained on the agent (`cleanup_report`) for retry.
     Cleanup(String),
+    /// Feature has no native backend on this platform (P1-12).
+    /// Wire code `PLATFORM_UNSUPPORTED` (QFCT extension); never a
+    /// silent mock substitution.
+    PlatformUnsupported(String),
 }
 
 impl AgentError {
@@ -136,6 +140,7 @@ impl AgentError {
             AgentError::State(_) => "STATE",
             AgentError::Unauthorized(_) => "UNAUTHORIZED",
             AgentError::Cleanup(_) => "CLEANUP",
+            AgentError::PlatformUnsupported(_) => "PLATFORM_UNSUPPORTED",
         }
     }
 
@@ -157,6 +162,7 @@ impl AgentError {
             AgentError::Privacy(_) => "POLICY_DENIED",
             AgentError::Unauthorized(deny) => deny.protocol_code(),
             AgentError::Transport(_) => "TRANSPORT_LOST",
+            AgentError::PlatformUnsupported(_) => "PLATFORM_UNSUPPORTED",
         }
     }
 }
@@ -174,7 +180,8 @@ impl fmt::Display for AgentError {
             | AgentError::Audio(d)
             | AgentError::Transport(d)
             | AgentError::State(d)
-            | AgentError::Cleanup(d) => d,
+            | AgentError::Cleanup(d)
+            | AgentError::PlatformUnsupported(d) => d,
             AgentError::Unauthorized(deny) => deny.reason(),
             AgentError::File(failure) => failure.detail(),
         };
