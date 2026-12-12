@@ -38,7 +38,7 @@ use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, Sessi
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError};
 use tokio::sync::{oneshot, watch, Semaphore};
 
-use crate::registry::{DeviceInfo, SessionAuthorizer};
+use crate::registry::{AccountAuthority, DeviceInfo, LabAccountAuthority, SessionAuthorizer};
 use crate::relay::{relay_direction, TokenBucket};
 use crate::store::{self, StoredDevice, StoredState};
 
@@ -182,6 +182,14 @@ pub struct ServerConfig {
     pub issuer_id: String,
     pub issuer_kid: String,
     pub authorizer: Arc<dyn SessionAuthorizer>,
+    /// Account authority seam (P0-01, interface only). Verifies an
+    /// `account_id` names a real authenticated account principal,
+    /// separate from [`ServerConfig::authorizer`]'s account→device
+    /// capability ceiling. Defaults to the fail-closed lab authority
+    /// (empty: refuses everything); seed
+    /// [`LabAccountAuthority`] for development/lab runs. No production
+    /// account system is connected here.
+    pub account_authority: Arc<dyn AccountAuthority>,
     /// No heartbeat for this long => device is offline.
     pub heartbeat_timeout: Duration,
     /// How long the agent may take to accept a session offer.
@@ -224,6 +232,7 @@ impl ServerConfig {
             issuer_id: "qfcore-coordinator".into(),
             issuer_kid: "coordinator-key-1".into(),
             authorizer,
+            account_authority: Arc::new(LabAccountAuthority::new()),
             heartbeat_timeout: Duration::from_secs(30),
             offer_timeout: Duration::from_secs(15),
             channel_timeout: Duration::from_secs(15),
@@ -375,6 +384,7 @@ struct Inner {
 struct Shared {
     inner: Mutex<Inner>,
     authorizer: Arc<dyn SessionAuthorizer>,
+    account_authority: Arc<dyn AccountAuthority>,
     issuer_signing_key: SigningKey,
     issuer_id: String,
     issuer_kid: String,
@@ -963,6 +973,7 @@ impl Server {
         Ok(Arc::new(Shared {
             inner: Mutex::new(inner),
             authorizer: Arc::clone(&config.authorizer),
+            account_authority: Arc::clone(&config.account_authority),
             issuer_signing_key: config.issuer_signing_key.clone(),
             issuer_id: config.issuer_id.clone(),
             issuer_kid: config.issuer_kid.clone(),
@@ -1633,6 +1644,17 @@ async fn open_session(
     if already_active {
         return Err(ServerError::DeviceBusy);
     }
+
+    // P0-01 account authority seam (interface only): the `account_id`
+    // must name a real authenticated account principal. Refusal maps
+    // to UNAUTHORIZED so a connect attempt cannot probe whether an
+    // account exists; the specific lab reason stays server-side, never
+    // on the wire. `SessionAuthorizer` (below) then decides the
+    // account→device capability ceiling.
+    shared
+        .account_authority
+        .authorize_account(account_id)
+        .map_err(|_| ServerError::Unauthorized)?;
 
     let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx, recovery_token) = {
         let mut inner = shared.inner.lock().expect("state mutex");
@@ -2349,12 +2371,15 @@ mod tests {
     fn test_handle(bandwidth: u64) -> ServerHandle {
         let mut authorizer = AllowlistAuthorizer::new();
         authorizer.allow("alice", "dev-1", &[Capability::ViewDesktop]);
+        let mut account_authority = LabAccountAuthority::new();
+        account_authority.seed("alice");
         let mut config = ServerConfig::new(
             "127.0.0.1:0".parse().unwrap(),
             TestTls::generate().expect("test tls"),
             SigningKey::from_bytes(&[7u8; 32]),
             Arc::new(authorizer),
         );
+        config.account_authority = Arc::new(account_authority);
         config.session_bandwidth_bytes_per_sec = bandwidth;
         Server::start_detached(config).expect("detached server")
     }

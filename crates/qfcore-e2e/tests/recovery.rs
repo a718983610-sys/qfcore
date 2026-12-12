@@ -21,7 +21,7 @@ use qfcore_controller::frame_codec::DecodedFrame;
 use qfcore_controller::{Controller, InputEvent, ServerAuth};
 use qfcore_protocol::credential::TEST_ISSUER_SEED;
 use qfcore_protocol::Capability;
-use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig, ServerHandle};
+use qfcore_server::{AllowlistAuthorizer, LabAccountAuthority, Server, ServerConfig, ServerHandle};
 use qfcore_session::{Session, SessionConfig};
 use qfcore_transport::TestTls;
 
@@ -73,12 +73,15 @@ async fn start() -> (
 
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut account_authority = LabAccountAuthority::new();
+    account_authority.seed("alice");
     let mut config = ServerConfig::new(
         "127.0.0.1:0".parse().unwrap(),
         TestTls::generate().expect("test tls"),
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.account_authority = Arc::new(account_authority);
     config.heartbeat_timeout = Duration::from_secs(10);
     let handle = Server::start_detached(config).expect("detached server");
 

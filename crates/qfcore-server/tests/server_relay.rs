@@ -17,7 +17,7 @@ use qfcore_protocol::display_compat::{DisplayId, DisplayInfo, Scale};
 use qfcore_protocol::Capability;
 use qfcore_server::{
     AgentClient, AgentRegistration, AllowlistAuthorizer, ChannelKind, ControllerClient,
-    IncomingChannel, Server, ServerConfig, ServerHandle,
+    IncomingChannel, LabAccountAuthority, Server, ServerConfig, ServerHandle,
 };
 use qfcore_transport::{QuicEndpoint, TestTls};
 use tokio::sync::mpsc;
@@ -64,12 +64,15 @@ fn start_server(configure: impl FnOnce(&mut ServerConfig)) -> Fixture {
         QuicEndpoint::client("127.0.0.1:0".parse().unwrap(), &tls, None).expect("client endpoint");
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut account_authority = LabAccountAuthority::new();
+    account_authority.seed("alice");
     let mut config = ServerConfig::new(
         "127.0.0.1:0".parse().unwrap(),
         tls,
         SigningKey::from_bytes(&[7u8; 32]),
         Arc::new(authorizer),
     );
+    config.account_authority = Arc::new(account_authority);
     config.heartbeat_timeout = Duration::from_millis(600);
     config.offer_timeout = Duration::from_secs(5);
     config.channel_timeout = Duration::from_secs(5);

@@ -85,6 +85,9 @@ pub use client::{
     AgentClient, AgentRegistration, Channel, ControllerClient, IncomingChannel, SessionChannels,
 };
 pub use qfcore_session::ChannelKind;
-pub use registry::{AllowlistAuthorizer, DeviceInfo, DeviceStatus, SessionAuthorizer};
+pub use registry::{
+    AccountAuthority, AllowlistAuthorizer, DeviceInfo, DeviceStatus, LabAccountAuthority,
+    SessionAuthorizer, UnprovisionedAccountAuthority,
+};
 pub use relay::{QosClass, QosStatsSnapshot};
 pub use server::{Result, Server, ServerConfig, ServerError, ServerHandle};

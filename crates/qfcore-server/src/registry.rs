@@ -12,6 +12,23 @@ use std::collections::HashMap;
 
 use qfcore_protocol::Capability;
 
+/// Account authority seam (P0-01, interface only — not wired to any
+/// production account system).
+///
+/// The protocol layer already owns the reserved interface
+/// [`AccountAuthority`] plus two implementations: the fail-closed
+/// [`UnprovisionedAccountAuthority`] and the seedable lab authority
+/// [`LabAccountAuthority`]. The server reuses that interface verbatim:
+/// `SessionAuthorizer` maps an *authenticated* account to a device
+/// capability ceiling, while `AccountAuthority` is the separate check
+/// that an `account_id` actually names a real authenticated account
+/// principal. Until a production account authority lands (P0-01
+/// closed), [`LabAccountAuthority`] is the development/lab wiring and
+/// [`UnprovisionedAccountAuthority`] remains the fail-closed default.
+pub use qfcore_protocol::product::{
+    AccountAuthority, LabAccountAuthority, UnprovisionedAccountAuthority,
+};
+
 /// Public view of one registered device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {

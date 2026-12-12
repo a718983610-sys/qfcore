@@ -6,8 +6,9 @@ QFRemote 产品代码只对接本页稳定面，不直接依赖线缆类型。�
 本页；改名/删除条目即产品破坏性变更，须同步改快照与本页。
 
 **P0-01 未关**：尚无真实生产账号权威。`AccountAuthority::authorize_account`
-是预留接口，唯一实现 `UnprovisionedAccountAuthority` 一律以
-`ACCOUNT_AUTHORITY_UNPROVISIONED` 拒绝。不得把测试身份当账号鉴别，
+是预留接口；出厂实现 `UnprovisionedAccountAuthority` 一律以
+`ACCOUNT_AUTHORITY_UNPROVISIONED` 拒绝，实验室实现 `LabAccountAuthority`
+只放行显式 seed 的账号、其余同样失败关闭。不得把测试身份当账号鉴别，
 不得为绕过而伪造账号会话。`--test-keys` 仅开发（debug 构建 +
 `QFCORE_DEV_MODE=1` + 显式标志，release 一律拒绝，见 P0-03）。
 
@@ -25,7 +26,7 @@ QFRemote 产品代码只对接本页稳定面，不直接依赖线缆类型。�
 | `error_code_catalog` | 错误码目录纯函数 |
 | `StateHub::subscribe` | 状态总线订阅入口 |
 | `run_first_run` | 首次运行向导（生成身份/登记交接/自检） |
-| `AccountAuthority::authorize_account` | 账号权威预留接口（P0-01 未关，现实现一律拒绝） |
+| `AccountAuthority::authorize_account` | 账号权威预留接口（P0-01 未关；出厂实现一律拒绝，实验室实现只放行 seed 账号） |
 
 实现：`qfcore-controller::product::ProductClient`；
 配置/目录/状态/向导：`qfcore-protocol::product`。
