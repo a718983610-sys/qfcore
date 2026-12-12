@@ -1,0 +1,1169 @@
+//! QFCore session channel layer: four logical channels over one QUIC
+//! connection, shared by the server / agent / controller crates.
+//!
+//! # Channel mapping (selection, with reasons)
+//!
+//! Each logical channel ([`ChannelKind::Control`], `Desktop`, `Input`,
+//! `File`) maps to its **own QUIC bidirectional stream** on the single
+//! connection, not to in-stream framing on one shared stream. Reasons:
+//! QUIC flow control is per-stream, so a stalled file transfer cannot
+//! head-of-line block input or control; a desktop burst cannot starve
+//! the control channel; and half-close (FIN) is a native per-stream
+//! operation. In-stream multiplexing would need a second flow-control
+//! and scheduling layer re-implementing what QUIC already provides.
+//! The initiator opens the four streams and identifies each with a
+//! hello frame (reserved tag [`TAG_CHANNEL_HELLO`], payload = channel
+//! id byte); the acceptor classifies by hello, never by accept order.
+//!
+//! # Message framing
+//!
+//! Inside the transport's single length prefix (LP4, frozen — see
+//! `qfcore-transport` docs; this layer never adds a second one) each
+//! message is:
+//!
+//! ```text
+//! +---------------+---------------+-------------------+
+//! | tag: u16 BE   | seq: u64 BE   | payload: N bytes  |
+//! +---------------+---------------+-------------------+
+//! ```
+//!
+//! `tag` is an application message-type tag (0 is reserved for the
+//! channel hello). `seq` is a per-channel, per-direction sequence
+//! number starting at 1, assigned at enqueue time; gaps on the desktop
+//! channel are how the receiver observes dropped frames. Payload caps
+//! align with the protocol limits: control payloads are capped at
+//! `CONTROL_PAYLOAD_MAX_BYTES` (64 KiB), every other channel at the
+//! envelope cap minus this header, so the wire frame never exceeds
+//! `MAX_MESSAGE_BYTES` (1 MiB). An oversize message is **rejected, not
+//! fatal**: the sender refuses it before enqueueing, and a receiver
+//! that gets one (peer using a larger cap) discards exactly that
+//! message, counts it, and keeps the channel alive. Partial reads and
+//! coalesced writes are handled by the transport's exact-read framing;
+//! [`MessageDecoder`] additionally provides an incremental decoder for
+//! byte-stream sources that deliver arbitrary chunk boundaries.
+//!
+//! # Flow control / backpressure
+//!
+//! Every channel sender owns a bounded queue drained by a writer task.
+//! Control / input / file sends await queue space — backpressure
+//! propagates to the sending task, nothing is silently dropped. The
+//! desktop channel is lossy by design: when its queue is full the
+//! **oldest** queued frame is dropped (counted in
+//! [`ChannelStatsSnapshot::dropped_oldest`]) so the newest frame is
+//! always retained; desktop `send` never blocks on a full queue.
+//!
+//! # Lifecycle
+//!
+//! [`SessionEvent`] is the event outlet, aligned with the protocol
+//! state machine vocabulary (`qfcore_protocol::SessionState`):
+//! `Opened` (≈ `TransportReady` for the channel layer; authorization
+//! states stay above this layer), `TransportLost`, `Recovering`
+//! (entered only when the upper layer drives re-authentication via
+//! [`Session::mark_recovering`]), and `Closed`. On transport loss,
+//! queued-but-unwritten input messages are discarded — never replayed
+//! (protocol rule) — and the layer emits
+//! [`SessionEvent::InputDiscarded`] plus
+//! [`SessionEvent::ReleaseLogicalKeys`] so the upper layer releases
+//! any logically-held keys. Actual re-dial / re-authentication is the
+//! upper layer's job; this layer owns one connection's channels.
+//!
+//! An open channel grants no capability: authorization, leases and
+//! revocation live above this layer, exactly as in `qfcore-transport`.
+
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use qfcore_protocol::{frame::MAX_ENVELOPE_BYTES, SessionState, CONTROL_PAYLOAD_MAX_BYTES};
+use qfcore_transport::{QuicConnection, QuicRecvStream, QuicSendStream, TransportError};
+use tokio::sync::{mpsc, Notify};
+
+/// Bytes of the in-envelope message header (tag u16 + seq u64).
+pub const MESSAGE_HEADER_BYTES: usize = 10;
+/// Reserved message tag: channel hello, first frame on every stream.
+pub const TAG_CHANNEL_HELLO: u16 = 0;
+/// Default bounded-queue capacity for control / input / file senders.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
+/// Default bounded-queue capacity for the lossy desktop sender.
+pub const DEFAULT_DESKTOP_QUEUE_CAPACITY: usize = 8;
+/// Default deadline for opening / accepting the four channel streams.
+pub const DEFAULT_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The four logical channels of one session.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum ChannelKind {
+    Control = 0,
+    Desktop = 1,
+    Input = 2,
+    File = 3,
+}
+
+impl ChannelKind {
+    pub const ALL: [ChannelKind; 4] = [
+        ChannelKind::Control,
+        ChannelKind::Desktop,
+        ChannelKind::Input,
+        ChannelKind::File,
+    ];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(ChannelKind::Control),
+            1 => Some(ChannelKind::Desktop),
+            2 => Some(ChannelKind::Input),
+            3 => Some(ChannelKind::File),
+            _ => None,
+        }
+    }
+
+    /// Desktop is the only lossy channel (drop-oldest under pressure).
+    pub const fn is_lossy(self) -> bool {
+        matches!(self, ChannelKind::Desktop)
+    }
+
+    /// Default payload cap for this channel, aligned with the protocol
+    /// limits (control: 64 KiB sub-limit; others: envelope cap minus
+    /// the message header, so the wire frame stays within 1 MiB).
+    pub const fn default_max_payload_bytes(self) -> usize {
+        match self {
+            ChannelKind::Control => CONTROL_PAYLOAD_MAX_BYTES,
+            _ => MAX_ENVELOPE_BYTES - MESSAGE_HEADER_BYTES,
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl fmt::Display for ChannelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            ChannelKind::Control => "control",
+            ChannelKind::Desktop => "desktop",
+            ChannelKind::Input => "input",
+            ChannelKind::File => "file",
+        };
+        f.write_str(name)
+    }
+}
+
+/// One application message on a channel.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Message {
+    pub tag: u16,
+    pub seq: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Encode one message (header + payload) for the transport envelope.
+pub fn encode_message(tag: u16, seq: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MESSAGE_HEADER_BYTES + payload.len());
+    out.extend_from_slice(&tag.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decode one message from a whole transport envelope.
+pub fn decode_message(envelope: &[u8]) -> Result<Message, SessionError> {
+    if envelope.len() < MESSAGE_HEADER_BYTES {
+        return Err(SessionError::Malformed("message shorter than header"));
+    }
+    let tag = u16::from_be_bytes([envelope[0], envelope[1]]);
+    let mut seq_bytes = [0u8; 8];
+    seq_bytes.copy_from_slice(&envelope[2..MESSAGE_HEADER_BYTES]);
+    Ok(Message {
+        tag,
+        seq: u64::from_be_bytes(seq_bytes),
+        payload: envelope[MESSAGE_HEADER_BYTES..].to_vec(),
+    })
+}
+
+/// Incremental decoder for byte sources with arbitrary chunk
+/// boundaries (partial reads / coalesced writes). Wire shape is the
+/// transport LP4 frame around [`encode_message`] output. The QUIC path
+/// does not need this (the transport exact-reads whole frames); it is
+/// provided for stream sources above/below that deliver raw chunks and
+/// is unit-tested for split and sticky frames. An oversize declared
+/// length is rejected from the prefix alone, before buffering payload.
+#[derive(Debug, Default)]
+pub struct MessageDecoder {
+    buf: Vec<u8>,
+}
+
+impl MessageDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one chunk; returns every message completed by it (possibly
+    /// none, possibly several). On error the decoder is unusable and
+    /// must be discarded (the byte stream is desynchronised).
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Result<Message, SessionError>> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.len() < 4 {
+                break;
+            }
+            let len =
+                u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+            if len == 0 || len > MAX_ENVELOPE_BYTES {
+                out.push(Err(SessionError::Malformed(
+                    "declared frame length out of range",
+                )));
+                self.buf.clear();
+                break;
+            }
+            if self.buf.len() < 4 + len {
+                break;
+            }
+            let frame: Vec<u8> = self.buf.drain(..4 + len).skip(4).collect();
+            out.push(decode_message(&frame));
+        }
+        out
+    }
+}
+
+/// Errors of the session channel layer.
+#[derive(Debug)]
+pub enum SessionError {
+    /// Payload exceeds the channel cap. The channel stays alive.
+    Oversize {
+        kind: ChannelKind,
+        size: usize,
+        cap: usize,
+    },
+    /// Tag 0 is reserved for the channel hello.
+    ReservedTag,
+    /// Malformed wire data from the peer.
+    Malformed(&'static str),
+    /// Channel sender was closed (locally half-closed or aborted).
+    ChannelClosed { kind: ChannelKind },
+    /// The underlying QUIC transport failed / connection is gone.
+    Transport(TransportError),
+    /// Channel open/accept did not complete within the deadline.
+    OpenTimeout,
+    /// Peer violated the channel-open handshake (bad/duplicate hello).
+    OpenRejected(&'static str),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SessionError::Oversize { kind, size, cap } => {
+                write!(f, "{kind} message of {size} bytes exceeds cap {cap}")
+            }
+            SessionError::ReservedTag => f.write_str("tag 0 is reserved for channel hello"),
+            SessionError::Malformed(why) => write!(f, "malformed message: {why}"),
+            SessionError::ChannelClosed { kind } => write!(f, "{kind} channel is closed"),
+            SessionError::Transport(e) => write!(f, "transport error: {e}"),
+            SessionError::OpenTimeout => f.write_str("channel open timed out"),
+            SessionError::OpenRejected(why) => write!(f, "channel open rejected: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<TransportError> for SessionError {
+    fn from(e: TransportError) -> Self {
+        SessionError::Transport(e)
+    }
+}
+
+/// Direction of a channel half, for close events.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Direction {
+    Send,
+    Recv,
+}
+
+/// Lifecycle and channel events, aligned with the protocol state
+/// machine vocabulary. Delivered on the receiver from
+/// [`Session::take_event_receiver`]; if nobody takes it, events are
+/// dropped (the channel is unbounded, so emitting never blocks).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum SessionEvent {
+    /// All four channels are open (channel layer ≈ `TransportReady`).
+    Opened,
+    ChannelOpened {
+        kind: ChannelKind,
+    },
+    /// One channel half ended. `graceful` = clean FIN / local close.
+    ChannelClosed {
+        kind: ChannelKind,
+        direction: Direction,
+        graceful: bool,
+    },
+    /// Connection lost unexpectedly (≈ `TransportLost`). Queued input
+    /// is discarded, never replayed; see `InputDiscarded`.
+    TransportLost {
+        reason: String,
+    },
+    /// Upper layer started recovery / re-authentication
+    /// (≈ `Recovering`), via [`Session::mark_recovering`].
+    Recovering,
+    /// Graceful local close (≈ `Closed`).
+    Closed,
+    /// Unwritten input messages discarded on transport loss.
+    InputDiscarded {
+        count: u64,
+    },
+    /// Upper layer must release any logically-held keys/buttons now.
+    ReleaseLogicalKeys,
+    /// A peer message over the channel cap was discarded; the channel
+    /// remains alive.
+    OversizeRejected {
+        kind: ChannelKind,
+        size: usize,
+        cap: usize,
+    },
+}
+
+/// Per-channel counters (payload bytes; header/LP4 not counted).
+#[derive(Debug, Default)]
+struct ChannelStats {
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+    messages_sent: AtomicU64,
+    messages_received: AtomicU64,
+    dropped_oldest: AtomicU64,
+    oversize_rejected: AtomicU64,
+    seq_gap_messages: AtomicU64,
+    input_discarded: AtomicU64,
+}
+
+/// Point-in-time copy of [`ChannelStats`].
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct ChannelStatsSnapshot {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    /// Desktop frames dropped by the drop-oldest policy (sender side).
+    pub dropped_oldest: u64,
+    /// Oversize messages rejected (send-side refusal + recv discard).
+    pub oversize_rejected: u64,
+    /// Missing sequence numbers observed by the receiver.
+    pub seq_gap_messages: u64,
+    /// Input messages discarded unwritten on transport loss.
+    pub input_discarded: u64,
+}
+
+impl ChannelStats {
+    fn snapshot(&self) -> ChannelStatsSnapshot {
+        ChannelStatsSnapshot {
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            messages_sent: self.messages_sent.load(Ordering::Relaxed),
+            messages_received: self.messages_received.load(Ordering::Relaxed),
+            dropped_oldest: self.dropped_oldest.load(Ordering::Relaxed),
+            oversize_rejected: self.oversize_rejected.load(Ordering::Relaxed),
+            seq_gap_messages: self.seq_gap_messages.load(Ordering::Relaxed),
+            input_discarded: self.input_discarded.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Session tuning. Defaults align with the protocol limits.
+#[derive(Debug, Copy, Clone)]
+pub struct SessionConfig {
+    /// Bounded queue capacity for control / input / file senders.
+    pub queue_capacity: usize,
+    /// Bounded queue capacity for the lossy desktop sender.
+    pub desktop_queue_capacity: usize,
+    /// Optional payload-cap override applied to every channel
+    /// (clamped to the envelope-derived maximum). `None` = protocol
+    /// defaults per channel. Exists for tests and future tuning;
+    /// production callers should keep the defaults so both peers agree.
+    pub max_payload_bytes: Option<usize>,
+    /// Deadline for opening / accepting the four channel streams.
+    pub channel_open_timeout: Duration,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            desktop_queue_capacity: DEFAULT_DESKTOP_QUEUE_CAPACITY,
+            max_payload_bytes: None,
+            channel_open_timeout: DEFAULT_CHANNEL_OPEN_TIMEOUT,
+        }
+    }
+}
+
+impl SessionConfig {
+    fn cap_for(&self, kind: ChannelKind) -> usize {
+        let hard_max = MAX_ENVELOPE_BYTES - MESSAGE_HEADER_BYTES;
+        match self.max_payload_bytes {
+            Some(cap) => cap.min(hard_max),
+            None => kind.default_max_payload_bytes(),
+        }
+    }
+
+    fn capacity_for(&self, kind: ChannelKind) -> usize {
+        let cap = if kind.is_lossy() {
+            self.desktop_queue_capacity
+        } else {
+            self.queue_capacity
+        };
+        cap.max(1)
+    }
+}
+
+struct Queued {
+    tag: u16,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Queued>,
+    /// Local half-close: writer drains, then FIN.
+    closed: bool,
+    /// Transport gone: items discarded, sends fail.
+    aborted: bool,
+    /// Items discarded by abort, awaiting writer accounting.
+    discarded: u64,
+}
+
+/// Bounded sender queue with reliable (await space) and lossy
+/// (drop-oldest) enqueue policies.
+struct BoundedQueue {
+    state: Mutex<QueueState>,
+    capacity: usize,
+    not_empty: Notify,
+    not_full: Notify,
+}
+
+impl BoundedQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()),
+            capacity,
+            not_empty: Notify::new(),
+            not_full: Notify::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.state.lock().expect("queue lock").items.len()
+    }
+
+    /// Reliable enqueue: awaits space (backpressure to the caller).
+    async fn push_reliable(&self, item: Queued) -> Result<(), ()> {
+        let mut item = item;
+        loop {
+            let notified = self.not_full.notified();
+            tokio::pin!(notified);
+            {
+                let mut state = self.state.lock().expect("queue lock");
+                if state.closed || state.aborted {
+                    return Err(());
+                }
+                if state.items.len() < self.capacity {
+                    state.items.push_back(item);
+                    drop(state);
+                    self.not_empty.notify_waiters();
+                    return Ok(());
+                }
+                // Register for wakeup while still holding the lock so
+                // a concurrent pop cannot slip its notify past us.
+                notified.as_mut().enable();
+            }
+            notified.await;
+            // Re-check from the top; `item` was not consumed.
+            let _ = &mut item;
+        }
+    }
+
+    /// Lossy enqueue (desktop): never blocks; drops the oldest queued
+    /// item when full. Returns how many items were dropped (0 or 1).
+    fn push_lossy(&self, item: Queued) -> Result<u64, ()> {
+        let mut state = self.state.lock().expect("queue lock");
+        if state.closed || state.aborted {
+            return Err(());
+        }
+        let mut dropped = 0;
+        while state.items.len() >= self.capacity {
+            state.items.pop_front();
+            dropped += 1;
+        }
+        state.items.push_back(item);
+        drop(state);
+        self.not_empty.notify_waiters();
+        Ok(dropped)
+    }
+
+    /// Writer side: next item, or `None` when closed-and-drained or
+    /// aborted. Discarded-on-abort items are accounted via
+    /// [`BoundedQueue::take_discarded`].
+    async fn pop(&self) -> Option<Queued> {
+        loop {
+            let notified = self.not_empty.notified();
+            tokio::pin!(notified);
+            {
+                let mut state = self.state.lock().expect("queue lock");
+                if let Some(item) = state.items.pop_front() {
+                    drop(state);
+                    self.not_full.notify_waiters();
+                    return Some(item);
+                }
+                if state.closed || state.aborted {
+                    return None;
+                }
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
+    }
+
+    /// Local half-close: no new sends; writer drains then FINs.
+    fn close(&self) {
+        let mut state = self.state.lock().expect("queue lock");
+        state.closed = true;
+        drop(state);
+        self.not_empty.notify_waiters();
+        self.not_full.notify_waiters();
+    }
+
+    /// Transport lost: discard everything queued, fail waiting sends.
+    fn abort(&self) {
+        let mut state = self.state.lock().expect("queue lock");
+        if !state.aborted {
+            state.aborted = true;
+            state.discarded += state.items.len() as u64;
+            state.items.clear();
+        }
+        drop(state);
+        self.not_empty.notify_waiters();
+        self.not_full.notify_waiters();
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.state.lock().expect("queue lock").aborted
+    }
+
+    fn take_discarded(&self) -> u64 {
+        let mut state = self.state.lock().expect("queue lock");
+        std::mem::take(&mut state.discarded)
+    }
+}
+
+type EventTx = mpsc::UnboundedSender<SessionEvent>;
+
+fn emit(events: &EventTx, event: SessionEvent) {
+    // Unbounded: emitting never blocks; a dropped receiver just means
+    // nobody is listening, which must not stall the channel layer.
+    let _ = events.send(event);
+}
+
+/// Sending half of one channel. Cloneable: clones share the queue,
+/// sequence counter and stats. Closing any clone half-closes the
+/// channel (writer drains queued messages, then sends FIN; the peer
+/// receiver sees end-of-stream after the last message, while the
+/// reverse direction stays open).
+#[derive(Clone)]
+pub struct ChannelSender {
+    kind: ChannelKind,
+    queue: Arc<BoundedQueue>,
+    seq: Arc<AtomicU64>,
+    stats: Arc<ChannelStats>,
+    cap: usize,
+}
+
+impl fmt::Debug for ChannelSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelSender")
+            .field("kind", &self.kind)
+            .field("queued", &self.queue.len())
+            .finish()
+    }
+}
+
+impl ChannelSender {
+    pub fn kind(&self) -> ChannelKind {
+        self.kind
+    }
+
+    /// Messages currently queued unwritten.
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn stats(&self) -> ChannelStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Enqueue one message; returns its sequence number.
+    ///
+    /// Control / input / file await queue space (backpressure).
+    /// Desktop never blocks: a full queue drops its oldest frame.
+    /// Oversize payloads and the reserved tag 0 are refused before
+    /// enqueueing; the channel stays alive either way.
+    pub async fn send(&self, tag: u16, payload: Vec<u8>) -> Result<u64, SessionError> {
+        if tag == TAG_CHANNEL_HELLO {
+            return Err(SessionError::ReservedTag);
+        }
+        if payload.len() > self.cap {
+            self.stats.oversize_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(SessionError::Oversize {
+                kind: self.kind,
+                size: payload.len(),
+                cap: self.cap,
+            });
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let item = Queued { tag, seq, payload };
+        let result = if self.kind.is_lossy() {
+            match self.queue.push_lossy(item) {
+                Ok(dropped) => {
+                    if dropped > 0 {
+                        self.stats
+                            .dropped_oldest
+                            .fetch_add(dropped, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }
+                Err(()) => Err(()),
+            }
+        } else {
+            self.queue.push_reliable(item).await
+        };
+        result
+            .map(|()| seq)
+            .map_err(|()| SessionError::ChannelClosed { kind: self.kind })
+    }
+
+    /// Half-close this channel's send direction: queued messages are
+    /// still written, then FIN. Later sends fail with
+    /// [`SessionError::ChannelClosed`]. Idempotent.
+    pub fn close(&self) {
+        self.queue.close();
+    }
+}
+
+/// Receiving half of one channel. `recv` returns `Ok(None)` on peer
+/// half-close (FIN after the last message); the reverse direction is
+/// unaffected.
+pub struct ChannelReceiver {
+    kind: ChannelKind,
+    stream: QuicRecvStream,
+    stats: Arc<ChannelStats>,
+    cap: usize,
+    last_seq: Option<u64>,
+    ended: bool,
+    events: EventTx,
+}
+
+impl fmt::Debug for ChannelReceiver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelReceiver")
+            .field("kind", &self.kind)
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+impl ChannelReceiver {
+    pub fn kind(&self) -> ChannelKind {
+        self.kind
+    }
+
+    pub fn stats(&self) -> ChannelStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Receive the next message. An oversize peer message is discarded
+    /// and reported as [`SessionError::Oversize`] (plus an
+    /// [`SessionEvent::OversizeRejected`]); call again for the next
+    /// message — the channel is still alive.
+    pub async fn recv(&mut self) -> Result<Option<Message>, SessionError> {
+        if self.ended {
+            return Ok(None);
+        }
+        let envelope = match self.stream.recv_frame().await {
+            Ok(bytes) => bytes,
+            Err(TransportError::UnexpectedEndOfStream) => {
+                self.ended = true;
+                emit(
+                    &self.events,
+                    SessionEvent::ChannelClosed {
+                        kind: self.kind,
+                        direction: Direction::Recv,
+                        graceful: true,
+                    },
+                );
+                return Ok(None);
+            }
+            Err(e) => {
+                self.ended = true;
+                emit(
+                    &self.events,
+                    SessionEvent::ChannelClosed {
+                        kind: self.kind,
+                        direction: Direction::Recv,
+                        graceful: false,
+                    },
+                );
+                return Err(SessionError::Transport(e));
+            }
+        };
+        let message = decode_message(&envelope)?;
+        if message.tag == TAG_CHANNEL_HELLO {
+            return Err(SessionError::Malformed("hello tag after channel open"));
+        }
+        if message.payload.len() > self.cap {
+            self.stats.oversize_rejected.fetch_add(1, Ordering::Relaxed);
+            emit(
+                &self.events,
+                SessionEvent::OversizeRejected {
+                    kind: self.kind,
+                    size: message.payload.len(),
+                    cap: self.cap,
+                },
+            );
+            // Still advance seq tracking so the discard is not later
+            // miscounted as a sequence gap.
+            self.observe_seq(message.seq);
+            return Err(SessionError::Oversize {
+                kind: self.kind,
+                size: message.payload.len(),
+                cap: self.cap,
+            });
+        }
+        self.observe_seq(message.seq);
+        self.stats
+            .bytes_received
+            .fetch_add(message.payload.len() as u64, Ordering::Relaxed);
+        self.stats.messages_received.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(message))
+    }
+
+    fn observe_seq(&mut self, seq: u64) {
+        if let Some(last) = self.last_seq {
+            if seq > last + 1 {
+                self.stats
+                    .seq_gap_messages
+                    .fetch_add(seq - last - 1, Ordering::Relaxed);
+            }
+        }
+        if self.last_seq.is_none_or(|last| seq > last) {
+            self.last_seq = Some(seq);
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum Lifecycle {
+    Open,
+    TransportLost,
+    Recovering,
+    Closed,
+}
+
+/// One session: four channels over one QUIC connection.
+///
+/// Construct with [`Session::open`] (initiator) or [`Session::accept`]
+/// (responder) over an established [`QuicConnection`]. The connection
+/// must be dedicated to this session: the four channel streams are the
+/// only streams opened/accepted on it.
+pub struct Session {
+    conn: QuicConnection,
+    senders: [ChannelSender; 4],
+    receivers: Mutex<[Option<ChannelReceiver>; 4]>,
+    events_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
+    events_tx: EventTx,
+    lifecycle: Arc<Mutex<Lifecycle>>,
+    graceful_close: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("conn", &self.conn)
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+impl Session {
+    /// Initiator side: open the four channel streams and identify each
+    /// with its hello frame.
+    pub async fn open(conn: QuicConnection, config: SessionConfig) -> Result<Self, SessionError> {
+        let deadline = config.channel_open_timeout;
+        let mut streams: [Option<(QuicSendStream, QuicRecvStream)>; 4] = [None, None, None, None];
+        let open_all = async {
+            for kind in ChannelKind::ALL {
+                let (mut send, recv) = conn.open_bi().await?;
+                let hello = encode_message(TAG_CHANNEL_HELLO, 0, &[kind.as_u8()]);
+                send.send_frame(&hello).await?;
+                streams[kind.index()] = Some((send, recv));
+            }
+            Ok::<(), SessionError>(())
+        };
+        tokio::time::timeout(deadline, open_all)
+            .await
+            .map_err(|_| SessionError::OpenTimeout)??;
+        Ok(Self::assemble(conn, config, streams))
+    }
+
+    /// Responder side: accept four streams and classify each by its
+    /// hello frame. A bad or duplicate hello rejects the session.
+    pub async fn accept(conn: QuicConnection, config: SessionConfig) -> Result<Self, SessionError> {
+        let deadline = config.channel_open_timeout;
+        let mut streams: [Option<(QuicSendStream, QuicRecvStream)>; 4] = [None, None, None, None];
+        let accept_all = async {
+            for _ in 0..4 {
+                let (send, mut recv) = conn.accept_bi().await?;
+                let envelope = recv.recv_frame().await?;
+                let hello = decode_message(&envelope)?;
+                if hello.tag != TAG_CHANNEL_HELLO || hello.payload.len() != 1 {
+                    return Err(SessionError::OpenRejected("first frame is not a hello"));
+                }
+                let kind = ChannelKind::from_u8(hello.payload[0])
+                    .ok_or(SessionError::OpenRejected("unknown channel id in hello"))?;
+                if streams[kind.index()].is_some() {
+                    return Err(SessionError::OpenRejected("duplicate channel hello"));
+                }
+                streams[kind.index()] = Some((send, recv));
+            }
+            Ok::<(), SessionError>(())
+        };
+        tokio::time::timeout(deadline, accept_all)
+            .await
+            .map_err(|_| SessionError::OpenTimeout)??;
+        Ok(Self::assemble(conn, config, streams))
+    }
+
+    fn assemble(
+        conn: QuicConnection,
+        config: SessionConfig,
+        streams: [Option<(QuicSendStream, QuicRecvStream)>; 4],
+    ) -> Self {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let lifecycle = Arc::new(Mutex::new(Lifecycle::Open));
+        let graceful_close = Arc::new(AtomicBool::new(false));
+
+        let mut senders: Vec<ChannelSender> = Vec::with_capacity(4);
+        let mut receivers: [Option<ChannelReceiver>; 4] = [None, None, None, None];
+        let mut queues: Vec<Arc<BoundedQueue>> = Vec::with_capacity(4);
+
+        for (index, slot) in streams.into_iter().enumerate() {
+            let kind = ChannelKind::ALL[index];
+            let (send_stream, recv_stream) = slot.expect("all four channels classified");
+            let stats = Arc::new(ChannelStats::default());
+            let queue = Arc::new(BoundedQueue::new(config.capacity_for(kind)));
+            queues.push(Arc::clone(&queue));
+            senders.push(ChannelSender {
+                kind,
+                queue: Arc::clone(&queue),
+                seq: Arc::new(AtomicU64::new(0)),
+                stats: Arc::clone(&stats),
+                cap: config.cap_for(kind),
+            });
+            receivers[index] = Some(ChannelReceiver {
+                kind,
+                stream: recv_stream,
+                stats: Arc::clone(&stats),
+                cap: config.cap_for(kind),
+                last_seq: None,
+                ended: false,
+                events: events_tx.clone(),
+            });
+            tokio::spawn(writer_task(
+                kind,
+                send_stream,
+                queue,
+                stats,
+                events_tx.clone(),
+                Arc::clone(&graceful_close),
+            ));
+            emit(&events_tx, SessionEvent::ChannelOpened { kind });
+        }
+        let senders: [ChannelSender; 4] = senders.try_into().expect("four senders");
+
+        // Connection monitor: transport loss aborts every sender queue
+        // (input accounting happens in the input writer task, the one
+        // place that knows both queued and in-flight counts) and
+        // surfaces TransportLost / Closed exactly once.
+        {
+            let conn = conn.clone();
+            let events = events_tx.clone();
+            let lifecycle = Arc::clone(&lifecycle);
+            let graceful = Arc::clone(&graceful_close);
+            tokio::spawn(async move {
+                let reason = conn.closed().await;
+                for queue in &queues {
+                    queue.abort();
+                }
+                // Graceful = we closed locally, or the peer closed
+                // with application code 0 (Session::close). Any other
+                // ending (timeout, reset, abort code) is transport
+                // loss.
+                let peer_graceful = matches!(
+                    &reason,
+                    quinn::ConnectionError::ApplicationClosed(close)
+                        if close.error_code == quinn::VarInt::from_u32(0)
+                );
+                let was_graceful = graceful.load(Ordering::Relaxed) || peer_graceful;
+                {
+                    let mut state = lifecycle.lock().expect("lifecycle lock");
+                    *state = if was_graceful {
+                        Lifecycle::Closed
+                    } else {
+                        Lifecycle::TransportLost
+                    };
+                }
+                // Logical keys must be released on every ending.
+                emit(&events, SessionEvent::ReleaseLogicalKeys);
+                if was_graceful {
+                    emit(&events, SessionEvent::Closed);
+                } else {
+                    emit(
+                        &events,
+                        SessionEvent::TransportLost {
+                            reason: reason.to_string(),
+                        },
+                    );
+                }
+            });
+        }
+
+        emit(&events_tx, SessionEvent::Opened);
+        Self {
+            conn,
+            senders,
+            receivers: Mutex::new(receivers),
+            events_rx: Mutex::new(Some(events_rx)),
+            events_tx,
+            lifecycle,
+            graceful_close,
+        }
+    }
+
+    /// Clone of the sender for `kind` (shares queue/seq/stats).
+    pub fn sender(&self, kind: ChannelKind) -> ChannelSender {
+        self.senders[kind.index()].clone()
+    }
+
+    /// Take the receiver for `kind`. Each receiver can be taken once;
+    /// later calls return `None`.
+    pub fn take_receiver(&self, kind: ChannelKind) -> Option<ChannelReceiver> {
+        self.receivers.lock().expect("receivers lock")[kind.index()].take()
+    }
+
+    /// Take the lifecycle event receiver (once).
+    pub fn take_event_receiver(&self) -> Option<mpsc::UnboundedReceiver<SessionEvent>> {
+        self.events_rx.lock().expect("events lock").take()
+    }
+
+    /// Channel-layer lifecycle mapped onto the protocol vocabulary.
+    /// `Open` maps to `TransportReady`: authorization states
+    /// (`Authorized`, `InputReady`, …) are owned above this layer.
+    pub fn state(&self) -> SessionState {
+        match *self.lifecycle.lock().expect("lifecycle lock") {
+            Lifecycle::Open => SessionState::TransportReady,
+            Lifecycle::TransportLost => SessionState::TransportLost,
+            Lifecycle::Recovering => SessionState::Recovering,
+            Lifecycle::Closed => SessionState::Closed,
+        }
+    }
+
+    pub fn stats(&self, kind: ChannelKind) -> ChannelStatsSnapshot {
+        self.senders[kind.index()].stats()
+    }
+
+    /// Upper layer started recovery / re-authentication after
+    /// transport loss. Emits [`SessionEvent::Recovering`]. Re-dialling
+    /// and re-authenticating are the upper layer's job; a recovered
+    /// session is a new `Session` over a new connection.
+    /// TODO(session-recovery): no in-place channel rebind yet — the
+    /// protocol requires a fresh handshake and generation bump before
+    /// input resumes, which this layer cannot perform on its own.
+    pub fn mark_recovering(&self) {
+        let mut state = self.lifecycle.lock().expect("lifecycle lock");
+        if *state == Lifecycle::TransportLost {
+            *state = Lifecycle::Recovering;
+            drop(state);
+            emit(&self.events_tx, SessionEvent::Recovering);
+        }
+    }
+
+    /// Graceful close: the peer observes an application close with
+    /// code 0; this side emits [`SessionEvent::Closed`], not
+    /// `TransportLost`. Queued unwritten messages are discarded.
+    pub fn close(&self) {
+        self.graceful_close.store(true, Ordering::Relaxed);
+        self.conn.close(0, b"session closed");
+    }
+
+    /// Abrupt close (simulates / performs a hard teardown): the peer
+    /// observes transport loss. This side also reports
+    /// `TransportLost` unless `close()` was called first.
+    pub fn abort(&self) {
+        self.conn.close(1, b"session aborted");
+    }
+
+    /// The underlying connection (address / stable id for logging).
+    pub fn connection(&self) -> &QuicConnection {
+        &self.conn
+    }
+}
+
+/// Drain one channel queue onto its QUIC stream. Owns input-discard
+/// accounting: it alone knows queued + in-flight unwritten counts.
+async fn writer_task(
+    kind: ChannelKind,
+    mut stream: QuicSendStream,
+    queue: Arc<BoundedQueue>,
+    stats: Arc<ChannelStats>,
+    events: EventTx,
+    graceful_close: Arc<AtomicBool>,
+) {
+    let mut graceful = true;
+    let mut in_flight_failed: u64 = 0;
+    while let Some(item) = queue.pop().await {
+        let payload_len = item.payload.len() as u64;
+        let frame = encode_message(item.tag, item.seq, &item.payload);
+        match stream.send_frame(&frame).await {
+            Ok(()) => {
+                stats.bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
+                stats.messages_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                graceful = false;
+                in_flight_failed = 1;
+                queue.abort();
+                break;
+            }
+        }
+    }
+    if queue.is_aborted() {
+        graceful = false;
+    }
+    if graceful {
+        // Closed-and-drained (half-close): send FIN.
+        // FIN only means something if the connection is still alive;
+        // ignore failure either way.
+        let _ = stream.finish().await;
+    }
+    let discarded = queue.take_discarded() + in_flight_failed;
+    if kind == ChannelKind::Input && discarded > 0 && !graceful_close.load(Ordering::Relaxed) {
+        stats
+            .input_discarded
+            .fetch_add(discarded, Ordering::Relaxed);
+        emit(&events, SessionEvent::InputDiscarded { count: discarded });
+    }
+    emit(
+        &events,
+        SessionEvent::ChannelClosed {
+            kind,
+            direction: Direction::Send,
+            graceful,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_roundtrip_and_caps() {
+        let bytes = encode_message(7, 42, b"hello");
+        let msg = decode_message(&bytes).expect("decode");
+        assert_eq!(
+            msg,
+            Message {
+                tag: 7,
+                seq: 42,
+                payload: b"hello".to_vec()
+            }
+        );
+        assert!(decode_message(&bytes[..5]).is_err());
+        assert_eq!(
+            ChannelKind::Control.default_max_payload_bytes(),
+            CONTROL_PAYLOAD_MAX_BYTES
+        );
+        // Wire total at cap: LP4 + header + payload == 1 MiB exactly.
+        assert_eq!(
+            4 + MESSAGE_HEADER_BYTES + ChannelKind::File.default_max_payload_bytes(),
+            qfcore_protocol::MAX_MESSAGE_BYTES
+        );
+    }
+
+    #[test]
+    fn decoder_handles_partial_and_sticky_frames() {
+        let frame = |tag: u16, seq: u64, payload: &[u8]| {
+            let body = encode_message(tag, seq, payload);
+            let mut wire = (body.len() as u32).to_be_bytes().to_vec();
+            wire.extend_from_slice(&body);
+            wire
+        };
+        let mut wire = frame(1, 1, b"abc");
+        wire.extend_from_slice(&frame(2, 2, b"defg"));
+        let mut decoder = MessageDecoder::new();
+        // One byte at a time: partial reads must not lose or merge.
+        let mut got = Vec::new();
+        for byte in &wire {
+            got.extend(decoder.feed(&[*byte]));
+        }
+        let got: Vec<Message> = got.into_iter().collect::<Result<_, _>>().expect("decode");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].payload, b"abc");
+        assert_eq!(got[1].seq, 2);
+        // Both frames in one chunk: sticky frames split correctly.
+        let mut decoder = MessageDecoder::new();
+        assert_eq!(decoder.feed(&wire).len(), 2);
+        // Oversize declared length rejected from the prefix alone.
+        let mut decoder = MessageDecoder::new();
+        let bad = ((MAX_ENVELOPE_BYTES + 1) as u32).to_be_bytes();
+        assert!(matches!(
+            decoder.feed(&bad).as_slice(),
+            [Err(SessionError::Malformed(_))]
+        ));
+    }
+
+    #[tokio::test]
+    async fn queue_drop_oldest_and_backpressure() {
+        let queue = BoundedQueue::new(2);
+        let item = |seq: u64| Queued {
+            tag: 1,
+            seq,
+            payload: vec![0; 4],
+        };
+        assert_eq!(queue.push_lossy(item(1)).expect("push"), 0);
+        assert_eq!(queue.push_lossy(item(2)).expect("push"), 0);
+        assert_eq!(queue.push_lossy(item(3)).expect("push"), 1);
+        assert_eq!(queue.pop().await.expect("pop").seq, 2);
+        assert_eq!(queue.pop().await.expect("pop").seq, 3);
+
+        // Reliable push waits for space instead of dropping.
+        let queue = Arc::new(BoundedQueue::new(1));
+        queue.push_reliable(item(1)).await.expect("push");
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.push_reliable(item(2)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "reliable push must backpressure");
+        assert_eq!(queue.pop().await.expect("pop").seq, 1);
+        waiter.await.expect("join").expect("push after space");
+        assert_eq!(queue.pop().await.expect("pop").seq, 2);
+    }
+}

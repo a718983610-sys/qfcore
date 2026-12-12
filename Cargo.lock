@@ -1119,6 +1119,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "qfcore-session"
+version = "0.1.0-alpha"
+dependencies = [
+ "qfcore-protocol",
+ "qfcore-transport",
+ "quinn",
+ "tokio",
+]
+
+[[package]]
 name = "qfcore-sim"
 version = "0.1.0-alpha"
 dependencies = [

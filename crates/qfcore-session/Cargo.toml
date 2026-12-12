@@ -1,0 +1,26 @@
+[package]
+name = "qfcore-session"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Session channel layer shared by server / agent / controller. Depends on
+# the transport adapter for the QUIC byte channel and on the protocol
+# crate only for the frozen size limits and the SessionState vocabulary
+# the lifecycle events align with. No authorization logic lives here:
+# an open channel grants no capability (same boundary as transport).
+qfcore-protocol = { path = "../qfcore-protocol" }
+qfcore-transport = { path = "../qfcore-transport" }
+tokio = { version = "1", features = ["full"] }
+# ConnectionError inspection only (graceful vs lost close); same
+# exact version as qfcore-transport.
+quinn = "=0.11.12"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+qfcore-protocol = { path = "../qfcore-protocol" }
+qfcore-transport = { path = "../qfcore-transport" }
+
+[lints.rust]
+warnings = "deny"
