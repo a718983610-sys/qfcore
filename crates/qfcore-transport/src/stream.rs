@@ -135,6 +135,13 @@ impl QuicSendStream {
     pub(crate) fn new(inner: quinn::SendStream) -> Self {
         Self(inner)
     }
+
+    /// Set QUIC stream scheduling priority (higher is transmitted
+    /// first when locally buffered). Best-effort QoS hint only; a
+    /// closed stream is not an error for the caller.
+    pub fn set_priority(&self, priority: i32) {
+        let _ = self.0.set_priority(priority);
+    }
     /// Send one length-prefixed frame.
     ///
     /// Empty payloads are rejected (`MalformedFrame`): a zero-length

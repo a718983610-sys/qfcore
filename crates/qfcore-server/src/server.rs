@@ -2100,16 +2100,20 @@ fn spawn_relay_supervisor(
             let bucket_up = Arc::clone(&bucket);
             let recv = controller_receivers.next().expect("3 receivers");
             let send = agent_conn.sender(index);
+            let kind = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File][index];
             tasks.spawn(async move {
-                let (recv, _) = relay_direction(recv, send, bucket_up, cancel_bool(cancel)).await;
+                let (recv, _) =
+                    relay_direction(recv, send, bucket_up, kind, cancel_bool(cancel)).await;
                 (0usize, index, recv)
             });
             let cancel = cancel_rx.clone();
             let bucket_down = Arc::clone(&bucket);
             let recv = agent_receivers.next().expect("3 receivers");
             let send = controller_conn.sender(index);
+            let kind = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File][index];
             tasks.spawn(async move {
-                let (recv, _) = relay_direction(recv, send, bucket_down, cancel_bool(cancel)).await;
+                let (recv, _) =
+                    relay_direction(recv, send, bucket_down, kind, cancel_bool(cancel)).await;
                 (1usize, index, recv)
             });
         }
@@ -2147,6 +2151,16 @@ fn spawn_relay_supervisor(
         // Logical close is decided; physical draining starts now.
         // Busy markers stay set until release_session below.
         shared.mark_draining(session_id);
+        // P1-02 QoS evidence per session: per-class bytes/waits.
+        let qos = bucket.stats();
+        shared.log(
+            "session_qos",
+            &format!(
+                "bytes_priority={} bytes_media={} bytes_file={} waits_priority={} waits_media={} waits_file={} wait_ms_priority={}",
+                qos.bytes[0], qos.bytes[1], qos.bytes[2], qos.waits[0], qos.waits[1],
+                qos.waits[2], qos.wait_ms[0]
+            ),
+        );
 
         // Collect every receiver back (relay tasks observe cancel).
         let mut controller_back: [Option<ChannelReceiver>; 3] = [None, None, None];

@@ -143,6 +143,24 @@ impl ChannelKind {
         matches!(self, ChannelKind::Desktop)
     }
 
+    /// QoS scheduling priority (P1-02): control and input must never
+    /// queue behind bulk desktop/file traffic on a shared connection.
+    /// Higher wins; applied to the QUIC stream priority and used by
+    /// the server relay's priority-aware rate limiter.
+    pub const fn qos_priority(self) -> i32 {
+        match self {
+            ChannelKind::Control => 30,
+            ChannelKind::Input => 20,
+            ChannelKind::Desktop => 10,
+            ChannelKind::File => 0,
+        }
+    }
+
+    /// Latency-critical channels exempt from bulk rate-limit debt.
+    pub const fn is_priority(self) -> bool {
+        matches!(self, ChannelKind::Control | ChannelKind::Input)
+    }
+
     /// Default payload cap for this channel, aligned with the protocol
     /// limits (control: 64 KiB sub-limit; others: envelope cap minus
     /// the message header, so the wire frame stays within 1 MiB).
@@ -1430,6 +1448,7 @@ impl Session {
         let open_all = async {
             for kind in ChannelKind::ALL {
                 let (mut send, recv) = conn.open_bi().await?;
+                send.set_priority(kind.qos_priority());
                 let hello = encode_message(TAG_CHANNEL_HELLO, 0, &[kind.as_u8()]);
                 send.send_frame(&hello).await?;
                 streams[kind.index()] = Some((Box::new(send), Box::new(recv)));
@@ -1460,6 +1479,7 @@ impl Session {
                 if streams[kind.index()].is_some() {
                     return Err(SessionError::OpenRejected("duplicate channel hello"));
                 }
+                send.set_priority(kind.qos_priority());
                 streams[kind.index()] = Some((Box::new(send), Box::new(recv)));
             }
             Ok::<(), SessionError>(())
