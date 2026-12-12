@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use qfcore_protocol::Capability;
-use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig};
+use qfcore_server::{AllowlistAuthorizer, LabAccountAuthority, Server, ServerConfig};
 use qfcore_transport::TestTls;
 
 struct Args {
@@ -127,7 +127,11 @@ fn parse_capability(name: &str) -> Result<Capability, String> {
     })
 }
 
-fn parse_allow(entry: &str, authorizer: &mut AllowlistAuthorizer) -> Result<(), String> {
+fn parse_allow(
+    entry: &str,
+    authorizer: &mut AllowlistAuthorizer,
+    account_authority: &mut LabAccountAuthority,
+) -> Result<(), String> {
     let (account, rest) = entry
         .split_once('=')
         .ok_or_else(|| format!("invalid --allow (want account=device:caps): {entry}"))?;
@@ -146,6 +150,11 @@ fn parse_allow(entry: &str, authorizer: &mut AllowlistAuthorizer) -> Result<(), 
         return Err(format!("invalid --allow entry: {entry}"));
     }
     authorizer.allow(account, device, &ceiling);
+    // Lab account authority (P0-01 interface, not production): the
+    // `--allow` account id is the lab's known-account seed. This is
+    // development wiring only — a real production account authority is
+    // still absent (P0-01 open).
+    account_authority.seed(account);
     Ok(())
 }
 
@@ -202,8 +211,9 @@ fn run() -> Result<(), String> {
         (tls, seed)
     };
     let mut authorizer = AllowlistAuthorizer::new();
+    let mut account_authority = LabAccountAuthority::new();
     for entry in &args.allow {
-        parse_allow(entry, &mut authorizer)?;
+        parse_allow(entry, &mut authorizer, &mut account_authority)?;
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -217,6 +227,7 @@ fn run() -> Result<(), String> {
             SigningKey::from_bytes(&seed),
             Arc::new(authorizer),
         );
+        config.account_authority = Arc::new(account_authority);
         config.verbose_logs = true;
         // Durable registry + revocations (P0-02/P0-10). Without a
         // state file the registry is ephemeral; warn loudly.

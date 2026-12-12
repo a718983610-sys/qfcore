@@ -405,7 +405,7 @@ pub fn error_code_catalog() -> Vec<&'static str> {
 /// operation permission; until it exists, product code must treat
 /// [`UnprovisionedAccountAuthority`] refusal as final, not fall
 /// back to test identity.
-pub trait AccountAuthority {
+pub trait AccountAuthority: Send + Sync {
     fn authorize_account(&self, account_id: &str) -> ProductResult<()>;
 }
 
@@ -423,6 +423,57 @@ impl AccountAuthority for UnprovisionedAccountAuthority {
                  refusing account {account_id:?}"
             ),
         ))
+    }
+}
+
+/// Development/laboratory account authority (P0-01 partial, lab only).
+///
+/// Authorizes only account ids explicitly seeded into it; anything
+/// else fails closed with [`ACCOUNT_AUTHORITY_UNPROVISIONED`]. This
+/// wires the reserved [`AccountAuthority`] slot to a *lab*
+/// implementation so the server seam and the product self-check have a
+/// real (still non-production) authority to exercise. It is never a
+/// production account system: it holds no credentials, no sessions and
+/// no ownership bindings — callers must not treat a seeded id as an
+/// authenticated account outside the lab.
+pub struct LabAccountAuthority {
+    accounts: std::collections::HashSet<String>,
+}
+
+impl Default for LabAccountAuthority {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LabAccountAuthority {
+    pub fn new() -> Self {
+        Self {
+            accounts: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Seed one lab account id that [`Self::authorize_account`] will
+    /// accept. Idempotent.
+    pub fn seed(&mut self, account_id: impl Into<String>) -> &mut Self {
+        self.accounts.insert(account_id.into());
+        self
+    }
+}
+
+impl AccountAuthority for LabAccountAuthority {
+    fn authorize_account(&self, account_id: &str) -> ProductResult<()> {
+        if self.accounts.contains(account_id) {
+            Ok(())
+        } else {
+            Err(ProductError::new(
+                "ACCOUNT_AUTHORITY_UNPROVISIONED",
+                format!(
+                    "lab account authority does not know account {account_id:?} \
+                     (P0-01 open; lab-only)"
+                ),
+            ))
+        }
     }
 }
 
@@ -798,6 +849,24 @@ mod tests {
                 .authorize_account("acct-1")
                 .unwrap_err()
                 .code,
+            "ACCOUNT_AUTHORITY_UNPROVISIONED"
+        );
+    }
+
+    #[test]
+    fn lab_account_authority_is_seed_only_and_fail_closed() {
+        // P0-01 lab wiring: only seeded ids pass; anything else fails
+        // closed with the same unprovisioned code — never a real
+        // account system, never a silent pass.
+        let mut lab = LabAccountAuthority::new();
+        assert_eq!(
+            lab.authorize_account("alice").unwrap_err().code,
+            "ACCOUNT_AUTHORITY_UNPROVISIONED"
+        );
+        lab.seed("alice");
+        assert!(lab.authorize_account("alice").is_ok());
+        assert_eq!(
+            lab.authorize_account("bob").unwrap_err().code,
             "ACCOUNT_AUTHORITY_UNPROVISIONED"
         );
     }

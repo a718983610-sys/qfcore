@@ -27,7 +27,7 @@ use qfcore_controller::frame_codec::DecodedFrame;
 use qfcore_controller::{Controller, DownloadState, InputEvent, ServerAuth};
 use qfcore_protocol::credential::TEST_ISSUER_SEED;
 use qfcore_protocol::Capability;
-use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig, ServerHandle};
+use qfcore_server::{AllowlistAuthorizer, LabAccountAuthority, Server, ServerConfig, ServerHandle};
 use qfcore_session::{Session, SessionConfig};
 use qfcore_transport::TestTls;
 
@@ -66,12 +66,15 @@ fn temp_root(tag: &str) -> PathBuf {
 fn start_server() -> ServerHandle {
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut account_authority = LabAccountAuthority::new();
+    account_authority.seed("alice");
     let mut config = ServerConfig::new(
         "127.0.0.1:0".parse().unwrap(),
         TestTls::generate().expect("test tls"),
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.account_authority = Arc::new(account_authority);
     config.heartbeat_timeout = Duration::from_secs(10);
     Server::start_detached(config).expect("detached server")
 }
@@ -595,12 +598,15 @@ async fn end_to_end_quic_loopback() {
     let tls = TestTls::from_parts(cert, key).expect("controller tls");
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut account_authority = LabAccountAuthority::new();
+    account_authority.seed("alice");
     let mut config = ServerConfig::new(
         "127.0.0.1:0".parse().unwrap(),
         server_tls,
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.account_authority = Arc::new(account_authority);
     config.heartbeat_timeout = Duration::from_secs(10);
     let handle = Server::start(config).expect("server start");
     let addr = handle.local_addr();
