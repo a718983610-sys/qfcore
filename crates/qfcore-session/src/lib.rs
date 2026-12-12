@@ -98,6 +98,11 @@ pub const TAG_CHANNEL_HELLO: u16 = 0;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
 /// Default bounded-queue capacity for the lossy desktop sender.
 pub const DEFAULT_DESKTOP_QUEUE_CAPACITY: usize = 8;
+/// Default capacity of the bounded lifecycle-event queue. Events are
+/// small and infrequent; a hostile
+/// peer can trigger at line rate; the bound caps that memory and the
+/// eviction policy (see [`EventReceiver`]) keeps lifecycle truth.
+pub const DEFAULT_EVENT_CAPACITY: usize = 128;
 /// Default deadline for opening / accepting the four channel streams.
 pub const DEFAULT_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -563,8 +568,15 @@ pub enum Direction {
 
 /// Lifecycle and channel events, aligned with the protocol state
 /// machine vocabulary. Delivered on the receiver from
-/// [`Session::take_event_receiver`]; if nobody takes it, events are
-/// dropped (the channel is unbounded, so emitting never blocks).
+/// [`Session::take_event_receiver`]. The queue is bounded
+/// ([`SessionConfig::event_capacity`]); emitting never blocks. When
+/// full, the oldest non-critical event is evicted first, a
+/// non-critical event is dropped if only critical ones are queued,
+/// and a critical event evicts the oldest critical one only as a
+/// last resort. Every eviction/drop is counted
+/// ([`Session::dropped_events`]); lifecycle truth itself also lives
+/// in [`Session::state`], which is updated synchronously and never
+/// depends on the consumer draining events.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum SessionEvent {
     /// All four channels are open (channel layer ≈ `TransportReady`).
@@ -602,6 +614,25 @@ pub enum SessionEvent {
         code: &'static str,
         detail: &'static str,
     },
+}
+
+impl SessionEvent {
+    /// Critical events carry lifecycle / safety truth (session ended,
+    /// keys must be released, input was discarded). The bounded
+    /// event queue evicts non-critical events before ever dropping
+    /// one of these.
+    pub const fn is_critical(&self) -> bool {
+        matches!(
+            self,
+            SessionEvent::Opened
+                | SessionEvent::TransportLost { .. }
+                | SessionEvent::Recovering
+                | SessionEvent::Closed
+                | SessionEvent::InputDiscarded { .. }
+                | SessionEvent::ReleaseLogicalKeys
+                | SessionEvent::ProtocolViolation { .. }
+        )
+    }
 }
 
 /// Per-channel counters (payload bytes; header/LP4 not counted).
@@ -656,6 +687,9 @@ pub struct SessionConfig {
     pub queue_capacity: usize,
     /// Bounded queue capacity for the lossy desktop sender.
     pub desktop_queue_capacity: usize,
+    /// Bounded lifecycle-event queue capacity (see
+    /// [`DEFAULT_EVENT_CAPACITY`]). Clamped to at least 1.
+    pub event_capacity: usize,
     /// Optional payload-cap override applied to every channel
     /// (clamped to the envelope-derived maximum). `None` = protocol
     /// defaults per channel. Exists for tests and future tuning;
@@ -670,6 +704,7 @@ impl Default for SessionConfig {
         Self {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             desktop_queue_capacity: DEFAULT_DESKTOP_QUEUE_CAPACITY,
+            event_capacity: DEFAULT_EVENT_CAPACITY,
             max_payload_bytes: None,
             channel_open_timeout: DEFAULT_CHANNEL_OPEN_TIMEOUT,
         }
@@ -835,12 +870,152 @@ impl BoundedQueue {
     }
 }
 
-type EventTx = mpsc::UnboundedSender<SessionEvent>;
+/// Bounded lifecycle-event queue (resource budget P1-01: at most
+/// `capacity` events retained per session, regardless of peer
+/// behaviour). Emitting never blocks the channel layer.
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    notify: Notify,
+    capacity: usize,
+}
+
+#[derive(Default)]
+struct EventQueueState {
+    items: VecDeque<SessionEvent>,
+    /// Events evicted or dropped because the queue was full.
+    dropped: u64,
+    senders: usize,
+    closed: bool,
+}
+
+impl EventQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(EventQueueState::default()),
+            notify: Notify::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn push(&self, event: SessionEvent) {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            if state.items.len() < self.capacity {
+                state.items.push_back(event);
+            } else if let Some(pos) = state.items.iter().position(|e| !e.is_critical()) {
+                // Evict the oldest non-critical event; lifecycle
+                // truth is retained ahead of diagnostics.
+                state.items.remove(pos);
+                state.dropped += 1;
+                state.items.push_back(event);
+            } else if event.is_critical() {
+                // Only critical events queued: last-resort eviction
+                // of the oldest, still counted, and `Session::state`
+                // remains the synchronous source of truth.
+                state.items.pop_front();
+                state.dropped += 1;
+                state.items.push_back(event);
+            } else {
+                state.dropped += 1;
+                return;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn dropped(&self) -> u64 {
+        self.state.lock().expect("event queue lock").dropped
+    }
+}
+
+/// Sending handle for the bounded event queue. Cloneable; the queue
+/// closes when the last handle is dropped.
+struct EventTx {
+    queue: Arc<EventQueue>,
+}
+
+impl EventTx {
+    fn new(queue: Arc<EventQueue>) -> Self {
+        queue.state.lock().expect("event queue lock").senders += 1;
+        Self { queue }
+    }
+}
+
+impl Clone for EventTx {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.queue))
+    }
+}
+
+impl Drop for EventTx {
+    fn drop(&mut self) {
+        let closed = {
+            let mut state = self.queue.state.lock().expect("event queue lock");
+            state.senders -= 1;
+            if state.senders == 0 {
+                state.closed = true;
+            }
+            state.closed
+        };
+        if closed {
+            self.queue.notify.notify_waiters();
+        }
+    }
+}
+
+/// Receiving half of the bounded lifecycle-event queue. `recv`
+/// returns `None` once every sender is gone and the queue drained.
+pub struct EventReceiver {
+    queue: Arc<EventQueue>,
+}
+
+impl fmt::Debug for EventReceiver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventReceiver")
+            .field("dropped", &self.dropped_events())
+            .finish()
+    }
+}
+
+impl EventReceiver {
+    pub async fn recv(&mut self) -> Option<SessionEvent> {
+        loop {
+            let notified = self.queue.notify.notified();
+            tokio::pin!(notified);
+            {
+                let mut state = self.queue.state.lock().expect("event queue lock");
+                if let Some(event) = state.items.pop_front() {
+                    return Some(event);
+                }
+                if state.closed {
+                    return None;
+                }
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
+    }
+
+    /// Non-blocking receive: `None` when empty (or closed-drained).
+    pub fn try_recv(&mut self) -> Option<SessionEvent> {
+        self.queue
+            .state
+            .lock()
+            .expect("event queue lock")
+            .items
+            .pop_front()
+    }
+
+    /// Events evicted/dropped so far because the queue was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.queue.dropped()
+    }
+}
 
 fn emit(events: &EventTx, event: SessionEvent) {
-    // Unbounded: emitting never blocks; a dropped receiver just means
-    // nobody is listening, which must not stall the channel layer.
-    let _ = events.send(event);
+    // Bounded and non-blocking: a slow or absent consumer can never
+    // stall the channel layer or grow memory without limit.
+    events.queue.push(event);
 }
 
 /// Sending half of one channel. Cloneable: clones share the queue,
@@ -1162,7 +1337,7 @@ pub struct Session {
     close_tx: watch::Sender<Option<bool>>,
     senders: [ChannelSender; 4],
     receivers: Mutex<[Option<ChannelReceiver>; 4]>,
-    events_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
+    events_rx: Mutex<Option<EventReceiver>>,
     events_tx: EventTx,
     lifecycle: Arc<Mutex<Lifecycle>>,
     graceful_close: Arc<AtomicBool>,
@@ -1262,7 +1437,9 @@ impl Session {
         config: SessionConfig,
         streams: [Option<StreamPair>; 4],
     ) -> Self {
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let event_queue = Arc::new(EventQueue::new(config.event_capacity));
+        let events_tx = EventTx::new(Arc::clone(&event_queue));
+        let events_rx = EventReceiver { queue: event_queue };
         let lifecycle = Arc::new(Mutex::new(Lifecycle::Open));
         let graceful_close = Arc::new(AtomicBool::new(false));
         let (close_tx, peer_close_rx) = match memory_close {
@@ -1403,9 +1580,17 @@ impl Session {
         self.receivers.lock().expect("receivers lock")[kind.index()].take()
     }
 
-    /// Take the lifecycle event receiver (once).
-    pub fn take_event_receiver(&self) -> Option<mpsc::UnboundedReceiver<SessionEvent>> {
+    /// Take the lifecycle event receiver (once). The queue behind it
+    /// is bounded; see [`SessionEvent`] for the full-queue policy.
+    pub fn take_event_receiver(&self) -> Option<EventReceiver> {
         self.events_rx.lock().expect("events lock").take()
+    }
+
+    /// Lifecycle events evicted/dropped because the bounded event
+    /// queue was full. Non-zero means the consumer is not keeping
+    /// up; [`Session::state`] still reports lifecycle truth.
+    pub fn dropped_events(&self) -> u64 {
+        self.events_tx.queue.dropped()
     }
 
     /// Channel-layer lifecycle mapped onto the protocol vocabulary.
@@ -1704,13 +1889,11 @@ mod tests {
     fn raw_receiver(
         kind: ChannelKind,
         cap: usize,
-    ) -> (
-        mpsc::Sender<Vec<u8>>,
-        ChannelReceiver,
-        mpsc::UnboundedReceiver<SessionEvent>,
-    ) {
+    ) -> (mpsc::Sender<Vec<u8>>, ChannelReceiver, EventReceiver) {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(MEMORY_PIPE_CAPACITY);
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let event_queue = Arc::new(EventQueue::new(DEFAULT_EVENT_CAPACITY));
+        let events_tx = EventTx::new(Arc::clone(&event_queue));
+        let events_rx = EventReceiver { queue: event_queue };
         let receiver = ChannelReceiver {
             kind,
             stream: Box::new(MemoryFrameReceiver { rx }),
@@ -1737,7 +1920,7 @@ mod tests {
             "nothing after violation"
         );
         let mut saw_violation = false;
-        while let Ok(event) = events.try_recv() {
+        while let Some(event) = events.try_recv() {
             if matches!(
                 event,
                 SessionEvent::ProtocolViolation {
@@ -1800,6 +1983,54 @@ mod tests {
             recv.recv().await.expect_err("envelope cap").protocol_code(),
             "FRAME_TOO_LARGE"
         );
+    }
+
+    #[test]
+    fn event_queue_bounded_evicts_non_critical_first() {
+        let queue = Arc::new(EventQueue::new(3));
+        let tx = EventTx::new(Arc::clone(&queue));
+        let mut rx = EventReceiver {
+            queue: Arc::clone(&queue),
+        };
+        // Flood with non-critical diagnostics (hostile peer shape).
+        for _ in 0..10 {
+            emit(
+                &tx,
+                SessionEvent::ChannelOpened {
+                    kind: ChannelKind::File,
+                },
+            );
+        }
+        assert_eq!(rx.dropped_events(), 7, "queue stays at capacity 3");
+        // Critical lifecycle events evict diagnostics, never lost.
+        emit(&tx, SessionEvent::ReleaseLogicalKeys);
+        emit(
+            &tx,
+            SessionEvent::TransportLost {
+                reason: "test".into(),
+            },
+        );
+        emit(&tx, SessionEvent::Closed);
+        assert_eq!(rx.dropped_events(), 10);
+        assert_eq!(rx.try_recv(), Some(SessionEvent::ReleaseLogicalKeys));
+        assert!(matches!(
+            rx.try_recv(),
+            Some(SessionEvent::TransportLost { .. })
+        ));
+        assert_eq!(rx.try_recv(), Some(SessionEvent::Closed));
+        assert_eq!(rx.try_recv(), None);
+        // Non-critical into an all-critical full queue is dropped.
+        emit(&tx, SessionEvent::Closed);
+        emit(&tx, SessionEvent::Closed);
+        emit(&tx, SessionEvent::Closed);
+        emit(
+            &tx,
+            SessionEvent::ChannelOpened {
+                kind: ChannelKind::File,
+            },
+        );
+        assert_eq!(rx.dropped_events(), 11);
+        assert_eq!(rx.try_recv(), Some(SessionEvent::Closed));
     }
 
     #[tokio::test]

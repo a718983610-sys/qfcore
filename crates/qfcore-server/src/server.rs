@@ -293,6 +293,21 @@ struct DeviceRecord {
     busy_session: Option<[u8; 16]>,
 }
 
+/// Session resource lifecycle (P0-12). Logical close and physical
+/// release are separate: `Closing` takes effect immediately (relay
+/// cancelled, no new traffic), but the device/connection stay busy
+/// through `Draining` until the relay supervisor has collected and
+/// drained every channel receiver, cleared pending sends and
+/// notified both ends. Only `Released` frees the device for a new
+/// session, so availability is never reported early.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum SessionPhase {
+    Active,
+    Closing,
+    Draining,
+    Released,
+}
+
 struct SessionRecord {
     device_id: String,
     account_id: String,
@@ -306,6 +321,10 @@ struct SessionRecord {
     lease_deadline: Instant,
     agent_conn: Arc<ConnState>,
     controller_conn: Arc<ConnState>,
+    phase: SessionPhase,
+    /// Relay supervisor spawned: it owns draining and calls
+    /// `release_session`. Before that, teardown releases directly.
+    relay_started: bool,
 }
 
 struct OfferReply {
@@ -411,29 +430,35 @@ impl Shared {
         store::save(path, &state)
     }
 
-    /// Cancel a session (if present) and free the device. Idempotent.
-    /// The relay supervisor performs the async cleanup (drain, return
-    /// receivers, SESSION_CLOSED to both ends).
+    /// Logically close a session (if present). Idempotent: the first
+    /// call decides, later calls are no-ops. Logical close is
+    /// immediate (cancel signalled, relay stops forwarding), but
+    /// busy/active markers are NOT cleared here when a relay
+    /// supervisor owns the session: they stay set through
+    /// Closing/Draining until `release_session`, so a new session
+    /// is never admitted (or reported available) while the old
+    /// relay/queues/channels are still draining. Sessions whose
+    /// relay never started hold no channel resources and release
+    /// immediately.
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
         let (cancel, device_id) = {
             let mut inner = self.inner.lock().expect("state mutex");
             inner.pending_offers.remove(&session_id);
-            match inner.sessions.remove(&session_id) {
-                Some(session) => {
-                    if let Some(device) = inner.devices.get_mut(&session.device_id) {
-                        if device.busy_session == Some(session_id) {
-                            device.busy_session = None;
-                        }
+            match inner.sessions.get_mut(&session_id) {
+                Some(session) if session.phase == SessionPhase::Active => {
+                    session.phase = SessionPhase::Closing;
+                    if !session.relay_started {
+                        let session = inner.sessions.remove(&session_id).expect("present above");
+                        Self::clear_busy_markers(&mut inner, session_id, &session);
+                        (Some(session.cancel), Some(session.device_id))
+                    } else {
+                        (
+                            Some(session.cancel.clone()),
+                            Some(session.device_id.clone()),
+                        )
                     }
-                    for conn in [&session.agent_conn, &session.controller_conn] {
-                        let mut active = conn.active_session.lock().expect("conn mutex");
-                        if *active == Some(session_id) {
-                            *active = None;
-                        }
-                    }
-                    (Some(session.cancel), Some(session.device_id))
                 }
-                None => (None, None),
+                _ => (None, None),
             }
         };
         if let Some(cancel) = cancel {
@@ -442,6 +467,42 @@ impl Shared {
                 "session_teardown",
                 &format!("device={} reason={reason}", device_id.unwrap_or_default()),
             );
+        }
+    }
+
+    fn clear_busy_markers(inner: &mut Inner, session_id: [u8; 16], session: &SessionRecord) {
+        if let Some(device) = inner.devices.get_mut(&session.device_id) {
+            if device.busy_session == Some(session_id) {
+                device.busy_session = None;
+            }
+        }
+        for conn in [&session.agent_conn, &session.controller_conn] {
+            let mut active = conn.active_session.lock().expect("conn mutex");
+            if *active == Some(session_id) {
+                *active = None;
+            }
+        }
+    }
+
+    /// Supervisor: relay tasks have ended, draining begins. Busy
+    /// markers remain set.
+    fn mark_draining(&self, session_id: [u8; 16]) {
+        let mut inner = self.inner.lock().expect("state mutex");
+        if let Some(session) = inner.sessions.get_mut(&session_id) {
+            if session.phase == SessionPhase::Closing {
+                session.phase = SessionPhase::Draining;
+            }
+        }
+    }
+
+    /// Supervisor: receivers drained and returned, pending sends
+    /// cleared, both ends notified. Only now are the session record
+    /// removed and busy/active markers cleared (Released).
+    fn release_session(&self, session_id: [u8; 16]) {
+        let mut inner = self.inner.lock().expect("state mutex");
+        if let Some(mut session) = inner.sessions.remove(&session_id) {
+            session.phase = SessionPhase::Released;
+            Self::clear_busy_markers(&mut inner, session_id, &session);
         }
     }
 }
@@ -465,6 +526,8 @@ impl ServerHandle {
         self.shared.list_devices(None)
     }
 
+    /// Sessions not yet Released: Active plus Closing/Draining
+    /// sessions whose relay resources are still being drained.
     pub fn active_sessions(&self) -> usize {
         self.shared
             .inner
@@ -980,8 +1043,10 @@ async fn register_agent(
 
     // Single-use registration challenge (60 s), existing device-proof
     // path: purpose=registration, generation=0.
-    let nonce = random_challenge()
-        .map_err(|e| ServerError::Protocol(format!("secure random unavailable: {e}")))?;
+    let nonce = random_challenge().map_err(|e| ServerError::Protocol {
+        code: "ERROR_CODE_UNSPECIFIED",
+        detail: format!("secure random unavailable: {e}"),
+    })?;
     let issued_at = now_unix_ms();
     let mut challenge = SingleUseCredential::registration_challenge(nonce, issued_at);
     let mut w = Writer::new(msg::REGISTER_CHALLENGE);
@@ -1267,8 +1332,10 @@ async fn open_session(
         // handshake requires hello.generation == 1.
         // TODO(lease-generation): session resume / lease renewal
         // generations are not implemented end-to-end yet.
-        let session_id = random_challenge()
-            .map_err(|e| ServerError::Protocol(format!("secure random unavailable: {e}")))?;
+        let session_id = random_challenge().map_err(|e| ServerError::Protocol {
+            code: "ERROR_CODE_UNSPECIFIED",
+            detail: format!("secure random unavailable: {e}"),
+        })?;
         let now = now_unix_ms();
         let payload = AuthorizationPayloadV1 {
             issuer: shared.issuer_id.clone(),
@@ -1281,8 +1348,10 @@ async fn open_session(
             issued_at_ms: now,
             not_before_ms: now,
             expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
-            credential_id: random_challenge()
-                .map_err(|e| ServerError::Protocol(format!("secure random unavailable: {e}")))?,
+            credential_id: random_challenge().map_err(|e| ServerError::Protocol {
+                code: "ERROR_CODE_UNSPECIFIED",
+                detail: format!("secure random unavailable: {e}"),
+            })?,
             has_unknown_security_field: false,
         };
         let issued = IssuedAuthorization::issue(payload, &shared.issuer_signing_key)
@@ -1310,6 +1379,8 @@ async fn open_session(
                 lease_deadline: Instant::now() + shared.lease_duration,
                 agent_conn: Arc::clone(&agent_conn),
                 controller_conn: Arc::clone(controller_conn),
+                phase: SessionPhase::Active,
+                relay_started: false,
             },
         );
         if let Some(device) = inner.devices.get_mut(device_id) {
@@ -1387,11 +1458,33 @@ async fn open_session(
         agent_conn.take_receivers(shared.channel_timeout).await,
     ) {
         (Some(c), Some(a)) => (c, a),
-        _ => {
+        (controller_taken, agent_taken) => {
+            // Return whichever side was taken (drained) so its pool
+            // is not permanently short a receiver set.
+            if let Some(mut receivers) = controller_taken {
+                for recv in &mut receivers {
+                    recv.drain().await;
+                }
+                controller_conn.return_receivers(receivers).await;
+            }
+            if let Some(mut receivers) = agent_taken {
+                for recv in &mut receivers {
+                    recv.drain().await;
+                }
+                agent_conn.return_receivers(receivers).await;
+            }
             shared.teardown_session(session_id, "channel_setup_timeout");
             return Err(ServerError::Timeout);
         }
     };
+    // From here the supervisor owns draining and release; teardown
+    // only marks Closing until it finishes.
+    {
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if let Some(session) = inner.sessions.get_mut(&session_id) {
+            session.relay_started = true;
+        }
+    }
     spawn_relay_supervisor(
         Arc::clone(shared),
         session_id,
@@ -1481,6 +1574,10 @@ fn spawn_relay_supervisor(
             }
         };
 
+        // Logical close is decided; physical draining starts now.
+        // Busy markers stay set until release_session below.
+        shared.mark_draining(session_id);
+
         // Collect every receiver back (relay tasks observe cancel).
         let mut controller_back: [Option<ChannelReceiver>; 3] = [None, None, None];
         let mut agent_back: [Option<ChannelReceiver>; 3] = [None, None, None];
@@ -1534,12 +1631,18 @@ fn spawn_relay_supervisor(
                 .await;
         }
 
-        // Notify both ends (best effort).
+        // Notify both ends (best effort) before release, so
+        // SESSION_CLOSED is queued ahead of any next session's
+        // control traffic on these connections.
         for conn in [&controller_conn, &agent_conn] {
             let mut w = Writer::new(msg::SESSION_CLOSED);
             w.str(&reason);
             let _ = send_qfct(&conn.control_send, w.finish()).await;
         }
+
+        // Released: only now may the device be reported available
+        // and a new session admitted.
+        shared.release_session(session_id);
     });
 }
 
@@ -1555,4 +1658,182 @@ fn cancel_bool(mut source: watch::Receiver<Option<String>>) -> watch::Receiver<b
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::AllowlistAuthorizer;
+    use qfcore_session::SessionConfig;
+
+    fn test_handle(bandwidth: u64) -> ServerHandle {
+        let mut authorizer = AllowlistAuthorizer::new();
+        authorizer.allow("alice", "dev-1", &[Capability::ViewDesktop]);
+        let mut config = ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            TestTls::generate().expect("test tls"),
+            SigningKey::from_bytes(&[7u8; 32]),
+            Arc::new(authorizer),
+        );
+        config.session_bandwidth_bytes_per_sec = bandwidth;
+        Server::start_detached(config).expect("detached server")
+    }
+
+    fn insert_session(
+        handle: &ServerHandle,
+        relay_started: bool,
+    ) -> (
+        [u8; 16],
+        Arc<ConnState>,
+        Arc<ConnState>,
+        Session,
+        Session,
+        Session,
+        Session,
+    ) {
+        let (agent_peer, agent_server) = Session::pair_memory(SessionConfig::default());
+        let (controller_peer, controller_server) = Session::pair_memory(SessionConfig::default());
+        let (agent_conn, _agent_control) = conn_state(&agent_server).expect("agent conn");
+        let (controller_conn, _controller_control) =
+            conn_state(&controller_server).expect("controller conn");
+        let session_id = [9u8; 16];
+        let (cancel_tx, _cancel_rx) = watch::channel(None);
+        let mut inner = handle.shared.inner.lock().expect("state mutex");
+        inner.devices.insert(
+            "dev-1".into(),
+            DeviceRecord {
+                name: "Desk".into(),
+                platform: "test".into(),
+                capabilities: vec![Capability::ViewDesktop],
+                displays: Vec::new(),
+                kid: [0u8; 32],
+                public_key: Vec::new(),
+                last_seen: Instant::now(),
+                conn_id: 1,
+                conn: Some(Arc::clone(&agent_conn)),
+                busy_session: Some(session_id),
+            },
+        );
+        inner.sessions.insert(
+            session_id,
+            SessionRecord {
+                device_id: "dev-1".into(),
+                account_id: "alice".into(),
+                snapshot: AuthorizationSnapshot::synthetic(
+                    "alice",
+                    "dev-1",
+                    session_id,
+                    1,
+                    &[Capability::ViewDesktop],
+                    [1u8; 16],
+                    0,
+                    u64::MAX,
+                )
+                .expect("snapshot"),
+                cancel: cancel_tx,
+                started: Instant::now(),
+                generation: 1,
+                lease_deadline: Instant::now() + Duration::from_secs(30),
+                agent_conn: Arc::clone(&agent_conn),
+                controller_conn: Arc::clone(&controller_conn),
+                phase: SessionPhase::Active,
+                relay_started,
+            },
+        );
+        *agent_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        drop(inner);
+        (
+            session_id,
+            agent_conn,
+            controller_conn,
+            agent_peer,
+            controller_peer,
+            agent_server,
+            controller_server,
+        )
+    }
+
+    #[tokio::test]
+    async fn teardown_before_relay_releases_immediately() {
+        let handle = test_handle(0);
+        let (session_id, ..) = insert_session(&handle, false);
+        handle.shared.teardown_session(session_id, "test");
+        assert_eq!(handle.active_sessions(), 0);
+        assert!(!handle.list_devices()[0].busy);
+    }
+
+    #[tokio::test]
+    async fn draining_session_still_busy_until_released() {
+        // Tiny bandwidth: relaying one 100 kB file message takes
+        // ~1 s in the token bucket, giving a real draining window.
+        let handle = test_handle(50_000);
+        let (session_id, agent_conn, controller_conn, _agent_peer, controller_peer, _as, _cs) =
+            insert_session(&handle, true);
+        let cancel_rx = handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get(&session_id)
+            .expect("session")
+            .cancel
+            .subscribe();
+        let controller_receivers = controller_conn
+            .take_receivers(Duration::from_secs(1))
+            .await
+            .expect("controller receivers");
+        let agent_receivers = agent_conn
+            .take_receivers(Duration::from_secs(1))
+            .await
+            .expect("agent receivers");
+        spawn_relay_supervisor(
+            Arc::clone(&handle.shared),
+            session_id,
+            Arc::clone(&controller_conn),
+            Arc::clone(&agent_conn),
+            controller_receivers,
+            agent_receivers,
+            cancel_rx,
+        );
+        // Queue a large file message into the relay.
+        controller_peer
+            .sender(ChannelKind::File)
+            .send(17, vec![7u8; 100_000])
+            .await
+            .expect("queue file message");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Logical close: immediate, but the device must stay busy
+        // and a new session must be refused while draining.
+        handle.shared.teardown_session(session_id, "test_close");
+        assert_eq!(handle.active_sessions(), 1, "not yet Released");
+        assert!(
+            handle.list_devices()[0].busy,
+            "draining device must not be reported available"
+        );
+        let (_peer2, server2) = Session::pair_memory(SessionConfig::default());
+        let (controller2, _control2) = conn_state(&server2).expect("controller2 conn");
+        let err = open_session(
+            &handle.shared,
+            &controller2,
+            "alice",
+            "dev-1",
+            &[Capability::ViewDesktop],
+        )
+        .await
+        .expect_err("new session during drain must be refused");
+        assert_eq!(err.code(), "DEVICE_BUSY");
+
+        // After the supervisor drains and releases, busy clears.
+        for _ in 0..100 {
+            if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
+                handle.shutdown();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("session never released after drain");
+    }
 }

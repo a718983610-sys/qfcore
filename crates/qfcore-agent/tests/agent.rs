@@ -453,3 +453,80 @@ fn path_traversal_and_symlink_escape_rejected() {
         })
         .is_ok());
 }
+
+#[test]
+fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
+    use qfcore_agent::{CleanupItem, CleanupStatus};
+
+    let root = temp_root("cleanup-partial");
+    std::fs::write(root.join("a.txt"), b"hello").unwrap();
+    let mut agent = make_agent(&root);
+    agent.register().unwrap();
+    agent.accept_session(1, true).unwrap();
+    assert!(!agent.privacy().screen().on, "panel off while locked");
+    // Press a key and open a download transfer.
+    agent
+        .handle_input(SequencedInput {
+            generation: 1,
+            input_seq: 1,
+            event: InputEvent::Key {
+                key: KeyCode(0x41),
+                down: true,
+            },
+        })
+        .unwrap();
+    agent
+        .handle_file(FileRequest::Download {
+            path: "a.txt".into(),
+        })
+        .unwrap();
+    assert_eq!(agent.files_mut().active_transfers(), 1);
+
+    // Inject failures into input release and privacy restore;
+    // file cancel must still run (no early-return responsibility loss).
+    agent.input_backend_mut().fail_next_release = true;
+    agent.privacy_mut().screen_mut().fail_next = true;
+    let err = agent.end_session().unwrap_err();
+    assert_eq!(err.reason(), "CLEANUP");
+    assert_eq!(agent.state(), AgentState::Closing);
+    let report = agent.cleanup_report().expect("ledger retained").clone();
+    assert!(matches!(
+        report.status(CleanupItem::InputRelease),
+        Some(CleanupStatus::Failed { .. })
+    ));
+    assert!(matches!(
+        report.status(CleanupItem::PrivacyRestore),
+        Some(CleanupStatus::Failed { .. })
+    ));
+    assert_eq!(
+        report.status(CleanupItem::FileCancel),
+        Some(&CleanupStatus::Done),
+        "file cancel ran despite earlier failures"
+    );
+    assert_eq!(agent.files_mut().active_transfers(), 0);
+    assert!(
+        !agent.input_backend().pressed_keys.is_empty(),
+        "key still pressed: release responsibility retained"
+    );
+    assert!(!agent.privacy().screen().on, "panel still off");
+
+    // New operations and new sessions stop immediately while Closing.
+    assert!(agent.pump_frame(0).is_err());
+    assert!(agent.accept_session(2, false).is_err());
+
+    // Retry completes only the failed items; file cancel (Done)
+    // does not repeat, input release is re-attempted exactly once.
+    let release_calls = agent.input_backend().release_all_calls;
+    let report = agent.retry_cleanup().unwrap();
+    assert!(report.all_done());
+    assert_eq!(agent.state(), AgentState::Registered);
+    assert_eq!(agent.input_backend().release_all_calls, release_calls + 1);
+    assert!(agent.input_backend().pressed_keys.is_empty());
+    assert!(agent.privacy().screen().on, "panel restored on retry");
+    assert_eq!(agent.privacy().state(), PrivacyState::Unlocked);
+
+    // A following session works normally.
+    agent.accept_session(2, false).unwrap();
+    agent.end_session().unwrap();
+    assert_eq!(agent.state(), AgentState::Registered);
+}

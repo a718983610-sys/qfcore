@@ -268,10 +268,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=30). Unknown types
+/// True for defined QFCT v1 message types (1..=32). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::SESSION_CLOSED
+    kind >= msg::AUTH_REQ && kind <= msg::LEASE_RENEW_OK
 }
 
 impl<'a> Reader<'a> {

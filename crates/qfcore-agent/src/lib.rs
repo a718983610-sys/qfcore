@@ -20,7 +20,10 @@ pub mod privacy;
 #[cfg(windows)]
 pub mod windows;
 
-pub use agent::{run_client, run_session, Agent, AgentConfig, AgentIdentity, AgentState};
+pub use agent::{
+    run_client, run_session, Agent, AgentConfig, AgentIdentity, AgentState, CleanupItem,
+    CleanupReport, CleanupStatus,
+};
 pub use capture::{
     CaptureBackend, DisplayId, DisplayInfo, FrameRateLimiter, MockCaptureBackend, RawFrame, Scale,
 };

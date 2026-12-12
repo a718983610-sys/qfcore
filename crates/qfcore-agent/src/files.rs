@@ -380,4 +380,20 @@ impl<P: PathPolicy> FileService<P> {
             state.receiver.cancel();
         }
     }
+
+    /// Cancel every in-flight transfer (session cleanup): uploads
+    /// have their temp files removed, download sources are dropped.
+    /// Returns how many transfers were cancelled.
+    pub fn cancel_all_transfers(&mut self) -> usize {
+        let cancelled = self.uploads.len() + self.downloads.len();
+        for (_, mut state) in self.uploads.drain() {
+            state.receiver.cancel();
+        }
+        self.downloads.clear();
+        cancelled
+    }
+
+    pub fn active_transfers(&self) -> usize {
+        self.uploads.len() + self.downloads.len()
+    }
 }

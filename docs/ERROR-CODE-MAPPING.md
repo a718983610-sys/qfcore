@@ -78,7 +78,7 @@ IncompatibleVersion→INCOMPATIBLE_VERSION。
 
 Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；
 Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
-InputClosed/State→SESSION_EXPIRED（Closed 终态）；
+InputClosed/State/Cleanup→SESSION_EXPIRED（Closed 终态/清理账本）；
 Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST。
 文件 `FileFailure`：Policy（授权）→POLICY_DENIED；
 Integrity（完整性）→MALFORMED_FRAME；Resource（资源/状态）→SESSION_EXPIRED；

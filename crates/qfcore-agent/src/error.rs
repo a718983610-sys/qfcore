@@ -94,6 +94,9 @@ pub enum AgentError {
     /// Operation attempted in the wrong agent/session state; a
     /// Closed session is terminal (`SESSION_EXPIRED`).
     State(String),
+    /// Session cleanup partially failed; the per-item ledger is
+    /// retained on the agent (`cleanup_report`) for retry.
+    Cleanup(String),
 }
 
 impl AgentError {
@@ -115,6 +118,7 @@ impl AgentError {
             AgentError::Privacy(_) => "PRIVACY_LOCK",
             AgentError::Transport(_) => "TRANSPORT",
             AgentError::State(_) => "STATE",
+            AgentError::Cleanup(_) => "CLEANUP",
         }
     }
 
@@ -127,7 +131,9 @@ impl AgentError {
             AgentError::Capture(_) | AgentError::Encode(_) => "ERROR_CODE_UNSPECIFIED",
             AgentError::Input(_) => "INPUT_NOT_READY",
             AgentError::InputSequence(_) => "SEQUENCE_VIOLATION",
-            AgentError::InputClosed(_) | AgentError::State(_) => "SESSION_EXPIRED",
+            AgentError::InputClosed(_) | AgentError::State(_) | AgentError::Cleanup(_) => {
+                "SESSION_EXPIRED"
+            }
             AgentError::File(f) => f.protocol_code(),
             AgentError::Privacy(_) => "POLICY_DENIED",
             AgentError::Transport(_) => "TRANSPORT_LOST",
@@ -145,7 +151,8 @@ impl fmt::Display for AgentError {
             | AgentError::InputClosed(d)
             | AgentError::Privacy(d)
             | AgentError::Transport(d)
-            | AgentError::State(d) => d,
+            | AgentError::State(d)
+            | AgentError::Cleanup(d) => d,
             AgentError::File(failure) => failure.detail(),
         };
         write!(f, "{}: {detail}", self.reason())

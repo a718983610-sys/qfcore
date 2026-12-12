@@ -24,7 +24,9 @@ pub struct DeviceInfo {
     pub capabilities: Vec<Capability>,
     /// Heartbeat seen within the server's heartbeat timeout.
     pub online: bool,
-    /// A relay session is currently attached to this device.
+    /// A session is attached to this device, including one that is
+    /// logically closed but still draining its relay resources:
+    /// busy clears only at physical release, never early.
     pub busy: bool,
 }
 

@@ -29,7 +29,7 @@ use crate::codec::{EncodedFrame, FrameEncoder};
 use crate::error::{AgentError, AgentResult};
 use crate::files::{FileRequest, FileResponse, FileService, PathPolicy};
 use crate::input::{InputBackend, InputEvent, InputGate, KeyCode, MouseButton, SequencedInput};
-use crate::privacy::{PrivacyLock, ScreenPowerBackend};
+use crate::privacy::{PrivacyLock, PrivacyState, ScreenPowerBackend};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -82,6 +82,105 @@ pub enum AgentState {
     InSession,
     /// Transport lost; recovery (re-authentication) pending.
     TransportLost,
+    /// Close decided: new operations stop immediately, cleanup
+    /// sub-items (input release / privacy restore / file cancel)
+    /// are being completed or retained as failed responsibilities.
+    /// No new session is accepted until cleanup fully succeeds.
+    Closing,
+}
+
+/// One cleanup responsibility owed when a session ends (P0-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupItem {
+    InputRelease,
+    PrivacyRestore,
+    FileCancel,
+}
+
+impl CleanupItem {
+    pub const ALL: [CleanupItem; 3] = [
+        CleanupItem::InputRelease,
+        CleanupItem::PrivacyRestore,
+        CleanupItem::FileCancel,
+    ];
+
+    /// How a failed item is recovered (retried via
+    /// [`Agent::retry_cleanup`]; completed items never repeat).
+    pub const fn recovery(self) -> &'static str {
+        match self {
+            CleanupItem::InputRelease => {
+                "retry release_all on the input backend; keys may still be pressed until it succeeds"
+            }
+            CleanupItem::PrivacyRestore => {
+                "retry privacy reconcile to the unlocked desired state; screen may still be off until it succeeds"
+            }
+            CleanupItem::FileCancel => {
+                "retry cancelling in-flight transfers; temp files remain until it succeeds"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupStatus {
+    Pending,
+    Done,
+    Failed {
+        error: AgentError,
+        recovery: &'static str,
+    },
+}
+
+/// Per-item cleanup ledger. Retained on the agent after a partial
+/// failure so no responsibility is lost with an early return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupReport {
+    entries: Vec<(CleanupItem, CleanupStatus)>,
+}
+
+impl CleanupReport {
+    fn new() -> Self {
+        Self {
+            entries: CleanupItem::ALL
+                .into_iter()
+                .map(|item| (item, CleanupStatus::Pending))
+                .collect(),
+        }
+    }
+
+    pub fn entries(&self) -> &[(CleanupItem, CleanupStatus)] {
+        &self.entries
+    }
+
+    pub fn status(&self, item: CleanupItem) -> Option<&CleanupStatus> {
+        self.entries
+            .iter()
+            .find(|(entry_item, _)| *entry_item == item)
+            .map(|(_, status)| status)
+    }
+
+    pub fn all_done(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|(_, status)| *status == CleanupStatus::Done)
+    }
+
+    fn set(&mut self, item: CleanupItem, status: CleanupStatus) {
+        if let Some(entry) = self.entries.iter_mut().find(|(i, _)| *i == item) {
+            entry.1 = status;
+        }
+    }
+
+    fn summary(&self) -> String {
+        self.entries
+            .iter()
+            .filter_map(|(item, status)| match status {
+                CleanupStatus::Failed { error, .. } => Some(format!("{item:?}: {error}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 pub struct Agent<C, I, E, S, P>
@@ -101,6 +200,7 @@ where
     limiter: FrameRateLimiter,
     gate: Option<InputGate>,
     state: AgentState,
+    cleanup: Option<CleanupReport>,
     heartbeats_sent: u64,
     frames_sent: u64,
     last_heartbeat_ms: Option<u64>,
@@ -134,6 +234,7 @@ where
             limiter,
             gate: None,
             state: AgentState::Idle,
+            cleanup: None,
             heartbeats_sent: 0,
             frames_sent: 0,
             last_heartbeat_ms: None,
@@ -150,6 +251,14 @@ where
 
     pub fn input_backend(&self) -> &I {
         &self.input
+    }
+
+    pub fn input_backend_mut(&mut self) -> &mut I {
+        &mut self.input
+    }
+
+    pub fn privacy_mut(&mut self) -> &mut PrivacyLock<S> {
+        &mut self.privacy
     }
 
     pub fn privacy(&self) -> &PrivacyLock<S> {
@@ -222,6 +331,7 @@ where
             )));
         }
         self.privacy.on_session_start(lock_required)?;
+        self.cleanup = None;
         self.gate = Some(InputGate::new(generation));
         self.encoder.reset();
         self.limiter.reset();
@@ -229,18 +339,105 @@ where
         Ok(())
     }
 
-    /// End the session cleanly: release inputs, restore the screen.
+    /// End the session cleanly: the close decision is unique and
+    /// immediate (state `Closing`, new operations refused), then
+    /// every cleanup sub-item is attempted and individually
+    /// recorded. A partial failure retains the ledger
+    /// ([`Agent::cleanup_report`]) and the agent stays `Closing`
+    /// until [`Agent::retry_cleanup`] completes the failed items;
+    /// completed items are never repeated.
     pub fn end_session(&mut self) -> AgentResult<()> {
-        if self.state != AgentState::InSession {
-            return Err(AgentError::State("no active session".into()));
+        match self.state {
+            AgentState::InSession | AgentState::Closing => self.close_session(),
+            _ => Err(AgentError::State("no active session".into())),
         }
-        if let Some(gate) = self.gate.as_mut() {
-            gate.close();
+    }
+
+    /// The retained cleanup ledger, if a close is in progress or
+    /// the last close left failed items (kept after full success
+    /// until the next session starts, for inspection).
+    pub fn cleanup_report(&self) -> Option<&CleanupReport> {
+        self.cleanup.as_ref()
+    }
+
+    /// Retry only the pending/failed cleanup items. Completed
+    /// items are not repeated. On full success the agent returns
+    /// to `Registered`.
+    pub fn retry_cleanup(&mut self) -> AgentResult<CleanupReport> {
+        if self.state != AgentState::Closing {
+            return Ok(self.cleanup.clone().unwrap_or_else(CleanupReport::new));
         }
-        self.gate = None;
-        self.input.release_all()?;
-        self.privacy.on_session_end()?;
-        self.state = AgentState::Registered;
+        self.run_cleanup()?;
+        Ok(self.cleanup.clone().expect("ledger exists while closing"))
+    }
+
+    fn close_session(&mut self) -> AgentResult<()> {
+        if self.state != AgentState::Closing {
+            // Unique close decision: stop new operations first.
+            self.state = AgentState::Closing;
+            if let Some(gate) = self.gate.as_mut() {
+                gate.close();
+            }
+            self.gate = None;
+            if self.cleanup.is_none() {
+                self.cleanup = Some(CleanupReport::new());
+            }
+        }
+        self.run_cleanup()
+    }
+
+    fn run_cleanup(&mut self) -> AgentResult<()> {
+        let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
+        for item in CleanupItem::ALL {
+            if report.status(item) == Some(&CleanupStatus::Done) {
+                continue;
+            }
+            let result = match item {
+                CleanupItem::InputRelease => self.input.release_all(),
+                CleanupItem::PrivacyRestore => self.restore_privacy(),
+                CleanupItem::FileCancel => {
+                    self.files.cancel_all_transfers();
+                    Ok(())
+                }
+            };
+            report.set(
+                item,
+                match result {
+                    Ok(()) => CleanupStatus::Done,
+                    Err(error) => CleanupStatus::Failed {
+                        error,
+                        recovery: item.recovery(),
+                    },
+                },
+            );
+        }
+        let all_done = report.all_done();
+        let summary = report.summary();
+        self.cleanup = Some(report);
+        if all_done {
+            self.state = AgentState::Registered;
+            Ok(())
+        } else {
+            // Stay Closing: no new session, responsibilities kept.
+            Err(AgentError::Cleanup(summary))
+        }
+    }
+
+    fn restore_privacy(&mut self) -> AgentResult<()> {
+        // One attempt per cleanup run; a failure is recorded and
+        // retried by retry_cleanup. A lock already Faulted at entry
+        // (fault predates the close, or a previous restore attempt
+        // failed) is recovered by reconciling to the unlocked
+        // desired state — on_session_end alone would not drive the
+        // screen from Faulted.
+        if self.privacy.state() == PrivacyState::Faulted {
+            if self.privacy.desired_locked() {
+                self.privacy.on_session_end()?;
+            }
+            self.privacy.reconcile()?;
+        } else {
+            self.privacy.on_session_end()?;
+        }
         Ok(())
     }
 
@@ -296,7 +493,23 @@ where
             Some(gate) => gate.on_transport_lost(),
             None => 0,
         };
-        let _ = self.input.release_all();
+        // A failed release is a retained responsibility, not a
+        // discarded error: it lands in the cleanup ledger and the
+        // eventual close retries it (a success is recorded Done
+        // and never repeated).
+        let release = self.input.release_all();
+        let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
+        report.set(
+            CleanupItem::InputRelease,
+            match release {
+                Ok(()) => CleanupStatus::Done,
+                Err(error) => CleanupStatus::Failed {
+                    error,
+                    recovery: CleanupItem::InputRelease.recovery(),
+                },
+            },
+        );
+        self.cleanup = Some(report);
         if self.state == AgentState::InSession {
             self.state = AgentState::TransportLost;
         }
@@ -310,6 +523,19 @@ where
         if self.state != AgentState::TransportLost {
             return Err(AgentError::State("not in transport-lost state".into()));
         }
+        // A retained failed input release must complete before new
+        // input is accepted (fail-closed); a completed one belongs
+        // to the old generation and the ledger resets for the new.
+        let release_failed = matches!(
+            self.cleanup
+                .as_ref()
+                .and_then(|r| r.status(CleanupItem::InputRelease)),
+            Some(CleanupStatus::Failed { .. })
+        );
+        if release_failed {
+            self.input.release_all()?;
+        }
+        self.cleanup = None;
         let gate = self
             .gate
             .as_mut()
@@ -324,16 +550,15 @@ where
         Ok(())
     }
 
-    /// Give up recovery: end the session, restore the screen.
+    /// Give up recovery: same unique close decision and cleanup
+    /// ledger as [`Agent::end_session`].
     pub fn abandon_session(&mut self) -> AgentResult<()> {
-        if let Some(gate) = self.gate.as_mut() {
-            gate.close();
+        match self.state {
+            AgentState::InSession | AgentState::TransportLost | AgentState::Closing => {
+                self.close_session()
+            }
+            AgentState::Idle | AgentState::Registered => Ok(()),
         }
-        self.gate = None;
-        self.input.release_all()?;
-        self.privacy.on_session_end()?;
-        self.state = AgentState::Registered;
-        Ok(())
     }
 }
 
@@ -441,7 +666,7 @@ struct ActiveSession {
     next_lease_renew: std::time::Instant,
     granted: Vec<Capability>,
     authorized: bool,
-    handshake_inbox: Option<std_mpsc::Sender<Vec<u8>>>,
+    handshake_inbox: Option<std_mpsc::SyncSender<Vec<u8>>>,
     handshake_done: Option<tokio::task::JoinHandle<()>>,
     authorized_rx: Option<tokio::sync::oneshot::Receiver<Vec<Capability>>>,
     upload: Option<UploadInProgress>,
@@ -511,11 +736,15 @@ where
     agent.register()?;
 
     // Control receiver pump: the main loop selects over this inbox
-    // plus the data channels and the frame tick.
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Message>();
+    // plus the data channels and the frame tick. Bounded (resource
+    // budget): a full inbox backpressures the pump, which stops
+    // reading the control channel, whose own bounded queue then
+    // backpressures the peer — memory stays capped either way.
+    const CONTROL_INBOX_CAPACITY: usize = 64;
+    let (control_tx, mut control_rx) = mpsc::channel::<Message>(CONTROL_INBOX_CAPACITY);
     tokio::spawn(async move {
         while let Ok(Some(message)) = control_recv.recv().await {
-            if control_tx.send(message).is_err() {
+            if control_tx.send(message).await.is_err() {
                 break;
             }
         }
@@ -552,7 +781,11 @@ where
                 if message.tag == TAG_HANDSHAKE_FRAME {
                     if let Some(session_state) = active.as_ref() {
                         if let Some(inbox) = &session_state.handshake_inbox {
-                            let _ = inbox.send(message.payload);
+                            // Bounded inbox: a flooding peer's excess
+                            // handshake frames are dropped (handshake
+                            // then fails closed) instead of growing
+                            // memory or blocking the runner.
+                            let _ = inbox.try_send(message.payload);
                         }
                     }
                     continue;
@@ -836,6 +1069,12 @@ async fn handle_offer<C, I, E, S, P>(
         w.finish()
     };
 
+    // A previous close with failed cleanup items gets a retry
+    // before this offer is judged: only a still-Closing agent (or
+    // an active session) is busy.
+    if agent.state() == AgentState::Closing {
+        let _ = agent.retry_cleanup();
+    }
     if active.is_some() || agent.state() != AgentState::Registered {
         let _ = send_qfct(control_send, reply(false, &[], "agent busy")).await;
         return;
@@ -863,7 +1102,10 @@ async fn handle_offer<C, I, E, S, P>(
     // Protocol handshake: DeviceServer verifies the credential
     // before `on_authorized` fires; desktop/input/file stay gated
     // until then.
-    let (inbox_tx, inbox_rx) = std_mpsc::channel::<Vec<u8>>();
+    // Bounded handshake inbox (resource budget): a legitimate
+    // handshake is a handful of frames; 16 is ample headroom.
+    const HANDSHAKE_INBOX_CAPACITY: usize = 16;
+    let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(HANDSHAKE_INBOX_CAPACITY);
     let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
     let device_server = DeviceServer::new(
         DeviceParams {

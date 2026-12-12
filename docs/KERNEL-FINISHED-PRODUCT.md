@@ -118,3 +118,25 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
   留 trait；大帧分块/瓦片编码 TODO。
 - **控制面 wire schema**：QFCT v1 未入 proto，待 schema 线冻结。
 - **剪贴板能力**：能力位存在，通道未实现。
+
+## 资源预算（P1-01 登记，2026-12-12 整改）
+
+所有事件/通知通道有界，满时策略明确，不靠消费者自觉：
+
+- **session 生命周期事件**：每 session 上限 128 条
+  （`SessionConfig::event_capacity`）。满时先淘汰最旧非关键事件
+  （通道开关、超限拒绝等诊断类），关键事件（Opened/TransportLost/
+  Recovering/Closed/InputDiscarded/ReleaseLogicalKeys）只在队列
+  全为关键事件时才淘汰最旧一条；淘汰/丢弃计数经
+  `Session::dropped_events` 可见，生命周期真相另由
+  `Session::state` 同步维护，不依赖消费者排空。
+- **agent 控制收件箱**：64 条，满时泵停读控制通道、背压传导到
+  对端有界发送队列。
+- **agent 握手收件箱**：16 条，满时丢弃多余握手帧（握手失败
+  关闭），不阻塞 runner、不无界增长。
+- **server**：无无界通道（watch/oneshot 天然有界）；会话资源
+  关闭分 Active/Closing/Draining/Released，排空完成前设备保持
+  busy、不报可用（P0-12）。
+- **agent 清理**：关闭决定唯一、新操作立即停；输入释放/隐私
+  恢复/文件取消逐项登记账本，部分失败保留责任与恢复方式，
+  重试只补失败项（P0-13）。
