@@ -595,7 +595,10 @@ use qfcore_protocol::signature::{
     device_kid_from_uncompressed_point, sign_device_proof, DeviceProofPayloadV1, DeviceProofPurpose,
 };
 use qfcore_protocol::Capability;
-use qfcore_session::wire::{msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
+use qfcore_session::wire::{
+    msg, Reader, Writer, DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_ENCODED_BYTES,
+    TAG_HANDSHAKE_FRAME,
+};
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
 use qfcore_transport::{QuicEndpoint, TestTls};
 use std::sync::mpsc as std_mpsc;
@@ -955,15 +958,51 @@ where
                             } else {
                                 frame.frame_seq.saturating_sub(1)
                             };
-                            let mut w = Writer::new(msg::DESKTOP_FRAME);
-                            w.u64(frame.frame_seq);
-                            w.u32(frame.width);
-                            w.u32(frame.height);
-                            w.bool(frame.keyframe);
-                            w.u64(base_seq);
-                            w.u8(1); // codec 1: XOR-delta + op-RLE
-                            w.bytes(&frame.payload);
-                            let _ = send_qfct(&desktop_send, w.finish()).await;
+                            if frame.payload.len() > MAX_DESKTOP_ENCODED_BYTES {
+                                // Over the unified encoded cap (P1-03):
+                                // drop whole, never truncate; next
+                                // frame goes out as a keyframe.
+                                agent.request_keyframe();
+                            } else if frame.payload.len() <= DESKTOP_CHUNK_DATA_MAX_BYTES {
+                                let mut w = Writer::new(msg::DESKTOP_FRAME);
+                                w.u64(frame.frame_seq);
+                                w.u32(frame.width);
+                                w.u32(frame.height);
+                                w.bool(frame.keyframe);
+                                w.u64(base_seq);
+                                w.u8(1); // codec 1: XOR-delta + op-RLE
+                                w.bytes(&frame.payload);
+                                let _ = send_qfct(&desktop_send, w.finish()).await;
+                            } else {
+                                // Oversize frame: chunk it (P1-03).
+                                // Chunks ride the same bounded
+                                // drop-oldest desktop queue; a lost
+                                // chunk abandons the frame whole at
+                                // the receiver, which then requests
+                                // a keyframe.
+                                let total = frame.payload.len();
+                                let count = total.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
+                                for (index, part) in frame
+                                    .payload
+                                    .chunks(DESKTOP_CHUNK_DATA_MAX_BYTES)
+                                    .enumerate()
+                                {
+                                    let mut w = Writer::new(msg::DESKTOP_FRAME_CHUNK);
+                                    w.u64(frame.frame_seq);
+                                    w.u32(frame.width);
+                                    w.u32(frame.height);
+                                    w.bool(frame.keyframe);
+                                    w.u64(base_seq);
+                                    w.u8(1); // codec 1: XOR-delta + op-RLE
+                                    w.u32(index as u32);
+                                    w.u32(count as u32);
+                                    w.u32(total as u32);
+                                    w.bytes(part);
+                                    if send_qfct(&desktop_send, w.finish()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         Ok(None) => {}
                         Err(_) => {

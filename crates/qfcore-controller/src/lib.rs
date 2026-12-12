@@ -15,8 +15,8 @@
 //! defined yet; `ServerAuth` carries the account id and an optional
 //! issued credential, and the server authorizer decides. TLS
 //! currently uses the transport crate's pinned-certificate `TestTls`
-//! shape. TODO(codec): desktop tiling / real video codec for frames
-//! over the 1 MiB transport cap; see `frame_codec`.
+//! shape. Oversize desktop frames are chunked (P1-03); see
+//! `frame_codec`.
 
 /// Display mapping: the protocol crate's model, re-exported.
 pub use qfcore_protocol::display_compat;
@@ -48,7 +48,9 @@ use qfcore_session::wire::{msg, Reader, WireError, Writer, TAG_HANDSHAKE_FRAME};
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
 
-use frame_codec::{DecodedFrame, EncodedFrame, FrameDecoder, FrameSink};
+use frame_codec::{
+    DecodedFrame, EncodedFrame, FrameChunk, FrameDecoder, FrameReassembler, FrameSink,
+};
 
 pub use qfcore_session::wire::{DeviceInfo, RemoteEntry};
 
@@ -508,6 +510,7 @@ impl Controller {
                 send: desktop_send,
                 recv: desktop_recv,
                 decoder: FrameDecoder::new(),
+                reassembler: FrameReassembler::new(),
             },
             input: InputChannel::new(input_send, display_set),
             file: FileChannel {
@@ -596,10 +599,14 @@ pub struct DesktopChannel {
     send: ChannelSender,
     recv: ChannelReceiver,
     decoder: FrameDecoder,
+    reassembler: FrameReassembler,
 }
 impl DesktopChannel {
     pub fn decoder(&self) -> &FrameDecoder {
         &self.decoder
+    }
+    pub fn reassembler(&self) -> &FrameReassembler {
+        &self.reassembler
     }
     pub async fn request_keyframe(&mut self) -> Result<()> {
         let mut w = Writer::new(msg::KEYFRAME_REQ);
@@ -607,36 +614,82 @@ impl DesktopChannel {
         send_msg(&self.send, w.finish()).await
     }
     /// Receive and decode the next frame, delivering it to `sink`.
-    /// On `FrameGap` the caller should `request_keyframe()`.
+    /// Chunked frames (P1-03) are reassembled first; an incomplete
+    /// frame superseded by a newer seq surfaces as `FrameGap` and
+    /// the caller should `request_keyframe()` — a partial picture
+    /// is never delivered.
     pub async fn next_frame(&mut self, sink: &mut dyn FrameSink) -> Result<DecodedFrame> {
-        let bytes = recv_msg(&mut self.recv).await?;
-        let (kind, mut r) = Reader::new(&bytes)?;
-        expect_not_error(kind, &mut r)?;
-        if kind != msg::DESKTOP_FRAME {
-            return Err(ControllerError::decode(format!(
-                "expected DESKTOP_FRAME, got {kind}"
-            )));
+        loop {
+            let bytes = recv_msg(&mut self.recv).await?;
+            let (kind, mut r) = Reader::new(&bytes)?;
+            expect_not_error(kind, &mut r)?;
+            let encoded = match kind {
+                msg::DESKTOP_FRAME => {
+                    let seq = r.u64()?;
+                    let width = r.u32()?;
+                    let height = r.u32()?;
+                    let keyframe = r.bool()?;
+                    let base = r.u64()?;
+                    let codec = r.u8()?;
+                    let payload = r.bytes()?;
+                    r.finish()?;
+                    if payload.len() > wire::MAX_DESKTOP_ENCODED_BYTES {
+                        return Err(ControllerError::decode(format!(
+                            "desktop frame payload {} over encoded cap",
+                            payload.len()
+                        )));
+                    }
+                    EncodedFrame {
+                        seq,
+                        width,
+                        height,
+                        keyframe,
+                        base_seq: if base == u64::MAX { None } else { Some(base) },
+                        codec,
+                        payload,
+                    }
+                }
+                msg::DESKTOP_FRAME_CHUNK => {
+                    let seq = r.u64()?;
+                    let width = r.u32()?;
+                    let height = r.u32()?;
+                    let keyframe = r.bool()?;
+                    let base = r.u64()?;
+                    let codec = r.u8()?;
+                    let chunk_index = r.u32()?;
+                    let chunk_count = r.u32()?;
+                    let total_payload_len = r.u32()?;
+                    let payload = r.bytes()?;
+                    r.finish()?;
+                    let chunk = FrameChunk {
+                        seq,
+                        width,
+                        height,
+                        keyframe,
+                        base_seq: if base == u64::MAX { None } else { Some(base) },
+                        codec,
+                        chunk_index: u16::try_from(chunk_index)
+                            .map_err(|_| ControllerError::decode("frame chunk_index over u16"))?,
+                        chunk_count: u16::try_from(chunk_count)
+                            .map_err(|_| ControllerError::decode("frame chunk_count over u16"))?,
+                        total_payload_len,
+                        payload,
+                    };
+                    match self.reassembler.push(chunk)? {
+                        Some(frame) => frame,
+                        None => continue,
+                    }
+                }
+                _ => {
+                    return Err(ControllerError::decode(format!(
+                        "expected DESKTOP_FRAME, got {kind}"
+                    )));
+                }
+            };
+            let decoded = self.decoder.decode(&encoded)?;
+            sink.on_frame(&decoded);
+            return Ok(decoded);
         }
-        let seq = r.u64()?;
-        let width = r.u32()?;
-        let height = r.u32()?;
-        let keyframe = r.bool()?;
-        let base = r.u64()?;
-        let codec = r.u8()?;
-        let payload = r.bytes()?;
-        r.finish()?;
-        let encoded = EncodedFrame {
-            seq,
-            width,
-            height,
-            keyframe,
-            base_seq: if base == u64::MAX { None } else { Some(base) },
-            codec,
-            payload,
-        };
-        let decoded = self.decoder.decode(&encoded)?;
-        sink.on_frame(&decoded);
-        Ok(decoded)
     }
 }
 

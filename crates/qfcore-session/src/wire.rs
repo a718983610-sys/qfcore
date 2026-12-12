@@ -58,7 +58,19 @@
 //! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
 //! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
 //! 30 SESSION_CLOSED  {reason}   (server -> both ends: session is over)
+//! 31 LEASE_RENEW_REQ {session_id, generation}
+//! 32 LEASE_RENEW_OK  {session_id, lease_ms}
+//! 33 DESKTOP_FRAME_CHUNK {seq, width, height, keyframe, base_seq,
+//!                      codec, chunk_index, chunk_count,
+//!                      total_payload_len, payload}
 //! ```
+//! Frames whose encoded payload fits one message keep the legacy
+//! DESKTOP_FRAME shape; larger frames (P1-03) are split into
+//! DESKTOP_FRAME_CHUNK messages of at most
+//! [`DESKTOP_CHUNK_DATA_MAX_BYTES`] payload bytes each. The receiver
+//! reassembles by (seq, chunk_index); an incomplete frame superseded
+//! by a newer seq is discarded whole — never decoded partially — and
+//! recovery is a keyframe request.
 //! File paths are strings interpreted by the agent against its
 //! allow-list roots (relative paths resolve under a root; see the
 //! agent file service). Desktop codec 1 payload is the agent's
@@ -116,7 +128,24 @@ pub mod msg {
     /// Server -> agent: lease renewed {session_id, lease_ms}.
     /// The agent caps lease_ms at its local 30 s maximum.
     pub const LEASE_RENEW_OK: u8 = 32;
+    /// Agent -> controller: one chunk of an oversize desktop frame
+    /// (P1-03); see module docs.
+    pub const DESKTOP_FRAME_CHUNK: u8 = 33;
 }
+
+/// Unified desktop-frame memory budget (P1-03), shared by agent,
+/// relay-agnostic wire validation and controller so the three caps
+/// cannot drift apart: decoded BGRA, encoded payload, per-message
+/// chunk data. A frame exceeding the encoded cap is dropped whole
+/// by the sender (keyframe requested); a receiver rejects chunk
+/// headers declaring more before allocating.
+pub const MAX_DESKTOP_RAW_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_DESKTOP_ENCODED_BYTES: usize = 72 * 1024 * 1024;
+/// Per-chunk payload cap: half the 1 MiB envelope, leaving ample
+/// room for QFCT + session headers inside one message.
+pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize = 512 * 1024;
+pub const MAX_DESKTOP_CHUNKS: usize =
+    MAX_DESKTOP_ENCODED_BYTES.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
 
 /// QFCT decode failure class, mapped to PROTOCOL-v1 §8 semantics.
 /// Unknown types/fields and version mismatch are rejected, never
@@ -268,10 +297,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=32). Unknown types
+/// True for defined QFCT v1 message types (1..=33). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::LEASE_RENEW_OK
+    kind >= msg::AUTH_REQ && kind <= msg::DESKTOP_FRAME_CHUNK
 }
 
 impl<'a> Reader<'a> {
