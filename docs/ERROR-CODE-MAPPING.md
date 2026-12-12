@@ -79,7 +79,12 @@ IncompatibleVersion→INCOMPATIBLE_VERSION。
 Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；
 Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
 InputClosed/State/Cleanup→SESSION_EXPIRED（Closed 终态/清理账本）；
-Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST。
+Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST；
+Clipboard→CLIPBOARD_UNAVAILABLE（QFCT 扩展码，P1-06）。
+剪贴板 runner 拒绝码：无对应方向能力→UNAUTHORIZED（扩展码）；
+保留格式（图片/文件列表）未实现→CLIPBOARD_FORMAT_UNSUPPORTED
+（扩展码）；文本超 256 KiB 上限→FRAME_TOO_LARGE（§8）；
+非 UTF-8 文本→MALFORMED_FRAME（§8）。
 文件 `FileFailure`：Policy（授权）→POLICY_DENIED；
 Integrity（完整性）→MALFORMED_FRAME；Resource（资源/状态）→SESSION_EXPIRED；
 Io→ERROR_CODE_UNSPECIFIED（本地）；Protocol（结构）→MALFORMED_FRAME。

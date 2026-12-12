@@ -58,7 +58,20 @@
 //! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
 //! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
 //! 30 SESSION_CLOSED  {reason}   (server -> both ends: session is over)
+//! 31 LEASE_RENEW_REQ {session_id, generation}
+//! 32 LEASE_RENEW_OK  {session_id, lease_ms}
+//! 33 CLIPBOARD_GET_REQ {format}
+//! 34 CLIPBOARD_SET_REQ {format, data}
+//! 35 CLIPBOARD_DATA    {format, data}
+//! 36 CLIPBOARD_SET_OK  {}
 //! ```
+//! Clipboard messages ride the file channel (relayed end-to-end,
+//! 1 MiB cap; the control channel terminates at the server).
+//! Read and write are independent capabilities
+//! (`clipboard.read` / `clipboard.write`); format 1 = UTF-8 text
+//! (implemented, capped at [`CLIPBOARD_TEXT_MAX_BYTES`]), formats
+//! 2 (image) and 3 (file list) are reserved and explicitly refused
+//! with `CLIPBOARD_FORMAT_UNSUPPORTED` until implemented.
 //! File paths are strings interpreted by the agent against its
 //! allow-list roots (relative paths resolve under a root; see the
 //! agent file service). Desktop codec 1 payload is the agent's
@@ -116,7 +129,33 @@ pub mod msg {
     /// Server -> agent: lease renewed {session_id, lease_ms}.
     /// The agent caps lease_ms at its local 30 s maximum.
     pub const LEASE_RENEW_OK: u8 = 32;
+    /// Controller -> agent: read clipboard {format} (file channel;
+    /// needs `clipboard.read`).
+    pub const CLIPBOARD_GET_REQ: u8 = 33;
+    /// Controller -> agent: write clipboard {format, data}
+    /// (file channel; needs `clipboard.write`).
+    pub const CLIPBOARD_SET_REQ: u8 = 34;
+    /// Agent -> controller: clipboard contents {format, data}.
+    pub const CLIPBOARD_DATA: u8 = 35;
+    /// Agent -> controller: clipboard write applied.
+    pub const CLIPBOARD_SET_OK: u8 = 36;
 }
+
+/// Clipboard content formats. Only text is implemented; image and
+/// file-list values are reserved so peers can probe them and get an
+/// explicit `CLIPBOARD_FORMAT_UNSUPPORTED`, never a silent ignore.
+pub mod clipboard_format {
+    pub const TEXT: u8 = 1;
+    pub const IMAGE: u8 = 2;
+    pub const FILE_LIST: u8 = 3;
+}
+
+/// Hard cap on clipboard text, both directions. Larger content
+/// belongs on the file channel as a transfer, not the clipboard
+/// (QFCORE-AI-001). Enforced by the agent on read and write and
+/// pre-checked by the controller on write; refusal code is
+/// `FRAME_TOO_LARGE`.
+pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 256 * 1024;
 
 /// QFCT decode failure class, mapped to PROTOCOL-v1 §8 semantics.
 /// Unknown types/fields and version mismatch are rejected, never
@@ -268,10 +307,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=32). Unknown types
+/// True for defined QFCT v1 message types (1..=36). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::LEASE_RENEW_OK
+    kind >= msg::AUTH_REQ && kind <= msg::CLIPBOARD_SET_OK
 }
 
 impl<'a> Reader<'a> {

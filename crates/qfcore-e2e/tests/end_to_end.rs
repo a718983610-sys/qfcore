@@ -21,7 +21,7 @@ use qfcore_agent::codec::DiffRleEncoder;
 use qfcore_agent::files::{AllowlistPathPolicy, FileService};
 use qfcore_agent::input::{InputBackend, InputEvent as AgentInputEvent, MockInputBackend};
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock};
-use qfcore_agent::{run_session, Agent, AgentConfig, AgentIdentity};
+use qfcore_agent::{run_session, Agent, AgentConfig, AgentIdentity, MockClipboard};
 use qfcore_controller::display_compat::{DisplayId, LogicalPoint};
 use qfcore_controller::frame_codec::DecodedFrame;
 use qfcore_controller::{Controller, DownloadState, InputEvent, ServerAuth};
@@ -37,6 +37,8 @@ const ALL_CAPS: &[Capability] = &[
     Capability::InputPointer,
     Capability::FileRead,
     Capability::FileWrite,
+    Capability::ClipboardRead,
+    Capability::ClipboardWrite,
 ];
 
 /// Input backend that records into shared state the test can read
@@ -76,9 +78,11 @@ fn start_server() -> ServerHandle {
 async fn start_agent(
     handle: &ServerHandle,
     root: PathBuf,
-) -> (SharedInput, tokio::task::JoinHandle<()>) {
+) -> (SharedInput, MockClipboard, tokio::task::JoinHandle<()>) {
     let input = SharedInput::default();
     let input_clone = input.clone();
+    let clipboard = MockClipboard::with_text("seed-clipboard");
+    let clipboard_clone = clipboard.clone();
     let (agent_side, server_side) = Session::pair_memory(SessionConfig::default());
     handle.serve_session(server_side);
     let task = tokio::spawn(async move {
@@ -96,6 +100,7 @@ async fn start_agent(
             DiffRleEncoder::new(),
             PrivacyLock::new(MockScreenPower::default()),
             FileService::new(policy),
+            clipboard_clone,
         )
         .expect("agent");
         let identity = AgentIdentity {
@@ -111,7 +116,7 @@ async fn start_agent(
             .iter()
             .any(|d| d.device_id == "dev-1" && d.online)
         {
-            return (input, task);
+            return (input, clipboard, task);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -150,6 +155,7 @@ fn seed_files(root: &Path) {
 async fn exercise_flow(
     handle: &ServerHandle,
     input: &SharedInput,
+    clipboard: &MockClipboard,
     root: &Path,
     mut controller: Controller,
     mut bob: Controller,
@@ -350,6 +356,48 @@ async fn exercise_flow(
         "got {err}"
     );
 
+    // Clipboard (P1-06): read seeded text, write new text (agent
+    // mock proves it landed), reserved format and oversize are
+    // explicit refusals with distinct codes.
+    let text = session.clipboard_get_text().await.expect("clipboard get");
+    assert_eq!(text, "seed-clipboard");
+    session
+        .clipboard_set_text("from-controller")
+        .await
+        .expect("clipboard set");
+    assert_eq!(clipboard.text(), "from-controller");
+    assert_eq!(
+        session
+            .clipboard_get_text()
+            .await
+            .expect("clipboard re-get"),
+        "from-controller"
+    );
+    let err = session
+        .file
+        .clipboard_get_format(2) // image: reserved, not implemented
+        .await
+        .expect_err("image format must be refused");
+    assert_eq!(err.code(), "CLIPBOARD_FORMAT_UNSUPPORTED", "got {err}");
+    let oversize = vec![b'a'; qfcore_session::wire::CLIPBOARD_TEXT_MAX_BYTES + 1];
+    let err = session
+        .file
+        .clipboard_set_format(1, &oversize)
+        .await
+        .expect_err("oversize clipboard write must be refused by the agent");
+    assert_eq!(err.code(), "FRAME_TOO_LARGE", "got {err}");
+    assert_eq!(
+        clipboard.text(),
+        "from-controller",
+        "refused write must not land"
+    );
+    // Controller-side pre-check refuses over-cap text locally.
+    let err = session
+        .clipboard_set_text(&"a".repeat(qfcore_session::wire::CLIPBOARD_TEXT_MAX_BYTES + 1))
+        .await
+        .expect_err("local oversize pre-check");
+    assert_eq!(err.code(), "POLICY_DENIED", "got {err}");
+
     // Clean close frees the device.
     tokio::time::timeout(Duration::from_secs(10), session.close())
         .await
@@ -363,6 +411,58 @@ async fn exercise_flow(
     }
     assert_eq!(handle.active_sessions(), 0);
     assert!(!handle.list_devices()[0].busy);
+
+    // Clipboard directions are independent capabilities: a
+    // read-only session cannot write, a write-only session
+    // cannot read; both refusals are UNAUTHORIZED.
+    // Fresh controller connections: the previous session's
+    // SESSION_CLOSED notice is still queued on the old control
+    // channel and must not poison the next open.
+    let mut alice2 = connect_controller(handle, "alice").await;
+    let mut read_only = tokio::time::timeout(
+        Duration::from_secs(10),
+        alice2.open_session("dev-1", &[Capability::ClipboardRead]),
+    )
+    .await
+    .expect("read-only open within timeout")
+    .expect("read-only open");
+    assert_eq!(
+        read_only.clipboard_get_text().await.expect("read-only get"),
+        "from-controller"
+    );
+    let err = read_only
+        .clipboard_set_text("must-not-land")
+        .await
+        .expect_err("read-only session must not write clipboard");
+    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+    assert_eq!(clipboard.text(), "from-controller");
+    read_only.close().await.expect("read-only close");
+    for _ in 0..100 {
+        if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut alice3 = connect_controller(handle, "alice").await;
+    let mut write_only = tokio::time::timeout(
+        Duration::from_secs(10),
+        alice3.open_session("dev-1", &[Capability::ClipboardWrite]),
+    )
+    .await
+    .expect("write-only open within timeout")
+    .expect("write-only open");
+    let err = write_only
+        .clipboard_get_text()
+        .await
+        .expect_err("write-only session must not read clipboard");
+    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+    write_only
+        .clipboard_set_text("write-only-ok")
+        .await
+        .expect("write-only set");
+    assert_eq!(clipboard.text(), "write-only-ok");
+    write_only.close().await.expect("write-only close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -370,10 +470,10 @@ async fn end_to_end_in_process() {
     let root = temp_root("main");
     seed_files(&root);
     let handle = start_server();
-    let (input, agent_task) = start_agent(&handle, root.clone()).await;
+    let (input, clipboard, agent_task) = start_agent(&handle, root.clone()).await;
     let controller = connect_controller(&handle, "alice").await;
     let bob = connect_controller(&handle, "bob").await;
-    exercise_flow(&handle, &input, &root, controller, bob).await;
+    exercise_flow(&handle, &input, &clipboard, &root, controller, bob).await;
     agent_task.abort();
     handle.shutdown();
 }
@@ -424,6 +524,8 @@ async fn end_to_end_quic_loopback() {
 
     let input = SharedInput::default();
     let input_clone = input.clone();
+    let clipboard = MockClipboard::with_text("seed-clipboard");
+    let clipboard_clone = clipboard.clone();
     let agent_root = root.clone();
     let agent_task = tokio::spawn(async move {
         let mut config = AgentConfig::new(addr, "Desk PC");
@@ -441,6 +543,7 @@ async fn end_to_end_quic_loopback() {
             DiffRleEncoder::new(),
             PrivacyLock::new(MockScreenPower::default()),
             FileService::new(policy),
+            clipboard_clone,
         )
         .expect("agent");
         let identity = AgentIdentity {
@@ -481,7 +584,7 @@ async fn end_to_end_quic_loopback() {
     )
     .await
     .expect("bob connect");
-    exercise_flow(&handle, &input, &root, controller, bob).await;
+    exercise_flow(&handle, &input, &clipboard, &root, controller, bob).await;
     agent_task.abort();
     handle.shutdown();
 }

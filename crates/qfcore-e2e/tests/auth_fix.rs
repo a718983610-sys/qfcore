@@ -96,6 +96,7 @@ async fn start_agent(
             DiffRleEncoder::new(),
             PrivacyLock::new(MockScreenPower::default()),
             FileService::new(policy),
+            qfcore_agent::MockClipboard::new(),
         )
         .expect("agent");
         let device_key = if wrong_key {

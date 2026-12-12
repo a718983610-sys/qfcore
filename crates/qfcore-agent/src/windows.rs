@@ -713,6 +713,21 @@ extern "system" {
     fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn OpenClipboard(hwnd: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> *mut c_void;
+    fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    fn GlobalSize(mem: *mut c_void) -> usize;
 }
 
 fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
@@ -984,5 +999,109 @@ impl ScreenPowerBackend for WindowsScreenPower {
 
     fn is_screen_on(&mut self) -> Result<bool, PrivacyError> {
         Ok(self.on)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard (P1-06): CF_UNICODETEXT via the Win32 clipboard API.
+// UNVERIFIED like the rest of this module (cfg(windows) only,
+// never compiled/run on Windows in this line; CI compiles it).
+// ---------------------------------------------------------------------------
+
+use crate::clipboard::ClipboardBackend;
+
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
+
+pub struct WindowsClipboard;
+
+impl WindowsClipboard {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for WindowsClipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn clipboard_err(what: &str) -> AgentError {
+    AgentError::Clipboard(format!("{what} failed"))
+}
+
+/// RAII close: the clipboard must be closed on every path, or
+/// every other application is locked out of it.
+struct ClipboardGuard;
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+fn open_clipboard() -> AgentResult<ClipboardGuard> {
+    // Null owner window: the agent has no window of its own.
+    if unsafe { OpenClipboard(null_mut()) } == 0 {
+        return Err(clipboard_err("OpenClipboard"));
+    }
+    Ok(ClipboardGuard)
+}
+
+impl ClipboardBackend for WindowsClipboard {
+    fn read_text(&mut self) -> AgentResult<String> {
+        let _guard = open_clipboard()?;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return Ok(String::new());
+            }
+            let mem = GetClipboardData(CF_UNICODETEXT);
+            if mem.is_null() {
+                return Err(clipboard_err("GetClipboardData"));
+            }
+            let ptr = GlobalLock(mem) as *const u16;
+            if ptr.is_null() {
+                return Err(clipboard_err("GlobalLock"));
+            }
+            let max_units = GlobalSize(mem) / 2;
+            let mut len = 0usize;
+            while len < max_units && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let units = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16(units)
+                .map_err(|_| clipboard_err("clipboard text is not valid UTF-16"));
+            GlobalUnlock(mem);
+            text
+        }
+    }
+
+    fn write_text(&mut self, text: &str) -> AgentResult<()> {
+        let _guard = open_clipboard()?;
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return Err(clipboard_err("EmptyClipboard"));
+            }
+            let mem = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+            if mem.is_null() {
+                return Err(clipboard_err("GlobalAlloc"));
+            }
+            let ptr = GlobalLock(mem) as *mut u16;
+            if ptr.is_null() {
+                GlobalFree(mem);
+                return Err(clipboard_err("GlobalLock"));
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+            GlobalUnlock(mem);
+            // On success the system owns `mem`; on failure we do.
+            if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                GlobalFree(mem);
+                return Err(clipboard_err("SetClipboardData"));
+            }
+            Ok(())
+        }
     }
 }
