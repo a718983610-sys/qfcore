@@ -126,6 +126,11 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    // P0-03: test keys only in explicit development mode.
+    if let Err(message) = qfcore_protocol::dev_mode::test_keys_allowed(true) {
+        eprintln!("qfcore-agent: {message}");
+        return ExitCode::from(2);
+    }
     let identity = AgentIdentity {
         device_key: qfcore_protocol::signature::test_device_signing_key(),
         issuer_verifying_key: ed25519_dalek::SigningKey::from_bytes(

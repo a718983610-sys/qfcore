@@ -110,6 +110,12 @@ pub mod msg {
     pub const OFFER_RESPONSE: u8 = 28;
     pub const SESSION_CLOSE: u8 = 29;
     pub const SESSION_CLOSED: u8 = 30;
+    /// Agent -> server: renew the active session lease
+    /// {session_id, generation} (P0-09; every 10 s).
+    pub const LEASE_RENEW_REQ: u8 = 31;
+    /// Server -> agent: lease renewed {session_id, lease_ms}.
+    /// The agent caps lease_ms at its local 30 s maximum.
+    pub const LEASE_RENEW_OK: u8 = 32;
 }
 
 /// QFCT decode failure. Detail strings are log-safe (no payload echo).

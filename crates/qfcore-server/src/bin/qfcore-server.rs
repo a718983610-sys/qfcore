@@ -38,6 +38,7 @@ struct Args {
     issuer_seed_file: Option<PathBuf>,
     cert_out: PathBuf,
     test_keys: bool,
+    state_file: Option<PathBuf>,
     allow: Vec<String>,
     bandwidth: Option<u64>,
 }
@@ -51,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
     let mut bandwidth = None;
     let mut cert_out = PathBuf::from("qfcore-server-cert.der");
     let mut test_keys = false;
+    let mut state_file = None;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| {
@@ -73,6 +75,7 @@ fn parse_args() -> Result<Args, String> {
             "--allow" => allow.push(value("--allow")?),
             "--cert-out" => cert_out = PathBuf::from(value("--cert-out")?),
             "--test-keys" => test_keys = true,
+            "--state-file" => state_file = Some(PathBuf::from(value("--state-file")?)),
             "--bandwidth-bytes-per-sec" => {
                 bandwidth = Some(
                     value("--bandwidth-bytes-per-sec")?
@@ -103,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
         issuer_seed_file,
         cert_out,
         test_keys,
+        state_file,
         allow,
         bandwidth,
     })
@@ -146,6 +150,12 @@ fn parse_allow(entry: &str, authorizer: &mut AllowlistAuthorizer) -> Result<(), 
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    // P0-03 test-key isolation: --test-keys only in explicit
+    // development mode (debug build + QFCORE_DEV_MODE=1); normal
+    // operation refuses the public test issuer seed.
+    if args.test_keys {
+        qfcore_protocol::dev_mode::test_keys_allowed(true)?;
+    }
     let (tls, seed) = if args.test_keys {
         let tls = TestTls::generate().map_err(|e| format!("test TLS: {e}"))?;
         std::fs::write(&args.cert_out, tls.to_parts().0)
@@ -170,6 +180,7 @@ fn run() -> Result<(), String> {
         let seed: [u8; 32] = seed
             .try_into()
             .map_err(|_| "issuer seed file must be exactly 32 raw bytes".to_string())?;
+        qfcore_protocol::dev_mode::reject_test_issuer_seed(&seed)?;
         (tls, seed)
     };
     let mut authorizer = AllowlistAuthorizer::new();
@@ -189,6 +200,14 @@ fn run() -> Result<(), String> {
             Arc::new(authorizer),
         );
         config.verbose_logs = true;
+        // Durable registry + revocations (P0-02/P0-10). Without a
+        // state file the registry is ephemeral; warn loudly.
+        match &args.state_file {
+            Some(path) => config.state_path = Some(path.clone()),
+            None => eprintln!(
+                "{{\"event\":\"warning\",\"detail\":\"no --state-file: registry and revocations will not survive restart\"}}"
+            ),
+        }
         if let Some(bandwidth) = args.bandwidth {
             config.session_bandwidth_bytes_per_sec = bandwidth;
         }

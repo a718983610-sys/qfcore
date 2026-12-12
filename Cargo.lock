@@ -1134,6 +1134,7 @@ name = "qfcore-e2e"
 version = "0.1.0-alpha"
 dependencies = [
  "ed25519-dalek",
+ "p256",
  "qfcore-agent",
  "qfcore-controller",
  "qfcore-protocol",

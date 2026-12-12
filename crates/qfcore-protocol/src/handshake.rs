@@ -409,32 +409,14 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// One fresh 16-byte challenge nonce.
+/// One fresh 16-byte challenge nonce from the OS CSPRNG.
 ///
-/// Reads the OS CSPRNG (`/dev/urandom`); if that is unavailable, falls
-/// back to a time-seeded xorshift (experiment only — the fallback is
-/// NOT production randomness and the examples log when it is used).
-/// Tests pass fixed nonces explicitly and never call this.
-pub fn random_challenge() -> [u8; 16] {
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let mut nonce = [0u8; 16];
-        if file.read_exact(&mut nonce).is_ok() {
-            return nonce;
-        }
-    }
-    let mut state = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9);
-    let mut nonce = [0u8; 16];
-    for chunk in nonce.as_chunks_mut::<8>().0 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        chunk.copy_from_slice(&state.to_be_bytes());
-    }
-    nonce
+/// Fail-closed (total-review P0-03): if the OS CSPRNG is
+/// unavailable this returns an error and NO challenge / credential /
+/// session identity may be minted from a predictable fallback. The
+/// former time-seeded xorshift fallback is deleted.
+pub fn random_challenge() -> std::io::Result<[u8; 16]> {
+    Ok(crate::nonce::Nonce128::try_random()?.0)
 }
 
 // ---------------------------------------------------------------------------
