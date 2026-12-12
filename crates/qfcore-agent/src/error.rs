@@ -94,6 +94,10 @@ pub enum AgentError {
     /// Operation attempted in the wrong agent/session state; a
     /// Closed session is terminal (`SESSION_EXPIRED`).
     State(String),
+    /// Continuous per-operation authorization denial (P0-04):
+    /// expiry / revocation / stale generation / missing capability
+    /// stay distinct (see `authz::AuthzDeny`).
+    Unauthorized(crate::authz::AuthzDeny),
     /// Session cleanup partially failed; the per-item ledger is
     /// retained on the agent (`cleanup_report`) for retry.
     Cleanup(String),
@@ -118,6 +122,7 @@ impl AgentError {
             AgentError::Privacy(_) => "PRIVACY_LOCK",
             AgentError::Transport(_) => "TRANSPORT",
             AgentError::State(_) => "STATE",
+            AgentError::Unauthorized(_) => "UNAUTHORIZED",
             AgentError::Cleanup(_) => "CLEANUP",
         }
     }
@@ -136,6 +141,7 @@ impl AgentError {
             }
             AgentError::File(f) => f.protocol_code(),
             AgentError::Privacy(_) => "POLICY_DENIED",
+            AgentError::Unauthorized(deny) => deny.protocol_code(),
             AgentError::Transport(_) => "TRANSPORT_LOST",
         }
     }
@@ -153,6 +159,7 @@ impl fmt::Display for AgentError {
             | AgentError::Transport(d)
             | AgentError::State(d)
             | AgentError::Cleanup(d) => d,
+            AgentError::Unauthorized(deny) => deny.reason(),
             AgentError::File(failure) => failure.detail(),
         };
         write!(f, "{}: {detail}", self.reason())

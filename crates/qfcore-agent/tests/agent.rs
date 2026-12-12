@@ -13,6 +13,35 @@ use qfcore_agent::files::{
 use qfcore_agent::input::{InputEvent, KeyCode, MockInputBackend, MouseButton, SequencedInput};
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock, PrivacyState};
 use qfcore_agent::{Agent, AgentConfig, AgentState};
+use qfcore_protocol::Capability;
+
+const ALL_CAPS: [Capability; 7] = [
+    Capability::ViewDesktop,
+    Capability::InputKeyboard,
+    Capability::InputPointer,
+    Capability::ClipboardRead,
+    Capability::ClipboardWrite,
+    Capability::FileRead,
+    Capability::FileWrite,
+];
+
+/// Accept + handshake-authorize at t=0 with every grantable cap.
+fn accept_authorized(
+    agent: &mut Agent<
+        MockCaptureBackend,
+        MockInputBackend,
+        DiffRleEncoder,
+        MockScreenPower,
+        AllowlistPathPolicy,
+    >,
+    generation: u64,
+    lock_required: bool,
+) {
+    agent
+        .accept_session([1; 16], generation, lock_required, 0)
+        .unwrap();
+    agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
+}
 use qfcore_protocol::file_transfer::Manifest;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -58,7 +87,7 @@ fn desktop_loop_frame_flow_is_pixel_exact_and_rate_limited() {
     let root = temp_root("frames");
     let mut agent = make_agent(&root);
     agent.register().unwrap();
-    agent.accept_session(1, false).unwrap();
+    accept_authorized(&mut agent, 1, false);
 
     let mut decoder = DiffRleDecoder::new();
     let mut capture = MockCaptureBackend::new();
@@ -106,33 +135,42 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
     let root = temp_root("input");
     let mut agent = make_agent(&root);
     agent.register().unwrap();
-    agent.accept_session(1, false).unwrap();
+    accept_authorized(&mut agent, 1, false);
 
     agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 1,
-            event: InputEvent::MouseMove { x: 120, y: 45 },
-        })
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 1,
+                event: InputEvent::MouseMove { x: 120, y: 45 },
+            },
+            0,
+        )
         .unwrap();
     agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 2,
-            event: InputEvent::MouseButton {
-                button: MouseButton::Left,
-                down: true,
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 2,
+                event: InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                },
             },
-        })
+            0,
+        )
         .unwrap();
     agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 3,
-            event: InputEvent::Combo {
-                keys: vec![KeyCode::CONTROL, KeyCode::letter('C')],
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 3,
+                event: InputEvent::Combo {
+                    keys: vec![KeyCode::CONTROL, KeyCode::letter('C')],
+                },
             },
-        })
+            0,
+        )
         .unwrap();
     assert_eq!(agent.input_backend().pointer, (120, 45));
     assert_eq!(agent.input_backend().events.len(), 3);
@@ -144,18 +182,24 @@ fn input_lands_in_order_and_rejections_do_not_inject() {
 
     // Sequence gap and old generation are rejected without injecting.
     assert!(agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 5,
-            event: InputEvent::MouseMove { x: 0, y: 0 },
-        })
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 5,
+                event: InputEvent::MouseMove { x: 0, y: 0 },
+            },
+            0
+        )
         .is_err());
     assert!(agent
-        .handle_input(SequencedInput {
-            generation: 0,
-            input_seq: 4,
-            event: InputEvent::MouseMove { x: 0, y: 0 },
-        })
+        .handle_input(
+            SequencedInput {
+                generation: 0,
+                input_seq: 4,
+                event: InputEvent::MouseMove { x: 0, y: 0 },
+            },
+            0
+        )
         .is_err());
     assert_eq!(agent.input_backend().events.len(), 3);
     assert_eq!(agent.input_backend().pointer, (120, 45));
@@ -166,7 +210,7 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
     let root = temp_root("recovery");
     let mut agent = make_agent(&root);
     agent.register().unwrap();
-    agent.accept_session(1, true).unwrap();
+    accept_authorized(&mut agent, 1, true);
     assert_eq!(agent.privacy().state(), PrivacyState::Locked);
     assert!(!agent.privacy().screen().on, "panel off while locked");
 
@@ -176,14 +220,17 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
     // so instead verify drop counting at gate level in the same flow:
     for seq in 1..=2u64 {
         agent
-            .handle_input(SequencedInput {
-                generation: 1,
-                input_seq: seq,
-                event: InputEvent::Key {
-                    key: KeyCode::SHIFT,
-                    down: true,
+            .handle_input(
+                SequencedInput {
+                    generation: 1,
+                    input_seq: seq,
+                    event: InputEvent::Key {
+                        key: KeyCode::SHIFT,
+                        down: true,
+                    },
                 },
-            })
+                0,
+            )
             .unwrap();
     }
     let dropped = agent.on_transport_lost();
@@ -195,30 +242,39 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
     );
     // Input during transport loss is refused.
     assert!(agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 3,
-            event: InputEvent::MouseMove { x: 1, y: 1 },
-        })
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 3,
+                event: InputEvent::MouseMove { x: 1, y: 1 },
+            },
+            0
+        )
         .is_err());
 
-    agent.on_recovered(2).unwrap();
+    agent.on_recovered(2, 0).unwrap();
     assert_eq!(agent.state(), AgentState::InSession);
     // Old-generation input (the would-be replay) is rejected...
     assert!(agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 3,
-            event: InputEvent::MouseMove { x: 1, y: 1 },
-        })
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 3,
+                event: InputEvent::MouseMove { x: 1, y: 1 },
+            },
+            0
+        )
         .is_err());
     // ...and the new generation restarts at seq 1.
     agent
-        .handle_input(SequencedInput {
-            generation: 2,
-            input_seq: 1,
-            event: InputEvent::MouseMove { x: 9, y: 9 },
-        })
+        .handle_input(
+            SequencedInput {
+                generation: 2,
+                input_seq: 1,
+                event: InputEvent::MouseMove { x: 9, y: 9 },
+            },
+            0,
+        )
         .unwrap();
     assert_eq!(agent.input_backend().pointer, (9, 9));
     // First frame after recovery is a keyframe with seq 0.
@@ -477,24 +533,30 @@ fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
     std::fs::write(root.join("a.txt"), b"hello").unwrap();
     let mut agent = make_agent(&root);
     agent.register().unwrap();
-    agent.accept_session(1, true).unwrap();
+    accept_authorized(&mut agent, 1, true);
     assert!(!agent.privacy().screen().on, "panel off while locked");
     // Press a key and open a download transfer.
     agent.files_mut().set_session_context(test_context(1, 1));
     agent
-        .handle_input(SequencedInput {
-            generation: 1,
-            input_seq: 1,
-            event: InputEvent::Key {
-                key: KeyCode(0x41),
-                down: true,
+        .handle_input(
+            SequencedInput {
+                generation: 1,
+                input_seq: 1,
+                event: InputEvent::Key {
+                    key: KeyCode(0x41),
+                    down: true,
+                },
             },
-        })
+            0,
+        )
         .unwrap();
     agent
-        .handle_file(FileRequest::Download {
-            path: "a.txt".into(),
-        })
+        .handle_file(
+            FileRequest::Download {
+                path: "a.txt".into(),
+            },
+            0,
+        )
         .unwrap();
     assert_eq!(agent.files_mut().active_transfers(), 1);
 
@@ -528,7 +590,7 @@ fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
 
     // New operations and new sessions stop immediately while Closing.
     assert!(agent.pump_frame(0).is_err());
-    assert!(agent.accept_session(2, false).is_err());
+    assert!(agent.accept_session([2; 16], 2, false, 0).is_err());
 
     // Retry completes only the failed items; file cancel (Done)
     // does not repeat, input release is re-attempted exactly once.
@@ -542,7 +604,7 @@ fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
     assert_eq!(agent.privacy().state(), PrivacyState::Unlocked);
 
     // A following session works normally.
-    agent.accept_session(2, false).unwrap();
+    accept_authorized(&mut agent, 2, false);
     agent.end_session().unwrap();
     assert_eq!(agent.state(), AgentState::Registered);
 }

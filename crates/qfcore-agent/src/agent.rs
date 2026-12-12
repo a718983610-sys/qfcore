@@ -22,6 +22,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::authz::{authorize_op, ProtectedOp, SessionAuthorization};
 use crate::capture::DisplayId;
 
 use crate::capture::{CaptureBackend, FrameRateLimiter};
@@ -201,6 +202,9 @@ where
     files: FileService<P>,
     limiter: FrameRateLimiter,
     gate: Option<InputGate>,
+    /// Live per-operation authorization facts (P0-04); `None`
+    /// outside a session, pending until the handshake verifies.
+    authz: Option<SessionAuthorization>,
     state: AgentState,
     cleanup: Option<CleanupReport>,
     heartbeats_sent: u64,
@@ -235,6 +239,7 @@ where
             files,
             limiter,
             gate: None,
+            authz: None,
             state: AgentState::Idle,
             cleanup: None,
             heartbeats_sent: 0,
@@ -325,7 +330,13 @@ where
     /// Accept a session offered by the server. Privacy lock engages
     /// first when required; if it faults, the session is refused
     /// (fail-closed) and no input gate is created.
-    pub fn accept_session(&mut self, generation: u64, lock_required: bool) -> AgentResult<()> {
+    pub fn accept_session(
+        &mut self,
+        session_id: [u8; 16],
+        generation: u64,
+        lock_required: bool,
+        now_ms: u64,
+    ) -> AgentResult<()> {
         if self.state != AgentState::Registered {
             return Err(AgentError::State(format!(
                 "cannot accept session in state {:?}",
@@ -333,12 +344,68 @@ where
             )));
         }
         self.privacy.on_session_start(lock_required)?;
+        // Pending authorization: no protected operation may execute
+        // until the credential handshake verifies (P0-04).
+        self.authz = Some(SessionAuthorization::pending(
+            session_id,
+            generation,
+            now_ms.saturating_add(self.config.lease_duration.as_millis() as u64),
+        ));
         self.cleanup = None;
         self.gate = Some(InputGate::new(generation));
         self.encoder.reset();
         self.limiter.reset();
         self.state = AgentState::InSession;
         Ok(())
+    }
+
+    /// Handshake verified: activate continuous authorization with
+    /// the credential's granted capabilities and start the lease.
+    pub fn mark_authorized(
+        &mut self,
+        granted: Vec<qfcore_protocol::Capability>,
+        now_ms: u64,
+    ) -> AgentResult<()> {
+        let deadline = now_ms.saturating_add(self.config.lease_duration.as_millis() as u64);
+        match self.authz.as_mut() {
+            Some(authz) => {
+                authz.activate(granted, deadline);
+                Ok(())
+            }
+            None => Err(AgentError::State("no pending session to authorize".into())),
+        }
+    }
+
+    /// Lease renewal acknowledged: extend the authorization lease
+    /// (capped at the local maximum, never beyond).
+    pub fn renew_lease(&mut self, now_ms: u64, granted_lease_ms: u64) {
+        if let Some(authz) = self.authz.as_mut() {
+            let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
+            authz.lease_deadline_ms = now_ms.saturating_add(capped);
+        }
+    }
+
+    /// Revocation received: every subsequent protected operation
+    /// is denied at the gate, even before teardown completes.
+    pub fn revoke_authorization(&mut self) {
+        if let Some(authz) = self.authz.as_mut() {
+            authz.revoked = true;
+        }
+    }
+
+    pub fn authorization(&self) -> Option<&SessionAuthorization> {
+        self.authz.as_ref()
+    }
+
+    /// The single per-operation gate (P0-04). Every execution
+    /// entry point calls this immediately before executing.
+    pub fn authorize_op(
+        &self,
+        op: ProtectedOp,
+        generation: Option<u64>,
+        now_ms: u64,
+    ) -> AgentResult<()> {
+        authorize_op(self.state, self.authz.as_ref(), op, generation, now_ms)
     }
 
     /// End the session cleanly: the close decision is unique and
@@ -381,6 +448,7 @@ where
                 gate.close();
             }
             self.gate = None;
+            self.authz = None;
             if self.cleanup.is_none() {
                 self.cleanup = Some(CleanupReport::new());
             }
@@ -458,9 +526,7 @@ where
     /// `Ok(None)` = not due yet. Capture/encode failure produces no
     /// frame and does not advance `frame_seq`.
     pub fn pump_frame(&mut self, now_ms: u64) -> AgentResult<Option<EncodedFrame>> {
-        if self.state != AgentState::InSession {
-            return Err(AgentError::State("desktop loop needs a session".into()));
-        }
+        self.authorize_op(ProtectedOp::ViewDesktop, None, now_ms)?;
         if !self.limiter.try_acquire(now_ms) {
             return Ok(None);
         }
@@ -473,9 +539,29 @@ where
     /// Handle one sequenced controller input: gate first (generation
     /// and strict seq), then inject, then confirm. A rejected input
     /// is never injected.
-    pub fn handle_input(&mut self, input: SequencedInput) -> AgentResult<()> {
-        if self.state != AgentState::InSession {
-            return Err(AgentError::State("input needs a session".into()));
+    pub fn handle_input(&mut self, input: SequencedInput, now_ms: u64) -> AgentResult<()> {
+        // Continuous authorization before the sequence gate: a
+        // revoked/expired/stale-generation context never injects.
+        // ReleaseAll is a safety operation: either input capability
+        // suffices, all other facts still checked.
+        let op = if input.event.is_pointer() {
+            ProtectedOp::Pointer
+        } else {
+            ProtectedOp::Keyboard
+        };
+        match self.authorize_op(op, Some(input.generation), now_ms) {
+            Ok(()) => {}
+            Err(AgentError::Unauthorized(crate::authz::AuthzDeny::CapabilityMissing))
+                if matches!(input.event, InputEvent::ReleaseAll) =>
+            {
+                let other = if op == ProtectedOp::Keyboard {
+                    ProtectedOp::Pointer
+                } else {
+                    ProtectedOp::Keyboard
+                };
+                self.authorize_op(other, Some(input.generation), now_ms)?;
+            }
+            Err(e) => return Err(e),
         }
         let gate = self
             .gate
@@ -490,10 +576,15 @@ where
         Ok(())
     }
 
-    pub fn handle_file(&mut self, request: FileRequest) -> AgentResult<FileResponse> {
-        if self.state != AgentState::InSession {
-            return Err(AgentError::State("file service needs a session".into()));
-        }
+    pub fn handle_file(&mut self, request: FileRequest, now_ms: u64) -> AgentResult<FileResponse> {
+        let op = match &request {
+            FileRequest::ListDir { .. } | FileRequest::Download { .. } => ProtectedOp::FileRead,
+            FileRequest::UploadBegin { .. }
+            | FileRequest::UploadChunk { .. }
+            | FileRequest::UploadFinish { .. }
+            | FileRequest::UploadCancel { .. } => ProtectedOp::FileWrite,
+        };
+        self.authorize_op(op, None, now_ms)?;
         self.files.handle(request)
     }
 
@@ -536,10 +627,11 @@ where
     /// Recovery after re-authentication (protocol recovery semantics:
     /// generation +1 or more, fresh sequence space, keyframe first,
     /// unconfirmed inputs from the old generation stay dropped).
-    pub fn on_recovered(&mut self, new_generation: u64) -> AgentResult<()> {
-        if self.state != AgentState::TransportLost {
-            return Err(AgentError::State("not in transport-lost state".into()));
-        }
+    pub fn on_recovered(&mut self, new_generation: u64, now_ms: u64) -> AgentResult<()> {
+        // Recovery is itself a protected operation: live, unrevoked,
+        // lease-valid authorization and a strictly advancing
+        // generation, checked before anything resumes (P0-04).
+        self.authorize_op(ProtectedOp::Recover, Some(new_generation), now_ms)?;
         // A retained failed input release must complete before new
         // input is accepted (fail-closed); a completed one belongs
         // to the old generation and the ledger resets for the new.
@@ -558,6 +650,11 @@ where
             .as_mut()
             .ok_or_else(|| AgentError::State("no input gate".into()))?;
         gate.on_recovered(new_generation)?;
+        if let Some(authz) = self.authz.as_mut() {
+            authz.generation = new_generation;
+            authz.lease_deadline_ms =
+                now_ms.saturating_add(self.config.lease_duration.as_millis() as u64);
+        }
         self.encoder.reset();
         self.limiter.reset();
         // Reconcile the physical screen with the lock's desired
@@ -780,7 +877,11 @@ where
                 if let Some(rx) = session_state.authorized_rx.as_mut() {
                     if let Ok(granted) = rx.try_recv() {
                         session_state.authorized = true;
-                        session_state.granted = granted;
+                        session_state.granted = granted.clone();
+                        // Activate continuous per-operation
+                        // authorization in the core (P0-04).
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        let _ = agent.mark_authorized(granted, now_ms);
                         // File transfers bind to this authorized
                         // session context (P0-17); nothing file-
                         // related may run before this point.
@@ -838,21 +939,33 @@ where
                                         .min(agent.config().lease_duration);
                                     session_state.lease_deadline =
                                         std::time::Instant::now() + granted;
+                                    agent.renew_lease(
+                                        started.elapsed().as_millis() as u64,
+                                        lease_ms,
+                                    );
                                 }
                             }
                         }
                     }
                     msg::ERROR => {
-                        // Lease renewal refused / revoked: stop now,
-                        // do not wait for the deadline.
+                        // Lease renewal refused / revoked: deny at
+                        // the gate at once, then stop; do not wait
+                        // for the deadline.
+                        agent.revoke_authorization();
                         if active.is_some() {
                             end_active(agent, &mut active).await;
                         }
                     }
                     msg::SESSION_OFFER => {
                         handle_offer(
-                            agent, &identity, &control_send, reader, &mut active,
-                        ).await;
+                            agent,
+                            &identity,
+                            &control_send,
+                            reader,
+                            &mut active,
+                            started.elapsed().as_millis() as u64,
+                        )
+                        .await;
                     }
                     msg::SESSION_CLOSED | msg::SESSION_CLOSE => {
                         end_active(agent, &mut active).await;
@@ -879,7 +992,7 @@ where
             incoming = input_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        handle_input_message(agent, active.as_ref(), &message);
+                        handle_input_message(agent, active.as_ref(), &message, started.elapsed().as_millis() as u64);
                     }
                     _ => {
                         if active.is_some() {
@@ -893,7 +1006,7 @@ where
             incoming = file_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        handle_file_message(agent, &mut active, &file_send, &message).await;
+                        handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await;
                     }
                     _ => {
                         if active.is_some() {
@@ -944,10 +1057,7 @@ where
                         return Ok(());
                     }
                 }
-                let authorized = active.as_ref().is_some_and(|s| {
-                    s.authorized && s.granted.contains(&Capability::ViewDesktop)
-                });
-                if authorized && agent.state() == AgentState::InSession {
+                if agent.state() == AgentState::InSession {
                     match agent.pump_frame(now_ms) {
                         Ok(Some(frame)) => {
                             let base_seq = if frame.keyframe {
@@ -1070,6 +1180,7 @@ async fn handle_offer<C, I, E, S, P>(
     control_send: &ChannelSender,
     mut reader: Reader<'_>,
     active: &mut Option<ActiveSession>,
+    now_ms: u64,
 ) where
     C: CaptureBackend,
     I: InputBackend,
@@ -1121,7 +1232,7 @@ async fn handle_offer<C, I, E, S, P>(
         let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
         return;
     }
-    if let Err(e) = agent.accept_session(generation, lock_required) {
+    if let Err(e) = agent.accept_session(session_id, generation, lock_required, now_ms) {
         let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
         return;
     }
@@ -1217,6 +1328,7 @@ fn handle_input_message<C, I, E, S, P>(
     agent: &mut Agent<C, I, E, S, P>,
     active: Option<&ActiveSession>,
     message: &Message,
+    now_ms: u64,
 ) where
     C: CaptureBackend,
     I: InputBackend,
@@ -1225,9 +1337,6 @@ fn handle_input_message<C, I, E, S, P>(
     P: PathPolicy,
 {
     let Some(session_state) = active else { return };
-    if !session_state.authorized {
-        return;
-    }
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
         return;
     };
@@ -1289,15 +1398,6 @@ fn handle_input_message<C, I, E, S, P>(
                 }
                 _ => return,
             };
-            // Capability gate: pointer vs keyboard.
-            let allowed = if event.is_pointer() {
-                session_state.granted.contains(&Capability::InputPointer)
-            } else {
-                session_state.granted.contains(&Capability::InputKeyboard)
-            };
-            if !allowed {
-                return;
-            }
             SequencedInput {
                 generation,
                 input_seq,
@@ -1315,7 +1415,8 @@ fn handle_input_message<C, I, E, S, P>(
         _ => return,
     };
     // A rejected input (bad seq/generation) is dropped, not fatal.
-    let _ = agent.handle_input(event);
+    // Core gate (P0-04) decides; a denial drops the input.
+    let _ = agent.handle_input(event, now_ms);
 }
 
 async fn handle_file_message<C, I, E, S, P>(
@@ -1323,6 +1424,7 @@ async fn handle_file_message<C, I, E, S, P>(
     active: &mut Option<ActiveSession>,
     file_send: &ChannelSender,
     message: &Message,
+    now_ms: u64,
 ) where
     C: CaptureBackend,
     I: InputBackend,
@@ -1333,23 +1435,14 @@ async fn handle_file_message<C, I, E, S, P>(
     let Some(session_state) = active.as_mut() else {
         return;
     };
-    if !session_state.authorized {
-        send_error(file_send, "UNAUTHORIZED", "session not authorized").await;
-        return;
-    }
     let generation = session_state.generation;
-    let granted = session_state.granted.clone();
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
         return;
     };
     match kind {
         msg::FILE_LIST_REQ => {
-            if !granted.contains(&Capability::FileRead) {
-                send_error(file_send, "UNAUTHORIZED", "file.read not granted").await;
-                return;
-            }
             let Ok(path) = reader.str() else { return };
-            match agent.handle_file(FileRequest::ListDir { path }) {
+            match agent.handle_file(FileRequest::ListDir { path }, now_ms) {
                 Ok(FileResponse::Listing(entries)) => {
                     let mut w = Writer::new(msg::FILE_LIST_RESP);
                     w.u32(entries.len() as u32);
@@ -1370,14 +1463,10 @@ async fn handle_file_message<C, I, E, S, P>(
             }
         }
         msg::FILE_GET_REQ => {
-            if !granted.contains(&Capability::FileRead) {
-                send_error(file_send, "UNAUTHORIZED", "file.read not granted").await;
-                return;
-            }
             let Ok(path) = reader.str() else { return };
             let resume_manifest = reader.opt_bytes().ok().flatten();
             let resume_bitmap = reader.opt_bytes().ok().flatten();
-            let manifest = match agent.handle_file(FileRequest::Download { path }) {
+            let manifest = match agent.handle_file(FileRequest::Download { path }, now_ms) {
                 Ok(FileResponse::DownloadManifest(manifest)) => manifest,
                 Ok(_) => {
                     send_error(file_send, "FILE", "unexpected response").await;
@@ -1444,6 +1533,14 @@ async fn handle_file_message<C, I, E, S, P>(
                 if confirmed[index as usize] {
                     continue;
                 }
+                // Per-chunk continuous authorization: expiry or
+                // revocation mid-download stops the stream (P0-04).
+                if let Err(e) = agent.authorize_op(ProtectedOp::FileRead, Some(generation), now_ms)
+                {
+                    send_error(file_send, e.reason(), &e.to_string()).await;
+                    agent.files_mut().finish_download(manifest.transfer_id);
+                    return;
+                }
                 match agent
                     .files_mut()
                     .download_chunk(manifest.transfer_id, index)
@@ -1467,10 +1564,6 @@ async fn handle_file_message<C, I, E, S, P>(
             let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
         }
         msg::FILE_PUT_REQ => {
-            if !granted.contains(&Capability::FileWrite) {
-                send_error(file_send, "UNAUTHORIZED", "file.write not granted").await;
-                return;
-            }
             let Ok(path) = reader.str() else { return };
             let Ok(manifest_bytes) = reader.bytes() else {
                 return;
@@ -1483,10 +1576,13 @@ async fn handle_file_message<C, I, E, S, P>(
                 }
             };
             let transfer_id = manifest.transfer_id;
-            match agent.handle_file(FileRequest::UploadBegin {
-                manifest,
-                dest_dir: path,
-            }) {
+            match agent.handle_file(
+                FileRequest::UploadBegin {
+                    manifest,
+                    dest_dir: path,
+                },
+                now_ms,
+            ) {
                 Ok(FileResponse::UploadMissing(_)) => {
                     session_state.upload = Some(UploadInProgress { transfer_id });
                     match agent.files_mut().upload_bitmap(transfer_id) {
@@ -1501,7 +1597,7 @@ async fn handle_file_message<C, I, E, S, P>(
                                 // Resume of a fully confirmed upload:
                                 // finish immediately (controller read
                                 // order expects DONE after BITMAP).
-                                finish_upload(agent, session_state, file_send).await;
+                                finish_upload(agent, session_state, file_send, now_ms).await;
                             }
                         }
                         Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
@@ -1528,11 +1624,14 @@ async fn handle_file_message<C, I, E, S, P>(
                 return;
             };
             let transfer_id = upload.transfer_id;
-            match agent.handle_file(FileRequest::UploadChunk {
-                transfer_id,
-                index,
-                data,
-            }) {
+            match agent.handle_file(
+                FileRequest::UploadChunk {
+                    transfer_id,
+                    index,
+                    data,
+                },
+                now_ms,
+            ) {
                 Ok(FileResponse::UploadChunkAccepted { missing }) => {
                     let mut w = Writer::new(msg::FILE_ACK);
                     w.u32(index);
@@ -1540,7 +1639,7 @@ async fn handle_file_message<C, I, E, S, P>(
                         return;
                     }
                     if missing == 0 {
-                        finish_upload(agent, session_state, file_send).await;
+                        finish_upload(agent, session_state, file_send, now_ms).await;
                     }
                 }
                 Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
@@ -1555,6 +1654,7 @@ async fn finish_upload<C, I, E, S, P>(
     agent: &mut Agent<C, I, E, S, P>,
     session_state: &mut ActiveSession,
     file_send: &ChannelSender,
+    now_ms: u64,
 ) where
     C: CaptureBackend,
     I: InputBackend,
@@ -1565,9 +1665,12 @@ async fn finish_upload<C, I, E, S, P>(
     let Some(upload) = session_state.upload.take() else {
         return;
     };
-    match agent.handle_file(FileRequest::UploadFinish {
-        transfer_id: upload.transfer_id,
-    }) {
+    match agent.handle_file(
+        FileRequest::UploadFinish {
+            transfer_id: upload.transfer_id,
+        },
+        now_ms,
+    ) {
         Ok(FileResponse::UploadFinished { .. }) => {
             let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
         }

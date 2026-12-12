@@ -10,6 +10,7 @@
 //! `agent` module docs for TODOs).
 
 pub mod agent;
+pub mod authz;
 pub mod capture;
 pub mod codec;
 pub mod error;
@@ -24,6 +25,7 @@ pub use agent::{
     run_client, run_session, Agent, AgentConfig, AgentIdentity, AgentState, CleanupItem,
     CleanupReport, CleanupStatus,
 };
+pub use authz::{authorize, AuthzDeny, ProtectedOp, SessionAuthorization};
 pub use capture::{
     CaptureBackend, DisplayId, DisplayInfo, FrameRateLimiter, MockCaptureBackend, RawFrame, Scale,
 };
