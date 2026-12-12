@@ -234,18 +234,18 @@ impl InputGate {
     /// only after this returns Ok. Rejection has no side effects.
     pub fn accept(&mut self, input: &SequencedInput) -> AgentResult<()> {
         if !self.accepting {
-            return Err(AgentError::Input(
+            return Err(AgentError::InputClosed(
                 "input channel closed (transport lost / session ended)".into(),
             ));
         }
         if input.generation != self.generation {
-            return Err(AgentError::Input(format!(
+            return Err(AgentError::InputSequence(format!(
                 "generation mismatch: got {}, current {}",
                 input.generation, self.generation
             )));
         }
         if input.input_seq != self.expected_seq {
-            return Err(AgentError::Input(format!(
+            return Err(AgentError::InputSequence(format!(
                 "sequence violation: got {}, expected {}",
                 input.input_seq, self.expected_seq
             )));
@@ -275,7 +275,7 @@ impl InputGate {
     /// replayed (it was already dropped at transport loss).
     pub fn on_recovered(&mut self, new_generation: u64) -> AgentResult<()> {
         if new_generation <= self.generation {
-            return Err(AgentError::Input(format!(
+            return Err(AgentError::InputSequence(format!(
                 "recovery generation {new_generation} must exceed {}",
                 self.generation
             )));

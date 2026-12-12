@@ -170,6 +170,46 @@ pub enum FileTransferError {
     Io(String),
 }
 
+impl FileTransferError {
+    /// Failure family, kept distinct end-to-end (裁决 6.4): authorization,
+    /// integrity, resource/state and I/O failures must never collapse
+    /// into one generic file error.
+    pub const fn category(&self) -> &'static str {
+        match self {
+            FileTransferError::PathDenied(_) => "authorization",
+            FileTransferError::HashMismatch { .. } | FileTransferError::FileHashMismatch { .. } => {
+                "integrity"
+            }
+            FileTransferError::Io(_) => "io",
+            FileTransferError::IncompleteTransfer { .. }
+            | FileTransferError::Cancelled
+            | FileTransferError::AlreadyFinished => "state",
+            FileTransferError::InvalidFileName(_)
+            | FileTransferError::InvalidManifest(_)
+            | FileTransferError::ChunkOutOfRange { .. }
+            | FileTransferError::ChunkLengthMismatch { .. } => "protocol",
+        }
+    }
+
+    /// PROTOCOL-v1 §8 semantics for this failure. `ERROR_CODE_UNSPECIFIED`
+    /// marks local I/O with no wire meaning; it is never sent as a §8 code.
+    pub const fn protocol_code(&self) -> &'static str {
+        match self {
+            FileTransferError::PathDenied(_) => "POLICY_DENIED",
+            FileTransferError::HashMismatch { .. }
+            | FileTransferError::FileHashMismatch { .. }
+            | FileTransferError::InvalidFileName(_)
+            | FileTransferError::InvalidManifest(_)
+            | FileTransferError::ChunkOutOfRange { .. }
+            | FileTransferError::ChunkLengthMismatch { .. } => "MALFORMED_FRAME",
+            FileTransferError::IncompleteTransfer { .. }
+            | FileTransferError::Cancelled
+            | FileTransferError::AlreadyFinished => "SESSION_EXPIRED",
+            FileTransferError::Io(_) => "ERROR_CODE_UNSPECIFIED",
+        }
+    }
+}
+
 impl std::fmt::Display for FileTransferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

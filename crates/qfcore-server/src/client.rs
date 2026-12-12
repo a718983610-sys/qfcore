@@ -54,7 +54,7 @@ impl Channel {
             .lock()
             .await
             .take()
-            .ok_or_else(|| ServerError::Protocol("channel receiver in use".into()))?;
+            .ok_or_else(|| ServerError::protocol("channel receiver in use"))?;
         let result = recv.recv().await;
         *self.recv.lock().await = Some(recv);
         match result {
@@ -89,16 +89,16 @@ async fn recv_qfct(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
 
 fn expect_ok(bytes: &[u8], want: u8) -> Result<Reader<'_>> {
     let (kind, mut reader) =
-        Reader::new(bytes).map_err(|e| ServerError::Protocol(format!("bad QFCT message: {e}")))?;
+        Reader::new(bytes).map_err(|e| ServerError::protocol(format!("bad QFCT message: {e}")))?;
     if kind == msg::ERROR {
         let code = reader
             .str()
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let detail = reader.str().unwrap_or_default();
         return Err(ServerError::Remote { code, detail });
     }
     if kind != want {
-        return Err(ServerError::Protocol(format!(
+        return Err(ServerError::protocol(format!(
             "expected QFCT type {want}, got {kind}"
         )));
     }
@@ -141,7 +141,7 @@ impl AgentClient {
         let control_send = session.sender(ChannelKind::Control);
         let mut control_recv = session
             .take_receiver(ChannelKind::Control)
-            .ok_or_else(|| ServerError::Protocol("control receiver taken".into()))?;
+            .ok_or_else(|| ServerError::protocol("control receiver taken"))?;
         let public_key = device_key
             .verifying_key()
             .to_sec1_point(false)
@@ -158,13 +158,13 @@ impl AgentClient {
         let mut reader = expect_ok(&bytes, msg::REGISTER_CHALLENGE)?;
         let nonce: [u8; 16] = reader
             .bytes()
-            .map_err(|e| ServerError::Protocol(e.to_string()))?
+            .map_err(|e| ServerError::protocol(e.to_string()))?
             .try_into()
-            .map_err(|_| ServerError::Protocol("challenge nonce must be 16 bytes".into()))?;
+            .map_err(|_| ServerError::protocol("challenge nonce must be 16 bytes"))?;
         // COSE_Sign1 device proof (purpose=registration,
         // generation=0), the protocol crate's construction.
         let kid = qfcore_protocol::signature::device_kid_from_uncompressed_point(&public_key)
-            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+            .map_err(|e| ServerError::protocol(e.reason()))?;
         let payload = qfcore_protocol::signature::DeviceProofPayloadV1 {
             purpose: qfcore_protocol::signature::DeviceProofPurpose::Registration,
             nonce,
@@ -173,7 +173,7 @@ impl AgentClient {
             kid,
         };
         let proof = qfcore_protocol::signature::sign_device_proof(&payload, device_key)
-            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+            .map_err(|e| ServerError::protocol(e.reason()))?;
         let mut w = Writer::new(msg::REGISTER_PROOF);
         w.bytes(&proof);
         send_qfct(&control_send, w.finish()).await?;
@@ -189,7 +189,7 @@ impl AgentClient {
         for kind in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File] {
             let recv = session
                 .take_receiver(kind)
-                .ok_or_else(|| ServerError::Protocol("channel receiver taken".into()))?;
+                .ok_or_else(|| ServerError::protocol("channel receiver taken"))?;
             pool.push((kind, Arc::new(Mutex::new(Some(recv)))));
         }
         let senders: Vec<(ChannelKind, ChannelSender)> =
@@ -348,7 +348,7 @@ impl ControllerClient {
         let control_send = session.sender(ChannelKind::Control);
         let mut control_recv = session
             .take_receiver(ChannelKind::Control)
-            .ok_or_else(|| ServerError::Protocol("control receiver taken".into()))?;
+            .ok_or_else(|| ServerError::protocol("control receiver taken"))?;
         let mut w = Writer::new(msg::AUTH_REQ);
         w.str(account_id);
         w.opt_bytes(None);
@@ -370,12 +370,12 @@ impl ControllerClient {
         let mut reader = expect_ok(&bytes, msg::LIST_RESP)?;
         let count = reader
             .u32()
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let mut devices = Vec::new();
         for _ in 0..count {
             devices.push(
                 qfcore_session::wire::read_device(&mut reader)
-                    .map_err(|e| ServerError::Protocol(e.to_string()))?,
+                    .map_err(|e| ServerError::protocol(e.to_string()))?,
             );
         }
         session.close();
@@ -409,20 +409,20 @@ impl ControllerClient {
         let mut reader = expect_ok(&bytes, msg::OPEN_OK)?;
         let _device = reader
             .str()
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let session_id = reader
             .fixed::<16>()
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let _generation = reader
             .u64()
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let credential = qfcore_session::wire::read_credential(&mut reader)
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let granted = credential.payload().capabilities.clone();
         let make = |kind: ChannelKind| -> Result<Channel> {
             let recv = session
                 .take_receiver(kind)
-                .ok_or_else(|| ServerError::Protocol("channel receiver taken".into()))?;
+                .ok_or_else(|| ServerError::protocol("channel receiver taken"))?;
             Ok(Channel {
                 send: session.sender(kind),
                 recv: Arc::new(Mutex::new(Some(recv))),

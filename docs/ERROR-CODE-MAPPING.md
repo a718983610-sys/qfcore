@@ -1,0 +1,98 @@
+# 错误码映射登记（裁决 6.4 / P0-08）
+
+登记依据：总裁决 QFCORE-KERNEL-TOTAL-REVIEW-20261212-001 §6.4、P0-08。
+冻结协议文本不动；本表只登记实现层错误类型到 PROTOCOL-v1 §8 正式语义的映射。
+§8 共 14 码：AUTH_REQUIRED、DEVICE_REVOKED、SESSION_EXPIRED、INPUT_NOT_READY、
+TRANSPORT_LOST、FRAME_TIMEOUT、POLICY_DENIED、INCOMPATIBLE_VERSION、NONCE_REPLAY、
+SEQUENCE_VIOLATION、LEASE_EXPIRED、RECOVERY_DENIED、FRAME_TOO_LARGE、MALFORMED_FRAME
+（登记表 `qfcore_protocol::frame::PROTOCOL_ERROR_CODES`）。
+`ERROR_CODE_UNSPECIFIED` 只标记本地失败、无线路语义，永不作为 §8 码发送。
+身份拒绝、Closed 终态、租约到期、网络故障、序号错误、非法协议、文件失败
+（授权/完整性/资源/IO）互不混用，无通用兜底桶。
+
+## 帧解析终局纪律（P0-08）
+
+- 长度在载荷分配前验证（transport LP4、session MessageDecoder、内存入口统一）。
+- 单帧上限冻结 1 MiB；接收窗口有预算：解码器缓冲 ≤ 一帧上限，
+  内存管道深度 `MEMORY_PIPE_CAPACITY` × envelope 上限，QUIC 流控同理。
+- 本地发送超长 = 拒绝、通道存活（`SessionError::Oversize`）。
+- 接收非法帧（超长/结构非法/hello 后置/序号零·重复·倒退·可靠通道缺口/
+  未知 QFCT 类型/未知安全字段）= 终局协议违规：通道结束、
+  `SessionEvent::ProtocolViolation` 传播协调器关闭对应责任、不交付、不丢弃续跑。
+- 版本不兼容 = INCOMPATIBLE_VERSION，不降级。截断帧不交付（EOF 截断报错）。
+- 已结束接收器不得回池给下一会话（server 回池前查 `is_ended`）。
+
+## qfcore-protocol
+
+| 类型 | §8 码 |
+|---|---|
+| FrameError::FrameTooLarge | FRAME_TOO_LARGE |
+| FrameError::MalformedFrame | MALFORMED_FRAME |
+| FrameError::PolicyDenied | POLICY_DENIED |
+| FrameError::SequenceViolation | SEQUENCE_VIOLATION |
+| FrameError::SessionExpired | SESSION_EXPIRED |
+| FrameError::LeaseExpired | LEASE_EXPIRED |
+| FrameError::IncompatibleVersion | INCOMPATIBLE_VERSION |
+| FileTransferError::PathDenied（授权） | POLICY_DENIED |
+| FileTransferError::HashMismatch/FileHashMismatch（完整性） | MALFORMED_FRAME |
+| FileTransferError::InvalidFileName/InvalidManifest/ChunkOutOfRange/ChunkLengthMismatch（结构） | MALFORMED_FRAME |
+| FileTransferError::IncompleteTransfer/Cancelled/AlreadyFinished（状态/资源） | SESSION_EXPIRED |
+| FileTransferError::Io | ERROR_CODE_UNSPECIFIED（本地） |
+
+## qfcore-transport `TransportError::protocol_code`
+
+FrameTooLarge→FRAME_TOO_LARGE；MalformedFrame→MALFORMED_FRAME；
+HandshakeTimeout→FRAME_TIMEOUT；Io/Connect/Connection/Tls/UnexpectedEndOfStream/
+StreamClosed/ZeroRttRejected→TRANSPORT_LOST；
+Certificate/InvalidValue→ERROR_CODE_UNSPECIFIED（本地配置）。
+
+## qfcore-session
+
+`SessionError::protocol_code`：Oversize（本地发送）→FRAME_TOO_LARGE；
+ReservedTag/Malformed（本地构造）→MALFORMED_FRAME；
+ProtocolViolation（接收非法，终局）→其携带 §8 码；
+ChannelClosed→SESSION_EXPIRED；Transport→内层映射；
+OpenTimeout→FRAME_TIMEOUT；OpenRejected→MALFORMED_FRAME。
+`wire::WireError`：Malformed→MALFORMED_FRAME；
+IncompatibleVersion→INCOMPATIBLE_VERSION。
+
+## qfcore-server `ServerError`
+
+线路码 `code()` 保留 QFCT 撮合扩展码（不冒充 §8）；`protocol_code()` 登记 §8 语义：
+
+| 变体 | 线路码 | §8 语义 |
+|---|---|---|
+| DeviceOffline | DEVICE_OFFLINE | TRANSPORT_LOST |
+| Unauthorized | UNAUTHORIZED | POLICY_DENIED |
+| DeviceBusy | DEVICE_BUSY | POLICY_DENIED |
+| AgentRejected | AGENT_REJECTED | POLICY_DENIED |
+| Timeout | TIMEOUT | FRAME_TIMEOUT |
+| Revoked | REVOKED | DEVICE_REVOKED |
+| RegistrationDenied | REGISTRATION_DENIED | AUTH_REQUIRED |
+| Protocol{code} | §8 码本身 | 同左 |
+| Remote{code} | 对端码 | §8 码透传，未知码收容 POLICY_DENIED |
+| Transport | TRANSPORT | TRANSPORT_LOST |
+| Config | CONFIG | ERROR_CODE_UNSPECIFIED（本地） |
+
+## qfcore-agent `AgentError::protocol_code`
+
+Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；
+Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
+InputClosed/State→SESSION_EXPIRED（Closed 终态）；
+Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST。
+文件 `FileFailure`：Policy（授权）→POLICY_DENIED；
+Integrity（完整性）→MALFORMED_FRAME；Resource（资源/状态）→SESSION_EXPIRED；
+Io→ERROR_CODE_UNSPECIFIED（本地）；Protocol（结构）→MALFORMED_FRAME。
+
+## qfcore-controller `ControllerError::protocol_code`
+
+Remote→§8/注册扩展码透传，未知码收容 POLICY_DENIED；
+Transport/Session/Handshake→内层映射（租约 LEASE_EXPIRED、Closed SESSION_EXPIRED
+等由协议层原样带出）；Decode→携带码（MALFORMED_FRAME/INCOMPATIBLE_VERSION）；
+FrameGap→SEQUENCE_VIOLATION；HashMismatch（完整性）→MALFORMED_FRAME；
+Io（本地文件）→ERROR_CODE_UNSPECIFIED；InvalidInput（本地拒绝）→POLICY_DENIED。
+
+## 未决登记
+
+- 中继架构维持开发候选（P0-06），本表不追认终止式中继合同。
+- QFCT 撮合扩展码入冻结协议与否随 P0-07 决定，本表只登记语义对应。

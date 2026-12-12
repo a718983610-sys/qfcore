@@ -68,6 +68,36 @@ impl FrameError {
     }
 }
 
+/// The frozen PROTOCOL-v1 §8 error-code registry (14 codes, plus the
+/// unspecified sentinel). Every crate maps its local error types onto
+/// these semantics via a `protocol_code()` function; QFCT matchmaking
+/// extension codes (DEVICE_OFFLINE etc.) stay distinct on the wire and
+/// are registered against the nearest §8 meaning in
+/// `docs/ERROR-CODE-MAPPING.md` — never silently merged into a generic
+/// bucket.
+pub const PROTOCOL_ERROR_CODES: &[&str] = &[
+    "AUTH_REQUIRED",
+    "DEVICE_REVOKED",
+    "SESSION_EXPIRED",
+    "INPUT_NOT_READY",
+    "TRANSPORT_LOST",
+    "FRAME_TIMEOUT",
+    "POLICY_DENIED",
+    "INCOMPATIBLE_VERSION",
+    "NONCE_REPLAY",
+    "SEQUENCE_VIOLATION",
+    "LEASE_EXPIRED",
+    "RECOVERY_DENIED",
+    "FRAME_TOO_LARGE",
+    "MALFORMED_FRAME",
+];
+
+/// True when `code` is a frozen §8 code (the unspecified sentinel is
+/// not a §8 code; it marks local-only failures with no wire meaning).
+pub fn is_protocol_error_code(code: &str) -> bool {
+    PROTOCOL_ERROR_CODES.contains(&code)
+}
+
 /// Validate a frame length prefix BEFORE allocating a payload buffer.
 ///
 /// `declared_len` / `actual_len` are TOTAL wire-frame lengths

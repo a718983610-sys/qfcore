@@ -25,7 +25,7 @@ pub use capture::{
     CaptureBackend, DisplayId, DisplayInfo, FrameRateLimiter, MockCaptureBackend, RawFrame, Scale,
 };
 pub use codec::{DiffRleDecoder, DiffRleEncoder, EncodedFrame, FrameEncoder, H264Encoder};
-pub use error::{AgentError, AgentResult};
+pub use error::{AgentError, AgentResult, FileFailure};
 pub use files::{AllowlistPathPolicy, FileRequest, FileResponse, FileService, PathPolicy};
 pub use input::{
     InputBackend, InputEvent, InputGate, KeyCode, MockInputBackend, MouseButton, SequencedInput,
