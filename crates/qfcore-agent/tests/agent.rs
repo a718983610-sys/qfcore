@@ -53,6 +53,26 @@ fn temp_root(tag: &str) -> PathBuf {
     dir
 }
 
+/// Create a symlink on Unix or Windows (file vs dir matters on
+/// Windows). Windows creation needs privilege/developer mode;
+/// failure is a hard test failure, never a silent skip.
+#[cfg(any(unix, windows))]
+fn make_symlink(target: &Path, link: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target, link).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        }
+    }
+}
+
 fn test_context(session: u8, generation: u64) -> TransferContext {
     TransferContext {
         account_id: "acct-1".into(),
@@ -519,9 +539,9 @@ fn path_traversal_and_symlink_escape_rejected() {
             "{evil} must be rejected"
         );
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        make_symlink(&outside, &root.join("link"), true);
         assert!(
             service
                 .handle(FileRequest::Download {
@@ -761,7 +781,7 @@ fn upload_resume_binding_mismatch_and_terminal_states_rejected() {
         .is_err());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn download_source_swapped_after_begin_denied() {
     let root = temp_root("dl-swap");
@@ -787,14 +807,14 @@ fn download_source_swapped_after_begin_denied() {
     assert_eq!(service.active_transfers(), 0, "transfer terminated");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn listing_does_not_disclose_escaping_symlink_metadata() {
     let root = temp_root("list-link");
     let outside = temp_root("list-outside");
     std::fs::write(outside.join("secret.bin"), vec![1u8; 12345]).unwrap();
     std::fs::write(root.join("inside.txt"), b"x").unwrap();
-    std::os::unix::fs::symlink(outside.join("secret.bin"), root.join("escape.bin")).unwrap();
+    make_symlink(&outside.join("secret.bin"), &root.join("escape.bin"), false);
     let mut service = FileService::new(
         AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
     );

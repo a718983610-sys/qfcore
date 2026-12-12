@@ -1329,6 +1329,26 @@ pub fn stream_file_sha256(path: &Path) -> FileTransferResult<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// Symlink creation, Unix/Windows equivalent (see
+    /// docs/PLATFORM-TEST-DIFF.md). Hard-fails if the platform
+    /// refuses; never silently skips.
+    #[cfg(any(unix, windows))]
+    fn make_symlink(target: &std::path::Path, link: &std::path::Path, is_dir: bool) {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if is_dir {
+                std::os::windows::fs::symlink_dir(target, link).unwrap();
+            } else {
+                std::os::windows::fs::symlink_file(target, link).unwrap();
+            }
+        }
+    }
+
     fn pattern_bytes(len: usize) -> Vec<u8> {
         (0..len).map(|i| ((i * 31 + 7) % 256) as u8).collect()
     }
@@ -1643,7 +1663,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn authorized_receiver_planted_temp_symlink_denied_outside_untouched() {
         use crate::path_policy::PathAllowlist;
@@ -1659,7 +1679,7 @@ mod tests {
         let manifest = manifest_for(&data, "ok.bin");
         // Attacker pre-plants the temp name as a symlink outside.
         let temp_name = format!(".ok.bin.part-{}", manifest.transfer_id_hex());
-        std::os::unix::fs::symlink(outside.join("victim.bin"), inside.join(&temp_name)).unwrap();
+        make_symlink(&outside.join("victim.bin"), &inside.join(&temp_name), false);
         assert!(matches!(
             FileReceiver::new_authorized(manifest, &inside, &allowlist),
             Err(FileTransferError::PathDenied(_))
@@ -1672,7 +1692,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn authorized_receiver_swapped_temp_object_denied_at_finish() {
         use crate::path_policy::PathAllowlist;
