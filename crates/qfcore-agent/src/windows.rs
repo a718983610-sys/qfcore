@@ -26,7 +26,7 @@ use crate::capture::{DisplayId, DisplayInfo, Scale};
 use crate::capture::{CaptureBackend, RawFrame};
 use crate::error::{AgentError, AgentResult};
 use crate::input::{InputBackend, InputEvent, KeyCode, MouseButton};
-use crate::privacy::ScreenPowerBackend;
+use crate::privacy::{PrivacyError, ScreenPowerBackend};
 
 type HRESULT = i32;
 const S_OK: HRESULT = 0;
@@ -969,15 +969,17 @@ impl WindowsScreenPower {
 }
 
 impl ScreenPowerBackend for WindowsScreenPower {
-    fn screen_off(&mut self) -> AgentResult<()> {
+    fn screen_off(&mut self) -> Result<(), PrivacyError> {
         self.set_power(false)
+            .map_err(|e| PrivacyError::new(e.to_string()))
     }
 
-    fn screen_on(&mut self) -> AgentResult<()> {
+    fn screen_on(&mut self) -> Result<(), PrivacyError> {
         self.set_power(true)
+            .map_err(|e| PrivacyError::new(e.to_string()))
     }
 
-    fn is_screen_on(&mut self) -> AgentResult<bool> {
+    fn is_screen_on(&mut self) -> Result<bool, PrivacyError> {
         Ok(self.on)
     }
 }

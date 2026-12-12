@@ -17,12 +17,8 @@
 //! TODO(agent-line): desktop tiling for frames over the 1 MiB
 //! transport cap; see `frame_codec`.
 
-/// Display mapping, included by path because `qfcore-protocol` does
-/// not export `display_compat` yet (its own test does the same).
-/// TODO(protocol-line): replace with `qfcore_protocol::display_compat`
-/// once exported; do not fork the logic here.
-#[path = "../../qfcore-protocol/src/display_compat.rs"]
-pub mod display_compat;
+/// Display mapping: the protocol crate's model, re-exported.
+pub use qfcore_protocol::display_compat;
 pub mod frame_codec;
 pub mod wire;
 

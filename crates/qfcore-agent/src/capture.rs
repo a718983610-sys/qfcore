@@ -14,70 +14,9 @@
 
 use crate::error::{AgentError, AgentResult};
 
-/// Display identifier within one enumeration snapshot.
-/// NOTE: mirrors `qfcore-protocol`'s display_compat model, which at
-/// baseline dc188e9 exists as a file but is not yet declared in that
-/// crate's lib.rs (its test includes it via #[path]). This crate may
-/// not modify the protocol crate, so the geometry types are mirrored
-/// here. TODO(agent-capture): delete the mirror and import
-/// `qfcore_protocol::display_compat::{DisplayId, DisplayInfo, Scale}`
-/// once the protocol crate exports the module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DisplayId(pub u32);
-
-impl std::fmt::Display for DisplayId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "display:{}", self.0)
-    }
-}
-
-/// DPI scale as a reduced rational (100% = 1/1, 150% = 3/2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Scale {
-    pub num: u32,
-    pub den: u32,
-}
-
-const fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-impl Scale {
-    pub fn new(num: u32, den: u32) -> AgentResult<Self> {
-        if num == 0 || den == 0 {
-            return Err(AgentError::Capture("scale num/den must be > 0".into()));
-        }
-        let g = gcd(num, den);
-        Ok(Self {
-            num: num / g,
-            den: den / g,
-        })
-    }
-
-    pub fn from_percent(percent: u32) -> AgentResult<Self> {
-        Self::new(percent, 100)
-    }
-
-    pub const fn unity() -> Self {
-        Self { num: 1, den: 1 }
-    }
-}
-
-/// One display in a snapshot: virtual-screen physical geometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DisplayInfo {
-    pub id: DisplayId,
-    pub origin_x: i32,
-    pub origin_y: i32,
-    pub width_px: u32,
-    pub height_px: u32,
-    pub scale: Scale,
-}
+/// Display geometry types are the protocol crate's model (single
+/// definition site; the earlier local mirror is deleted).
+pub use qfcore_protocol::display_compat::{DisplayId, DisplayInfo, Scale};
 
 /// One captured raw frame: tightly packed BGRA rows unless `stride`
 /// says otherwise (`stride >= width * 4`, padding bytes included in

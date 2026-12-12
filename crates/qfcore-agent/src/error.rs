@@ -62,6 +62,12 @@ impl From<FileTransferError> for AgentError {
     }
 }
 
+impl From<qfcore_protocol::privacy::PrivacyError> for AgentError {
+    fn from(error: qfcore_protocol::privacy::PrivacyError) -> Self {
+        AgentError::Privacy(error.0)
+    }
+}
+
 impl From<std::io::Error> for AgentError {
     fn from(error: std::io::Error) -> Self {
         AgentError::File(error.to_string())
