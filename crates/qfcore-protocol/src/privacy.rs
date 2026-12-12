@@ -43,7 +43,6 @@ impl std::error::Error for PrivacyError {}
 
 pub type Result<T> = std::result::Result<T, PrivacyError>;
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivacyState {
     Unlocked,

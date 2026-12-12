@@ -88,8 +88,8 @@ async fn recv_qfct(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
 }
 
 fn expect_ok(bytes: &[u8], want: u8) -> Result<Reader<'_>> {
-    let (kind, mut reader) = Reader::new(bytes)
-        .map_err(|e| ServerError::Protocol(format!("bad QFCT message: {e}")))?;
+    let (kind, mut reader) =
+        Reader::new(bytes).map_err(|e| ServerError::Protocol(format!("bad QFCT message: {e}")))?;
     if kind == msg::ERROR {
         let code = reader
             .str()
@@ -163,9 +163,8 @@ impl AgentClient {
             .map_err(|_| ServerError::Protocol("challenge nonce must be 16 bytes".into()))?;
         // COSE_Sign1 device proof (purpose=registration,
         // generation=0), the protocol crate's construction.
-        let kid =
-            qfcore_protocol::signature::device_kid_from_uncompressed_point(&public_key)
-                .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+        let kid = qfcore_protocol::signature::device_kid_from_uncompressed_point(&public_key)
+            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
         let payload = qfcore_protocol::signature::DeviceProofPayloadV1 {
             purpose: qfcore_protocol::signature::DeviceProofPurpose::Registration,
             nonce,
@@ -193,14 +192,11 @@ impl AgentClient {
                 .ok_or_else(|| ServerError::Protocol("channel receiver taken".into()))?;
             pool.push((kind, Arc::new(Mutex::new(Some(recv)))));
         }
-        let senders: Vec<(ChannelKind, ChannelSender)> = [
-            ChannelKind::Desktop,
-            ChannelKind::Input,
-            ChannelKind::File,
-        ]
-        .iter()
-        .map(|kind| (*kind, session.sender(*kind)))
-        .collect();
+        let senders: Vec<(ChannelKind, ChannelSender)> =
+            [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File]
+                .iter()
+                .map(|kind| (*kind, session.sender(*kind)))
+                .collect();
 
         let mut tasks = Vec::new();
         {
@@ -241,7 +237,11 @@ impl AgentClient {
                     w.fixed(&session_id);
                     w.bool(accepted);
                     w.displays(if accepted { &displays } else { &[] });
-                    w.str(if accepted { "" } else { "rejected by agent helper" });
+                    w.str(if accepted {
+                        ""
+                    } else {
+                        "rejected by agent helper"
+                    });
                     if send_qfct(&control_send, w.finish()).await.is_err() {
                         break;
                     }
@@ -439,4 +439,3 @@ impl ControllerClient {
         })
     }
 }
-

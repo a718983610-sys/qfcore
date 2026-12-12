@@ -191,10 +191,7 @@ impl ConnState {
         self.senders[index].clone()
     }
 
-    async fn take_receivers(
-        &self,
-        timeout: Duration,
-    ) -> Option<[ChannelReceiver; 3]> {
+    async fn take_receivers(&self, timeout: Duration) -> Option<[ChannelReceiver; 3]> {
         let deadline = Instant::now() + timeout;
         loop {
             {
@@ -298,8 +295,7 @@ impl Shared {
             name: record.name.clone(),
             platform: record.platform.clone(),
             capabilities: record.capabilities.clone(),
-            online: record.conn.is_some()
-                && record.last_seen.elapsed() < self.heartbeat_timeout,
+            online: record.conn.is_some() && record.last_seen.elapsed() < self.heartbeat_timeout,
             busy: record.busy_session.is_some(),
         }
     }
@@ -349,7 +345,6 @@ impl Shared {
             );
         }
     }
-
 }
 
 /// A running server. Dropping the handle does not stop the server;
@@ -506,10 +501,10 @@ impl Server {
                         .sessions
                         .iter()
                         .filter(|(_, session)| {
-                            let heartbeat_stale =
-                                inner.devices.get(&session.device_id).is_none_or(|d| {
-                                    d.last_seen.elapsed() >= shared.heartbeat_timeout
-                                });
+                            let heartbeat_stale = inner
+                                .devices
+                                .get(&session.device_id)
+                                .is_none_or(|d| d.last_seen.elapsed() >= shared.heartbeat_timeout);
                             heartbeat_stale
                                 || session.started.elapsed() >= shared.session_max_duration
                         })
@@ -539,11 +534,10 @@ impl Server {
                     Ok(conn) => {
                         let shared = Arc::clone(&accept_shared);
                         tokio::spawn(async move {
-                            match Session::accept(conn, SessionConfig::default()).await {
-                                Ok(session) => {
-                                    let _ = handle_session(session, shared).await;
-                                }
-                                Err(_) => {}
+                            if let Ok(session) =
+                                Session::accept(conn, SessionConfig::default()).await
+                            {
+                                let _ = handle_session(session, shared).await;
                             }
                         });
                     }
@@ -595,13 +589,9 @@ async fn send_error(send: &ChannelSender, err: &ServerError) {
 fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
     let control_recv = session.take_receiver(ChannelKind::Control)?;
     let mut receivers: [Option<ChannelReceiver>; 3] = [None, None, None];
-    for (index, kind) in [
-        ChannelKind::Desktop,
-        ChannelKind::Input,
-        ChannelKind::File,
-    ]
-    .iter()
-    .enumerate()
+    for (index, kind) in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File]
+        .iter()
+        .enumerate()
     {
         receivers[index] = session.take_receiver(*kind);
     }
@@ -634,14 +624,12 @@ async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
     };
     let (kind, reader) = Reader::new(&first.payload)?;
     match kind {
-        msg::REGISTER_REQ => {
-            handle_agent(session, conn, control_recv, reader, shared).await
-        }
-        msg::AUTH_REQ => {
-            handle_controller(session, conn, control_recv, reader, shared).await
-        }
+        msg::REGISTER_REQ => handle_agent(session, conn, control_recv, reader, shared).await,
+        msg::AUTH_REQ => handle_controller(session, conn, control_recv, reader, shared).await,
         _ => {
-            let err = ServerError::Protocol("first control message must be REGISTER_REQ or AUTH_REQ".into());
+            let err = ServerError::Protocol(
+                "first control message must be REGISTER_REQ or AUTH_REQ".into(),
+            );
             send_error(&conn.control_send, &err).await;
             Err(err)
         }
@@ -698,7 +686,9 @@ async fn handle_agent(
                 }
             }
             msg::OFFER_RESPONSE => {
-                let Ok(session_id) = reader.fixed::<16>() else { break };
+                let Ok(session_id) = reader.fixed::<16>() else {
+                    break;
+                };
                 let Ok(accepted) = reader.bool() else { break };
                 let displays = reader.displays().unwrap_or_default();
                 let detail = reader.str().unwrap_or_default();
@@ -788,9 +778,7 @@ async fn register_agent(
                     "device id is bound to a different device key".into(),
                 ));
             }
-            if existing.conn.is_some()
-                && existing.last_seen.elapsed() < shared.heartbeat_timeout
-            {
+            if existing.conn.is_some() && existing.last_seen.elapsed() < shared.heartbeat_timeout {
                 return Err(ServerError::RegistrationDenied(
                     "device is already registered and online".into(),
                 ));
@@ -821,9 +809,7 @@ async fn register_agent(
     };
     let (kind, mut proof_reader) = Reader::new(&message.payload)?;
     if kind != msg::REGISTER_PROOF {
-        return Err(ServerError::Protocol(
-            "expected registration proof".into(),
-        ));
+        return Err(ServerError::Protocol("expected registration proof".into()));
     }
     let proof = proof_reader.bytes()?;
     proof_reader.finish()?;
@@ -902,8 +888,7 @@ async fn handle_controller(
     let account_id = reader.str()?;
     let credential_blob = reader.opt_bytes()?;
     reader.finish()?;
-    validate_label(&account_id, "account_id")
-        .map_err(|_| ServerError::Unauthorized)?;
+    validate_label(&account_id, "account_id").map_err(|_| ServerError::Unauthorized)?;
     if let Some(blob) = credential_blob {
         // A presented credential must verify (issuer signature,
         // window, single-use) and belong to this account.
@@ -961,14 +946,17 @@ async fn handle_controller(
                 let mut w = Writer::new(msg::LIST_RESP);
                 w.u32(devices.len() as u32);
                 for device in &devices {
-                    wire::write_device(&mut w, &wire::DeviceInfo {
-                        id: device.device_id.clone(),
-                        name: device.name.clone(),
-                        platform: device.platform.clone(),
-                        online: device.online,
-                        busy: device.busy,
-                        capabilities: device.capabilities.clone(),
-                    });
+                    wire::write_device(
+                        &mut w,
+                        &wire::DeviceInfo {
+                            id: device.device_id.clone(),
+                            name: device.name.clone(),
+                            platform: device.platform.clone(),
+                            online: device.online,
+                            busy: device.busy,
+                            capabilities: device.capabilities.clone(),
+                        },
+                    );
                 }
                 if send_qfct(&conn.control_send, w.finish()).await.is_err() {
                     break;
@@ -1042,17 +1030,14 @@ async fn open_session(
 
     let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx) = {
         let mut inner = shared.inner.lock().expect("state mutex");
-        if inner.revoked_accounts.contains(account_id)
-            || inner.revoked_devices.contains(device_id)
+        if inner.revoked_accounts.contains(account_id) || inner.revoked_devices.contains(device_id)
         {
             return Err(ServerError::Revoked);
         }
         let device = inner
             .devices
             .get(device_id)
-            .filter(|d| {
-                d.conn.is_some() && d.last_seen.elapsed() < shared.heartbeat_timeout
-            })
+            .filter(|d| d.conn.is_some() && d.last_seen.elapsed() < shared.heartbeat_timeout)
             .ok_or(ServerError::DeviceOffline)?;
         let ceiling = shared
             .authorizer
@@ -1148,7 +1133,10 @@ async fn open_session(
     w.u64(1);
     w.capabilities(&granted);
     w.bool(shared.require_privacy_lock);
-    if send_qfct(&agent_conn.control_send, w.finish()).await.is_err() {
+    if send_qfct(&agent_conn.control_send, w.finish())
+        .await
+        .is_err()
+    {
         shared.teardown_session(session_id, "agent_control_gone");
         return Err(ServerError::DeviceOffline);
     }
@@ -1213,7 +1201,10 @@ async fn open_session(
     wire::write_credential(&mut w, &credential);
     w.bytes(&device_public_key);
     w.displays(&displays);
-    if send_qfct(&controller_conn.control_send, w.finish()).await.is_err() {
+    if send_qfct(&controller_conn.control_send, w.finish())
+        .await
+        .is_err()
+    {
         shared.teardown_session(session_id, "controller_gone");
         return Err(ServerError::Transport("controller control closed".into()));
     }
@@ -1248,8 +1239,7 @@ fn spawn_relay_supervisor(
             let recv = controller_receivers.next().expect("3 receivers");
             let send = agent_conn.sender(index);
             tasks.spawn(async move {
-                let (recv, _) =
-                    relay_direction(recv, send, bucket_up, cancel_bool(cancel)).await;
+                let (recv, _) = relay_direction(recv, send, bucket_up, cancel_bool(cancel)).await;
                 (0usize, index, recv)
             });
             let cancel = cancel_rx.clone();
@@ -1257,8 +1247,7 @@ fn spawn_relay_supervisor(
             let recv = agent_receivers.next().expect("3 receivers");
             let send = controller_conn.sender(index);
             tasks.spawn(async move {
-                let (recv, _) =
-                    relay_direction(recv, send, bucket_down, cancel_bool(cancel)).await;
+                let (recv, _) = relay_direction(recv, send, bucket_down, cancel_bool(cancel)).await;
                 (1usize, index, recv)
             });
         }
@@ -1298,8 +1287,11 @@ fn spawn_relay_supervisor(
         }
         // Drain stale queued messages and clear pending sends so
         // nothing leaks into the next session on these channels.
-        for slot in controller_back.iter_mut().chain(agent_back.iter_mut()) {
-            if let Some(recv) = slot {
+        for index in 0..3 {
+            if let Some(recv) = &mut controller_back[index] {
+                recv.drain().await;
+            }
+            if let Some(recv) = &mut agent_back[index] {
                 recv.drain().await;
             }
         }
@@ -1336,9 +1328,7 @@ fn spawn_relay_supervisor(
 }
 
 /// Adapt the reason-carrying cancel watch to the relay's bool watch.
-fn cancel_bool(
-    mut source: watch::Receiver<Option<String>>,
-) -> watch::Receiver<bool> {
+fn cancel_bool(mut source: watch::Receiver<Option<String>>) -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(source.borrow().is_some());
     tokio::spawn(async move {
         while source.changed().await.is_ok() {

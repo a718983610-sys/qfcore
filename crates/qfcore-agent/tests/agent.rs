@@ -33,7 +33,9 @@ fn make_agent(
         MockInputBackend::default(),
         DiffRleEncoder::new(),
         PrivacyLock::new(MockScreenPower::default()),
-        FileService::new(AllowlistPathPolicy::new(&[root.to_path_buf()], &[root.to_path_buf()]).unwrap()),
+        FileService::new(
+            AllowlistPathPolicy::new(&[root.to_path_buf()], &[root.to_path_buf()]).unwrap(),
+        ),
     )
     .unwrap()
 }
@@ -281,13 +283,13 @@ fn file_round_trip_list_download_upload_resume() {
     std::fs::write(root.join("sub/data.bin"), &payload).unwrap();
     std::fs::write(root.join("note.txt"), b"hello").unwrap();
 
-    let mut service = FileService::new(AllowlistPathPolicy::new(&[root.clone()], &[root.clone()]).unwrap());
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
 
     // List.
     match service
-        .handle(FileRequest::ListDir {
-            path: ".".into(),
-        })
+        .handle(FileRequest::ListDir { path: ".".into() })
         .unwrap()
     {
         FileResponse::Listing(entries) => {
@@ -407,7 +409,9 @@ fn path_traversal_and_symlink_escape_rejected() {
     let outside = temp_root("outside");
     std::fs::write(outside.join("secret.txt"), b"s").unwrap();
 
-    let mut service = FileService::new(AllowlistPathPolicy::new(&[root.clone()], &[root.clone()]).unwrap());
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
     for evil in [
         "../outside/secret.txt",
         "sub/../../etc/passwd",

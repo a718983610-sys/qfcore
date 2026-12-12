@@ -1,0 +1,99 @@
+# QFCore 内核成品说明
+
+状态：五块（server / agent / controller / session / allowlist）已接成
+端到端可跑的成品，等待总裁决与全面检验。以下限制如实登记，未定项
+不静默放宽。
+
+## 架构
+
+```
+controller ──QUIC──► server (协调 + 中继) ──QUIC──► agent (被控端)
+     │                    │                            │
+     └──── QFCT v1 应用格式（qfcore-session::wire）─────┘
+     └──── qfcore-session 通道层（control/desktop/input/file 四通道）
+     └──── qfcore-protocol（凭据、握手、授权、白名单、文件清单）
+```
+
+- **通道层** `qfcore-session`：每条连接四条通道。control 可靠有序，
+  desktop 有界丢旧保新，input/file 可靠背压。生产走 QUIC（每通道一
+  条双向流）；测试可用内存传输 `Session::pair_memory`。
+- **应用格式** QFCT v1（`qfcore_session::wire`）：三端唯一线格式。
+  session tag = QFCT type 号；协议握手 Envelope 走 control 通道保留
+  tag 100。消息表见 wire.rs 模块文档。
+- **server** `qfcore-server`：设备注册（单次挑战 + COSE ES256 设备
+  证明）、心跳在线/离线、会话撮合（授权凭据签发并验签、agent 确认、
+  错误码 DEVICE_OFFLINE / UNAUTHORIZED / DEVICE_BUSY / REVOKED /
+  AGENT_REJECTED）、三通道消息级中继（令牌桶限速、干净 teardown、
+  SESSION_CLOSED 通知两端）。
+- **agent** `qfcore-agent`：截屏 trait + Mock（Windows DXGI 后端未
+  验证）、XOR 差分 + op-RLE 编码（codec 1）、输入 trait + Mock +
+  序号门、文件服务（清单分块位图、断点续传、哈希校验）、隐私锁
+  六态（模型在 protocol）、注册/心跳/会话全流程。桌面/输入/文件
+  流量在协议握手凭据验证通过前一律不放行。
+- **controller** `qfcore-controller`：连 server 鉴别、设备列表、开
+  会话、桌面帧解码（丢帧检测 + 关键帧请求）、输入多屏/DPI 换算、
+  文件列目录/下载续传/上传哈希校验、CLI 三子命令。
+- **白名单** `qfcore-protocol::path_policy`：默认拒绝、读/写根分离、
+  Windows 语义字符串校验、canonicalize 解析、链接逃逸单列
+  PATH_LINK_ESCAPE。agent 文件服务已接入：列目录/下载走 check_read
+  语义、上传走 check_write 语义。
+
+## 三端怎么跑（开发模式，test keys）
+
+```bash
+# 1. server：生成自签证书并落盘供两端钉扎，allow 授权 alice 控制 dev-1
+cargo run -p qfcore-server -- --listen 127.0.0.1:4433 --test-keys \
+  --cert-out /tmp/qfcore-server-cert.der \
+  --allow alice=dev-1:view,input,file
+
+# 2. agent：mock 后端（Linux）或 Windows 真后端；文件根默认拒绝，
+#    必须显式给 --allow-read / --allow-write（或 --root 两者同根）
+cargo run -p qfcore-agent -- --server 127.0.0.1:4433 \
+  --device-name "Desk PC" --device-id dev-1 --test-keys --mock \
+  --server-cert-der /tmp/qfcore-server-cert.der \
+  --allow-read /srv/share --allow-write /srv/share
+
+# 3. controller：列设备 / 连桌面 / 传文件
+cargo run -p qfcore-controller -- list-devices \
+  --server 127.0.0.1:4433 --account alice --test-keys \
+  --server-cert-der /tmp/qfcore-server-cert.der
+cargo run -p qfcore-controller -- connect \
+  --server 127.0.0.1:4433 --account alice --device dev-1 --test-keys \
+  --server-cert-der /tmp/qfcore-server-cert.der
+```
+
+生产形状（未接通，见限制）：server 用 `--cert-der/--key-der/
+--issuer-seed-file`；agent/controller 无 `--test-keys` 时拒绝运行，
+等密钥 provisioning 落地。
+
+## 端到端证据
+
+`crates/qfcore-e2e`：进程内（内存传输、无 UDP）全流程测试覆盖注册、
+列表、未授权/离线拒绝、开会话+握手、桌面关键帧解码、输入落入
+agent mock、文件列表/下载/下载续传（只传缺失块）/上传/上传续传、
+白名单外路径拒绝、干净关闭。QUIC 回环版同流程，UDP 被禁环境
+SKIPPED 并注明，CI 为准。
+
+## 已知限制与 TODO（如实登记）
+
+- **Windows 后端未验证**：DXGI 截屏、SendInput、熄屏原始 FFI，
+  `#[cfg(windows)]` 隔离，本机 Linux 从未编译运行。
+- **TLS/ALPN**：现为自签钉扎形状（TestTls）；生产 CA 证书、冻结
+  ALPN、PEM 加载、客户端证书策略待 transport 适配层。
+- **密钥 provisioning 未定**：agent/controller 无 `--test-keys`
+  拒绝运行；设备钥匙平台钥匙库 + issuer 钉扎待定。
+- **账号鉴别未绑定真实账号会话**：AUTH_REQ 带凭据则验签，无凭据
+  时 account_id 为自报、靠 authorizer 把关；生产须绑定。
+- **注册表不持久化**：重启丢注册，agent 重注册；所有权绑定与跨
+  节点撤销状态待持久化。
+- **租约续期未实现**：会话受协议租约 30 秒约束（generation 恒为
+  1，恢复/续期 generation 管理未端到端实现）；server max-duration
+  与撤销为临时上界。
+- **终止式中继待总裁决**：与透明中继契约偏离，server 可读中继
+  内容，不宣称端到端加密。
+- **白名单 TOCTOU 窗口**：已知限制，`recheck_after_open` 缓解；
+  句柄级最终路径校验 TODO 未实现。
+- **桌面编码**：codec 1 为 XOR 差分 + op-RLE 无损编码；H.264 只
+  留 trait；大帧分块/瓦片编码 TODO。
+- **控制面 wire schema**：QFCT v1 未入 proto，待 schema 线冻结。
+- **剪贴板能力**：能力位存在，通道未实现。

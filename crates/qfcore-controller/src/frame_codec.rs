@@ -124,11 +124,7 @@ fn decompress(payload: &[u8], expected: usize) -> Result<Vec<u8>, ControllerErro
                 out.resize(out.len() + len, payload[pos]);
                 pos += 1;
             }
-            other => {
-                return Err(ControllerError::decode(format!(
-                    "unknown codec op {other}"
-                )))
-            }
+            other => return Err(ControllerError::decode(format!("unknown codec op {other}"))),
         }
     }
     if out.len() != expected {

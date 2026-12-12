@@ -325,7 +325,6 @@ where
     }
 }
 
-
 /// Identity material for the runner. In production the device key
 /// lives in the platform key store and the issuer key is pinned by
 /// provisioning; the binary's `--test-keys` mode supplies the
@@ -339,8 +338,7 @@ use qfcore_protocol::handshake::{
     DeviceParams, DeviceServer, HandshakeChannel, HandshakeConfig, HandshakeError,
 };
 use qfcore_protocol::signature::{
-    device_kid_from_uncompressed_point, sign_device_proof, DeviceProofPayloadV1,
-    DeviceProofPurpose,
+    device_kid_from_uncompressed_point, sign_device_proof, DeviceProofPayloadV1, DeviceProofPurpose,
 };
 use qfcore_protocol::Capability;
 use qfcore_session::wire::{msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
@@ -354,7 +352,10 @@ fn transport_err(e: impl std::fmt::Display) -> AgentError {
 }
 
 async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> AgentResult<()> {
-    send.send_qfct(bytes).await.map(|_| ()).map_err(transport_err)
+    send.send_qfct(bytes)
+        .await
+        .map(|_| ())
+        .map_err(transport_err)
 }
 
 async fn send_error(send: &ChannelSender, code: &str, detail: &str) {
@@ -377,14 +378,18 @@ struct HandshakeInboxChannel {
 
 impl std::fmt::Debug for HandshakeInboxChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HandshakeInboxChannel").finish_non_exhaustive()
+        f.debug_struct("HandshakeInboxChannel")
+            .finish_non_exhaustive()
     }
 }
 
 impl HandshakeChannel for HandshakeInboxChannel {
     fn write_wire_frame(&mut self, wire: &[u8]) -> Result<(), HandshakeError> {
         if wire.len() <= 4 {
-            return Err(HandshakeError::new("MALFORMED_FRAME", "empty handshake frame"));
+            return Err(HandshakeError::new(
+                "MALFORMED_FRAME",
+                "empty handshake frame",
+            ));
         }
         let declared = u32::from_be_bytes(wire[0..4].try_into().unwrap()) as usize;
         if declared != wire.len() - 4 {
@@ -399,10 +404,7 @@ impl HandshakeChannel for HandshakeInboxChannel {
             .map_err(|e| HandshakeError::new("TRANSPORT_LOST", format!("{e}")))
     }
 
-    fn read_wire_frame(
-        &mut self,
-        deadline: std::time::Instant,
-    ) -> Result<Vec<u8>, HandshakeError> {
+    fn read_wire_frame(&mut self, deadline: std::time::Instant) -> Result<Vec<u8>, HandshakeError> {
         let timeout = deadline.saturating_duration_since(std::time::Instant::now());
         match self.inbox.recv_timeout(timeout) {
             Ok(payload) => Ok(payload),
@@ -678,7 +680,9 @@ where
     if kind == msg::ERROR {
         let (code, detail, _) =
             qfcore_session::wire::read_error(&mut reader).map_err(transport_err)?;
-        return Err(AgentError::Transport(format!("registration denied {code}: {detail}")));
+        return Err(AgentError::Transport(format!(
+            "registration denied {code}: {detail}"
+        )));
     }
     if kind != msg::REGISTER_CHALLENGE {
         return Err(AgentError::Transport(format!(
@@ -710,7 +714,9 @@ where
     if kind == msg::ERROR {
         let (code, detail, _) =
             qfcore_session::wire::read_error(&mut reader).map_err(transport_err)?;
-        return Err(AgentError::Transport(format!("registration denied {code}: {detail}")));
+        return Err(AgentError::Transport(format!(
+            "registration denied {code}: {detail}"
+        )));
     }
     if kind != msg::REGISTER_OK {
         return Err(AgentError::Transport(format!(
@@ -779,7 +785,10 @@ async fn handle_offer<C, I, E, S, P>(
             return;
         }
     };
-    if send_qfct(control_send, reply(true, &displays, "")).await.is_err() {
+    if send_qfct(control_send, reply(true, &displays, ""))
+        .await
+        .is_err()
+    {
         let _ = agent.end_session();
         return;
     }
@@ -912,7 +921,9 @@ fn handle_input_message<C, I, E, S, P>(
                 4 => {
                     let Ok(code) = reader.u32() else { return };
                     let Ok(down) = reader.bool() else { return };
-                    let Ok(code) = u16::try_from(code) else { return };
+                    let Ok(code) = u16::try_from(code) else {
+                        return;
+                    };
                     InputEvent::Key {
                         key: KeyCode(code),
                         down,
@@ -1035,9 +1046,7 @@ async fn handle_file_message<C, I, E, S, P>(
                             && presented.file_len == manifest.file_len)
                     {
                         if let Ok(bitmap) =
-                            qfcore_protocol::file_transfer::ConfirmedBitmap::decode(
-                                &bitmap_bytes,
-                            )
+                            qfcore_protocol::file_transfer::ConfirmedBitmap::decode(&bitmap_bytes)
                         {
                             for index in 0..manifest.chunk_count() {
                                 confirmed[index as usize] = bitmap.is_confirmed(index);
@@ -1055,11 +1064,13 @@ async fn handle_file_message<C, I, E, S, P>(
                 if confirmed[index as usize] {
                     continue;
                 }
-                match agent.files_mut().download_chunk(manifest.transfer_id, index) {
+                match agent
+                    .files_mut()
+                    .download_chunk(manifest.transfer_id, index)
+                {
                     Ok(data) => {
-                        let frame = qfcore_protocol::resume::encode_chunk_frame(
-                            generation, index, &data,
-                        );
+                        let frame =
+                            qfcore_protocol::resume::encode_chunk_frame(generation, index, &data);
                         let mut w = Writer::new(msg::FILE_CHUNK);
                         w.bytes(&frame);
                         if send_qfct(file_send, w.finish()).await.is_err() {
@@ -1081,15 +1092,16 @@ async fn handle_file_message<C, I, E, S, P>(
                 return;
             }
             let Ok(path) = reader.str() else { return };
-            let Ok(manifest_bytes) = reader.bytes() else { return };
-            let manifest =
-                match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
-                    Ok(manifest) => manifest,
-                    Err(e) => {
-                        send_error(file_send, "FILE", &e.to_string()).await;
-                        return;
-                    }
-                };
+            let Ok(manifest_bytes) = reader.bytes() else {
+                return;
+            };
+            let manifest = match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    send_error(file_send, "FILE", &e.to_string()).await;
+                    return;
+                }
+            };
             let transfer_id = manifest.transfer_id;
             match agent.handle_file(FileRequest::UploadBegin {
                 manifest,

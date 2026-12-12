@@ -26,9 +26,9 @@ pub mod frame_codec;
 pub use qfcore_session::wire;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::display_compat::{DisplayId, DisplaySet, LogicalPoint, PhysicalPoint};
@@ -294,10 +294,7 @@ impl Controller {
 
     /// Authenticate over an already-established session channel layer
     /// (QUIC or in-memory pair; the latter is the e2e test transport).
-    pub async fn from_session(
-        session: qfcore_session::Session,
-        auth: ServerAuth,
-    ) -> Result<Self> {
+    pub async fn from_session(session: qfcore_session::Session, auth: ServerAuth) -> Result<Self> {
         let control_send = session.sender(ChannelKind::Control);
         let mut control_recv = session
             .take_receiver(ChannelKind::Control)
@@ -409,9 +406,8 @@ impl Controller {
         let display_set = DisplaySet::new(displays)
             .map_err(|e| ControllerError::decode(format!("invalid display set: {e:?}")))?;
         let device_verifying_key =
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&device_public_key).map_err(|_| {
-                ControllerError::decode("server sent an invalid device public key")
-            })?;
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(&device_public_key)
+                .map_err(|_| ControllerError::decode("server sent an invalid device public key"))?;
         let device_kid = device_kid_from_uncompressed_point(&device_public_key)
             .map_err(|e| ControllerError::decode(e.reason()))?;
         let granted = credential.payload().capabilities.clone();

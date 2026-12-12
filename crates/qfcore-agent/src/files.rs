@@ -320,9 +320,7 @@ impl<P: PathPolicy> FileService<P> {
         let missing = bitmap.missing();
         let transfer_id = manifest.transfer_id;
         let receiver = match self.policy.allowlist() {
-            Some(allowlist) => {
-                FileReceiver::new_authorized(manifest.clone(), &dir, allowlist)?
-            }
+            Some(allowlist) => FileReceiver::new_authorized(manifest.clone(), &dir, allowlist)?,
             None => FileReceiver::new(manifest.clone(), &dir)?,
         };
         self.uploads.insert(

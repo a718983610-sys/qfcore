@@ -93,8 +93,7 @@ fn parse_args() -> Result<Args, String> {
     }
     if !test_keys && (cert_der.is_none() || key_der.is_none() || issuer_seed_file.is_none()) {
         return Err(
-            "--cert-der, --key-der and --issuer-seed-file are required (or use --test-keys)"
-                .into(),
+            "--cert-der, --key-der and --issuer-seed-file are required (or use --test-keys)".into(),
         );
     }
     Ok(Args {

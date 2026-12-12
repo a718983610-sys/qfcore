@@ -63,7 +63,10 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--server" => {
                 let v = value("--server")?;
-                server = Some(v.parse().map_err(|_| format!("--server {v} is not ip:port"))?);
+                server = Some(
+                    v.parse()
+                        .map_err(|_| format!("--server {v} is not ip:port"))?,
+                );
             }
             "--device-name" => device_name = Some(value("--device-name")?),
             "--device-id" => device_id = Some(value("--device-id")?),

@@ -80,9 +80,6 @@ use std::{
     time::Duration,
 };
 
-use std::future::Future;
-use std::pin::Pin;
-
 use qfcore_protocol::{frame::MAX_ENVELOPE_BYTES, SessionState, CONTROL_PAYLOAD_MAX_BYTES};
 use qfcore_transport::{QuicConnection, QuicRecvStream, QuicSendStream, TransportError};
 use tokio::sync::{mpsc, watch, Notify};
@@ -297,43 +294,40 @@ impl From<TransportError> for SessionError {
 /// `send_frame` takes the bare envelope (header + payload), exactly
 /// like `QuicSendStream::send_frame`.
 pub trait FrameSender: Send {
-    fn send_frame<'a>(
-        &'a mut self,
-        frame: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>>;
+    fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()>;
     /// Half-close: no more frames; the peer receiver sees EOF after
     /// the last queued frame.
-    fn finish<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>>;
+    fn finish<'a>(&'a mut self) -> FrameFuture<'a, ()>;
 }
 
 /// One framed byte channel, receiving half. `Ok(None)` = peer
 /// half-close (EOF after the last frame).
+/// Boxed frame future returned by the transport traits.
+pub type FrameFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, SessionError>> + Send + 'a>>;
+
+/// Crossed close-signal pair for in-memory sessions.
+type MemoryClose = (watch::Sender<Option<bool>>, watch::Receiver<Option<bool>>);
+
 pub trait FrameReceiver: Send {
-    fn recv_frame<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, SessionError>> + Send + 'a>>;
+    fn recv_frame<'a>(&'a mut self) -> FrameFuture<'a, Option<Vec<u8>>>;
 }
 
 impl FrameSender for QuicSendStream {
-    fn send_frame<'a>(
-        &'a mut self,
-        frame: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        Box::pin(async move { QuicSendStream::send_frame(self, frame).await.map_err(Into::into) })
+    fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()> {
+        Box::pin(async move {
+            QuicSendStream::send_frame(self, frame)
+                .await
+                .map_err(Into::into)
+        })
     }
-    fn finish<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+    fn finish<'a>(&'a mut self) -> FrameFuture<'a, ()> {
         Box::pin(async move { QuicSendStream::finish(self).await.map_err(Into::into) })
     }
 }
 
 impl FrameReceiver for QuicRecvStream {
-    fn recv_frame<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, SessionError>> + Send + 'a>> {
+    fn recv_frame<'a>(&'a mut self) -> FrameFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             match QuicRecvStream::recv_frame(self).await {
                 Ok(bytes) => Ok(Some(bytes)),
@@ -351,10 +345,7 @@ struct MemoryFrameSender {
 }
 
 impl FrameSender for MemoryFrameSender {
-    fn send_frame<'a>(
-        &'a mut self,
-        frame: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+    fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()> {
         let frame = frame.to_vec();
         Box::pin(async move {
             match &self.tx {
@@ -366,9 +357,7 @@ impl FrameSender for MemoryFrameSender {
             }
         })
     }
-    fn finish<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+    fn finish<'a>(&'a mut self) -> FrameFuture<'a, ()> {
         self.tx = None;
         Box::pin(async { Ok(()) })
     }
@@ -379,9 +368,7 @@ struct MemoryFrameReceiver {
 }
 
 impl FrameReceiver for MemoryFrameReceiver {
-    fn recv_frame<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, SessionError>> + Send + 'a>> {
+    fn recv_frame<'a>(&'a mut self) -> FrameFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move { Ok(self.rx.recv().await) })
     }
 }
@@ -713,7 +700,6 @@ impl ChannelSender {
     }
 
     /// True after local half-close or transport abort.
-
     pub fn is_closed(&self) -> bool {
         let state = self.queue.state.lock().expect("queue lock");
         state.closed || state.aborted
@@ -814,12 +800,9 @@ impl ChannelReceiver {
     /// Discard every already-queued message without blocking
     /// (session teardown drain).
     pub async fn drain(&mut self) {
-        loop {
-            match tokio::time::timeout(std::time::Duration::ZERO, self.recv()).await {
-                Ok(Ok(Some(_))) => continue,
-                _ => break,
-            }
-        }
+        while let Ok(Ok(Some(_))) =
+            tokio::time::timeout(std::time::Duration::ZERO, self.recv()).await
+        {}
     }
 
     pub fn stats(&self) -> ChannelStatsSnapshot {
@@ -1027,10 +1010,7 @@ impl Session {
 
     fn assemble(
         conn: Option<QuicConnection>,
-        memory_close: Option<(
-            watch::Sender<Option<bool>>,
-            watch::Receiver<Option<bool>>,
-        )>,
+        memory_close: Option<MemoryClose>,
         config: SessionConfig,
         streams: [Option<StreamPair>; 4],
     ) -> Self {

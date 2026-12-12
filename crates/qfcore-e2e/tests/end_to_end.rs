@@ -78,7 +78,10 @@ fn start_server() -> ServerHandle {
     Server::start_detached(config).expect("detached server")
 }
 
-async fn start_agent(handle: &ServerHandle, root: PathBuf) -> (SharedInput, tokio::task::JoinHandle<()>) {
+async fn start_agent(
+    handle: &ServerHandle,
+    root: PathBuf,
+) -> (SharedInput, tokio::task::JoinHandle<()>) {
     let input = SharedInput::default();
     let input_clone = input.clone();
     let (agent_side, server_side) = Session::pair_memory(SessionConfig::default());
@@ -89,7 +92,8 @@ async fn start_agent(handle: &ServerHandle, root: PathBuf) -> (SharedInput, toki
         config.fps = 30;
         config.heartbeat_interval = Duration::from_millis(200);
         let policy =
-            AllowlistPathPolicy::new(&[root.clone()], &[root]).expect("allowlist policy");
+            AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root))
+                .expect("allowlist policy");
         let mut agent = Agent::new(
             config,
             MockCaptureBackend::new(),
@@ -190,7 +194,9 @@ async fn end_to_end_in_process() {
     let mut frames: Vec<DecodedFrame> = Vec::new();
     let first = tokio::time::timeout(
         Duration::from_secs(10),
-        session.desktop.next_frame(&mut |frame: &DecodedFrame| frames.push(frame.clone())),
+        session
+            .desktop
+            .next_frame(&mut |frame: &DecodedFrame| frames.push(frame.clone())),
     )
     .await
     .expect("frame within timeout")
@@ -260,7 +266,10 @@ async fn end_to_end_in_process() {
     // File list + download (hash-verified by the controller).
     let entries = session.file.list(".").await.expect("list root");
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert!(names.contains(&"note.txt") && names.contains(&"sub"), "{names:?}");
+    assert!(
+        names.contains(&"note.txt") && names.contains(&"sub"),
+        "{names:?}"
+    );
     let mut state = DownloadState::new();
     let mut progress_calls = 0usize;
     let data = session
@@ -283,9 +292,11 @@ async fn end_to_end_in_process() {
     let mut resume_progress = 0usize;
     let data = tokio::time::timeout(
         Duration::from_secs(10),
-        session.file.download("sub/data.bin", &mut resumed_state, &mut |_| {
-            resume_progress += 1
-        }),
+        session
+            .file
+            .download("sub/data.bin", &mut resumed_state, &mut |_| {
+                resume_progress += 1
+            }),
     )
     .await
     .expect("resumed download within timeout")
@@ -322,22 +333,22 @@ async fn end_to_end_in_process() {
 
     // Outside-allowlist paths are refused (traversal + absolute).
     let mut state = DownloadState::new();
-    let err = session
+    let err = match session
         .file
         .download("../outside.txt", &mut state, &mut |_| {})
         .await
-        .err()
-        .expect("traversal must be refused");
+    {
+        Ok(_) => panic!("traversal must be refused"),
+        Err(e) => e,
+    };
     assert!(
         err.to_string().contains("PATH_") || err.code() == "FILE",
         "got {err}"
     );
-    let err = session
-        .file
-        .list("/etc")
-        .await
-        .err()
-        .expect("absolute path must be refused");
+    let err = match session.file.list("/etc").await {
+        Ok(_) => panic!("absolute path must be refused"),
+        Err(e) => e,
+    };
     assert!(
         err.to_string().contains("PATH_") || err.code() == "FILE",
         "got {err}"
@@ -349,9 +360,7 @@ async fn end_to_end_in_process() {
         .expect("close within timeout")
         .expect("close session");
     for _ in 0..100 {
-        if fixture.handle.active_sessions() == 0
-            && !fixture.handle.list_devices()[0].busy
-        {
+        if fixture.handle.active_sessions() == 0 && !fixture.handle.list_devices()[0].busy {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -410,8 +419,11 @@ async fn end_to_end_quic_loopback() {
         let mut config = AgentConfig::new(addr, "Desk PC");
         config.device_id = "dev-1".into();
         config.heartbeat_interval = Duration::from_millis(200);
-        let policy =
-            AllowlistPathPolicy::new(&[agent_root.clone()], &[agent_root]).expect("policy");
+        let policy = AllowlistPathPolicy::new(
+            std::slice::from_ref(&agent_root),
+            std::slice::from_ref(&agent_root),
+        )
+        .expect("policy");
         let mut agent = Agent::new(
             config,
             MockCaptureBackend::new(),
