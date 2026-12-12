@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use qfcore_protocol::display_compat::DisplayId;
 use qfcore_protocol::input::InputKind;
 
 use crate::error::{AgentError, AgentResult};
@@ -53,12 +54,20 @@ pub enum InputEvent {
         y: i32,
     },
     MouseButton {
+        /// Landing point, virtual-screen physical pixels (P1-08:
+        /// the pointer moves here before the button transition, so
+        /// a click on a negative-origin display lands there).
+        x: i32,
+        y: i32,
         button: MouseButton,
         down: bool,
     },
     /// Wheel deltas in detents (120 units = one detent on Windows;
     /// the wire unit here is already detents, backends scale).
     Wheel {
+        /// Landing point, virtual-screen physical pixels.
+        x: i32,
+        y: i32,
         dx: i32,
         dy: i32,
     },
@@ -89,6 +98,16 @@ impl InputEvent {
                 InputKind::Key
             }
             InputEvent::Text { .. } => InputKind::Text,
+        }
+    }
+
+    /// Pointer landing point in virtual-screen physical pixels.
+    pub const fn landing(&self) -> Option<(i32, i32)> {
+        match self {
+            InputEvent::MouseMove { x, y }
+            | InputEvent::MouseButton { x, y, .. }
+            | InputEvent::Wheel { x, y, .. } => Some((*x, *y)),
+            _ => None,
         }
     }
 
@@ -138,7 +157,8 @@ impl InputBackend for MockInputBackend {
     fn inject(&mut self, event: &InputEvent) -> AgentResult<()> {
         match event {
             InputEvent::MouseMove { x, y } => self.pointer = (*x, *y),
-            InputEvent::MouseButton { button, down } => {
+            InputEvent::MouseButton { x, y, button, down } => {
+                self.pointer = (*x, *y);
                 if *down {
                     self.pressed_buttons.insert(button_name(*button));
                 } else {
@@ -161,7 +181,8 @@ impl InputBackend for MockInputBackend {
                     self.pressed_keys.remove(key);
                 }
             }
-            InputEvent::Wheel { .. } | InputEvent::Text { .. } => {}
+            InputEvent::Wheel { x, y, .. } => self.pointer = (*x, *y),
+            InputEvent::Text { .. } => {}
             InputEvent::ReleaseAll => {
                 self.pressed_keys.clear();
                 self.pressed_buttons.clear();
@@ -188,6 +209,10 @@ impl InputBackend for MockInputBackend {
 pub struct SequencedInput {
     pub generation: u64,
     pub input_seq: u64,
+    /// Claimed display for pointer events (P1-08); the agent
+    /// validates the landing point against this display's current
+    /// rectangle. `None` for keyboard/text/release.
+    pub display: Option<DisplayId>,
     pub event: InputEvent,
 }
 

@@ -29,7 +29,7 @@ pub use qfcore_session::wire;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::display_compat::{DisplayId, DisplaySet, LogicalPoint, PhysicalPoint};
@@ -518,8 +518,10 @@ impl Controller {
         if displays.is_empty() {
             return Err(ControllerError::decode("agent reported no displays"));
         }
-        let display_set = DisplaySet::new(displays)
-            .map_err(|e| ControllerError::decode(format!("invalid display set: {e:?}")))?;
+        let display_set =
+            Arc::new(RwLock::new(DisplaySet::new(displays).map_err(|e| {
+                ControllerError::decode(format!("invalid display set: {e:?}"))
+            })?));
         let device_verifying_key =
             p256::ecdsa::VerifyingKey::from_sec1_bytes(&device_public_key)
                 .map_err(|_| ControllerError::decode("server sent an invalid device public key"))?;
@@ -581,6 +583,9 @@ impl Controller {
                 reassembler: FrameReassembler::new(),
                 jitter: audio::JitterBuffer::default(),
                 pending_frames: std::collections::VecDeque::new(),
+                displays: Arc::clone(&display_set),
+                selected: std::collections::HashSet::new(),
+                displays_changed: Vec::new(),
             },
             input: InputChannel::new(input_send, display_set, generation),
             file: FileChannel {
@@ -733,6 +738,11 @@ pub struct DesktopChannel {
     /// reverse); bounded, oldest dropped — the decoder already
     /// consumed them, so seq continuity is unaffected.
     pending_frames: std::collections::VecDeque<DecodedFrame>,
+    /// Live display set, shared with the input channel so hotplug
+    /// updates coordinate mapping at once (P1-08).
+    displays: Arc<RwLock<DisplaySet>>,
+    selected: std::collections::HashSet<DisplayId>,
+    displays_changed: Vec<DisplaySet>,
 }
 
 /// One demuxed media-channel message.
@@ -740,7 +750,8 @@ enum MediaEvent {
     Desktop(DecodedFrame),
     Audio,
     AudioStarted(AudioConfig),
-    /// Chunk of an incomplete desktop frame; keep reading.
+    /// Chunk of an incomplete desktop frame, or a displays-changed
+    /// notice already applied; keep reading.
     Pending,
 }
 impl DesktopChannel {
@@ -750,10 +761,55 @@ impl DesktopChannel {
     pub fn reassembler(&self) -> &FrameReassembler {
         &self.reassembler
     }
-    pub async fn request_keyframe(&mut self) -> Result<()> {
+    /// Current display snapshot (hotplug-updated).
+    pub fn displays(&self) -> DisplaySet {
+        self.displays.read().expect("display lock").clone()
+    }
+    /// Display-set generations seen since the last drain
+    /// (hotplug / resolution / scale changes, P1-08).
+    pub fn take_displays_changed(&mut self) -> Vec<DisplaySet> {
+        std::mem::take(&mut self.displays_changed)
+    }
+    /// Start/stop one display's independent frame stream.
+    /// Enabling starts that display at seq 0 with a keyframe.
+    pub async fn select_display(&mut self, display: DisplayId, enabled: bool) -> Result<()> {
+        if self
+            .displays
+            .read()
+            .expect("display lock")
+            .display(display)
+            .is_none()
+        {
+            return Err(ControllerError::InvalidInput(format!(
+                "unknown display {display}"
+            )));
+        }
+        let mut w = Writer::new(msg::SELECT_DISPLAY);
+        w.u32(display.as_u32());
+        w.bool(enabled);
+        send_msg(&self.send, w.finish()).await?;
+        if enabled {
+            self.selected.insert(display);
+        } else {
+            self.selected.remove(&display);
+            self.decoder.forget_display(display);
+            self.reassembler.forget_display(display);
+        }
+        Ok(())
+    }
+    pub fn selected_displays(&self) -> Vec<DisplayId> {
+        self.selected.iter().copied().collect()
+    }
+    /// Request a keyframe for one display (default: primary).
+    pub async fn request_keyframe_display(&mut self, display: DisplayId) -> Result<()> {
         let mut w = Writer::new(msg::KEYFRAME_REQ);
-        w.u64(self.decoder.last_seq().unwrap_or(u64::MAX));
+        w.u32(display.as_u32());
+        w.u64(self.decoder.last_seq(display).unwrap_or(u64::MAX));
         send_msg(&self.send, w.finish()).await
+    }
+    pub async fn request_keyframe(&mut self) -> Result<()> {
+        let primary = self.displays.read().expect("display lock").primary().id;
+        self.request_keyframe_display(primary).await
     }
     /// Receive and demux one media-channel message: desktop
     /// frames decode, audio frames enter the jitter buffer,
@@ -763,6 +819,30 @@ impl DesktopChannel {
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         let encoded = match kind {
+            msg::DISPLAYS_CHANGED => {
+                let _generation = r.u64()?;
+                let displays = r.displays()?;
+                r.finish()?;
+                let new_set = DisplaySet::new(displays).map_err(|e| {
+                    ControllerError::decode(format!("invalid display set: {e:?}"))
+                })?;
+                // Removed/geometry/scale-changed displays lose
+                // their baseline; next frame must be keyframe.
+                let mut guard = self.displays.write().expect("display lock");
+                for old in guard.displays() {
+                    match new_set.display(old.id) {
+                        Some(new) if new == old => {}
+                        _ => {
+                            self.decoder.forget_display(old.id);
+                            self.reassembler.forget_display(old.id);
+                        }
+                    }
+                }
+                *guard = new_set.clone();
+                drop(guard);
+                self.displays_changed.push(new_set);
+                return Ok(MediaEvent::Pending);
+            }
             msg::AUDIO_FRAME => {
                 let seq = r.u64()?;
                 let timestamp_ms = r.u64()?;
@@ -789,6 +869,7 @@ impl DesktopChannel {
                 return Ok(MediaEvent::AudioStarted(config));
             }
             msg::DESKTOP_FRAME => {
+                let display = DisplayId(r.u32()?);
                 let seq = r.u64()?;
                 let width = r.u32()?;
                 let height = r.u32()?;
@@ -804,6 +885,7 @@ impl DesktopChannel {
                     )));
                 }
                 EncodedFrame {
+                    display,
                     seq,
                     width,
                     height,
@@ -814,6 +896,7 @@ impl DesktopChannel {
                 }
             }
             msg::DESKTOP_FRAME_CHUNK => {
+                let display = DisplayId(r.u32()?);
                 let seq = r.u64()?;
                 let width = r.u32()?;
                 let height = r.u32()?;
@@ -826,6 +909,7 @@ impl DesktopChannel {
                 let payload = r.bytes()?;
                 r.finish()?;
                 let chunk = FrameChunk {
+                    display,
                     seq,
                     width,
                     height,
@@ -989,12 +1073,12 @@ pub struct InputChannel {
     send: ChannelSender,
     generation: u64,
     sequencer: InputSequencer,
-    displays: DisplaySet,
+    displays: Arc<RwLock<DisplaySet>>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u8>,
 }
 impl InputChannel {
-    fn new(send: ChannelSender, displays: DisplaySet, generation: u64) -> Self {
+    fn new(send: ChannelSender, displays: Arc<RwLock<DisplaySet>>, generation: u64) -> Self {
         Self {
             send,
             generation,
@@ -1004,14 +1088,16 @@ impl InputChannel {
             pressed_buttons: HashSet::new(),
         }
     }
-    pub fn displays(&self) -> &DisplaySet {
-        &self.displays
+    pub fn displays(&self) -> DisplaySet {
+        self.displays.read().expect("display lock").clone()
     }
     pub fn pressed_keys(&self) -> &HashSet<u32> {
         &self.pressed_keys
     }
     fn physical(&self, display: DisplayId, logical: LogicalPoint) -> Result<PhysicalPoint> {
         self.displays
+            .read()
+            .expect("display lock")
             .to_physical(display, logical)
             .map_err(|e| ControllerError::InvalidInput(format!("coordinate mapping failed: {e:?}")))
     }

@@ -80,6 +80,7 @@ fn key_input(generation: u64, seq: u64) -> SequencedInput {
     SequencedInput {
         generation,
         input_seq: seq,
+        display: None,
         event: InputEvent::Key {
             key: KeyCode(0x41),
             down: true,
@@ -91,7 +92,10 @@ fn pointer_input(generation: u64, seq: u64) -> SequencedInput {
     SequencedInput {
         generation,
         input_seq: seq,
+        display: None,
         event: InputEvent::MouseButton {
+            x: 10,
+            y: 10,
             button: MouseButton::Left,
             down: true,
         },

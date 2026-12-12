@@ -36,7 +36,7 @@ use std::fmt;
 /// 只是快照内的顺序编号，不是硬件句柄、不是设备路径；同一台
 /// 机器两次枚举的编号未必相同，调用方不得把编号当作跨快照的
 /// 持久标识（设计文档 §2.2）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayId(pub u32);
 
 impl DisplayId {
@@ -390,6 +390,14 @@ impl DisplaySet {
     /// 快照是否为空（构造时已保证非空，恒为 `false`）。
     pub fn is_empty(&self) -> bool {
         self.displays.is_empty()
+    }
+
+    /// 快照内全部显示器（枚举顺序）。
+    // Used by agent/controller; the protocol test that includes
+    // this file by path does not call it.
+    #[allow(dead_code)]
+    pub fn displays(&self) -> &[DisplayInfo] {
+        &self.displays
     }
 
     /// 按编号取显示器；无此编号返回 `None`。

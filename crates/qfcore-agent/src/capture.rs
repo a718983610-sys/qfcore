@@ -177,6 +177,22 @@ impl MockCaptureBackend {
         }
     }
 
+    /// Mock with a caller-supplied multi-display layout (P1-08
+    /// scenarios: negative origins, mixed 100/125/150% scales).
+    pub fn with_displays(displays: Vec<DisplayInfo>) -> Self {
+        Self {
+            displays,
+            fps: 30,
+            frame_counter: 0,
+        }
+    }
+
+    /// Simulate hotplug / resolution / scale change: the next
+    /// `displays()` enumeration returns the new layout.
+    pub fn set_displays(&mut self, displays: Vec<DisplayInfo>) {
+        self.displays = displays;
+    }
+
     pub const fn frames_captured(&self) -> u64 {
         self.frame_counter
     }

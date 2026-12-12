@@ -25,7 +25,7 @@ pub mod windows;
 
 pub use agent::{
     run_client, run_session, Agent, AgentConfig, AgentIdentity, AgentState, CleanupItem,
-    CleanupReport, CleanupStatus,
+    CleanupReport, CleanupStatus, DisplaysChanged,
 };
 pub use audio::{AudioSource, MockAudioSource};
 pub use authz::{authorize, AuthzDeny, ProtectedOp, SessionAuthorization};

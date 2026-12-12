@@ -70,7 +70,7 @@
 //! 35 SESSION_TRANSPORT_LOST {session_id, generation} (server -> agent:
 //!                      controller transport lost; drop unconfirmed
 //!                      input, release keys, await recovery offer)
-//! 36 DESKTOP_FRAME_CHUNK {seq, width, height, keyframe, base_seq,
+//! 36 DESKTOP_FRAME_CHUNK {display_id, seq, width, height, keyframe, base_seq,
 //!                      codec, chunk_index, chunk_count,
 //!                      total_payload_len, payload}
 //! 37 CLIPBOARD_GET_REQ {format}
@@ -87,6 +87,14 @@
 //! 44 AUDIO_START_OK  {format, sample_rate, channels}
 //!                      (agent -> controller: stream running with
 //!                      this negotiated shape; refusal is ERROR)
+//! 45 DISPLAYS_CHANGED {set_generation, displays[]}  (agent -> controller,
+//!                      desktop channel: hotplug / resolution / scale
+//!                      change; per-display baselines rebuild.
+//!                      Renumbered from 41 at integration: 41-44 were
+//!                      taken by P1-07 audio, merged first.)
+//! 46 SELECT_DISPLAY   {display_id, enabled}  (controller -> agent,
+//!                      desktop channel: start/stop that display's
+//!                      independent frame stream)
 //! ```
 //! Frames whose encoded payload fits one message keep the legacy
 //! DESKTOP_FRAME shape; larger frames (P1-03) are split into
@@ -95,6 +103,15 @@
 //! reassembles by (seq, chunk_index); an incomplete frame superseded
 //! by a newer seq is discarded whole — never decoded partially — and
 //! recovery is a keyframe request.
+//! Desktop frames carry `display_id` (P1-08): each display is an
+//! independent stream with its own seq space, encoder/decoder baseline
+//! and keyframe requests. `SELECT_DISPLAY` starts/stops one stream
+//! (default: the agent's configured display only); `DISPLAYS_CHANGED`
+//! announces hotplug / resolution / scale changes with a fresh display
+//! set generation, after which affected displays restart from a
+//! keyframe. Pointer input carries the display id plus virtual-screen
+//! physical coordinates (negative origins included); the agent rejects
+//! a landing outside the claimed display's current rectangle.
 //! Clipboard messages ride the file channel (relayed end-to-end,
 //! 1 MiB cap; the control channel terminates at the server).
 //! Read and write are independent capabilities
@@ -203,6 +220,14 @@ pub mod msg {
     /// Agent -> controller: audio running {format, sample_rate,
     /// channels} (negotiated shape; refusal is ERROR).
     pub const AUDIO_START_OK: u8 = 44;
+    /// Agent -> controller: display set changed (P1-08 hotplug /
+    /// resolution / DPI scale) {set_generation, displays[]}.
+    /// Renumbered from 41 at integration: 41-44 were taken by
+    /// P1-07 audio, merged first.
+    pub const DISPLAYS_CHANGED: u8 = 45;
+    /// Controller -> agent: select/deselect one display's frame
+    /// stream {display_id, enabled} (P1-08).
+    pub const SELECT_DISPLAY: u8 = 46;
 }
 
 /// Unified desktop-frame memory budget (P1-03), shared by agent,
@@ -461,10 +486,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=44). Unknown types
+/// True for defined QFCT v1 message types (1..=46). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::AUDIO_START_OK
+    kind >= msg::AUTH_REQ && kind <= msg::SELECT_DISPLAY
 }
 
 impl<'a> Reader<'a> {
