@@ -19,6 +19,7 @@ pub mod error;
 pub mod files;
 pub mod input;
 pub mod privacy;
+pub mod service;
 
 #[cfg(windows)]
 pub mod windows;
