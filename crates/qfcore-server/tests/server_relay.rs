@@ -312,7 +312,7 @@ async fn matchmaking_rejections_offline_unauthorized_busy() {
     // Closing the session frees the device for the next controller.
     session.desktop.send_frame(b"ping").await.expect("send");
     assert_eq!(session.desktop.recv_frame().await.expect("echo"), b"ping");
-    session.close();
+    session.close().await;
     wait_until(
         || fixture.handle.active_sessions() == 0 && !fixture.handle.list_devices()[0].busy,
         "device freed",
@@ -327,7 +327,7 @@ async fn matchmaking_rejections_offline_unauthorized_busy() {
     )
     .await
     .expect("second session after free");
-    session2.close();
+    session2.close().await;
     fixture.handle.shutdown();
 }
 
@@ -368,7 +368,7 @@ async fn relay_forwarding_integrity_all_channels() {
             assert_eq!(echoed, payload, "channel {kind:?} size {size}");
         }
     }
-    session.close();
+    session.close().await;
     fixture.handle.shutdown();
 }
 

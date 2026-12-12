@@ -653,7 +653,17 @@ impl Session {
         }
         let mut w = Writer::new(msg::SESSION_CLOSE);
         w.str("controller closing");
-        let _ = send_msg(&self.control_send, w.finish()).await;
+        // Flush before returning: enqueueing alone races the
+        // caller's connection teardown, which discards the queue
+        // and turns this clean close into transport-loss parking
+        // on the server (CI fix9).
+        if let Ok(seq) = self.control_send.send_qfct(w.finish()).await {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.control_send.flush(seq),
+            )
+            .await;
+        }
         self.desktop.send.close();
         self.file.send.close();
         match first_err {
