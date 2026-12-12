@@ -80,6 +80,9 @@ Capture/Encode→ERROR_CODE_UNSPECIFIED（本地媒体）；
 Input→INPUT_NOT_READY；InputSequence→SEQUENCE_VIOLATION；
 InputClosed/State/Cleanup→SESSION_EXPIRED（Closed 终态/清理账本）；
 Privacy→POLICY_DENIED；Transport→TRANSPORT_LOST。
+持续授权 `Unauthorized(AuthzDeny)`（P0-04）：LeaseExpired→LEASE_EXPIRED；
+NoSession/WrongState→SESSION_EXPIRED；
+NotAuthorized/Revoked/StaleGeneration/CapabilityMissing→UNAUTHORIZED。
 文件 `FileFailure`：Policy（授权）→POLICY_DENIED；
 Integrity（完整性）→MALFORMED_FRAME；Resource（资源/状态）→SESSION_EXPIRED；
 Io→ERROR_CODE_UNSPECIFIED（本地）；Protocol（结构）→MALFORMED_FRAME。
