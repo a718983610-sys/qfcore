@@ -151,8 +151,9 @@ mod unix {
     fn key_from_scalar(scalar: &[u8]) -> Result<SigningKey, DeviceKeyError> {
         let mut arr = [0u8; 32];
         arr.copy_from_slice(scalar);
-        SigningKey::from_bytes(&arr.into())
-            .map_err(|_| DeviceKeyError::InvalidKey("secret scalar is not a valid P-256 key".into()))
+        SigningKey::from_bytes(&arr.into()).map_err(|_| {
+            DeviceKeyError::InvalidKey("secret scalar is not a valid P-256 key".into())
+        })
     }
 }
 
@@ -168,11 +169,7 @@ mod windows {
     #[link(name = "ncrypt")]
     extern "system" {
         #[allow(dead_code)]
-        fn NCryptOpenStorageProvider(
-            provider: *mut usize,
-            name: *const u16,
-            flags: u32,
-        ) -> u32;
+        fn NCryptOpenStorageProvider(provider: *mut usize, name: *const u16, flags: u32) -> u32;
     }
 
     pub fn load(_dir: &Path) -> Result<SigningKey, DeviceKeyError> {
