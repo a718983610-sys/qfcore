@@ -15,6 +15,11 @@
 //! capability names: view, keyboard, pointer, clipboard-read,
 //! clipboard-write, file-read, file-write.
 //! Logs are one JSON object per lifecycle event on stderr.
+//!
+//! `--test-keys` (development only): generate a self-signed TLS
+//! identity, write its certificate DER to `--cert-out`
+//! (default `qfcore-server-cert.der`) for agent/controller pinning,
+//! and use the protocol test issuer seed. Never for production.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -28,9 +33,11 @@ use qfcore_transport::TestTls;
 
 struct Args {
     listen: SocketAddr,
-    cert_der: PathBuf,
-    key_der: PathBuf,
-    issuer_seed_file: PathBuf,
+    cert_der: Option<PathBuf>,
+    key_der: Option<PathBuf>,
+    issuer_seed_file: Option<PathBuf>,
+    cert_out: PathBuf,
+    test_keys: bool,
     allow: Vec<String>,
     bandwidth: Option<u64>,
 }
@@ -42,6 +49,8 @@ fn parse_args() -> Result<Args, String> {
     let mut issuer_seed_file = None;
     let mut allow = Vec::new();
     let mut bandwidth = None;
+    let mut cert_out = PathBuf::from("qfcore-server-cert.der");
+    let mut test_keys = false;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| {
@@ -62,6 +71,8 @@ fn parse_args() -> Result<Args, String> {
                 issuer_seed_file = Some(PathBuf::from(value("--issuer-seed-file")?))
             }
             "--allow" => allow.push(value("--allow")?),
+            "--cert-out" => cert_out = PathBuf::from(value("--cert-out")?),
+            "--test-keys" => test_keys = true,
             "--bandwidth-bytes-per-sec" => {
                 bandwidth = Some(
                     value("--bandwidth-bytes-per-sec")?
@@ -80,11 +91,19 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if !test_keys && (cert_der.is_none() || key_der.is_none() || issuer_seed_file.is_none()) {
+        return Err(
+            "--cert-der, --key-der and --issuer-seed-file are required (or use --test-keys)"
+                .into(),
+        );
+    }
     Ok(Args {
         listen: listen.ok_or("--listen is required")?,
-        cert_der: cert_der.ok_or("--cert-der is required")?,
-        key_der: key_der.ok_or("--key-der is required")?,
-        issuer_seed_file: issuer_seed_file.ok_or("--issuer-seed-file is required")?,
+        cert_der,
+        key_der,
+        issuer_seed_file,
+        cert_out,
+        test_keys,
         allow,
         bandwidth,
     })
@@ -128,16 +147,32 @@ fn parse_allow(entry: &str, authorizer: &mut AllowlistAuthorizer) -> Result<(), 
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let cert = std::fs::read(&args.cert_der)
-        .map_err(|e| format!("cannot read {}: {e}", args.cert_der.display()))?;
-    let key = std::fs::read(&args.key_der)
-        .map_err(|e| format!("cannot read {}: {e}", args.key_der.display()))?;
-    let tls = TestTls::from_parts(cert, key).map_err(|e| format!("invalid TLS material: {e}"))?;
-    let seed = std::fs::read(&args.issuer_seed_file)
-        .map_err(|e| format!("cannot read {}: {e}", args.issuer_seed_file.display()))?;
-    let seed: [u8; 32] = seed
-        .try_into()
-        .map_err(|_| "issuer seed file must be exactly 32 raw bytes".to_string())?;
+    let (tls, seed) = if args.test_keys {
+        let tls = TestTls::generate().map_err(|e| format!("test TLS: {e}"))?;
+        std::fs::write(&args.cert_out, tls.to_parts().0)
+            .map_err(|e| format!("cannot write {}: {e}", args.cert_out.display()))?;
+        eprintln!(
+            "{{\"event\":\"test_keys\",\"cert_out\":\"{}\"}}",
+            args.cert_out.display()
+        );
+        (tls, qfcore_protocol::credential::TEST_ISSUER_SEED)
+    } else {
+        let cert_path = args.cert_der.as_ref().expect("checked");
+        let key_path = args.key_der.as_ref().expect("checked");
+        let seed_path = args.issuer_seed_file.as_ref().expect("checked");
+        let cert = std::fs::read(cert_path)
+            .map_err(|e| format!("cannot read {}: {e}", cert_path.display()))?;
+        let key = std::fs::read(key_path)
+            .map_err(|e| format!("cannot read {}: {e}", key_path.display()))?;
+        let tls =
+            TestTls::from_parts(cert, key).map_err(|e| format!("invalid TLS material: {e}"))?;
+        let seed = std::fs::read(seed_path)
+            .map_err(|e| format!("cannot read {}: {e}", seed_path.display()))?;
+        let seed: [u8; 32] = seed
+            .try_into()
+            .map_err(|_| "issuer seed file must be exactly 32 raw bytes".to_string())?;
+        (tls, seed)
+    };
     let mut authorizer = AllowlistAuthorizer::new();
     for entry in &args.allow {
         parse_allow(entry, &mut authorizer)?;

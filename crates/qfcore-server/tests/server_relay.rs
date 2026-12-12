@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use p256::ecdsa::SigningKey as P256SigningKey;
+use qfcore_protocol::display_compat::{DisplayId, DisplayInfo, Scale};
 use qfcore_protocol::Capability;
 use qfcore_server::{
     AgentClient, AgentRegistration, AllowlistAuthorizer, ChannelKind, ControllerClient,
@@ -92,6 +93,14 @@ async fn connect_agent(fixture: &Fixture) -> (AgentClient, mpsc::Receiver<Incomi
             name: "Desk PC".into(),
             platform: "windows".into(),
             capabilities: ALL_CAPS.to_vec(),
+            displays: vec![DisplayInfo {
+                id: DisplayId(1),
+                origin_x: 0,
+                origin_y: 0,
+                width_px: 1920,
+                height_px: 1080,
+                scale: Scale::unity(),
+            }],
         },
         &device_key(9),
         Duration::from_millis(100),
@@ -203,6 +212,14 @@ async fn registration_with_wrong_key_is_denied() {
             name: "Impostor".into(),
             platform: "windows".into(),
             capabilities: ALL_CAPS.to_vec(),
+            displays: vec![DisplayInfo {
+                id: DisplayId(1),
+                origin_x: 0,
+                origin_y: 0,
+                width_px: 1920,
+                height_px: 1080,
+                scale: Scale::unity(),
+            }],
         },
         &device_key(10),
         Duration::from_millis(100),

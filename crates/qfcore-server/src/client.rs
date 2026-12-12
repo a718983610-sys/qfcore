@@ -1,8 +1,7 @@
-//! Agent / controller client helpers over the server control protocol.
-//!
-//! These are the client halves future agent and controller apps build
-//! on; integration tests drive the real server through them over real
-//! QUIC loopback sockets.
+//! Agent/controller client helpers speaking QFCT v1 over the
+//! session channel layer. The production agent and controller crates
+//! implement the full flows themselves; these helpers exist for
+//! server integration tests and simple tooling.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,68 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use p256::ecdsa::SigningKey as P256SigningKey;
-use qfcore_protocol::signature::{
-    device_kid_from_uncompressed_point, sign_device_proof, DeviceProofPayloadV1, DeviceProofPurpose,
-};
-use qfcore_protocol::Capability;
-use qfcore_transport::{QuicConnection, QuicEndpoint, QuicRecvStream, QuicSendStream};
-use tokio::sync::mpsc;
+use qfcore_protocol::authorization::Capability;
+use qfcore_protocol::display_compat::DisplayInfo;
+use qfcore_session::wire::{msg, Reader, Writer};
+use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, SessionConfig};
+use qfcore_transport::QuicEndpoint;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::registry::DeviceInfo;
-use crate::server::ServerError;
-use crate::wire::{
-    decode_device_list, decode_error, encode_channel_header, Reader, Writer, TAG_ACCEPTED,
-    TAG_CHALLENGE, TAG_CONNECT, TAG_DEVICE_LIST, TAG_ERROR, TAG_HEARTBEAT, TAG_LIST, TAG_OFFER,
-    TAG_OFFER_RESPONSE, TAG_OK, TAG_PROOF, TAG_REGISTER,
-};
-
-/// The three relay channels of a session. They are separate QUIC
-/// streams so a bulk file transfer cannot head-of-line block input,
-/// and desktop frames cannot starve either of the others (the shared
-/// bandwidth bucket is the only coupling).
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum ChannelKind {
-    Desktop,
-    Input,
-    File,
-}
-
-impl ChannelKind {
-    pub const ALL: [ChannelKind; 3] = [Self::Desktop, Self::Input, Self::File];
-    pub fn wire(self) -> u8 {
-        match self {
-            Self::Desktop => 1,
-            Self::Input => 2,
-            Self::File => 3,
-        }
-    }
-    pub fn from_wire(value: u8) -> Result<Self, ServerError> {
-        Ok(match value {
-            1 => Self::Desktop,
-            2 => Self::Input,
-            3 => Self::File,
-            _ => return Err(ServerError::protocol("unknown channel kind")),
-        })
-    }
-}
-
-/// One framed relay channel (either side).
-pub struct Channel {
-    pub send: QuicSendStream,
-    pub recv: QuicRecvStream,
-}
-
-impl Channel {
-    pub async fn send_frame(&mut self, payload: &[u8]) -> Result<(), ServerError> {
-        self.send
-            .send_frame(payload)
-            .await
-            .map_err(ServerError::from)
-    }
-    pub async fn recv_frame(&mut self) -> Result<Vec<u8>, ServerError> {
-        self.recv.recv_frame().await.map_err(ServerError::from)
-    }
-}
+use crate::{Result, ServerError};
 
 /// What an agent declares at registration.
 #[derive(Debug, Clone)]
@@ -80,201 +26,282 @@ pub struct AgentRegistration {
     pub name: String,
     pub platform: String,
     pub capabilities: Vec<Capability>,
+    pub displays: Vec<DisplayInfo>,
 }
 
-/// A session channel delivered to the agent after it accepted an offer.
+/// One relay channel delivered to an agent helper / controller
+/// helper. `send_frame`/`recv_frame` carry raw payloads under a
+/// helper tag; real QFCT traffic uses the agent/controller crates.
+pub struct Channel {
+    send: ChannelSender,
+    recv: Arc<Mutex<Option<ChannelReceiver>>>,
+}
+
+const HELPER_TAG: u16 = 200;
+
+impl Channel {
+    pub async fn send_frame(&self, payload: &[u8]) -> Result<()> {
+        self.send
+            .send(HELPER_TAG, payload.to_vec())
+            .await
+            .map(|_| ())
+            .map_err(|e| ServerError::Transport(e.to_string()))
+    }
+
+    pub async fn recv_frame(&mut self) -> Result<Vec<u8>> {
+        let mut recv = self
+            .recv
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| ServerError::Protocol("channel receiver in use".into()))?;
+        let result = recv.recv().await;
+        *self.recv.lock().await = Some(recv);
+        match result {
+            Ok(Some(m)) => Ok(m.payload),
+            Ok(None) => Err(ServerError::Transport("channel closed".into())),
+            Err(e) => Err(ServerError::Transport(e.to_string())),
+        }
+    }
+}
+
+/// A relay channel handed to the agent when a session opens.
 pub struct IncomingChannel {
     pub session_id: [u8; 16],
     pub kind: ChannelKind,
     pub channel: Channel,
 }
 
-/// Connected, registered agent.
+async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
+    send.send_qfct(bytes)
+        .await
+        .map(|_| ())
+        .map_err(|e| ServerError::Transport(e.to_string()))
+}
+
+async fn recv_qfct(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
+    match recv.recv().await {
+        Ok(Some(message)) => Ok(message.payload),
+        Ok(None) => Err(ServerError::Transport("control channel closed".into())),
+        Err(e) => Err(ServerError::Transport(e.to_string())),
+    }
+}
+
+fn expect_ok(bytes: &[u8], want: u8) -> Result<Reader<'_>> {
+    let (kind, mut reader) = Reader::new(bytes)
+        .map_err(|e| ServerError::Protocol(format!("bad QFCT message: {e}")))?;
+    if kind == msg::ERROR {
+        let code = reader
+            .str()
+            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let detail = reader.str().unwrap_or_default();
+        return Err(ServerError::Remote { code, detail });
+    }
+    if kind != want {
+        return Err(ServerError::Protocol(format!(
+            "expected QFCT type {want}, got {kind}"
+        )));
+    }
+    Ok(reader)
+}
+
+/// Connected agent helper: registration + heartbeat + session offers
+/// auto-answered (accept flag), channels delivered per session.
 pub struct AgentClient {
-    conn: QuicConnection,
+    session: Session,
     heartbeat_enabled: Arc<AtomicBool>,
     accept_sessions: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl AgentClient {
-    /// Connect, answer the registration challenge with the device key,
-    /// and start heartbeat + offer/channel handling. Incoming session
-    /// channels arrive on the returned receiver.
     pub async fn connect(
         endpoint: &QuicEndpoint,
-        server_addr: SocketAddr,
+        server: SocketAddr,
         registration: AgentRegistration,
         device_key: &P256SigningKey,
         heartbeat_interval: Duration,
-    ) -> Result<(Self, mpsc::Receiver<IncomingChannel>), ServerError> {
+    ) -> Result<(Self, mpsc::Receiver<IncomingChannel>)> {
         let conn = endpoint
-            .connect(server_addr, qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
-            .await?;
+            .connect(server, qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
+            .await
+            .map_err(|e| ServerError::Transport(e.to_string()))?;
+        let session = Session::open(conn, SessionConfig::default())
+            .await
+            .map_err(|e| ServerError::Transport(e.to_string()))?;
+        Self::from_session(session, registration, device_key, heartbeat_interval).await
+    }
+
+    pub async fn from_session(
+        session: Session,
+        registration: AgentRegistration,
+        device_key: &P256SigningKey,
+        heartbeat_interval: Duration,
+    ) -> Result<(Self, mpsc::Receiver<IncomingChannel>)> {
+        let control_send = session.sender(ChannelKind::Control);
+        let mut control_recv = session
+            .take_receiver(ChannelKind::Control)
+            .ok_or_else(|| ServerError::Protocol("control receiver taken".into()))?;
         let public_key = device_key
             .verifying_key()
             .to_sec1_point(false)
             .as_bytes()
             .to_vec();
-        let kid = device_kid_from_uncompressed_point(&public_key)
-            .map_err(|e| ServerError::protocol(e.reason()))?;
-
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let mut w = Writer::new(TAG_REGISTER);
-        w.string(&registration.device_id)
-            .string(&registration.name)
-            .string(&registration.platform)
-            .capabilities(&registration.capabilities)
-            .bytes(&public_key);
-        send.send_frame(&w.finish()).await?;
-
-        let frame = recv.recv_frame().await?;
-        let (tag, mut reader) = Reader::new(&frame)?;
-        if tag == TAG_ERROR {
-            return Err(decode_error(&mut reader));
-        }
-        if tag != TAG_CHALLENGE {
-            return Err(ServerError::protocol("expected registration challenge"));
-        }
-        let nonce = reader.fixed::<16>()?;
-        let _expires_at_ms = reader.u64()?;
-        reader.finish()?;
-
-        let payload = DeviceProofPayloadV1 {
-            purpose: DeviceProofPurpose::Registration,
+        let mut w = Writer::new(msg::REGISTER_REQ);
+        w.str(&registration.device_id);
+        w.str(&registration.name);
+        w.str(&registration.platform);
+        w.capabilities(&registration.capabilities);
+        w.bytes(&public_key);
+        send_qfct(&control_send, w.finish()).await?;
+        let bytes = recv_qfct(&mut control_recv).await?;
+        let mut reader = expect_ok(&bytes, msg::REGISTER_CHALLENGE)?;
+        let nonce: [u8; 16] = reader
+            .bytes()
+            .map_err(|e| ServerError::Protocol(e.to_string()))?
+            .try_into()
+            .map_err(|_| ServerError::Protocol("challenge nonce must be 16 bytes".into()))?;
+        // COSE_Sign1 device proof (purpose=registration,
+        // generation=0), the protocol crate's construction.
+        let kid =
+            qfcore_protocol::signature::device_kid_from_uncompressed_point(&public_key)
+                .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+        let payload = qfcore_protocol::signature::DeviceProofPayloadV1 {
+            purpose: qfcore_protocol::signature::DeviceProofPurpose::Registration,
             nonce,
             device_id: registration.device_id.clone(),
             generation: 0,
             kid,
         };
-        let proof = sign_device_proof(&payload, device_key)
-            .map_err(|e| ServerError::protocol(e.reason()))?;
-        let mut w = Writer::new(TAG_PROOF);
+        let proof = qfcore_protocol::signature::sign_device_proof(&payload, device_key)
+            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
+        let mut w = Writer::new(msg::REGISTER_PROOF);
         w.bytes(&proof);
-        send.send_frame(&w.finish()).await?;
-
-        let frame = recv.recv_frame().await?;
-        let (tag, mut reader) = Reader::new(&frame)?;
-        if tag == TAG_ERROR {
-            return Err(decode_error(&mut reader));
-        }
-        if tag != TAG_OK {
-            return Err(ServerError::protocol("expected registration ok"));
-        }
+        send_qfct(&control_send, w.finish()).await?;
+        let bytes = recv_qfct(&mut control_recv).await?;
+        expect_ok(&bytes, msg::REGISTER_OK)?;
 
         let heartbeat_enabled = Arc::new(AtomicBool::new(true));
         let accept_sessions = Arc::new(AtomicBool::new(true));
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingChannel>(16);
 
-        // Control writer: heartbeats and offer responses share the
-        // control stream's send half through one queue.
-        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(32);
-        tokio::spawn(async move {
-            while let Some(frame) = writer_rx.recv().await {
-                if send.send_frame(&frame).await.is_err() {
-                    break;
+        // Channel receiver pool shared across sequential sessions.
+        let mut pool: Vec<(ChannelKind, Arc<Mutex<Option<ChannelReceiver>>>)> = Vec::new();
+        for kind in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File] {
+            let recv = session
+                .take_receiver(kind)
+                .ok_or_else(|| ServerError::Protocol("channel receiver taken".into()))?;
+            pool.push((kind, Arc::new(Mutex::new(Some(recv)))));
+        }
+        let senders: Vec<(ChannelKind, ChannelSender)> = [
+            ChannelKind::Desktop,
+            ChannelKind::Input,
+            ChannelKind::File,
+        ]
+        .iter()
+        .map(|kind| (*kind, session.sender(*kind)))
+        .collect();
+
+        let mut tasks = Vec::new();
+        {
+            let control_send = control_send.clone();
+            let enabled = Arc::clone(&heartbeat_enabled);
+            tasks.push(tokio::spawn(async move {
+                let mut counter: u64 = 0;
+                loop {
+                    tokio::time::sleep(heartbeat_interval).await;
+                    if enabled.load(Ordering::SeqCst) {
+                        counter += 1;
+                        let mut w = Writer::new(msg::HEARTBEAT);
+                        w.u64(counter);
+                        if send_qfct(&control_send, w.finish()).await.is_err() {
+                            break;
+                        }
+                    }
                 }
-            }
-        });
-        let heartbeat_tx = writer_tx.clone();
-        let heartbeat_flag = heartbeat_enabled.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(heartbeat_interval).await;
-                if heartbeat_flag.load(Ordering::Relaxed)
-                    && heartbeat_tx
-                        .send(Writer::new(TAG_HEARTBEAT).finish())
-                        .await
-                        .is_err()
-                {
-                    break;
+            }));
+        }
+        {
+            let control_send = control_send.clone();
+            let accept = Arc::clone(&accept_sessions);
+            let displays = registration.displays.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Ok(bytes) = recv_qfct(&mut control_recv).await {
+                    let Ok((kind, mut reader)) = Reader::new(&bytes) else {
+                        continue;
+                    };
+                    if kind != msg::SESSION_OFFER {
+                        continue;
+                    }
+                    let Ok(session_id) = reader.fixed::<16>() else {
+                        continue;
+                    };
+                    let accepted = accept.load(Ordering::SeqCst);
+                    let mut w = Writer::new(msg::OFFER_RESPONSE);
+                    w.fixed(&session_id);
+                    w.bool(accepted);
+                    w.displays(if accepted { &displays } else { &[] });
+                    w.str(if accepted { "" } else { "rejected by agent helper" });
+                    if send_qfct(&control_send, w.finish()).await.is_err() {
+                        break;
+                    }
+                    if accepted {
+                        for ((kind, recv), (_, send)) in pool.iter().zip(senders.iter()) {
+                            let _ = incoming_tx
+                                .send(IncomingChannel {
+                                    session_id,
+                                    kind: *kind,
+                                    channel: Channel {
+                                        send: send.clone(),
+                                        recv: Arc::clone(recv),
+                                    },
+                                })
+                                .await;
+                        }
+                    }
                 }
-            }
-        });
-        // Offer reader.
-        let accept_flag = accept_sessions.clone();
-        tokio::spawn(async move {
-            while let Ok(frame) = recv.recv_frame().await {
-                let Ok((tag, mut reader)) = Reader::new(&frame) else {
-                    break;
-                };
-                if tag != TAG_OFFER {
-                    break;
-                }
-                let Ok(session_id) = reader.fixed::<16>() else {
-                    break;
-                };
-                let mut w = Writer::new(TAG_OFFER_RESPONSE);
-                w.fixed(&session_id)
-                    .u8(u8::from(accept_flag.load(Ordering::Relaxed)));
-                if writer_tx.send(w.finish()).await.is_err() {
-                    break;
-                }
-            }
-        });
-        // Session channel acceptor.
-        let accept_conn = conn.clone();
-        tokio::spawn(async move {
-            while let Ok((send, mut recv)) = accept_conn.accept_bi().await {
-                let Ok(frame) = recv.recv_frame().await else {
-                    continue;
-                };
-                let Ok((tag, mut reader)) = Reader::new(&frame) else {
-                    continue;
-                };
-                if tag != crate::wire::TAG_CHANNEL {
-                    continue;
-                }
-                let Ok(session_id) = reader.fixed::<16>() else {
-                    continue;
-                };
-                let Ok(kind) = reader.u8().and_then(ChannelKind::from_wire) else {
-                    continue;
-                };
-                let incoming = IncomingChannel {
-                    session_id,
-                    kind,
-                    channel: Channel { send, recv },
-                };
-                if incoming_tx.send(incoming).await.is_err() {
-                    break;
-                }
-            }
-        });
+            }));
+        }
 
         Ok((
             Self {
-                conn,
+                session,
                 heartbeat_enabled,
                 accept_sessions,
+                tasks,
             },
             incoming_rx,
         ))
     }
 
-    /// Pause/resume heartbeats (offline-detection tests, sleep states).
     pub fn set_heartbeat_enabled(&self, enabled: bool) {
-        self.heartbeat_enabled.store(enabled, Ordering::Relaxed);
+        self.heartbeat_enabled.store(enabled, Ordering::SeqCst);
     }
 
-    /// Whether session offers are auto-accepted. A production agent
-    /// would ask the local user / policy here instead.
     pub fn set_accept_sessions(&self, accept: bool) {
-        self.accept_sessions.store(accept, Ordering::Relaxed);
+        self.accept_sessions.store(accept, Ordering::SeqCst);
     }
 
-    pub fn close(&self) {
-        self.conn.close(0, b"agent closing");
+    pub fn close(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+        self.session.close();
     }
 }
 
-/// The controller's three relay channels plus session metadata.
+/// Controller helper for server tests (the production controller is
+/// `qfcore-controller`).
+pub struct ControllerClient;
+
 pub struct SessionChannels {
+    session: Session,
+    control_send: ChannelSender,
     pub session_id: [u8; 16],
     pub granted: Vec<Capability>,
     pub desktop: Channel,
     pub input: Channel,
     pub file: Channel,
-    conn: QuicConnection,
 }
 
 impl SessionChannels {
@@ -283,88 +310,133 @@ impl SessionChannels {
             ChannelKind::Desktop => &mut self.desktop,
             ChannelKind::Input => &mut self.input,
             ChannelKind::File => &mut self.file,
+            ChannelKind::Control => &mut self.desktop,
         }
     }
-    pub fn close(&self) {
-        self.conn.close(0, b"controller closing");
+
+    pub fn close(self) {
+        let mut w = Writer::new(msg::SESSION_CLOSE);
+        w.str("controller helper closing");
+        let control_send = self.control_send.clone();
+        tokio::spawn(async move {
+            let _ = send_qfct(&control_send, w.finish()).await;
+        });
+        self.session.close();
     }
 }
 
-/// Controller-side entry points.
-pub struct ControllerClient;
+async fn controller_session(
+    endpoint: &QuicEndpoint,
+    server: SocketAddr,
+    account_id: &str,
+) -> Result<(Session, ChannelSender, ChannelReceiver)> {
+    let conn = endpoint
+        .connect(server, qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
+        .await
+        .map_err(|e| ServerError::Transport(e.to_string()))?;
+    let session = Session::open(conn, SessionConfig::default())
+        .await
+        .map_err(|e| ServerError::Transport(e.to_string()))?;
+    ControllerClient::auth(session, account_id).await
+}
 
 impl ControllerClient {
-    /// List devices visible to `account_id`.
-    pub async fn list_devices(
-        endpoint: &QuicEndpoint,
-        server_addr: SocketAddr,
+    async fn auth(
+        session: Session,
         account_id: &str,
-    ) -> Result<Vec<DeviceInfo>, ServerError> {
-        let conn = endpoint
-            .connect(server_addr, qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
-            .await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let mut w = Writer::new(TAG_LIST);
-        w.string(account_id);
-        send.send_frame(&w.finish()).await?;
-        let frame = recv.recv_frame().await?;
-        let (tag, mut reader) = Reader::new(&frame)?;
-        match tag {
-            TAG_DEVICE_LIST => {
-                let devices = decode_device_list(&mut reader)?;
-                reader.finish()?;
-                Ok(devices)
-            }
-            TAG_ERROR => Err(decode_error(&mut reader)),
-            _ => Err(ServerError::protocol("unexpected list response")),
-        }
+    ) -> Result<(Session, ChannelSender, ChannelReceiver)> {
+        let control_send = session.sender(ChannelKind::Control);
+        let mut control_recv = session
+            .take_receiver(ChannelKind::Control)
+            .ok_or_else(|| ServerError::Protocol("control receiver taken".into()))?;
+        let mut w = Writer::new(msg::AUTH_REQ);
+        w.str(account_id);
+        w.opt_bytes(None);
+        send_qfct(&control_send, w.finish()).await?;
+        let bytes = recv_qfct(&mut control_recv).await?;
+        expect_ok(&bytes, msg::AUTH_OK)?;
+        Ok((session, control_send, control_recv))
     }
 
-    /// Request a session to `device_id`; on success the three relay
-    /// channels are open and framed end-to-end through the server.
+    pub async fn list_devices(
+        endpoint: &QuicEndpoint,
+        server: SocketAddr,
+        account_id: &str,
+    ) -> Result<Vec<DeviceInfo>> {
+        let (session, control_send, mut control_recv) =
+            controller_session(endpoint, server, account_id).await?;
+        send_qfct(&control_send, Writer::new(msg::LIST_REQ).finish()).await?;
+        let bytes = recv_qfct(&mut control_recv).await?;
+        let mut reader = expect_ok(&bytes, msg::LIST_RESP)?;
+        let count = reader
+            .u32()
+            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let mut devices = Vec::new();
+        for _ in 0..count {
+            devices.push(
+                qfcore_session::wire::read_device(&mut reader)
+                    .map_err(|e| ServerError::Protocol(e.to_string()))?,
+            );
+        }
+        session.close();
+        Ok(devices
+            .into_iter()
+            .map(|d| DeviceInfo {
+                device_id: d.id,
+                name: d.name,
+                platform: d.platform,
+                capabilities: d.capabilities,
+                online: d.online,
+                busy: d.busy,
+            })
+            .collect())
+    }
+
     pub async fn connect_session(
         endpoint: &QuicEndpoint,
-        server_addr: SocketAddr,
+        server: SocketAddr,
         account_id: &str,
         device_id: &str,
         requested: &[Capability],
-    ) -> Result<SessionChannels, ServerError> {
-        let conn = endpoint
-            .connect(server_addr, qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
-            .await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let mut w = Writer::new(TAG_CONNECT);
-        w.string(account_id)
-            .string(device_id)
-            .capabilities(requested);
-        send.send_frame(&w.finish()).await?;
-        let frame = recv.recv_frame().await?;
-        let (tag, mut reader) = Reader::new(&frame)?;
-        if tag == TAG_ERROR {
-            return Err(decode_error(&mut reader));
-        }
-        if tag != TAG_ACCEPTED {
-            return Err(ServerError::protocol("unexpected connect response"));
-        }
-        let session_id = reader.fixed::<16>()?;
-        let granted = reader.capabilities()?;
-        reader.finish()?;
-
-        let mut channels = Vec::with_capacity(3);
-        for kind in ChannelKind::ALL {
-            let (mut send, recv) = conn.open_bi().await?;
-            send.send_frame(&encode_channel_header(session_id, kind))
-                .await?;
-            channels.push(Channel { send, recv });
-        }
-        let mut iter = channels.into_iter();
+    ) -> Result<SessionChannels> {
+        let (session, control_send, mut control_recv) =
+            controller_session(endpoint, server, account_id).await?;
+        let mut w = Writer::new(msg::OPEN_REQ);
+        w.str(device_id);
+        w.capabilities(requested);
+        send_qfct(&control_send, w.finish()).await?;
+        let bytes = recv_qfct(&mut control_recv).await?;
+        let mut reader = expect_ok(&bytes, msg::OPEN_OK)?;
+        let _device = reader
+            .str()
+            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let session_id = reader
+            .fixed::<16>()
+            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let _generation = reader
+            .u64()
+            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let credential = qfcore_session::wire::read_credential(&mut reader)
+            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let granted = credential.payload().capabilities.clone();
+        let make = |kind: ChannelKind| -> Result<Channel> {
+            let recv = session
+                .take_receiver(kind)
+                .ok_or_else(|| ServerError::Protocol("channel receiver taken".into()))?;
+            Ok(Channel {
+                send: session.sender(kind),
+                recv: Arc::new(Mutex::new(Some(recv))),
+            })
+        };
         Ok(SessionChannels {
+            desktop: make(ChannelKind::Desktop)?,
+            input: make(ChannelKind::Input)?,
+            file: make(ChannelKind::File)?,
+            session,
+            control_send,
             session_id,
             granted,
-            desktop: iter.next().expect("desktop channel"),
-            input: iter.next().expect("input channel"),
-            file: iter.next().expect("file channel"),
-            conn,
         })
     }
 }
+

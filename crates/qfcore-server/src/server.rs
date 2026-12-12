@@ -1,4 +1,14 @@
 //! Coordination server: registry, matchmaking, relay supervision.
+//!
+//! Every connection (agent or controller) is one `qfcore-session`
+//! channel-layer session speaking QFCT v1
+//! (`qfcore_session::wire`). The first control message fixes the
+//! role: `REGISTER_REQ` = agent, `AUTH_REQ` = controller. Control
+//! messages the server consumes itself: registration, heartbeat,
+//! auth, list, open, offer response, session close. Handshake
+//! Envelopes (reserved tag) are forwarded end-to-end between the
+//! paired controller and agent; desktop/input/file messages are
+//! relayed per channel while a session is active.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -12,23 +22,20 @@ use qfcore_protocol::credential::{
     verify_issued_authorization, IssuedAuthorization, SingleUseCredential, SingleUseRegistry,
     CONNECT_CREDENTIAL_MAX_MS,
 };
+use qfcore_protocol::display_compat::DisplayInfo;
 use qfcore_protocol::handshake::{now_unix_ms, random_challenge};
 use qfcore_protocol::signature::{
     device_kid_from_uncompressed_point, verify_device_proof, AuthorizationPayloadV1,
     DeviceProofPayloadV1, DeviceProofPurpose,
 };
 use qfcore_protocol::{AuthorizationSnapshot, Capability};
-use qfcore_transport::{QuicConnection, QuicEndpoint, TestTls, TransportError};
-use tokio::sync::{mpsc, oneshot, watch};
+use qfcore_session::wire::{self, msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
+use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, SessionConfig};
+use qfcore_transport::{QuicEndpoint, TestTls, TransportError};
+use tokio::sync::{oneshot, watch};
 
-use crate::client::ChannelKind;
 use crate::registry::{DeviceInfo, SessionAuthorizer};
 use crate::relay::{relay_direction, TokenBucket};
-use crate::wire::{
-    encode_channel_header, encode_device_list, encode_error, Reader, Writer, TAG_ACCEPTED,
-    TAG_CHALLENGE, TAG_CHANNEL, TAG_CONNECT, TAG_HEARTBEAT, TAG_LIST, TAG_OFFER,
-    TAG_OFFER_RESPONSE, TAG_OK, TAG_PROOF, TAG_REGISTER,
-};
 
 /// Server-side failure with a stable wire error code.
 #[derive(Debug)]
@@ -44,30 +51,23 @@ pub enum ServerError {
     DeviceBusy,
     /// Agent refused the session offer.
     AgentRejected,
-    /// A bounded wait (offer, channel setup, first frame) expired.
+    /// A bounded wait (offer, channel setup) expired.
     Timeout,
     /// Device, account or session was revoked.
     Revoked,
     /// Registration proof or identity check failed.
     RegistrationDenied(String),
-    /// Malformed control frame.
+    /// Malformed control message.
     Protocol(String),
     /// Error reported by the peer over the wire.
-    Remote { code: String, message: String },
-    /// QUIC transport failure.
-    Transport(TransportError),
+    Remote { code: String, detail: String },
+    /// Transport failure.
+    Transport(String),
     /// Invalid server configuration.
     Config(String),
 }
 
 impl ServerError {
-    pub fn protocol(message: impl Into<String>) -> Self {
-        Self::Protocol(message.into())
-    }
-    pub fn remote(code: String, message: String) -> Self {
-        Self::Remote { code, message }
-    }
-    /// Stable machine-readable error code (wire + logs).
     pub fn code(&self) -> &str {
         match self {
             Self::DeviceOffline => "DEVICE_OFFLINE",
@@ -96,7 +96,7 @@ impl fmt::Display for ServerError {
             Self::Revoked => write!(f, "revoked"),
             Self::RegistrationDenied(m) => write!(f, "registration denied: {m}"),
             Self::Protocol(m) => write!(f, "protocol error: {m}"),
-            Self::Remote { code, message } => write!(f, "{code}: {message}"),
+            Self::Remote { code, detail } => write!(f, "{code}: {detail}"),
             Self::Transport(e) => write!(f, "transport error: {e}"),
             Self::Config(m) => write!(f, "config error: {m}"),
         }
@@ -107,9 +107,17 @@ impl std::error::Error for ServerError {}
 
 impl From<TransportError> for ServerError {
     fn from(error: TransportError) -> Self {
-        Self::Transport(error)
+        Self::Transport(error.to_string())
     }
 }
+
+impl From<wire::WireError> for ServerError {
+    fn from(error: wire::WireError) -> Self {
+        Self::Protocol(error.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ServerError>;
 
 /// Server configuration. Durations and the bandwidth cap are design
 /// values to calibrate under load, not measured production parameters.
@@ -128,13 +136,15 @@ pub struct ServerConfig {
     pub heartbeat_timeout: Duration,
     /// How long the agent may take to accept a session offer.
     pub offer_timeout: Duration,
-    /// How long channel setup (3 streams each side) may take.
+    /// How long first-message / channel setup may take.
     pub channel_timeout: Duration,
     /// Hard session lifetime bound (interim lease bound, see docs).
     pub session_max_duration: Duration,
     /// Aggregate per-session relay cap, bytes/sec; 0 = unlimited.
     pub session_bandwidth_bytes_per_sec: u64,
     pub quic_idle_timeout: Duration,
+    /// Require the agent to engage its privacy lock for sessions.
+    pub require_privacy_lock: bool,
     /// Emit one JSON object per lifecycle event to stderr.
     pub verbose_logs: bool,
 }
@@ -159,7 +169,55 @@ impl ServerConfig {
             session_max_duration: Duration::from_secs(8 * 60 * 60),
             session_bandwidth_bytes_per_sec: 25_000_000,
             quic_idle_timeout: qfcore_transport::DEFAULT_MAX_IDLE_TIMEOUT,
+            require_privacy_lock: false,
             verbose_logs: false,
+        }
+    }
+}
+
+/// One connected peer (agent or controller): its channel endpoints.
+/// Receivers live in a pool: relay tasks take them for a session and
+/// return them (drained) at teardown, so sequential sessions on one
+/// connection reuse the same channels.
+struct ConnState {
+    control_send: ChannelSender,
+    senders: [ChannelSender; 3], // desktop, input, file
+    receivers: tokio::sync::Mutex<[Option<ChannelReceiver>; 3]>,
+    active_session: Mutex<Option<[u8; 16]>>,
+}
+
+impl ConnState {
+    fn sender(&self, index: usize) -> ChannelSender {
+        self.senders[index].clone()
+    }
+
+    async fn take_receivers(
+        &self,
+        timeout: Duration,
+    ) -> Option<[ChannelReceiver; 3]> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let mut pool = self.receivers.lock().await;
+                if pool.iter().all(|r| r.is_some()) {
+                    return Some([
+                        pool[0].take().expect("checked"),
+                        pool[1].take().expect("checked"),
+                        pool[2].take().expect("checked"),
+                    ]);
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn return_receivers(&self, receivers: [ChannelReceiver; 3]) {
+        let mut pool = self.receivers.lock().await;
+        for (slot, recv) in pool.iter_mut().zip(receivers) {
+            *slot = Some(recv);
         }
     }
 }
@@ -168,13 +226,12 @@ struct DeviceRecord {
     name: String,
     platform: String,
     capabilities: Vec<Capability>,
+    displays: Vec<DisplayInfo>,
     kid: [u8; 32],
-    #[allow(dead_code)] // kept for re-verification / audit; kid is derived from it
     public_key: Vec<u8>,
     last_seen: Instant,
     conn_id: u64,
-    connection: Option<QuicConnection>,
-    control_tx: Option<mpsc::Sender<Vec<u8>>>,
+    conn: Option<Arc<ConnState>>,
     busy_session: Option<[u8; 16]>,
 }
 
@@ -183,19 +240,27 @@ struct SessionRecord {
     account_id: String,
     #[allow(dead_code)] // verified snapshot retained for audit / future lease renewal
     snapshot: AuthorizationSnapshot,
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Option<String>>,
     started: Instant,
+    agent_conn: Arc<ConnState>,
+    controller_conn: Arc<ConnState>,
+}
+
+struct OfferReply {
+    accepted: bool,
+    displays: Vec<DisplayInfo>,
+    #[allow(dead_code)]
+    detail: String,
 }
 
 #[derive(Default)]
 struct Inner {
     devices: HashMap<String, DeviceRecord>,
     sessions: HashMap<[u8; 16], SessionRecord>,
-    pending_offers: HashMap<[u8; 16], oneshot::Sender<bool>>,
+    pending_offers: HashMap<[u8; 16], oneshot::Sender<OfferReply>>,
     credential_registry: SingleUseRegistry,
     revoked_devices: HashSet<String>,
     revoked_accounts: HashSet<String>,
-    generations: HashMap<String, u64>,
     next_conn_id: u64,
 }
 
@@ -210,6 +275,7 @@ struct Shared {
     channel_timeout: Duration,
     session_max_duration: Duration,
     bandwidth: u64,
+    require_privacy_lock: bool,
     verbose_logs: bool,
 }
 
@@ -232,7 +298,7 @@ impl Shared {
             name: record.name.clone(),
             platform: record.platform.clone(),
             capabilities: record.capabilities.clone(),
-            online: record.control_tx.is_some()
+            online: record.conn.is_some()
                 && record.last_seen.elapsed() < self.heartbeat_timeout,
             busy: record.busy_session.is_some(),
         }
@@ -251,6 +317,8 @@ impl Shared {
     }
 
     /// Cancel a session (if present) and free the device. Idempotent.
+    /// The relay supervisor performs the async cleanup (drain, return
+    /// receivers, SESSION_CLOSED to both ends).
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
         let (cancel, device_id) = {
             let mut inner = self.inner.lock().expect("state mutex");
@@ -262,33 +330,40 @@ impl Shared {
                             device.busy_session = None;
                         }
                     }
+                    for conn in [&session.agent_conn, &session.controller_conn] {
+                        let mut active = conn.active_session.lock().expect("conn mutex");
+                        if *active == Some(session_id) {
+                            *active = None;
+                        }
+                    }
                     (Some(session.cancel), Some(session.device_id))
                 }
                 None => (None, None),
             }
         };
         if let Some(cancel) = cancel {
-            let _ = cancel.send(true);
+            let _ = cancel.send(Some(reason.to_owned()));
             self.log(
                 "session_teardown",
                 &format!("device={} reason={reason}", device_id.unwrap_or_default()),
             );
         }
     }
+
 }
 
 /// A running server. Dropping the handle does not stop the server;
 /// call [`ServerHandle::shutdown`].
 #[derive(Clone)]
 pub struct ServerHandle {
-    addr: SocketAddr,
-    endpoint: QuicEndpoint,
+    addr: Option<SocketAddr>,
+    endpoint: Option<QuicEndpoint>,
     shared: Arc<Shared>,
 }
 
 impl ServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.addr.expect("detached server has no listen address")
     }
 
     /// All registered devices (operator view, unfiltered).
@@ -356,6 +431,16 @@ impl ServerHandle {
         existed
     }
 
+    /// Serve one already-established session (in-process embedding /
+    /// tests over the in-memory transport). Role is fixed by the
+    /// first control message, exactly as on QUIC.
+    pub fn serve_session(&self, session: Session) {
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            let _ = handle_session(session, shared).await;
+        });
+    }
+
     pub fn shutdown(&self) {
         let sessions: Vec<[u8; 16]> = self
             .shared
@@ -369,8 +454,10 @@ impl ServerHandle {
         for id in sessions {
             self.shared.teardown_session(id, "server_shutdown");
         }
-        self.endpoint.close();
-        self.shared.log("server_shutdown", &self.addr.to_string());
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.close();
+        }
+        self.shared.log("server_shutdown", "");
     }
 }
 
@@ -378,8 +465,7 @@ impl ServerHandle {
 pub struct Server;
 
 impl Server {
-    /// Bind and start accepting. Must be called inside a tokio runtime.
-    pub fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+    fn shared(config: &ServerConfig) -> Result<Arc<Shared>> {
         if config.heartbeat_timeout.is_zero()
             || config.offer_timeout.is_zero()
             || config.channel_timeout.is_zero()
@@ -392,37 +478,72 @@ impl Server {
                 "issuer id/kid must be non-empty".into(),
             ));
         }
-        let endpoint =
-            QuicEndpoint::server(config.bind, &config.tls, Some(config.quic_idle_timeout))?;
-        let addr = endpoint.local_addr()?;
-        let shared = Arc::new(Shared {
+        Ok(Arc::new(Shared {
             inner: Mutex::new(Inner::default()),
-            authorizer: config.authorizer,
-            issuer_signing_key: config.issuer_signing_key,
-            issuer_id: config.issuer_id,
-            issuer_kid: config.issuer_kid,
+            authorizer: Arc::clone(&config.authorizer),
+            issuer_signing_key: config.issuer_signing_key.clone(),
+            issuer_id: config.issuer_id.clone(),
+            issuer_kid: config.issuer_kid.clone(),
             heartbeat_timeout: config.heartbeat_timeout,
             offer_timeout: config.offer_timeout,
             channel_timeout: config.channel_timeout,
             session_max_duration: config.session_max_duration,
             bandwidth: config.session_bandwidth_bytes_per_sec,
+            require_privacy_lock: config.require_privacy_lock,
             verbose_logs: config.verbose_logs,
+        }))
+    }
+
+    fn spawn_sweeper(shared: Arc<Shared>) {
+        tokio::spawn(async move {
+            let interval = (shared.heartbeat_timeout / 4)
+                .clamp(Duration::from_millis(50), Duration::from_secs(1));
+            loop {
+                tokio::time::sleep(interval).await;
+                let stale: Vec<[u8; 16]> = {
+                    let inner = shared.inner.lock().expect("state mutex");
+                    inner
+                        .sessions
+                        .iter()
+                        .filter(|(_, session)| {
+                            let heartbeat_stale =
+                                inner.devices.get(&session.device_id).is_none_or(|d| {
+                                    d.last_seen.elapsed() >= shared.heartbeat_timeout
+                                });
+                            heartbeat_stale
+                                || session.started.elapsed() >= shared.session_max_duration
+                        })
+                        .map(|(id, _)| *id)
+                        .collect()
+                };
+                for id in stale {
+                    shared.teardown_session(id, "stale_or_expired");
+                }
+            }
         });
+    }
+
+    /// Bind and start accepting. Must be called inside a tokio runtime.
+    pub fn start(config: ServerConfig) -> Result<ServerHandle> {
+        let shared = Self::shared(&config)?;
+        let endpoint =
+            QuicEndpoint::server(config.bind, &config.tls, Some(config.quic_idle_timeout))?;
+        let addr = endpoint.local_addr()?;
         shared.log("server_listening", &addr.to_string());
 
         let accept_endpoint = endpoint.clone();
-        let accept_shared = shared.clone();
+        let accept_shared = Arc::clone(&shared);
         tokio::spawn(async move {
             while let Some(result) = accept_endpoint.accept().await {
                 match result {
                     Ok(conn) => {
-                        let shared = accept_shared.clone();
+                        let shared = Arc::clone(&accept_shared);
                         tokio::spawn(async move {
-                            if let Err(err) = handle_connection(conn, shared).await {
-                                // Per-connection failures are expected
-                                // (probes, drops); they never take the
-                                // server down.
-                                let _ = err;
+                            match Session::accept(conn, SessionConfig::default()).await {
+                                Ok(session) => {
+                                    let _ = handle_session(session, shared).await;
+                                }
+                                Err(_) => {}
                             }
                         });
                     }
@@ -430,82 +551,104 @@ impl Server {
                 }
             }
         });
-
-        // Sweeper: heartbeat-stale devices lose their session;
-        // sessions past max duration are torn down even if the relay
-        // supervisor is somehow stuck.
-        let sweep_shared = shared.clone();
-        tokio::spawn(async move {
-            let interval = (sweep_shared.heartbeat_timeout / 4)
-                .clamp(Duration::from_millis(50), Duration::from_secs(1));
-            loop {
-                tokio::time::sleep(interval).await;
-                let stale: Vec<[u8; 16]> = {
-                    let inner = sweep_shared.inner.lock().expect("state mutex");
-                    inner
-                        .sessions
-                        .iter()
-                        .filter(|(_, session)| {
-                            let heartbeat_stale =
-                                inner.devices.get(&session.device_id).is_none_or(|d| {
-                                    d.last_seen.elapsed() >= sweep_shared.heartbeat_timeout
-                                });
-                            heartbeat_stale
-                                || session.started.elapsed() >= sweep_shared.session_max_duration
-                        })
-                        .map(|(id, _)| *id)
-                        .collect()
-                };
-                for id in stale {
-                    sweep_shared.teardown_session(id, "stale_or_expired");
-                }
-            }
-        });
+        Self::spawn_sweeper(Arc::clone(&shared));
 
         Ok(ServerHandle {
-            addr,
-            endpoint,
+            addr: Some(addr),
+            endpoint: Some(endpoint),
+            shared,
+        })
+    }
+
+    /// Start without binding: sessions are fed via
+    /// [`ServerHandle::serve_session`] (in-process end-to-end tests
+    /// over the in-memory transport; no UDP involved).
+    pub fn start_detached(config: ServerConfig) -> Result<ServerHandle> {
+        let shared = Self::shared(&config)?;
+        Self::spawn_sweeper(Arc::clone(&shared));
+        Ok(ServerHandle {
+            addr: None,
+            endpoint: None,
             shared,
         })
     }
 }
 
-async fn recv_control(
-    recv: &mut qfcore_transport::QuicRecvStream,
-    timeout: Duration,
-) -> Result<Vec<u8>, ServerError> {
-    tokio::time::timeout(timeout, recv.recv_frame())
+async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
+    send.send_qfct(bytes)
         .await
-        .map_err(|_| ServerError::Timeout)?
-        .map_err(ServerError::from)
+        .map(|_| ())
+        .map_err(|e| ServerError::Transport(e.to_string()))
 }
 
-async fn handle_connection(conn: QuicConnection, shared: Arc<Shared>) -> Result<(), ServerError> {
-    let (mut send, mut recv) = tokio::time::timeout(shared.channel_timeout, conn.accept_bi())
-        .await
-        .map_err(|_| ServerError::Timeout)??;
-    let frame = recv_control(&mut recv, shared.channel_timeout).await?;
-    let (tag, mut reader) = Reader::new(&frame)?;
-    match tag {
-        TAG_REGISTER => handle_agent(conn, send, recv, &mut reader, shared).await,
-        TAG_CONNECT => handle_controller(conn, send, recv, &mut reader, shared).await,
-        TAG_LIST => {
-            let account = reader.string()?;
-            reader.finish()?;
-            let devices = shared.list_devices(Some(&account));
-            send.send_frame(&encode_device_list(&devices)).await?;
-            let _ = send.finish().await;
-            Ok(())
+async fn send_error(send: &ChannelSender, err: &ServerError) {
+    let mut w = Writer::new(msg::ERROR);
+    w.str(err.code());
+    w.str(&err.to_string());
+    w.bool(matches!(
+        err,
+        ServerError::DeviceBusy | ServerError::Timeout
+    ));
+    let _ = send_qfct(send, w.finish()).await;
+}
+
+fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
+    let control_recv = session.take_receiver(ChannelKind::Control)?;
+    let mut receivers: [Option<ChannelReceiver>; 3] = [None, None, None];
+    for (index, kind) in [
+        ChannelKind::Desktop,
+        ChannelKind::Input,
+        ChannelKind::File,
+    ]
+    .iter()
+    .enumerate()
+    {
+        receivers[index] = session.take_receiver(*kind);
+    }
+    if receivers.iter().any(|r| r.is_none()) {
+        return None;
+    }
+    Some((
+        Arc::new(ConnState {
+            control_send: session.sender(ChannelKind::Control),
+            senders: [
+                session.sender(ChannelKind::Desktop),
+                session.sender(ChannelKind::Input),
+                session.sender(ChannelKind::File),
+            ],
+            receivers: tokio::sync::Mutex::new(receivers),
+            active_session: Mutex::new(None),
+        }),
+        control_recv,
+    ))
+}
+
+async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
+    let (conn, mut control_recv) = conn_state(&session)
+        .ok_or_else(|| ServerError::Protocol("channel receivers already taken".into()))?;
+    let first = match tokio::time::timeout(shared.channel_timeout, control_recv.recv()).await {
+        Ok(Ok(Some(message))) => message,
+        Ok(Ok(None)) => return Err(ServerError::Transport("control channel closed".into())),
+        Ok(Err(e)) => return Err(ServerError::Transport(e.to_string())),
+        Err(_) => return Err(ServerError::Timeout),
+    };
+    let (kind, reader) = Reader::new(&first.payload)?;
+    match kind {
+        msg::REGISTER_REQ => {
+            handle_agent(session, conn, control_recv, reader, shared).await
+        }
+        msg::AUTH_REQ => {
+            handle_controller(session, conn, control_recv, reader, shared).await
         }
         _ => {
-            let err = ServerError::protocol("unknown first control tag");
-            let _ = send.send_frame(&encode_error(&err)).await;
+            let err = ServerError::Protocol("first control message must be REGISTER_REQ or AUTH_REQ".into());
+            send_error(&conn.control_send, &err).await;
             Err(err)
         }
     }
 }
 
-fn validate_label(value: &str, what: &str) -> Result<(), ServerError> {
+fn validate_label(value: &str, what: &str) -> Result<()> {
     if value.is_empty() || value.len() > 128 {
         return Err(ServerError::RegistrationDenied(format!(
             "{what} must be 1..=128 bytes"
@@ -515,49 +658,38 @@ fn validate_label(value: &str, what: &str) -> Result<(), ServerError> {
 }
 
 async fn handle_agent(
-    conn: QuicConnection,
-    mut send: qfcore_transport::QuicSendStream,
-    mut recv: qfcore_transport::QuicRecvStream,
-    reader: &mut Reader<'_>,
+    _session: Session,
+    conn: Arc<ConnState>,
+    mut control_recv: ChannelReceiver,
+    reader: Reader<'_>,
     shared: Arc<Shared>,
-) -> Result<(), ServerError> {
-    // Control channel is created before registration completes and
-    // stored in the registry before the OK frame is sent, so a
-    // controller connecting the instant registration returns can
-    // never observe a half-registered (offline-looking) device.
-    let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(32);
-    let result = register_agent(&conn, control_tx, &mut send, &mut recv, reader, &shared).await;
-    let (device_id, conn_id) = match result {
+) -> Result<()> {
+    let registered = register_agent(&conn, &mut control_recv, reader, &shared).await;
+    let (device_id, conn_id) = match registered {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = send.send_frame(&encode_error(&err)).await;
+            send_error(&conn.control_send, &err).await;
             shared.log("registration_denied", &err.to_string());
             return Err(err);
         }
     };
     shared.log("device_registered", &device_id);
 
-    // Control writer: session offers go out on this stream while the
-    // reader below consumes heartbeats and offer responses.
-    let writer = tokio::spawn(async move {
-        while let Some(frame) = control_rx.recv().await {
-            if send.send_frame(&frame).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Control reader loop.
     loop {
-        let frame = match recv.recv_frame().await {
-            Ok(frame) => frame,
-            Err(_) => break,
+        let message = match control_recv.recv().await {
+            Ok(Some(message)) => message,
+            _ => break,
         };
-        let Ok((tag, mut reader)) = Reader::new(&frame) else {
+        if message.tag == TAG_HANDSHAKE_FRAME {
+            forward_handshake(&shared, &conn, message.payload).await;
+            continue;
+        }
+        let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
             break;
         };
-        match tag {
-            TAG_HEARTBEAT => {
+        match kind {
+            msg::HEARTBEAT => {
+                let _ = reader.u64();
                 let mut inner = shared.inner.lock().expect("state mutex");
                 if let Some(device) = inner.devices.get_mut(&device_id) {
                     if device.conn_id == conn_id {
@@ -565,11 +697,11 @@ async fn handle_agent(
                     }
                 }
             }
-            TAG_OFFER_RESPONSE => {
-                let Ok(session_id) = reader.fixed::<16>() else {
-                    break;
-                };
-                let Ok(accepted) = reader.u8() else { break };
+            msg::OFFER_RESPONSE => {
+                let Ok(session_id) = reader.fixed::<16>() else { break };
+                let Ok(accepted) = reader.bool() else { break };
+                let displays = reader.displays().unwrap_or_default();
+                let detail = reader.str().unwrap_or_default();
                 let pending = shared
                     .inner
                     .lock()
@@ -577,23 +709,27 @@ async fn handle_agent(
                     .pending_offers
                     .remove(&session_id);
                 if let Some(tx) = pending {
-                    let _ = tx.send(accepted != 0);
+                    let _ = tx.send(OfferReply {
+                        accepted,
+                        displays,
+                        detail,
+                    });
+                }
+            }
+            msg::SESSION_CLOSE => {
+                if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+                    shared.teardown_session(session_id, "agent_closed");
                 }
             }
             _ => break,
         }
     }
 
-    writer.abort();
-    // Mark offline immediately (only if this connection is still the
-    // registered one) and tear down any live session: a dead control
-    // channel means the agent can no longer be supervised.
     let busy = {
         let mut inner = shared.inner.lock().expect("state mutex");
         match inner.devices.get_mut(&device_id) {
             Some(device) if device.conn_id == conn_id => {
-                device.control_tx = None;
-                device.connection = None;
+                device.conn = None;
                 device.last_seen = Instant::now()
                     .checked_sub(shared.heartbeat_timeout + Duration::from_secs(1))
                     .unwrap_or_else(Instant::now);
@@ -610,16 +746,14 @@ async fn handle_agent(
 }
 
 async fn register_agent(
-    conn: &QuicConnection,
-    control_tx: mpsc::Sender<Vec<u8>>,
-    send: &mut qfcore_transport::QuicSendStream,
-    recv: &mut qfcore_transport::QuicRecvStream,
-    reader: &mut Reader<'_>,
+    conn: &Arc<ConnState>,
+    control_recv: &mut ChannelReceiver,
+    mut reader: Reader<'_>,
     shared: &Arc<Shared>,
-) -> Result<(String, u64), ServerError> {
-    let device_id = reader.string()?;
-    let name = reader.string()?;
-    let platform = reader.string()?;
+) -> Result<(String, u64)> {
+    let device_id = reader.str()?;
+    let name = reader.str()?;
+    let platform = reader.str()?;
     let capabilities = reader.capabilities()?;
     let public_key = reader.bytes()?;
     reader.finish()?;
@@ -649,13 +783,11 @@ async fn register_agent(
         }
         if let Some(existing) = inner.devices.get(&device_id) {
             if existing.kid != kid {
-                // Same device id, different key: never silently rebind.
-                // Rebinding is an ownership operation, not registration.
                 return Err(ServerError::RegistrationDenied(
                     "device id is bound to a different device key".into(),
                 ));
             }
-            if existing.control_tx.is_some()
+            if existing.conn.is_some()
                 && existing.last_seen.elapsed() < shared.heartbeat_timeout
             {
                 return Err(ServerError::RegistrationDenied(
@@ -670,14 +802,27 @@ async fn register_agent(
     let nonce = random_challenge();
     let issued_at = now_unix_ms();
     let mut challenge = SingleUseCredential::registration_challenge(nonce, issued_at);
-    let mut w = Writer::new(TAG_CHALLENGE);
-    w.fixed(&nonce).u64(issued_at + challenge.valid_ms());
-    send.send_frame(&w.finish()).await?;
+    let mut w = Writer::new(msg::REGISTER_CHALLENGE);
+    w.bytes(&nonce);
+    w.u64(issued_at + challenge.valid_ms());
+    send_qfct(&conn.control_send, w.finish()).await?;
 
-    let frame = recv_control(recv, Duration::from_millis(challenge.valid_ms())).await?;
-    let (tag, mut proof_reader) = Reader::new(&frame)?;
-    if tag != TAG_PROOF {
-        return Err(ServerError::protocol("expected registration proof"));
+    let message = match tokio::time::timeout(
+        Duration::from_millis(challenge.valid_ms()),
+        control_recv.recv(),
+    )
+    .await
+    {
+        Ok(Ok(Some(message))) => message,
+        Ok(Ok(None)) => return Err(ServerError::Transport("control channel closed".into())),
+        Ok(Err(e)) => return Err(ServerError::Transport(e.to_string())),
+        Err(_) => return Err(ServerError::Timeout),
+    };
+    let (kind, mut proof_reader) = Reader::new(&message.payload)?;
+    if kind != msg::REGISTER_PROOF {
+        return Err(ServerError::Protocol(
+            "expected registration proof".into(),
+        ));
     }
     let proof = proof_reader.bytes()?;
     proof_reader.finish()?;
@@ -698,101 +843,213 @@ async fn register_agent(
         let mut inner = shared.inner.lock().expect("state mutex");
         inner.next_conn_id += 1;
         let conn_id = inner.next_conn_id;
+        // Preserve displays learned from a previous registration.
+        let displays = inner
+            .devices
+            .get(&device_id)
+            .map(|d| d.displays.clone())
+            .unwrap_or_default();
         inner.devices.insert(
             device_id.clone(),
             DeviceRecord {
                 name,
                 platform,
                 capabilities,
+                displays,
                 kid,
                 public_key,
                 last_seen: Instant::now(),
                 conn_id,
-                connection: Some(conn.clone()),
-                control_tx: Some(control_tx),
+                conn: Some(Arc::clone(conn)),
                 busy_session: None,
             },
         );
         conn_id
     };
-    send.send_frame(&Writer::new(TAG_OK).finish()).await?;
+    let mut w = Writer::new(msg::REGISTER_OK);
+    w.str(&device_id);
+    send_qfct(&conn.control_send, w.finish()).await?;
     Ok((device_id, conn_id))
 }
 
-struct Matched {
-    session_id: [u8; 16],
-    granted: Vec<Capability>,
-    agent_conn: QuicConnection,
-    cancel_rx: watch::Receiver<bool>,
+async fn forward_handshake(shared: &Arc<Shared>, from: &Arc<ConnState>, payload: Vec<u8>) {
+    let Some(session_id) = *from.active_session.lock().expect("conn mutex") else {
+        return;
+    };
+    let peer = {
+        let inner = shared.inner.lock().expect("state mutex");
+        inner.sessions.get(&session_id).map(|session| {
+            if Arc::ptr_eq(&session.agent_conn, from) {
+                Arc::clone(&session.controller_conn)
+            } else {
+                Arc::clone(&session.agent_conn)
+            }
+        })
+    };
+    if let Some(peer) = peer {
+        let _ = peer.control_send.send(TAG_HANDSHAKE_FRAME, payload).await;
+    }
 }
 
 async fn handle_controller(
-    conn: QuicConnection,
-    mut send: qfcore_transport::QuicSendStream,
-    _recv: qfcore_transport::QuicRecvStream,
-    reader: &mut Reader<'_>,
+    _session: Session,
+    conn: Arc<ConnState>,
+    mut control_recv: ChannelReceiver,
+    mut reader: Reader<'_>,
     shared: Arc<Shared>,
-) -> Result<(), ServerError> {
-    let account_id = reader.string()?;
-    let device_id = reader.string()?;
-    let requested = reader.capabilities()?;
+) -> Result<()> {
+    let account_id = reader.str()?;
+    let credential_blob = reader.opt_bytes()?;
     reader.finish()?;
-
-    let matched = match matchmake(&shared, &account_id, &device_id, &requested).await {
-        Ok(matched) => matched,
-        Err(err) => {
-            let _ = send.send_frame(&encode_error(&err)).await;
-            shared.log(
-                "session_rejected",
-                &format!(
-                    "account={account_id} device={device_id} code={}",
-                    err.code()
-                ),
-            );
-            return Err(err);
+    validate_label(&account_id, "account_id")
+        .map_err(|_| ServerError::Unauthorized)?;
+    if let Some(blob) = credential_blob {
+        // A presented credential must verify (issuer signature,
+        // window, single-use) and belong to this account.
+        // TODO(account-auth): without a credential, account identity
+        // is asserted, not proven; bind to a real account session
+        // before production.
+        let credential = wire::credential_from_bytes(&blob)?;
+        if credential.payload().account_id != account_id {
+            send_error(&conn.control_send, &ServerError::Unauthorized).await;
+            return Err(ServerError::Unauthorized);
         }
-    };
-    let session_id = matched.session_id;
-    let mut w = Writer::new(TAG_ACCEPTED);
-    w.fixed(&session_id).capabilities(&matched.granted);
-    if send.send_frame(&w.finish()).await.is_err() {
-        shared.teardown_session(session_id, "controller_gone");
-        return Err(ServerError::Transport(
-            TransportError::UnexpectedEndOfStream,
-        ));
+        let verified = {
+            let mut inner = shared.inner.lock().expect("state mutex");
+            verify_issued_authorization(
+                &credential,
+                &shared.issuer_signing_key.verifying_key(),
+                now_unix_ms(),
+                &mut inner.credential_registry,
+            )
+        };
+        if verified.is_err() {
+            send_error(&conn.control_send, &ServerError::Unauthorized).await;
+            return Err(ServerError::Unauthorized);
+        }
     }
-    shared.log(
-        "session_started",
-        &format!("account={account_id} device={device_id}"),
-    );
+    let revoked = shared
+        .inner
+        .lock()
+        .expect("state mutex")
+        .revoked_accounts
+        .contains(&account_id);
+    if revoked {
+        send_error(&conn.control_send, &ServerError::Revoked).await;
+        return Err(ServerError::Revoked);
+    }
+    let mut w = Writer::new(msg::AUTH_OK);
+    w.str(&account_id);
+    send_qfct(&conn.control_send, w.finish()).await?;
 
-    let outcome = run_relay(&conn, &matched, &shared).await;
-    shared.teardown_session(session_id, "relay_ended");
-    outcome
+    loop {
+        let message = match control_recv.recv().await {
+            Ok(Some(message)) => message,
+            _ => break,
+        };
+        if message.tag == TAG_HANDSHAKE_FRAME {
+            forward_handshake(&shared, &conn, message.payload).await;
+            continue;
+        }
+        let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
+            break;
+        };
+        match kind {
+            msg::LIST_REQ => {
+                let devices = shared.list_devices(Some(&account_id));
+                let mut w = Writer::new(msg::LIST_RESP);
+                w.u32(devices.len() as u32);
+                for device in &devices {
+                    wire::write_device(&mut w, &wire::DeviceInfo {
+                        id: device.device_id.clone(),
+                        name: device.name.clone(),
+                        platform: device.platform.clone(),
+                        online: device.online,
+                        busy: device.busy,
+                        capabilities: device.capabilities.clone(),
+                    });
+                }
+                if send_qfct(&conn.control_send, w.finish()).await.is_err() {
+                    break;
+                }
+            }
+            msg::OPEN_REQ => {
+                let parsed = (|| -> Result<(String, Vec<Capability>)> {
+                    let device_id = reader.str()?;
+                    let requested = reader.capabilities()?;
+                    reader.finish()?;
+                    Ok((device_id, requested))
+                })();
+                match parsed {
+                    Ok((device_id, requested)) => {
+                        match open_session(&shared, &conn, &account_id, &device_id, &requested)
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(err) => {
+                                shared.log(
+                                    "session_rejected",
+                                    &format!(
+                                        "account={account_id} device={device_id} code={}",
+                                        err.code()
+                                    ),
+                                );
+                                send_error(&conn.control_send, &err).await;
+                            }
+                        }
+                    }
+                    Err(err) => send_error(&conn.control_send, &err).await,
+                }
+            }
+            msg::SESSION_CLOSE => {
+                if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+                    shared.teardown_session(session_id, "controller_closed");
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+        shared.teardown_session(session_id, "controller_disconnected");
+    }
+    Ok(())
 }
 
-/// Validate, authorize, issue+verify the credential, reserve the
-/// device, and get the agent's acceptance. On any failure after
-/// reservation the reservation is rolled back.
-async fn matchmake(
+/// Matchmake + offer + relay startup. On success OPEN_OK has been
+/// sent and the relay supervisor owns the session lifecycle.
+async fn open_session(
     shared: &Arc<Shared>,
+    controller_conn: &Arc<ConnState>,
     account_id: &str,
     device_id: &str,
     requested: &[Capability],
-) -> Result<Matched, ServerError> {
+) -> Result<()> {
     if requested.is_empty() || requested.contains(&Capability::AutomationExecute) {
         return Err(ServerError::Unauthorized);
     }
-    let (agent_conn, control_tx, granted, session_id, cancel_rx) = {
+    if controller_conn
+        .active_session
+        .lock()
+        .expect("conn mutex")
+        .is_some()
+    {
+        return Err(ServerError::DeviceBusy);
+    }
+
+    let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx) = {
         let mut inner = shared.inner.lock().expect("state mutex");
-        if inner.revoked_accounts.contains(account_id) || inner.revoked_devices.contains(device_id)
+        if inner.revoked_accounts.contains(account_id)
+            || inner.revoked_devices.contains(device_id)
         {
             return Err(ServerError::Revoked);
         }
         let device = inner
             .devices
             .get(device_id)
-            .filter(|d| d.control_tx.is_some() && d.last_seen.elapsed() < shared.heartbeat_timeout)
+            .filter(|d| {
+                d.conn.is_some() && d.last_seen.elapsed() < shared.heartbeat_timeout
+            })
             .ok_or(ServerError::DeviceOffline)?;
         let ceiling = shared
             .authorizer
@@ -809,22 +1066,15 @@ async fn matchmake(
         if granted.is_empty() {
             return Err(ServerError::Unauthorized);
         }
-        let agent_conn = device
-            .connection
-            .clone()
-            .ok_or(ServerError::DeviceOffline)?;
-        let control_tx = device
-            .control_tx
-            .clone()
-            .ok_or(ServerError::DeviceOffline)?;
+        let agent_conn = device.conn.clone().ok_or(ServerError::DeviceOffline)?;
+        let device_public_key = device.public_key.clone();
 
         // Issue the short-term credential and verify it through the
         // existing path; only a verified snapshot enters the session.
-        let generation = {
-            let entry = inner.generations.entry(device_id.to_owned()).or_insert(0);
-            *entry += 1;
-            *entry
-        };
+        // Generation is 1 for every new session: the protocol
+        // handshake requires hello.generation == 1.
+        // TODO(lease-generation): session resume / lease renewal
+        // generations are not implemented end-to-end yet.
         let session_id = random_challenge();
         let now = now_unix_ms();
         let payload = AuthorizationPayloadV1 {
@@ -833,7 +1083,7 @@ async fn matchmake(
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
             session_id,
-            generation,
+            generation: 1,
             capabilities: granted.clone(),
             issued_at_ms: now,
             not_before_ms: now,
@@ -842,19 +1092,18 @@ async fn matchmake(
             has_unknown_security_field: false,
         };
         let issued = IssuedAuthorization::issue(payload, &shared.issuer_signing_key)
-            .map_err(|e| ServerError::protocol(e.reason()))?;
+            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
         let verified = verify_issued_authorization(
             &issued,
             &shared.issuer_signing_key.verifying_key(),
             now,
             &mut inner.credential_registry,
         )
-        .map_err(|e| ServerError::protocol(e.reason()))?;
+        .map_err(|e| ServerError::Protocol(e.reason().into()))?;
         let snapshot = AuthorizationSnapshot::verified(&verified)
-            .map_err(|e| ServerError::protocol(e.reason()))?;
-        debug_assert!(granted.iter().all(|c| snapshot.capabilities().contains(c)));
+            .map_err(|e| ServerError::Protocol(e.reason().into()))?;
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         inner.sessions.insert(
             session_id,
             SessionRecord {
@@ -863,139 +1112,238 @@ async fn matchmake(
                 snapshot,
                 cancel: cancel_tx,
                 started: Instant::now(),
+                agent_conn: Arc::clone(&agent_conn),
+                controller_conn: Arc::clone(controller_conn),
             },
         );
         if let Some(device) = inner.devices.get_mut(device_id) {
             device.busy_session = Some(session_id);
         }
-        (agent_conn, control_tx, granted, session_id, cancel_rx)
+        *agent_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        (
+            agent_conn,
+            granted,
+            session_id,
+            issued,
+            device_public_key,
+            cancel_rx,
+        )
     };
 
-    // Notify the agent and wait for explicit acceptance.
-    let (offer_tx, offer_rx) = oneshot::channel::<bool>();
+    // Offer to the agent and wait for explicit acceptance.
+    let (offer_tx, offer_rx) = oneshot::channel::<OfferReply>();
     shared
         .inner
         .lock()
         .expect("state mutex")
         .pending_offers
         .insert(session_id, offer_tx);
-    let mut w = Writer::new(TAG_OFFER);
-    w.fixed(&session_id)
-        .string(account_id)
-        .capabilities(&granted);
-    if control_tx.send(w.finish()).await.is_err() {
+    let mut w = Writer::new(msg::SESSION_OFFER);
+    w.fixed(&session_id);
+    w.str(account_id);
+    w.u64(1);
+    w.capabilities(&granted);
+    w.bool(shared.require_privacy_lock);
+    if send_qfct(&agent_conn.control_send, w.finish()).await.is_err() {
         shared.teardown_session(session_id, "agent_control_gone");
         return Err(ServerError::DeviceOffline);
     }
-    match tokio::time::timeout(shared.offer_timeout, offer_rx).await {
-        Ok(Ok(true)) => Ok(Matched {
-            session_id,
-            granted,
-            agent_conn,
-            cancel_rx,
-        }),
-        Ok(Ok(false)) => {
-            shared.teardown_session(session_id, "agent_rejected");
-            Err(ServerError::AgentRejected)
-        }
+    let reply = match tokio::time::timeout(shared.offer_timeout, offer_rx).await {
+        Ok(Ok(reply)) => reply,
         _ => {
             shared.teardown_session(session_id, "offer_timeout");
-            Err(ServerError::Timeout)
+            return Err(ServerError::Timeout);
         }
+    };
+    if !reply.accepted {
+        shared.teardown_session(session_id, "agent_rejected");
+        return Err(ServerError::AgentRejected);
     }
+    let displays = if reply.displays.is_empty() {
+        shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .devices
+            .get(device_id)
+            .map(|d| d.displays.clone())
+            .unwrap_or_default()
+    } else {
+        // Remember the agent's current displays for list queries.
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if let Some(device) = inner.devices.get_mut(device_id) {
+            device.displays = reply.displays.clone();
+        }
+        reply.displays
+    };
+    if displays.is_empty() {
+        shared.teardown_session(session_id, "agent_no_displays");
+        return Err(ServerError::AgentRejected);
+    }
+
+    // Take both sides' channel receivers and start the relay.
+    let (controller_receivers, agent_receivers) = match (
+        controller_conn.take_receivers(shared.channel_timeout).await,
+        agent_conn.take_receivers(shared.channel_timeout).await,
+    ) {
+        (Some(c), Some(a)) => (c, a),
+        _ => {
+            shared.teardown_session(session_id, "channel_setup_timeout");
+            return Err(ServerError::Timeout);
+        }
+    };
+    spawn_relay_supervisor(
+        Arc::clone(shared),
+        session_id,
+        Arc::clone(controller_conn),
+        Arc::clone(&agent_conn),
+        controller_receivers,
+        agent_receivers,
+        cancel_rx,
+    );
+
+    let mut w = Writer::new(msg::OPEN_OK);
+    w.str(device_id);
+    w.fixed(&session_id);
+    w.u64(1);
+    wire::write_credential(&mut w, &credential);
+    w.bytes(&device_public_key);
+    w.displays(&displays);
+    if send_qfct(&controller_conn.control_send, w.finish()).await.is_err() {
+        shared.teardown_session(session_id, "controller_gone");
+        return Err(ServerError::Transport("controller control closed".into()));
+    }
+    shared.log(
+        "session_started",
+        &format!("account={account_id} device={device_id}"),
+    );
+    Ok(())
 }
 
-/// Collect the controller's three channel streams, open the matching
-/// three streams to the agent, then supervise six relay directions
-/// until any of them ends, the session is cancelled, either
-/// connection drops, or max duration hits.
-async fn run_relay(
-    controller: &QuicConnection,
-    matched: &Matched,
-    shared: &Arc<Shared>,
-) -> Result<(), ServerError> {
-    let session_id = matched.session_id;
-    let mut controller_channels: HashMap<
-        ChannelKind,
-        (
-            qfcore_transport::QuicSendStream,
-            qfcore_transport::QuicRecvStream,
-        ),
-    > = HashMap::new();
-    let deadline = tokio::time::Instant::now() + shared.channel_timeout;
-    while controller_channels.len() < 3 {
-        let (send, mut recv) = tokio::time::timeout_at(deadline, controller.accept_bi())
-            .await
-            .map_err(|_| ServerError::Timeout)??;
-        let frame = recv_control(&mut recv, shared.channel_timeout).await?;
-        let (tag, mut reader) = Reader::new(&frame)?;
-        if tag != TAG_CHANNEL {
-            return Err(ServerError::protocol("expected channel header"));
+#[allow(clippy::too_many_arguments)]
+fn spawn_relay_supervisor(
+    shared: Arc<Shared>,
+    session_id: [u8; 16],
+    controller_conn: Arc<ConnState>,
+    agent_conn: Arc<ConnState>,
+    controller_receivers: [ChannelReceiver; 3],
+    agent_receivers: [ChannelReceiver; 3],
+    cancel_rx: watch::Receiver<Option<String>>,
+) {
+    tokio::spawn(async move {
+        let bucket = Arc::new(TokenBucket::new(
+            (shared.bandwidth > 0).then_some(shared.bandwidth),
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        // Relay tasks report (side, index, receiver) back for return.
+        let mut controller_receivers = controller_receivers.into_iter();
+        let mut agent_receivers = agent_receivers.into_iter();
+        for index in 0..3 {
+            let cancel = cancel_rx.clone();
+            let bucket_up = Arc::clone(&bucket);
+            let recv = controller_receivers.next().expect("3 receivers");
+            let send = agent_conn.sender(index);
+            tasks.spawn(async move {
+                let (recv, _) =
+                    relay_direction(recv, send, bucket_up, cancel_bool(cancel)).await;
+                (0usize, index, recv)
+            });
+            let cancel = cancel_rx.clone();
+            let bucket_down = Arc::clone(&bucket);
+            let recv = agent_receivers.next().expect("3 receivers");
+            let send = controller_conn.sender(index);
+            tasks.spawn(async move {
+                let (recv, _) =
+                    relay_direction(recv, send, bucket_down, cancel_bool(cancel)).await;
+                (1usize, index, recv)
+            });
         }
-        let header_session = reader.fixed::<16>()?;
-        let kind = ChannelKind::from_wire(reader.u8()?)?;
-        reader.finish()?;
-        if header_session != session_id {
-            return Err(ServerError::protocol("channel header session mismatch"));
-        }
-        // Duplicate kind: drop the extra stream, keep waiting for
-        // the missing kinds until the deadline.
-        controller_channels.entry(kind).or_insert((send, recv));
-    }
 
-    let bucket = Arc::new(TokenBucket::new(shared.bandwidth));
-    let mut tasks = tokio::task::JoinSet::new();
-    for kind in ChannelKind::ALL {
-        let (c_send, c_recv) = controller_channels
-            .remove(&kind)
-            .expect("all three kinds collected");
-        let (mut a_send, a_recv) =
-            tokio::time::timeout(shared.channel_timeout, matched.agent_conn.open_bi())
-                .await
-                .map_err(|_| ServerError::Timeout)??;
-        a_send
-            .send_frame(&encode_channel_header(session_id, kind))
-            .await?;
-        let bucket_up = bucket.clone();
-        let cancel_up = matched.cancel_rx.clone();
-        tasks.spawn(async move { relay_direction(c_recv, a_send, &bucket_up, cancel_up).await });
-        let bucket_down = bucket.clone();
-        let cancel_down = matched.cancel_rx.clone();
-        tasks
-            .spawn(async move { relay_direction(a_recv, c_send, &bucket_down, cancel_down).await });
-    }
-
-    let mut cancel_rx = matched.cancel_rx.clone();
-    tokio::select! {
-        _ = cancel_rx.changed() => {}
-        _ = tokio::time::sleep(shared.session_max_duration) => {
-            shared.teardown_session(session_id, "max_duration");
-        }
-        _ = controller.closed() => {
-            shared.teardown_session(session_id, "controller_disconnected");
-        }
-        _ = matched.agent_conn.closed() => {
-            shared.teardown_session(session_id, "agent_disconnected");
-        }
-        _ = tasks.join_next() => {
-            // One direction ended: the session is over as a whole.
-            shared.teardown_session(session_id, "channel_closed");
-        }
-    }
-    // Give relay tasks a brief grace period to observe cancellation
-    // and drop their streams, then abort whatever remains so no
-    // stream or task can dangle.
-    let grace = tokio::time::sleep(Duration::from_millis(200));
-    tokio::pin!(grace);
-    loop {
-        tokio::select! {
-            _ = &mut grace => break,
+        let mut cancel_wait = cancel_rx.clone();
+        let reason = tokio::select! {
+            _ = cancel_wait.changed() => {
+                cancel_wait.borrow().clone().unwrap_or_else(|| "cancelled".into())
+            }
+            _ = tokio::time::sleep(shared.session_max_duration) => {
+                shared.teardown_session(session_id, "max_duration");
+                "max_duration".to_owned()
+            }
             joined = tasks.join_next() => {
-                if joined.is_none() { break; }
+                // One direction ended on its own (channel closed):
+                // the session is over as a whole. Put its receiver
+                // back into the collection below via a marker task.
+                if let Some(Ok((side, index, recv))) = joined {
+                    tasks.spawn(async move { (side, index, recv) });
+                }
+                shared.teardown_session(session_id, "channel_closed");
+                "channel_closed".to_owned()
+            }
+        };
+
+        // Collect every receiver back (relay tasks observe cancel).
+        let mut controller_back: [Option<ChannelReceiver>; 3] = [None, None, None];
+        let mut agent_back: [Option<ChannelReceiver>; 3] = [None, None, None];
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((side, index, recv)) = joined {
+                if side == 0 {
+                    controller_back[index] = Some(recv);
+                } else {
+                    agent_back[index] = Some(recv);
+                }
             }
         }
-    }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    Ok(())
+        // Drain stale queued messages and clear pending sends so
+        // nothing leaks into the next session on these channels.
+        for slot in controller_back.iter_mut().chain(agent_back.iter_mut()) {
+            if let Some(recv) = slot {
+                recv.drain().await;
+            }
+        }
+        for index in 0..3 {
+            controller_conn.sender(index).clear_pending();
+            agent_conn.sender(index).clear_pending();
+        }
+        if controller_back.iter().all(|r| r.is_some()) {
+            controller_conn
+                .return_receivers([
+                    controller_back[0].take().expect("checked"),
+                    controller_back[1].take().expect("checked"),
+                    controller_back[2].take().expect("checked"),
+                ])
+                .await;
+        }
+        if agent_back.iter().all(|r| r.is_some()) {
+            agent_conn
+                .return_receivers([
+                    agent_back[0].take().expect("checked"),
+                    agent_back[1].take().expect("checked"),
+                    agent_back[2].take().expect("checked"),
+                ])
+                .await;
+        }
+
+        // Notify both ends (best effort).
+        for conn in [&controller_conn, &agent_conn] {
+            let mut w = Writer::new(msg::SESSION_CLOSED);
+            w.str(&reason);
+            let _ = send_qfct(&conn.control_send, w.finish()).await;
+        }
+    });
+}
+
+/// Adapt the reason-carrying cancel watch to the relay's bool watch.
+fn cancel_bool(
+    mut source: watch::Receiver<Option<String>>,
+) -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(source.borrow().is_some());
+    tokio::spawn(async move {
+        while source.changed().await.is_ok() {
+            if source.borrow().is_some() {
+                let _ = tx.send(true);
+                break;
+            }
+        }
+    });
+    rx
 }

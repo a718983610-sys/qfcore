@@ -702,7 +702,18 @@ impl ChannelSender {
         self.kind
     }
 
+    /// Drop queued-but-unsent messages (session teardown: stale
+    /// frames must not leak into the next session on this channel).
+    pub fn clear_pending(&self) {
+        let mut state = self.queue.state.lock().expect("queue lock");
+        state.discarded += state.items.len() as u64;
+        state.items.clear();
+        drop(state);
+        self.queue.not_full.notify_waiters();
+    }
+
     /// True after local half-close or transport abort.
+
     pub fn is_closed(&self) -> bool {
         let state = self.queue.state.lock().expect("queue lock");
         state.closed || state.aborted
@@ -798,6 +809,17 @@ impl fmt::Debug for ChannelReceiver {
 impl ChannelReceiver {
     pub fn kind(&self) -> ChannelKind {
         self.kind
+    }
+
+    /// Discard every already-queued message without blocking
+    /// (session teardown drain).
+    pub async fn drain(&mut self) {
+        loop {
+            match tokio::time::timeout(std::time::Duration::ZERO, self.recv()).await {
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
     }
 
     pub fn stats(&self) -> ChannelStatsSnapshot {

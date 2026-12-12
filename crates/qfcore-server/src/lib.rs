@@ -22,14 +22,14 @@
 //!   on its control stream and must accept before any channel opens.
 //!   Rejections carry stable error codes ([`ServerError::code`]):
 //!   `DEVICE_OFFLINE`, `UNAUTHORIZED`, `DEVICE_BUSY`, …
-//! - **Relay** — desktop, input and file traffic ride three separate
-//!   QUIC bidirectional streams per side, forwarded frame-by-frame by
-//!   the server. Forwarding is await-driven, so a slow receiver
-//!   back-pressures the sender through QUIC flow control; a shared
-//!   per-session token bucket caps aggregate relay bandwidth. Session
-//!   close, idle/max-duration timeout, peer disconnect and revocation
-//!   all cancel every relay task and drop every stream — no dangling
-//!   streams are left behind.
+//! - **Relay** — desktop, input and file traffic ride the
+//!   `qfcore-session` channel layer (one QUIC stream per channel per
+//!   side), forwarded message-by-message by the server. Reliable
+//!   channels back-pressure the sender; the desktop channel drops
+//!   oldest frames under load. A shared per-session token bucket
+//!   caps aggregate relay bandwidth. Session close, max-duration
+//!   timeout, peer disconnect and revocation cancel every relay task,
+//!   drain stale queues and notify both ends with `SESSION_CLOSED`.
 //!
 //! # Design decisions and open items
 //!
@@ -68,9 +68,8 @@
 //!   max-duration + revocation here, not by a renewal protocol.
 //!   TODO(lease): agent-initiated renewal against the coordinator
 //!   before production; the max-duration cap is the interim bound.
-//! - Wire format is a small length-prefixed binary control protocol
-//!   (see `wire` module docs), not the Protobuf envelope: control
-//!   messages here are server-local and predate a frozen schema.
+//! - Wire format is QFCT v1 (`qfcore_session::wire`), the single
+//!   application format shared by server, agent and controller.
 //!   TODO(wire-schema): fold into `proto/qfcore/v1` when the schema
 //!   line freezes server control messages.
 
@@ -78,10 +77,10 @@ mod client;
 mod registry;
 mod relay;
 mod server;
-mod wire;
 
 pub use client::{
-    AgentClient, AgentRegistration, ChannelKind, ControllerClient, IncomingChannel, SessionChannels,
+    AgentClient, AgentRegistration, Channel, ControllerClient, IncomingChannel, SessionChannels,
 };
+pub use qfcore_session::ChannelKind;
 pub use registry::{AllowlistAuthorizer, DeviceInfo, DeviceStatus, SessionAuthorizer};
-pub use server::{Server, ServerConfig, ServerError, ServerHandle};
+pub use server::{Result, Server, ServerConfig, ServerError, ServerHandle};

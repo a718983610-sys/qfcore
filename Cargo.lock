@@ -1145,6 +1145,7 @@ dependencies = [
  "ed25519-dalek",
  "p256",
  "qfcore-protocol",
+ "qfcore-session",
  "qfcore-transport",
  "tokio",
 ]

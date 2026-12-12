@@ -1,120 +1,98 @@
-//! Frame relay with backpressure and a per-session bandwidth cap.
+//! Message-level relay between a controller session and an agent
+//! session, per channel (desktop/input/file, both directions).
 //!
-//! One relay task moves frames in one direction on one channel.
-//! Backpressure is structural: the task awaits `send_frame` before
-//! reading the next frame, so a slow receiver fills QUIC flow-control
-//! windows instead of server memory. The token bucket is shared by
-//! all six direction tasks of a session, so the cap is an aggregate
-//! session cap, not a per-stream cap. Cancellation is via a `watch`
-//! flag checked on every await point; when it fires the task drops
-//! both stream halves, which resets the stream towards the peer.
+//! The relay is *terminating*: the server holds one session to the
+//! controller and one to the agent and forwards QFCT messages
+//! (tag + payload) between them, applying a token-bucket rate limit.
+//! Sequence numbers are per-hop; end-to-end ordering/integrity for
+//! desktop frames rides inside QFCT `DESKTOP_FRAME`, input ordering
+//! inside `INPUT_EVENT`, file integrity inside manifests/hashes.
+//!
+//! TODO(relay-contract): the frozen design calls for a transparent
+//! (end-to-end encrypted) relay; this terminating relay is the
+//! bring-up implementation and is registered for the final ruling.
+//! It must not be described as end-to-end encrypted.
 
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use qfcore_transport::{QuicRecvStream, QuicSendStream};
-use tokio::sync::watch;
+use qfcore_session::{ChannelReceiver, ChannelSender};
+use tokio::sync::{watch, Mutex};
 
-/// Aggregate token bucket. `rate_bytes_per_sec == 0` means unlimited
-/// (still bounded by QUIC flow control and the frame cap).
+/// Token bucket shared by all relay directions of one session
+/// (bytes/second; `None` = unlimited).
 pub struct TokenBucket {
-    rate: u64,
+    rate: Option<u64>,
     state: Mutex<(f64, Instant)>,
 }
 
 impl TokenBucket {
-    pub fn new(rate_bytes_per_sec: u64) -> Self {
-        // Start with one second of burst so the first frames of a
-        // session are not artificially delayed.
+    pub fn new(bytes_per_sec: Option<u64>) -> Self {
         Self {
-            rate: rate_bytes_per_sec,
-            state: Mutex::new((rate_bytes_per_sec as f64, Instant::now())),
+            rate: bytes_per_sec,
+            state: Mutex::new((bytes_per_sec.unwrap_or(0) as f64, Instant::now())),
         }
     }
 
-    /// Reserve `bytes`; returns how long the caller must wait before
-    /// sending. Reservation is immediate (tokens may go negative), so
-    /// concurrent tasks queue in reservation order.
-    pub fn reserve(&self, bytes: usize) -> Duration {
-        if self.rate == 0 {
-            return Duration::ZERO;
+    pub async fn acquire(&self, bytes: usize) {
+        let Some(rate) = self.rate else { return };
+        if rate == 0 {
+            return;
         }
-        let mut guard = self.state.lock().expect("token bucket mutex");
-        let (tokens, last) = &mut *guard;
-        let now = Instant::now();
-        let elapsed = now.duration_since(*last).as_secs_f64();
-        *tokens = (*tokens + elapsed * self.rate as f64).min(self.rate as f64);
-        *last = now;
-        *tokens -= bytes as f64;
-        if *tokens >= 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(-*tokens / self.rate as f64)
+        let wait = {
+            let mut state = self.state.lock().await;
+            let now = Instant::now();
+            let elapsed = now.duration_since(state.1).as_secs_f64();
+            state.0 = (state.0 + elapsed * rate as f64).min(rate as f64);
+            state.1 = now;
+            state.0 -= bytes as f64;
+            if state.0 < 0.0 {
+                Duration::from_secs_f64(-state.0 / rate as f64)
+            } else {
+                Duration::ZERO
+            }
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
     }
 }
 
-/// Why a relay direction stopped.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum RelayEnd {
-    /// Peer finished / closed the stream or the connection.
-    PeerClosed,
-    /// Session teardown (close, timeout, revocation, disconnect).
-    Cancelled,
-}
-
-/// Forward frames `recv -> send` until either side closes or the
-/// session is cancelled. Returns the number of payload bytes moved.
+/// Forward messages from `recv` to `send` until the channel closes,
+/// the send fails, or `cancel` flips true. Returns the receiver so
+/// the caller can drain and return it to its pool for the next
+/// session on the same connection, plus forwarded byte count.
+///
+/// Backpressure: reliable channels await send capacity; the desktop
+/// channel's bounded lossy queue drops oldest frames instead.
 pub async fn relay_direction(
-    mut recv: QuicRecvStream,
-    mut send: QuicSendStream,
-    bucket: &TokenBucket,
+    mut recv: ChannelReceiver,
+    send: ChannelSender,
+    bucket: Arc<TokenBucket>,
     mut cancel: watch::Receiver<bool>,
-) -> (RelayEnd, u64) {
-    let mut moved: u64 = 0;
+) -> (ChannelReceiver, u64) {
+    let mut forwarded: u64 = 0;
     loop {
         if *cancel.borrow() {
-            return (RelayEnd::Cancelled, moved);
+            break;
         }
-        let frame = tokio::select! {
-            _ = cancel.changed() => return (RelayEnd::Cancelled, moved),
-            frame = recv.recv_frame() => match frame {
-                Ok(frame) => frame,
-                Err(_) => return (RelayEnd::PeerClosed, moved),
+        let message = tokio::select! {
+            _ = cancel.changed() => break,
+            result = recv.recv() => match result {
+                Ok(Some(message)) => message,
+                _ => break,
             },
         };
-        let wait = bucket.reserve(frame.len());
-        if !wait.is_zero() {
-            tokio::select! {
-                _ = cancel.changed() => return (RelayEnd::Cancelled, moved),
-                _ = tokio::time::sleep(wait) => {}
-            }
-        }
-        let sent = tokio::select! {
-            _ = cancel.changed() => return (RelayEnd::Cancelled, moved),
-            sent = send.send_frame(&frame) => sent,
+        bucket.acquire(message.payload.len()).await;
+        let bytes = message.payload.len() as u64;
+        let send_result = tokio::select! {
+            _ = cancel.changed() => break,
+            result = send.send(message.tag, message.payload) => result,
         };
-        if sent.is_err() {
-            return (RelayEnd::PeerClosed, moved);
+        if send_result.is_err() {
+            break;
         }
-        moved += frame.len() as u64;
+        forwarded += bytes;
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn token_bucket_burst_then_throttle() {
-        let bucket = TokenBucket::new(1000);
-        assert_eq!(bucket.reserve(1000), Duration::ZERO);
-        let wait = bucket.reserve(500);
-        assert!(wait > Duration::from_millis(400) && wait <= Duration::from_millis(500));
-        // Reservations queue: the next one waits behind the previous.
-        let wait2 = bucket.reserve(500);
-        assert!(wait2 > wait);
-        let unlimited = TokenBucket::new(0);
-        assert_eq!(unlimited.reserve(10_000_000), Duration::ZERO);
-    }
+    (recv, forwarded)
 }
