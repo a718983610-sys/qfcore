@@ -5,14 +5,22 @@
 //! `0x00 <len:u32 BE> <literal bytes>` or `0x01 <len:u32 BE> <byte>`
 //! (run). Keyframes encode the packed BGRA directly; delta frames
 //! encode `current XOR previous`. Correctness-first, lossless; not a
-//! video codec. TODO(codec): tile-based or real video encoding for
-//! frames whose encoded form exceeds the 1 MiB transport cap.
+//! video codec. Oversize encoded frames arrive as
+//! DESKTOP_FRAME_CHUNK messages (P1-03) and are reassembled by
+//! [`FrameReassembler`] before decoding; a partial frame is never
+//! decoded or presented as a complete picture.
+
+use qfcore_session::wire::{
+    DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_CHUNKS, MAX_DESKTOP_ENCODED_BYTES,
+    MAX_DESKTOP_RAW_BYTES,
+};
 
 use crate::ControllerError;
 
 pub const CODEC_XOR_RLE: u8 = 1;
-/// Upper bound on decoded BGRA size (64 MiB) checked before allocation.
-pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on decoded BGRA size, checked before allocation.
+/// Single source: the wire budget shared with the agent.
+pub const MAX_FRAME_BYTES: usize = MAX_DESKTOP_RAW_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedFrame {
@@ -270,6 +278,165 @@ impl FrameDecoder {
     }
 }
 
+/// One DESKTOP_FRAME_CHUNK as parsed off the wire (P1-03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameChunk {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub keyframe: bool,
+    pub base_seq: Option<u64>,
+    pub codec: u8,
+    pub chunk_index: u16,
+    pub chunk_count: u16,
+    pub total_payload_len: u32,
+    pub payload: Vec<u8>,
+}
+
+struct PartialFrame {
+    seq: u64,
+    width: u32,
+    height: u32,
+    keyframe: bool,
+    base_seq: Option<u64>,
+    codec: u8,
+    total_payload_len: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+    received_bytes: usize,
+}
+
+/// Reassembles chunked desktop frames under the wire memory budget.
+/// At most one partial frame is retained: a chunk for a newer seq
+/// discards the incomplete older frame whole (counted in
+/// `frames_abandoned`) and the caller must request a keyframe —
+/// a partial picture is never fabricated. Headers declaring sizes
+/// past the budget are rejected before any allocation.
+#[derive(Default)]
+pub struct FrameReassembler {
+    partial: Option<PartialFrame>,
+    pub frames_abandoned: u64,
+    pub chunks_received: u64,
+}
+
+impl FrameReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn has_partial(&self) -> bool {
+        self.partial.is_some()
+    }
+
+    /// Feed one chunk. `Ok(Some(frame))` when the frame completes,
+    /// `Ok(None)` while more chunks are needed. A chunk whose seq
+    /// supersedes an incomplete frame abandons that frame and
+    /// returns `FrameGap` for the abandoned seq (the new chunk is
+    /// still buffered, so a keyframe retransmission can complete).
+    pub fn push(&mut self, chunk: FrameChunk) -> Result<Option<EncodedFrame>, ControllerError> {
+        // Validate the header against the unified budget first:
+        // dimensions, encoded total, chunk geometry.
+        check_dims(chunk.width, chunk.height)?;
+        let total = chunk.total_payload_len as usize;
+        let count = chunk.chunk_count as usize;
+        let index = chunk.chunk_index as usize;
+        if total == 0
+            || total > MAX_DESKTOP_ENCODED_BYTES
+            || count == 0
+            || count > MAX_DESKTOP_CHUNKS
+            || index >= count
+            || chunk.payload.is_empty()
+            || chunk.payload.len() > DESKTOP_CHUNK_DATA_MAX_BYTES
+            || total.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES) != count
+        {
+            return Err(ControllerError::decode(format!(
+                "bad frame chunk header seq {} index {index}/{count} total {total}",
+                chunk.seq
+            )));
+        }
+        // Every chunk except the last is full; the last carries the
+        // remainder. A short non-final chunk means a corrupt stream.
+        let expected_len = if index + 1 < count {
+            DESKTOP_CHUNK_DATA_MAX_BYTES
+        } else {
+            total - DESKTOP_CHUNK_DATA_MAX_BYTES * (count - 1)
+        };
+        if chunk.payload.len() != expected_len {
+            return Err(ControllerError::decode(format!(
+                "frame chunk seq {} index {index} len {} != {expected_len}",
+                chunk.seq,
+                chunk.payload.len()
+            )));
+        }
+        self.chunks_received += 1;
+        let mut abandoned = None;
+        match &self.partial {
+            Some(p) if p.seq == chunk.seq => {
+                if p.width != chunk.width
+                    || p.height != chunk.height
+                    || p.keyframe != chunk.keyframe
+                    || p.base_seq != chunk.base_seq
+                    || p.codec != chunk.codec
+                    || p.total_payload_len != total
+                    || p.chunks.len() != count
+                {
+                    return Err(ControllerError::decode(format!(
+                        "frame chunk seq {} header disagrees with partial frame",
+                        chunk.seq
+                    )));
+                }
+            }
+            Some(p) if chunk.seq < p.seq => {
+                // Stale chunk from an already-superseded frame.
+                return Ok(None);
+            }
+            Some(p) => {
+                abandoned = Some(p.seq);
+                self.frames_abandoned += 1;
+                self.partial = None;
+            }
+            None => {}
+        }
+        let partial = self.partial.get_or_insert_with(|| PartialFrame {
+            seq: chunk.seq,
+            width: chunk.width,
+            height: chunk.height,
+            keyframe: chunk.keyframe,
+            base_seq: chunk.base_seq,
+            codec: chunk.codec,
+            total_payload_len: total,
+            chunks: (0..count).map(|_| None).collect(),
+            received_bytes: 0,
+        });
+        if partial.chunks[index].is_none() {
+            partial.received_bytes += chunk.payload.len();
+            partial.chunks[index] = Some(chunk.payload);
+        }
+        if partial.received_bytes != total {
+            return match abandoned {
+                Some(seq) => Err(ControllerError::FrameGap {
+                    expected: seq,
+                    got: chunk.seq,
+                }),
+                None => Ok(None),
+            };
+        }
+        let done = self.partial.take().expect("partial present");
+        let mut payload = Vec::with_capacity(total);
+        for part in done.chunks {
+            payload.extend_from_slice(&part.expect("complete frame has every chunk"));
+        }
+        debug_assert_eq!(payload.len(), total);
+        Ok(Some(EncodedFrame {
+            seq: done.seq,
+            width: done.width,
+            height: done.height,
+            keyframe: done.keyframe,
+            base_seq: done.base_seq,
+            codec: done.codec,
+            payload,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +490,155 @@ mod tests {
         let mut f = encode_keyframe(0, 16, 16, &frame_bytes(9, 16 * 16 * 4)).unwrap();
         f.payload.truncate(4);
         assert!(FrameDecoder::new().decode(&f).is_err());
+    }
+
+    fn chunked(frame: &EncodedFrame) -> Vec<FrameChunk> {
+        let total = frame.payload.len();
+        let count = total.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
+        frame
+            .payload
+            .chunks(DESKTOP_CHUNK_DATA_MAX_BYTES)
+            .enumerate()
+            .map(|(i, part)| FrameChunk {
+                seq: frame.seq,
+                width: frame.width,
+                height: frame.height,
+                keyframe: frame.keyframe,
+                base_seq: frame.base_seq,
+                codec: frame.codec,
+                chunk_index: i as u16,
+                chunk_count: count as u16,
+                total_payload_len: total as u32,
+                payload: part.to_vec(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn large_frame_chunk_round_trip() {
+        // Noise-like content: RLE cannot shrink it, encoded payload
+        // exceeds one chunk (640x480x4 = 1.2 MiB raw).
+        let (w, h) = (640, 480);
+        let mut state = 0x1234_5678u32;
+        let bgra: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let frame = encode_keyframe(0, w, h, &bgra).unwrap();
+        assert!(frame.payload.len() > DESKTOP_CHUNK_DATA_MAX_BYTES);
+        let chunks = chunked(&frame);
+        assert!(chunks.len() >= 2);
+        let mut re = FrameReassembler::new();
+        let mut done = None;
+        // Out-of-order delivery still reassembles.
+        for chunk in chunks.into_iter().rev() {
+            if let Some(f) = re.push(chunk).unwrap() {
+                done = Some(f);
+            }
+        }
+        let done = done.expect("frame completes");
+        assert_eq!(done.payload, frame.payload);
+        let decoded = FrameDecoder::new().decode(&done).unwrap();
+        assert_eq!(decoded.bgra, bgra);
+    }
+
+    #[test]
+    fn lost_chunk_abandons_frame_and_keyframe_recovers() {
+        let a = frame_bytes(5, 64 * 48 * 4);
+        let big = encode_keyframe(0, 64, 48, &a).unwrap();
+        // Force multi-chunk geometry by hand: split payload in two
+        // full-size pieces is impossible here, so use a real large
+        // frame instead.
+        drop(big);
+        let (w, h) = (640, 480);
+        let mut state = 0x9e37_79b9u32;
+        let bgra: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let frame0 = encode_keyframe(0, w, h, &bgra).unwrap();
+        let chunks = chunked(&frame0);
+        assert!(chunks.len() >= 2);
+        let mut re = FrameReassembler::new();
+        let mut dec = FrameDecoder::new();
+        // All but the last chunk arrive; nothing is delivered.
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(re.push(chunk.clone()).unwrap().is_none());
+        }
+        assert!(re.has_partial());
+        // Next frame (keyframe, seq 1) supersedes: gap surfaces,
+        // partial discarded whole, no fabricated picture.
+        let frame1 = encode_keyframe(1, w, h, &bgra).unwrap();
+        let chunks1 = chunked(&frame1);
+        let err = re.push(chunks1[0].clone()).unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::FrameGap {
+                expected: 0,
+                got: 1
+            }
+        ));
+        assert_eq!(re.frames_abandoned, 1);
+        let mut done = None;
+        for chunk in &chunks1[1..] {
+            if let Some(f) = re.push(chunk.clone()).unwrap() {
+                done = Some(f);
+            }
+        }
+        let decoded = dec.decode(&done.expect("keyframe completes")).unwrap();
+        assert_eq!(decoded.bgra, bgra);
+        assert!(!dec.needs_keyframe());
+    }
+
+    #[test]
+    fn resolution_change_rebuilds_baseline() {
+        let a = frame_bytes(2, 64 * 48 * 4);
+        let b = frame_bytes(7, 32 * 32 * 4);
+        let mut dec = FrameDecoder::new();
+        dec.decode(&encode_keyframe(0, 64, 48, &a).unwrap())
+            .unwrap();
+        // Delta at new dimensions against the old baseline: refused.
+        assert!(dec
+            .decode(&encode_delta(1, 0, 32, 32, &b, &b).unwrap())
+            .is_err());
+        assert!(dec.needs_keyframe());
+        // Keyframe at new dimensions rebuilds the baseline.
+        let d = dec
+            .decode(&encode_keyframe(2, 32, 32, &b).unwrap())
+            .unwrap();
+        assert_eq!(d.bgra, b);
+        let mut b2 = b.clone();
+        b2[0] ^= 0xFF;
+        let d = dec
+            .decode(&encode_delta(3, 2, 32, 32, &b, &b2).unwrap())
+            .unwrap();
+        assert_eq!(d.bgra, b2);
+    }
+
+    #[test]
+    fn chunk_header_over_budget_rejected_before_alloc() {
+        let mut re = FrameReassembler::new();
+        let chunk = FrameChunk {
+            seq: 0,
+            width: 640,
+            height: 480,
+            keyframe: true,
+            base_seq: None,
+            codec: CODEC_XOR_RLE,
+            chunk_index: 0,
+            chunk_count: (MAX_DESKTOP_CHUNKS + 1) as u16,
+            total_payload_len: (MAX_DESKTOP_ENCODED_BYTES + 1) as u32,
+            payload: vec![0u8; DESKTOP_CHUNK_DATA_MAX_BYTES],
+        };
+        assert!(re.push(chunk).is_err());
+        assert!(!re.has_partial());
     }
 }
