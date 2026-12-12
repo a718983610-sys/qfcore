@@ -116,6 +116,7 @@ pub mod recovery;
 pub mod resume;
 pub mod revocation;
 pub mod signature;
+pub mod update;
 pub mod weaknet;
 
 pub use authorization::{Action, AuthorizationError, AuthorizationSnapshot, Capability};

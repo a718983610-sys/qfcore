@@ -125,6 +125,21 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    // P1-16: `--rollback-update <dir>` swaps in the retained
+    // previous release and exits (no session is started).
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(result) = qfcore_protocol::update::run_rollback_command(&argv) {
+        return match result {
+            Ok(version) => {
+                println!("qfcore-agent: rolled back to {version}; restart to apply");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("qfcore-agent: rollback failed: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {
