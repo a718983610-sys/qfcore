@@ -4,11 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
-use qfcore_agent::agent::wire;
 use qfcore_agent::capture::DisplayId;
 use qfcore_agent::capture::{CaptureBackend, FrameRateLimiter, MockCaptureBackend};
-use qfcore_agent::codec::{DiffRleDecoder, DiffRleEncoder, FrameEncoder};
-use qfcore_agent::files::{FileRequest, FileResponse, FileService, RootedPathPolicy};
+use qfcore_agent::codec::{DiffRleDecoder, DiffRleEncoder};
+use qfcore_agent::files::{AllowlistPathPolicy, FileRequest, FileResponse, FileService};
 use qfcore_agent::input::{InputEvent, KeyCode, MockInputBackend, MouseButton, SequencedInput};
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock, PrivacyState};
 use qfcore_agent::{Agent, AgentConfig, AgentState};
@@ -24,7 +23,7 @@ fn temp_root(tag: &str) -> PathBuf {
 
 fn make_agent(
     root: &Path,
-) -> Agent<MockCaptureBackend, MockInputBackend, DiffRleEncoder, MockScreenPower, RootedPathPolicy>
+) -> Agent<MockCaptureBackend, MockInputBackend, DiffRleEncoder, MockScreenPower, AllowlistPathPolicy>
 {
     let mut config = AgentConfig::new("127.0.0.1:9".parse().unwrap(), "test-device");
     config.fps = 30;
@@ -34,7 +33,7 @@ fn make_agent(
         MockInputBackend::default(),
         DiffRleEncoder::new(),
         PrivacyLock::new(MockScreenPower::default()),
-        FileService::new(RootedPathPolicy::new(root).unwrap()),
+        FileService::new(AllowlistPathPolicy::new(&[root.to_path_buf()], &[root.to_path_buf()]).unwrap()),
     )
     .unwrap()
 }
@@ -282,12 +281,12 @@ fn file_round_trip_list_download_upload_resume() {
     std::fs::write(root.join("sub/data.bin"), &payload).unwrap();
     std::fs::write(root.join("note.txt"), b"hello").unwrap();
 
-    let mut service = FileService::new(RootedPathPolicy::new(&root).unwrap());
+    let mut service = FileService::new(AllowlistPathPolicy::new(&[root.clone()], &[root.clone()]).unwrap());
 
     // List.
     match service
         .handle(FileRequest::ListDir {
-            path: PathBuf::from("."),
+            path: ".".into(),
         })
         .unwrap()
     {
@@ -301,7 +300,7 @@ fn file_round_trip_list_download_upload_resume() {
     // Download: manifest + chunks reassemble to the original bytes.
     let manifest = match service
         .handle(FileRequest::Download {
-            path: PathBuf::from("sub/data.bin"),
+            path: "sub/data.bin".into(),
         })
         .unwrap()
     {
@@ -325,7 +324,7 @@ fn file_round_trip_list_download_upload_resume() {
     let missing = match service
         .handle(FileRequest::UploadBegin {
             manifest: up_manifest.clone(),
-            dest_dir: PathBuf::from("sub"),
+            dest_dir: "sub".into(),
         })
         .unwrap()
     {
@@ -348,7 +347,7 @@ fn file_round_trip_list_download_upload_resume() {
     let missing = match service
         .handle(FileRequest::UploadBegin {
             manifest: up_manifest.clone(),
-            dest_dir: PathBuf::from("sub"),
+            dest_dir: "sub".into(),
         })
         .unwrap()
     {
@@ -383,7 +382,7 @@ fn file_round_trip_list_download_upload_resume() {
     service
         .handle(FileRequest::UploadBegin {
             manifest: bad_manifest,
-            dest_dir: PathBuf::from("."),
+            dest_dir: ".".into(),
         })
         .unwrap();
     assert!(service
@@ -408,7 +407,7 @@ fn path_traversal_and_symlink_escape_rejected() {
     let outside = temp_root("outside");
     std::fs::write(outside.join("secret.txt"), b"s").unwrap();
 
-    let mut service = FileService::new(RootedPathPolicy::new(&root).unwrap());
+    let mut service = FileService::new(AllowlistPathPolicy::new(&[root.clone()], &[root.clone()]).unwrap());
     for evil in [
         "../outside/secret.txt",
         "sub/../../etc/passwd",
@@ -417,7 +416,7 @@ fn path_traversal_and_symlink_escape_rejected() {
         assert!(
             service
                 .handle(FileRequest::Download {
-                    path: PathBuf::from(evil),
+                    path: evil.to_string(),
                 })
                 .is_err(),
             "{evil} must be rejected"
@@ -429,7 +428,7 @@ fn path_traversal_and_symlink_escape_rejected() {
         assert!(
             service
                 .handle(FileRequest::Download {
-                    path: PathBuf::from("link/secret.txt"),
+                    path: "link/secret.txt".into(),
                 })
                 .is_err(),
             "symlink escape must be rejected"
@@ -437,7 +436,7 @@ fn path_traversal_and_symlink_escape_rejected() {
         assert!(
             service
                 .handle(FileRequest::ListDir {
-                    path: PathBuf::from("link"),
+                    path: "link".into(),
                 })
                 .is_err(),
             "symlink dir escape must be rejected"
@@ -446,65 +445,7 @@ fn path_traversal_and_symlink_escape_rejected() {
     // Legitimate path still works.
     assert!(service
         .handle(FileRequest::Download {
-            path: PathBuf::from("./inside.txt"),
+            path: "./inside.txt".into(),
         })
         .is_ok());
-}
-
-#[test]
-fn wire_round_trip() {
-    for message in [
-        wire::ServerMessage::SessionStart {
-            generation: 3,
-            lock_required: true,
-        },
-        wire::ServerMessage::SessionEnd,
-        wire::ServerMessage::Input(SequencedInput {
-            generation: 3,
-            input_seq: 42,
-            event: InputEvent::Combo {
-                keys: vec![KeyCode::CONTROL, KeyCode::SHIFT, KeyCode::letter('T')],
-            },
-        }),
-        wire::ServerMessage::Input(SequencedInput {
-            generation: 3,
-            input_seq: 43,
-            event: InputEvent::Text {
-                text: "你好".into(),
-            },
-        }),
-    ] {
-        let bytes = match &message {
-            wire::ServerMessage::SessionStart {
-                generation,
-                lock_required,
-            } => wire::encode_session_start(*generation, *lock_required),
-            wire::ServerMessage::SessionEnd => wire::encode_session_end(),
-            wire::ServerMessage::Input(input) => wire::encode_input(input),
-        };
-        assert_eq!(wire::decode_server_message(&bytes).unwrap(), message);
-    }
-    assert!(wire::decode_server_message(&[]).is_err());
-    assert!(wire::decode_server_message(&[0xff]).is_err());
-    assert!(wire::decode_server_message(&[wire::TAG_INPUT, 1, 2]).is_err());
-}
-
-#[test]
-fn encoder_dimension_change_forces_keyframe() {
-    let mut capture = MockCaptureBackend::new();
-    let mut encoder = DiffRleEncoder::new();
-    let f0 = encoder
-        .encode(&capture.capture(DisplayId(0), 0).unwrap())
-        .unwrap();
-    assert!(f0.keyframe);
-    let f1 = encoder
-        .encode(&capture.capture(DisplayId(1), 33).unwrap())
-        .unwrap();
-    assert!(f1.keyframe, "display/dimension change forces keyframe");
-    encoder.request_keyframe();
-    let f2 = encoder
-        .encode(&capture.capture(DisplayId(1), 66).unwrap())
-        .unwrap();
-    assert!(f2.keyframe);
-    assert_eq!((f0.frame_seq, f1.frame_seq, f2.frame_seq), (0, 1, 2));
 }

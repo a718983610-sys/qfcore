@@ -1110,7 +1110,10 @@ dependencies = [
 name = "qfcore-agent"
 version = "0.1.0-alpha"
 dependencies = [
+ "ed25519-dalek",
+ "p256",
  "qfcore-protocol",
+ "qfcore-session",
  "qfcore-transport",
  "tokio",
 ]

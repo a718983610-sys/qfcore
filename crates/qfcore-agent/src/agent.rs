@@ -1,26 +1,23 @@
 //! Agent core: registration, heartbeat, session acceptance, the
 //! desktop loop (capture → encode → send; input → gate → inject),
-//! file service and privacy lock, plus the QUIC client runner.
+//! file service and privacy lock, plus the QFCT/session runner.
 //!
 //! The core is synchronous and backend-generic so the whole loop is
-//! testable on Linux with mock backends. The async runner only moves
-//! bytes: one QUIC bidirectional stream carries length-prefixed
-//! frames (transport crate), each frame is `[tag][payload]` in the
-//! small internal wire format below.
-//!
-//! TODO(agent-wire): this internal tag format is a bring-up seam, not
-//! the frozen protocol. Production messages must ride the protocol
-//! crate's Envelope/handshake/authorization path (device identity via
-//! Broker, short-term credential, lease renewal); the runner must not
-//! be deployed as-is. Likewise TLS identity here is the transport
-//! crate's TEST-ONLY self-signed identity — production pinning /
-//! device-key certificate provisioning is a separate line.
+//! testable on Linux with mock backends. The async runner speaks
+//! QFCT v1 over the `qfcore-session` channel layer: registration by
+//! device proof, heartbeat, session offer, protocol handshake
+//! (credential verified by `DeviceServer` before any desktop/input/
+//! file traffic flows), then the four channels. TLS identity is the
+//! transport crate's pinned self-signed shape; the server
+//! certificate is pinned via `--server-cert-der` in the binary.
+//! TODO(production-tls): CA-issued cert + frozen ALPN (transport).
+//! TODO(lease-renewal): sessions are bounded by the protocol lease
+//! (30 s) until the renewal protocol is implemented end-to-end.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::capture::DisplayId;
-use qfcore_transport::{QuicEndpoint, TestTls};
 
 use crate::capture::{CaptureBackend, FrameRateLimiter};
 use crate::codec::{EncodedFrame, FrameEncoder};
@@ -32,7 +29,10 @@ use crate::privacy::{PrivacyLock, ScreenPowerBackend};
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub server: SocketAddr,
+    pub device_id: String,
     pub device_name: String,
+    pub platform: String,
+    pub capabilities: Vec<qfcore_protocol::Capability>,
     pub fps: u32,
     pub heartbeat_interval: Duration,
     pub display: DisplayId,
@@ -40,9 +40,19 @@ pub struct AgentConfig {
 
 impl AgentConfig {
     pub fn new(server: SocketAddr, device_name: impl Into<String>) -> Self {
+        let device_name = device_name.into();
         Self {
             server,
-            device_name: device_name.into(),
+            device_id: device_name.clone(),
+            device_name,
+            platform: std::env::consts::OS.to_string(),
+            capabilities: vec![
+                qfcore_protocol::Capability::ViewDesktop,
+                qfcore_protocol::Capability::InputKeyboard,
+                qfcore_protocol::Capability::InputPointer,
+                qfcore_protocol::Capability::FileRead,
+                qfcore_protocol::Capability::FileWrite,
+            ],
             fps: 30,
             heartbeat_interval: Duration::from_secs(10),
             display: DisplayId(0),
@@ -150,19 +160,29 @@ where
         self.gate.as_ref()
     }
 
-    /// Register with the server (state transition + wire payload).
-    pub fn register(&mut self) -> AgentResult<Vec<u8>> {
+    /// Mark registered (the runner performs the wire registration).
+    pub fn register(&mut self) -> AgentResult<()> {
         if self.state != AgentState::Idle {
             return Err(AgentError::State("already registered".into()));
         }
         self.state = AgentState::Registered;
-        Ok(wire::encode_register(&self.config.device_name))
+        Ok(())
+    }
+
+    /// Current display snapshot from the capture backend.
+    pub fn displays(&mut self) -> AgentResult<Vec<crate::capture::DisplayInfo>> {
+        self.capture.displays()
+    }
+
+    /// Force the next desktop frame to be a keyframe.
+    pub fn request_keyframe(&mut self) {
+        self.encoder.request_keyframe();
     }
 
     /// Heartbeat due? Produces the payload and records the send.
     /// Heartbeats never refresh any idle/lease timer (protocol rule);
     /// they only prove liveness.
-    pub fn heartbeat(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+    pub fn heartbeat(&mut self, now_ms: u64) -> Option<u64> {
         if matches!(self.state, AgentState::Idle) {
             return None;
         }
@@ -176,7 +196,7 @@ where
         }
         self.last_heartbeat_ms = Some(now_ms);
         self.heartbeats_sent += 1;
-        Some(wire::encode_heartbeat(self.heartbeats_sent))
+        Some(self.heartbeats_sent)
     }
 
     /// Accept a session offered by the server. Privacy lock engages
@@ -305,243 +325,122 @@ where
     }
 }
 
-/// Internal bring-up wire format (see module TODO). Frame payloads
-/// ride the transport's length-prefixed frames; the tag byte is ours.
-pub mod wire {
-    use super::*;
 
-    pub const TAG_REGISTER: u8 = 0x01;
-    pub const TAG_HEARTBEAT: u8 = 0x02;
-    pub const TAG_FRAME: u8 = 0x03;
-    pub const TAG_SESSION_START: u8 = 0x10;
-    pub const TAG_SESSION_END: u8 = 0x11;
-    pub const TAG_INPUT: u8 = 0x12;
+/// Identity material for the runner. In production the device key
+/// lives in the platform key store and the issuer key is pinned by
+/// provisioning; the binary's `--test-keys` mode supplies the
+/// protocol test keys (development only).
+pub struct AgentIdentity {
+    pub device_key: p256::ecdsa::SigningKey,
+    pub issuer_verifying_key: ed25519_dalek::VerifyingKey,
+}
 
-    pub fn encode_register(device_name: &str) -> Vec<u8> {
-        let mut out = vec![TAG_REGISTER];
-        out.extend_from_slice(device_name.as_bytes());
-        out
+use qfcore_protocol::handshake::{
+    DeviceParams, DeviceServer, HandshakeChannel, HandshakeConfig, HandshakeError,
+};
+use qfcore_protocol::signature::{
+    device_kid_from_uncompressed_point, sign_device_proof, DeviceProofPayloadV1,
+    DeviceProofPurpose,
+};
+use qfcore_protocol::Capability;
+use qfcore_session::wire::{msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
+use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
+use qfcore_transport::{QuicEndpoint, TestTls};
+use std::sync::mpsc as std_mpsc;
+use tokio::sync::mpsc;
+
+fn transport_err(e: impl std::fmt::Display) -> AgentError {
+    AgentError::Transport(e.to_string())
+}
+
+async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> AgentResult<()> {
+    send.send_qfct(bytes).await.map(|_| ()).map_err(transport_err)
+}
+
+async fn send_error(send: &ChannelSender, code: &str, detail: &str) {
+    let mut w = Writer::new(msg::ERROR);
+    w.str(code);
+    w.str(detail);
+    w.bool(false);
+    let _ = send_qfct(send, w.finish()).await;
+}
+
+/// Blocking handshake channel: writes go to the control channel,
+/// reads come from the runner's inbox (the runner routes reserved
+/// tag messages here; everything else stays with the runner, so
+/// SESSION_CLOSED is never swallowed by the handshake task).
+struct HandshakeInboxChannel {
+    send: ChannelSender,
+    inbox: std_mpsc::Receiver<Vec<u8>>,
+    handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for HandshakeInboxChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeInboxChannel").finish_non_exhaustive()
     }
+}
 
-    pub fn encode_heartbeat(counter: u64) -> Vec<u8> {
-        let mut out = vec![TAG_HEARTBEAT];
-        out.extend_from_slice(&counter.to_be_bytes());
-        out
-    }
-
-    pub fn encode_frame(frame: &EncodedFrame) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 8 + 4 + 4 + 1 + frame.payload.len());
-        out.push(TAG_FRAME);
-        out.extend_from_slice(&frame.frame_seq.to_be_bytes());
-        out.extend_from_slice(&frame.width.to_be_bytes());
-        out.extend_from_slice(&frame.height.to_be_bytes());
-        out.push(u8::from(frame.keyframe));
-        out.extend_from_slice(&frame.payload);
-        out
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum ServerMessage {
-        SessionStart {
-            generation: u64,
-            lock_required: bool,
-        },
-        SessionEnd,
-        Input(SequencedInput),
-    }
-
-    pub fn encode_session_start(generation: u64, lock_required: bool) -> Vec<u8> {
-        let mut out = vec![TAG_SESSION_START];
-        out.extend_from_slice(&generation.to_be_bytes());
-        out.push(u8::from(lock_required));
-        out
-    }
-
-    pub fn encode_session_end() -> Vec<u8> {
-        vec![TAG_SESSION_END]
-    }
-
-    pub fn encode_input(input: &SequencedInput) -> Vec<u8> {
-        let mut out = vec![TAG_INPUT];
-        out.extend_from_slice(&input.generation.to_be_bytes());
-        out.extend_from_slice(&input.input_seq.to_be_bytes());
-        encode_event(&input.event, &mut out);
-        out
-    }
-
-    fn encode_event(event: &InputEvent, out: &mut Vec<u8>) {
-        match event {
-            InputEvent::MouseMove { x, y } => {
-                out.push(0);
-                out.extend_from_slice(&x.to_be_bytes());
-                out.extend_from_slice(&y.to_be_bytes());
-            }
-            InputEvent::MouseButton { button, down } => {
-                out.push(1);
-                out.push(match button {
-                    MouseButton::Left => 0,
-                    MouseButton::Right => 1,
-                    MouseButton::Middle => 2,
-                    MouseButton::X1 => 3,
-                    MouseButton::X2 => 4,
-                });
-                out.push(u8::from(*down));
-            }
-            InputEvent::Wheel { dx, dy } => {
-                out.push(2);
-                out.extend_from_slice(&dx.to_be_bytes());
-                out.extend_from_slice(&dy.to_be_bytes());
-            }
-            InputEvent::Key { key, down } => {
-                out.push(3);
-                out.extend_from_slice(&key.0.to_be_bytes());
-                out.push(u8::from(*down));
-            }
-            InputEvent::Combo { keys } => {
-                out.push(4);
-                out.push(keys.len().min(255) as u8);
-                for key in keys.iter().take(255) {
-                    out.extend_from_slice(&key.0.to_be_bytes());
-                }
-            }
-            InputEvent::Text { text } => {
-                out.push(5);
-                out.extend_from_slice(text.as_bytes());
-            }
+impl HandshakeChannel for HandshakeInboxChannel {
+    fn write_wire_frame(&mut self, wire: &[u8]) -> Result<(), HandshakeError> {
+        if wire.len() <= 4 {
+            return Err(HandshakeError::new("MALFORMED_FRAME", "empty handshake frame"));
         }
-    }
-
-    fn take_u64(bytes: &[u8], pos: &mut usize) -> AgentResult<u64> {
-        if *pos + 8 > bytes.len() {
-            return Err(AgentError::Transport("truncated wire message".into()));
+        let declared = u32::from_be_bytes(wire[0..4].try_into().unwrap()) as usize;
+        if declared != wire.len() - 4 {
+            return Err(HandshakeError::new(
+                "MALFORMED_FRAME",
+                "handshake length prefix mismatch",
+            ));
         }
-        let v = u64::from_be_bytes(bytes[*pos..*pos + 8].try_into().expect("8 bytes"));
-        *pos += 8;
-        Ok(v)
+        self.handle
+            .block_on(self.send.send(TAG_HANDSHAKE_FRAME, wire[4..].to_vec()))
+            .map(|_| ())
+            .map_err(|e| HandshakeError::new("TRANSPORT_LOST", format!("{e}")))
     }
 
-    fn take_i32(bytes: &[u8], pos: &mut usize) -> AgentResult<i32> {
-        if *pos + 4 > bytes.len() {
-            return Err(AgentError::Transport("truncated wire message".into()));
-        }
-        let v = i32::from_be_bytes(bytes[*pos..*pos + 4].try_into().expect("4 bytes"));
-        *pos += 4;
-        Ok(v)
-    }
-
-    fn take_u8(bytes: &[u8], pos: &mut usize) -> AgentResult<u8> {
-        if *pos >= bytes.len() {
-            return Err(AgentError::Transport("truncated wire message".into()));
-        }
-        let v = bytes[*pos];
-        *pos += 1;
-        Ok(v)
-    }
-
-    fn decode_event(bytes: &[u8], pos: &mut usize) -> AgentResult<InputEvent> {
-        match take_u8(bytes, pos)? {
-            0 => Ok(InputEvent::MouseMove {
-                x: take_i32(bytes, pos)?,
-                y: take_i32(bytes, pos)?,
-            }),
-            1 => {
-                let button = match take_u8(bytes, pos)? {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::X1,
-                    4 => MouseButton::X2,
-                    other => {
-                        return Err(AgentError::Transport(format!(
-                            "unknown mouse button {other}"
-                        )))
-                    }
-                };
-                Ok(InputEvent::MouseButton {
-                    button,
-                    down: take_u8(bytes, pos)? != 0,
-                })
-            }
-            2 => Ok(InputEvent::Wheel {
-                dx: take_i32(bytes, pos)?,
-                dy: take_i32(bytes, pos)?,
-            }),
-            3 => {
-                if *pos + 2 > bytes.len() {
-                    return Err(AgentError::Transport("truncated wire message".into()));
-                }
-                let key = KeyCode(u16::from_be_bytes(
-                    bytes[*pos..*pos + 2].try_into().expect("2 bytes"),
-                ));
-                *pos += 2;
-                Ok(InputEvent::Key {
-                    key,
-                    down: take_u8(bytes, pos)? != 0,
-                })
-            }
-            4 => {
-                let count = take_u8(bytes, pos)? as usize;
-                let mut keys = Vec::with_capacity(count);
-                for _ in 0..count {
-                    if *pos + 2 > bytes.len() {
-                        return Err(AgentError::Transport("truncated wire message".into()));
-                    }
-                    keys.push(KeyCode(u16::from_be_bytes(
-                        bytes[*pos..*pos + 2].try_into().expect("2 bytes"),
-                    )));
-                    *pos += 2;
-                }
-                Ok(InputEvent::Combo { keys })
-            }
-            5 => Ok(InputEvent::Text {
-                text: String::from_utf8_lossy(&bytes[*pos..]).into_owned(),
-            }),
-            other => Err(AgentError::Transport(format!(
-                "unknown input event kind {other}"
-            ))),
-        }
-    }
-
-    pub fn decode_server_message(bytes: &[u8]) -> AgentResult<ServerMessage> {
-        let (&tag, rest) = bytes
-            .split_first()
-            .ok_or_else(|| AgentError::Transport("empty wire message".into()))?;
-        let mut pos = 0;
-        match tag {
-            TAG_SESSION_START => {
-                let generation = take_u64(rest, &mut pos)?;
-                let lock_required = take_u8(rest, &mut pos)? != 0;
-                Ok(ServerMessage::SessionStart {
-                    generation,
-                    lock_required,
-                })
-            }
-            TAG_SESSION_END => Ok(ServerMessage::SessionEnd),
-            TAG_INPUT => {
-                let generation = take_u64(rest, &mut pos)?;
-                let input_seq = take_u64(rest, &mut pos)?;
-                let event = decode_event(rest, &mut pos)?;
-                Ok(ServerMessage::Input(SequencedInput {
-                    generation,
-                    input_seq,
-                    event,
-                }))
-            }
-            other => Err(AgentError::Transport(format!(
-                "unknown server message tag {other}"
-            ))),
+    fn read_wire_frame(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<u8>, HandshakeError> {
+        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        match self.inbox.recv_timeout(timeout) {
+            Ok(payload) => Ok(payload),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => Err(HandshakeError::new(
+                "FRAME_TIMEOUT",
+                "handshake frame timed out",
+            )),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(HandshakeError::new(
+                "TRANSPORT_LOST",
+                "session ended during handshake",
+            )),
         }
     }
 }
 
-/// Connect to the server over QUIC, register, then serve until the
-/// stream closes: heartbeats, frame pump while in session, server
-/// control messages (session start/end, input).
-///
-/// Bring-up only: TLS identity is the transport crate's TEST-ONLY
-/// self-signed identity (see module TODO). The server must pin the
-/// same identity for the handshake to succeed.
-pub async fn run_client<C, I, E, S, P>(agent: &mut Agent<C, I, E, S, P>) -> AgentResult<()>
+struct ActiveSession {
+    #[allow(dead_code)] // retained for audit/logging of the active session
+    session_id: [u8; 16],
+    generation: u64,
+    granted: Vec<Capability>,
+    authorized: bool,
+    handshake_inbox: Option<std_mpsc::Sender<Vec<u8>>>,
+    handshake_done: Option<tokio::task::JoinHandle<()>>,
+    authorized_rx: Option<tokio::sync::oneshot::Receiver<Vec<Capability>>>,
+    upload: Option<UploadInProgress>,
+}
+
+struct UploadInProgress {
+    transfer_id: [u8; 16],
+}
+
+/// Connect to the server over QUIC and serve until the connection
+/// closes. `tls` pins the server certificate (see binary flags).
+pub async fn run_client<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    identity: AgentIdentity,
+    tls: &TestTls,
+) -> AgentResult<()>
 where
     C: CaptureBackend,
     I: InputBackend,
@@ -549,68 +448,738 @@ where
     S: ScreenPowerBackend,
     P: PathPolicy,
 {
-    let tls = TestTls::generate()
-        .map_err(|e| AgentError::Transport(format!("test TLS identity: {e}")))?;
-    let endpoint = QuicEndpoint::client("0.0.0.0:0".parse().expect("literal addr"), &tls, None)
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
+    let endpoint = QuicEndpoint::client("0.0.0.0:0".parse().expect("literal addr"), tls, None)
+        .map_err(transport_err)?;
     let connection = endpoint
         .connect(agent.config().server, Duration::from_secs(10))
         .await
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+        .map_err(transport_err)?;
+    let session = Session::open(connection, qfcore_session::SessionConfig::default())
         .await
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
+        .map_err(transport_err)?;
+    run_session(agent, identity, session).await
+}
 
-    let register = agent.register()?;
-    send.send_frame(&register)
-        .await
-        .map_err(|e| AgentError::Transport(e.to_string()))?;
+/// Serve one established session (QUIC or in-memory transport).
+/// Returns when the control channel closes.
+pub async fn run_session<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    identity: AgentIdentity,
+    session: Session,
+) -> AgentResult<()>
+where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    let control_send = session.sender(ChannelKind::Control);
+    let mut control_recv = session
+        .take_receiver(ChannelKind::Control)
+        .ok_or_else(|| AgentError::Transport("control receiver taken".into()))?;
+    let desktop_send = session.sender(ChannelKind::Desktop);
+    let mut desktop_recv = session
+        .take_receiver(ChannelKind::Desktop)
+        .ok_or_else(|| AgentError::Transport("desktop receiver taken".into()))?;
+    let mut input_recv = session
+        .take_receiver(ChannelKind::Input)
+        .ok_or_else(|| AgentError::Transport("input receiver taken".into()))?;
+    let file_send = session.sender(ChannelKind::File);
+    let mut file_recv = session
+        .take_receiver(ChannelKind::File)
+        .ok_or_else(|| AgentError::Transport("file receiver taken".into()))?;
+
+    register(agent, &identity, &control_send, &mut control_recv).await?;
+    agent.register()?;
+
+    // Control receiver pump: the main loop selects over this inbox
+    // plus the data channels and the frame tick.
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Message>();
+    tokio::spawn(async move {
+        while let Ok(Some(message)) = control_recv.recv().await {
+            if control_tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
 
     let started = std::time::Instant::now();
-    let now_ms = |started: std::time::Instant| started.elapsed().as_millis() as u64;
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    let mut active: Option<ActiveSession> = None;
+
     loop {
-        tokio::select! {
-            incoming = recv.recv_frame() => {
-                let bytes = match incoming {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        // Transport lost: drop unconfirmed input,
-                        // release keys, keep the lock as-is.
-                        agent.on_transport_lost();
-                        return Ok(());
-                    }
-                };
-                match wire::decode_server_message(&bytes)? {
-                    wire::ServerMessage::SessionStart { generation, lock_required } => {
-                        agent.accept_session(generation, lock_required)?;
-                    }
-                    wire::ServerMessage::SessionEnd => {
-                        agent.end_session()?;
-                    }
-                    wire::ServerMessage::Input(input) => {
-                        // A rejected input (bad seq/generation) is
-                        // dropped, not fatal to the connection.
-                        let _ = agent.handle_input(input);
-                    }
-                }
-            }
-            _ = tick.tick() => {
-                let now = now_ms(started);
-                if let Some(heartbeat) = agent.heartbeat(now) {
-                    send.send_frame(&heartbeat)
-                        .await
-                        .map_err(|e| AgentError::Transport(e.to_string()))?;
-                }
-                if agent.state() == AgentState::InSession {
-                    if let Some(frame) = agent.pump_frame(now)? {
-                        send.send_frame(&wire::encode_frame(&frame))
-                            .await
-                            .map_err(|e| AgentError::Transport(e.to_string()))?;
+        // Authorization completion (handshake verified): only now
+        // may desktop/input/file traffic flow.
+        if let Some(session_state) = active.as_mut() {
+            if !session_state.authorized {
+                if let Some(rx) = session_state.authorized_rx.as_mut() {
+                    if let Ok(granted) = rx.try_recv() {
+                        session_state.authorized = true;
+                        session_state.granted = granted;
                     }
                 }
             }
         }
+
+        tokio::select! {
+            incoming = control_rx.recv() => {
+                let Some(message) = incoming else {
+                    // Control channel closed: transport lost.
+                    if active.is_some() {
+                        agent.on_transport_lost();
+                        let _ = agent.abandon_session();
+                    }
+                    return Ok(());
+                };
+                if message.tag == TAG_HANDSHAKE_FRAME {
+                    if let Some(session_state) = active.as_ref() {
+                        if let Some(inbox) = &session_state.handshake_inbox {
+                            let _ = inbox.send(message.payload);
+                        }
+                    }
+                    continue;
+                }
+                let Ok((kind, reader)) = Reader::new(&message.payload) else {
+                    continue;
+                };
+                match kind {
+                    msg::SESSION_OFFER => {
+                        handle_offer(
+                            agent, &identity, &control_send, reader, &mut active,
+                        ).await;
+                    }
+                    msg::SESSION_CLOSED | msg::SESSION_CLOSE => {
+                        end_active(agent, &mut active).await;
+                    }
+                    _ => {}
+                }
+            }
+            incoming = desktop_recv.recv() => {
+                match incoming {
+                    Ok(Some(message)) => {
+                        if message.tag == u16::from(msg::KEYFRAME_REQ) {
+                            agent.request_keyframe();
+                        }
+                    }
+                    _ => {
+                        if active.is_some() {
+                            agent.on_transport_lost();
+                            let _ = agent.abandon_session();
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            incoming = input_recv.recv() => {
+                match incoming {
+                    Ok(Some(message)) => {
+                        handle_input_message(agent, active.as_ref(), &message);
+                    }
+                    _ => {
+                        if active.is_some() {
+                            agent.on_transport_lost();
+                            let _ = agent.abandon_session();
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            incoming = file_recv.recv() => {
+                match incoming {
+                    Ok(Some(message)) => {
+                        handle_file_message(agent, &mut active, &file_send, &message).await;
+                    }
+                    _ => {
+                        if active.is_some() {
+                            agent.on_transport_lost();
+                            let _ = agent.abandon_session();
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let now_ms = started.elapsed().as_millis() as u64;
+                if let Some(counter) = agent.heartbeat(now_ms) {
+                    let mut w = Writer::new(msg::HEARTBEAT);
+                    w.u64(counter);
+                    if send_qfct(&control_send, w.finish()).await.is_err() {
+                        if active.is_some() {
+                            agent.on_transport_lost();
+                            let _ = agent.abandon_session();
+                        }
+                        return Ok(());
+                    }
+                }
+                let authorized = active.as_ref().is_some_and(|s| {
+                    s.authorized && s.granted.contains(&Capability::ViewDesktop)
+                });
+                if authorized && agent.state() == AgentState::InSession {
+                    match agent.pump_frame(now_ms) {
+                        Ok(Some(frame)) => {
+                            let base_seq = if frame.keyframe {
+                                frame.frame_seq
+                            } else {
+                                frame.frame_seq.saturating_sub(1)
+                            };
+                            let mut w = Writer::new(msg::DESKTOP_FRAME);
+                            w.u64(frame.frame_seq);
+                            w.u32(frame.width);
+                            w.u32(frame.height);
+                            w.bool(frame.keyframe);
+                            w.u64(base_seq);
+                            w.u8(1); // codec 1: XOR-delta + op-RLE
+                            w.bytes(&frame.payload);
+                            let _ = send_qfct(&desktop_send, w.finish()).await;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            // Capture/encode failure drops the frame;
+                            // frame_seq does not advance.
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn register<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    identity: &AgentIdentity,
+    control_send: &ChannelSender,
+    control_recv: &mut ChannelReceiver,
+) -> AgentResult<()>
+where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    let config = agent.config().clone();
+    let public_key = identity
+        .device_key
+        .verifying_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
+    let mut w = Writer::new(msg::REGISTER_REQ);
+    w.str(&config.device_id);
+    w.str(&config.device_name);
+    w.str(&config.platform);
+    w.capabilities(&config.capabilities);
+    w.bytes(&public_key);
+    send_qfct(control_send, w.finish()).await?;
+
+    let message = recv_control(control_recv).await?;
+    let (kind, mut reader) = Reader::new(&message.payload).map_err(transport_err)?;
+    if kind == msg::ERROR {
+        let (code, detail, _) =
+            qfcore_session::wire::read_error(&mut reader).map_err(transport_err)?;
+        return Err(AgentError::Transport(format!("registration denied {code}: {detail}")));
+    }
+    if kind != msg::REGISTER_CHALLENGE {
+        return Err(AgentError::Transport(format!(
+            "expected REGISTER_CHALLENGE, got {kind}"
+        )));
+    }
+    let nonce: [u8; 16] = reader
+        .bytes()
+        .map_err(transport_err)?
+        .try_into()
+        .map_err(|_| AgentError::Transport("challenge nonce must be 16 bytes".into()))?;
+    let kid = device_kid_from_uncompressed_point(&public_key)
+        .map_err(|e| AgentError::Transport(e.reason().into()))?;
+    let payload = DeviceProofPayloadV1 {
+        purpose: DeviceProofPurpose::Registration,
+        nonce,
+        device_id: config.device_id.clone(),
+        generation: 0,
+        kid,
+    };
+    let proof = sign_device_proof(&payload, &identity.device_key)
+        .map_err(|e| AgentError::Transport(e.reason().into()))?;
+    let mut w = Writer::new(msg::REGISTER_PROOF);
+    w.bytes(&proof);
+    send_qfct(control_send, w.finish()).await?;
+
+    let message = recv_control(control_recv).await?;
+    let (kind, mut reader) = Reader::new(&message.payload).map_err(transport_err)?;
+    if kind == msg::ERROR {
+        let (code, detail, _) =
+            qfcore_session::wire::read_error(&mut reader).map_err(transport_err)?;
+        return Err(AgentError::Transport(format!("registration denied {code}: {detail}")));
+    }
+    if kind != msg::REGISTER_OK {
+        return Err(AgentError::Transport(format!(
+            "expected REGISTER_OK, got {kind}"
+        )));
+    }
+    Ok(())
+}
+
+async fn recv_control(control_recv: &mut ChannelReceiver) -> AgentResult<Message> {
+    match control_recv.recv().await {
+        Ok(Some(message)) => Ok(message),
+        Ok(None) => Err(AgentError::Transport("control channel closed".into())),
+        Err(e) => Err(transport_err(e)),
+    }
+}
+
+async fn handle_offer<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    identity: &AgentIdentity,
+    control_send: &ChannelSender,
+    mut reader: Reader<'_>,
+    active: &mut Option<ActiveSession>,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    let parsed = (|| {
+        let session_id = reader.fixed::<16>()?;
+        let _account_id = reader.str()?;
+        let generation = reader.u64()?;
+        let granted = reader.capabilities()?;
+        let lock_required = reader.bool()?;
+        reader.finish()?;
+        Ok::<_, qfcore_session::wire::WireError>((session_id, generation, granted, lock_required))
+    })();
+    let Ok((session_id, generation, granted, lock_required)) = parsed else {
+        return;
+    };
+
+    let reply = |accepted: bool, displays: &[crate::capture::DisplayInfo], detail: &str| {
+        let mut w = Writer::new(msg::OFFER_RESPONSE);
+        w.fixed(&session_id);
+        w.bool(accepted);
+        w.displays(displays);
+        w.str(detail);
+        w.finish()
+    };
+
+    if active.is_some() || agent.state() != AgentState::Registered {
+        let _ = send_qfct(control_send, reply(false, &[], "agent busy")).await;
+        return;
+    }
+    if let Err(e) = agent.accept_session(generation, lock_required) {
+        let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
+        return;
+    }
+    let displays = match agent.displays() {
+        Ok(displays) if !displays.is_empty() => displays,
+        _ => {
+            let _ = agent.end_session();
+            let _ = send_qfct(control_send, reply(false, &[], "no displays")).await;
+            return;
+        }
+    };
+    if send_qfct(control_send, reply(true, &displays, "")).await.is_err() {
+        let _ = agent.end_session();
+        return;
+    }
+
+    // Protocol handshake: DeviceServer verifies the credential
+    // before `on_authorized` fires; desktop/input/file stay gated
+    // until then.
+    let (inbox_tx, inbox_rx) = std_mpsc::channel::<Vec<u8>>();
+    let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
+    let device_server = DeviceServer::new(
+        DeviceParams {
+            device_id: agent.config().device_id.clone(),
+            signing_key: identity.device_key.clone(),
+            issuer_verifying_key: identity.issuer_verifying_key,
+        },
+        HandshakeConfig::default(),
+    );
+    let channel = HandshakeInboxChannel {
+        send: control_send.clone(),
+        inbox: inbox_rx,
+        handle: tokio::runtime::Handle::current(),
+    };
+    let handshake_done = tokio::task::spawn_blocking(move || {
+        let mut authorized_tx = Some(authorized_tx);
+        let _report = device_server.serve_connection_observed(channel, move |snapshot| {
+            if let Some(tx) = authorized_tx.take() {
+                let _ = tx.send(snapshot.capabilities().to_vec());
+            }
+        });
+    });
+
+    *active = Some(ActiveSession {
+        session_id,
+        generation,
+        granted,
+        authorized: false,
+        handshake_inbox: Some(inbox_tx),
+        handshake_done: Some(handshake_done),
+        authorized_rx: Some(authorized_rx),
+        upload: None,
+    });
+}
+
+async fn end_active<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    active: &mut Option<ActiveSession>,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    if let Some(mut session_state) = active.take() {
+        // Closing the inbox ends the handshake task promptly if it
+        // is still waiting; if it is in the post-handshake loop it
+        // ends at lease expiry or controller close. Do not block
+        // the runner on it: a following offer is refused while the
+        // agent is not Registered, and end_session below restores
+        // that state immediately.
+        session_state.handshake_inbox = None;
+        if let Some(done) = session_state.handshake_done.take() {
+            tokio::spawn(async move {
+                let _ = done.await;
+            });
+        }
+        let _ = agent.end_session();
+    }
+}
+
+fn handle_input_message<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    active: Option<&ActiveSession>,
+    message: &Message,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    let Some(session_state) = active else { return };
+    if !session_state.authorized {
+        return;
+    }
+    let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
+        return;
+    };
+    let generation = session_state.generation;
+    let event = match kind {
+        msg::INPUT_EVENT => {
+            let Ok(input_seq) = reader.u64() else { return };
+            let Ok(event_kind) = reader.u8() else { return };
+            let event = match event_kind {
+                1 => {
+                    let Ok(_display) = reader.u32() else { return };
+                    let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
+                        return;
+                    };
+                    InputEvent::MouseMove { x, y }
+                }
+                2 => {
+                    let Ok(_display) = reader.u32() else { return };
+                    let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
+                        return;
+                    };
+                    let _ = (x, y);
+                    let Ok(button) = reader.u8() else { return };
+                    let Ok(down) = reader.bool() else { return };
+                    let button = match button {
+                        0 => MouseButton::Left,
+                        1 => MouseButton::Right,
+                        2 => MouseButton::Middle,
+                        3 => MouseButton::X1,
+                        4 => MouseButton::X2,
+                        _ => return,
+                    };
+                    InputEvent::MouseButton { button, down }
+                }
+                3 => {
+                    let Ok(_display) = reader.u32() else { return };
+                    let (Ok(_x), Ok(_y)) = (reader.i32(), reader.i32()) else {
+                        return;
+                    };
+                    let (Ok(dx), Ok(dy)) = (reader.i32(), reader.i32()) else {
+                        return;
+                    };
+                    InputEvent::Wheel { dx, dy }
+                }
+                4 => {
+                    let Ok(code) = reader.u32() else { return };
+                    let Ok(down) = reader.bool() else { return };
+                    let Ok(code) = u16::try_from(code) else { return };
+                    InputEvent::Key {
+                        key: KeyCode(code),
+                        down,
+                    }
+                }
+                5 => {
+                    let Ok(text) = reader.str() else { return };
+                    InputEvent::Text { text }
+                }
+                _ => return,
+            };
+            // Capability gate: pointer vs keyboard.
+            let allowed = if event.is_pointer() {
+                session_state.granted.contains(&Capability::InputPointer)
+            } else {
+                session_state.granted.contains(&Capability::InputKeyboard)
+            };
+            if !allowed {
+                return;
+            }
+            SequencedInput {
+                generation,
+                input_seq,
+                event,
+            }
+        }
+        msg::RELEASE_ALL => {
+            let Ok(input_seq) = reader.u64() else { return };
+            SequencedInput {
+                generation,
+                input_seq,
+                event: InputEvent::ReleaseAll,
+            }
+        }
+        _ => return,
+    };
+    // A rejected input (bad seq/generation) is dropped, not fatal.
+    let _ = agent.handle_input(event);
+}
+
+async fn handle_file_message<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    active: &mut Option<ActiveSession>,
+    file_send: &ChannelSender,
+    message: &Message,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    let Some(session_state) = active.as_mut() else {
+        return;
+    };
+    if !session_state.authorized {
+        send_error(file_send, "UNAUTHORIZED", "session not authorized").await;
+        return;
+    }
+    let generation = session_state.generation;
+    let granted = session_state.granted.clone();
+    let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
+        return;
+    };
+    match kind {
+        msg::FILE_LIST_REQ => {
+            if !granted.contains(&Capability::FileRead) {
+                send_error(file_send, "UNAUTHORIZED", "file.read not granted").await;
+                return;
+            }
+            let Ok(path) = reader.str() else { return };
+            match agent.handle_file(FileRequest::ListDir { path }) {
+                Ok(FileResponse::Listing(entries)) => {
+                    let mut w = Writer::new(msg::FILE_LIST_RESP);
+                    w.u32(entries.len() as u32);
+                    for entry in &entries {
+                        qfcore_session::wire::write_entry(
+                            &mut w,
+                            &qfcore_session::wire::RemoteEntry {
+                                name: entry.name.clone(),
+                                is_dir: entry.is_dir,
+                                size: entry.len,
+                            },
+                        );
+                    }
+                    let _ = send_qfct(file_send, w.finish()).await;
+                }
+                Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
+                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+            }
+        }
+        msg::FILE_GET_REQ => {
+            if !granted.contains(&Capability::FileRead) {
+                send_error(file_send, "UNAUTHORIZED", "file.read not granted").await;
+                return;
+            }
+            let Ok(path) = reader.str() else { return };
+            let resume_manifest = reader.opt_bytes().ok().flatten();
+            let resume_bitmap = reader.opt_bytes().ok().flatten();
+            let manifest = match agent.handle_file(FileRequest::Download { path }) {
+                Ok(FileResponse::DownloadManifest(manifest)) => manifest,
+                Ok(_) => {
+                    send_error(file_send, "FILE", "unexpected response").await;
+                    return;
+                }
+                Err(e) => {
+                    send_error(file_send, e.reason(), &e.to_string()).await;
+                    return;
+                }
+            };
+            // Resume: if the controller presented the same manifest
+            // plus a confirmed bitmap, send only missing chunks.
+            let mut confirmed: Vec<bool> = vec![false; manifest.chunk_count() as usize];
+            if let (Some(manifest_bytes), Some(bitmap_bytes)) = (resume_manifest, resume_bitmap) {
+                if let Ok(presented) =
+                    qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes)
+                {
+                    if presented.transfer_id == manifest.transfer_id
+                        || (presented.file_sha256 == manifest.file_sha256
+                            && presented.file_len == manifest.file_len)
+                    {
+                        if let Ok(bitmap) =
+                            qfcore_protocol::file_transfer::ConfirmedBitmap::decode(
+                                &bitmap_bytes,
+                            )
+                        {
+                            for index in 0..manifest.chunk_count() {
+                                confirmed[index as usize] = bitmap.is_confirmed(index);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut w = Writer::new(msg::FILE_MANIFEST);
+            w.bytes(&manifest.encode());
+            if send_qfct(file_send, w.finish()).await.is_err() {
+                return;
+            }
+            for index in 0..manifest.chunk_count() {
+                if confirmed[index as usize] {
+                    continue;
+                }
+                match agent.files_mut().download_chunk(manifest.transfer_id, index) {
+                    Ok(data) => {
+                        let frame = qfcore_protocol::resume::encode_chunk_frame(
+                            generation, index, &data,
+                        );
+                        let mut w = Writer::new(msg::FILE_CHUNK);
+                        w.bytes(&frame);
+                        if send_qfct(file_send, w.finish()).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        send_error(file_send, e.reason(), &e.to_string()).await;
+                        return;
+                    }
+                }
+            }
+            agent.files_mut().finish_download(manifest.transfer_id);
+            let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
+        }
+        msg::FILE_PUT_REQ => {
+            if !granted.contains(&Capability::FileWrite) {
+                send_error(file_send, "UNAUTHORIZED", "file.write not granted").await;
+                return;
+            }
+            let Ok(path) = reader.str() else { return };
+            let Ok(manifest_bytes) = reader.bytes() else { return };
+            let manifest =
+                match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
+                    Ok(manifest) => manifest,
+                    Err(e) => {
+                        send_error(file_send, "FILE", &e.to_string()).await;
+                        return;
+                    }
+                };
+            let transfer_id = manifest.transfer_id;
+            match agent.handle_file(FileRequest::UploadBegin {
+                manifest,
+                dest_dir: path,
+            }) {
+                Ok(FileResponse::UploadMissing(_)) => {
+                    session_state.upload = Some(UploadInProgress { transfer_id });
+                    match agent.files_mut().upload_bitmap(transfer_id) {
+                        Ok(bitmap) => {
+                            let complete = bitmap.missing().is_empty();
+                            let mut w = Writer::new(msg::FILE_BITMAP);
+                            w.bytes(&bitmap.encode());
+                            if send_qfct(file_send, w.finish()).await.is_err() {
+                                return;
+                            }
+                            if complete {
+                                // Resume of a fully confirmed upload:
+                                // finish immediately (controller read
+                                // order expects DONE after BITMAP).
+                                finish_upload(agent, session_state, file_send).await;
+                            }
+                        }
+                        Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                    }
+                }
+                Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
+                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+            }
+        }
+        msg::FILE_CHUNK => {
+            let Ok(frame) = reader.bytes() else { return };
+            let Some((chunk_generation, index, data)) =
+                qfcore_protocol::resume::decode_chunk_frame(&frame)
+            else {
+                send_error(file_send, "FILE", "bad chunk frame").await;
+                return;
+            };
+            if chunk_generation != generation {
+                send_error(file_send, "FILE", "chunk generation mismatch").await;
+                return;
+            }
+            let Some(upload) = session_state.upload.as_ref() else {
+                send_error(file_send, "FILE", "no upload in progress").await;
+                return;
+            };
+            let transfer_id = upload.transfer_id;
+            match agent.handle_file(FileRequest::UploadChunk {
+                transfer_id,
+                index,
+                data,
+            }) {
+                Ok(FileResponse::UploadChunkAccepted { missing }) => {
+                    let mut w = Writer::new(msg::FILE_ACK);
+                    w.u32(index);
+                    if send_qfct(file_send, w.finish()).await.is_err() {
+                        return;
+                    }
+                    if missing == 0 {
+                        finish_upload(agent, session_state, file_send).await;
+                    }
+                }
+                Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
+                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn finish_upload<C, I, E, S, P>(
+    agent: &mut Agent<C, I, E, S, P>,
+    session_state: &mut ActiveSession,
+    file_send: &ChannelSender,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+{
+    let Some(upload) = session_state.upload.take() else {
+        return;
+    };
+    match agent.handle_file(FileRequest::UploadFinish {
+        transfer_id: upload.transfer_id,
+    }) {
+        Ok(FileResponse::UploadFinished { .. }) => {
+            let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
+        }
+        Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
+        Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
     }
 }

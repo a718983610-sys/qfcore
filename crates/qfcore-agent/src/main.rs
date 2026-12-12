@@ -1,69 +1,94 @@
 //! qfcore-agent binary.
 //!
 //! Usage: qfcore-agent --server <ip:port> --device-name <name>
-//!        [--fps <1-240>] [--root <dir>] [--mock]
+//!        [--device-id <id>] [--fps <1-240>]
+//!        [--allow-read <dir>]... [--allow-write <dir>]...
+//!        [--root <dir>] [--server-cert-der <file>] [--test-keys]
+//!        [--mock]
+//!
+//! File access is default-deny: only `--allow-read` / `--allow-write`
+//! roots (or `--root`, shorthand for both) are reachable by
+//! controllers. With no roots, every file operation is refused.
+//!
+//! Identity: `--test-keys` uses the protocol test device/issuer keys
+//! (development only). Without it the binary refuses to run until
+//! device-key provisioning lands (TODO(key-provisioning): platform
+//! key store + issuer pinning); it never invents production keys.
+//! `--server-cert-der` pins the server certificate; without it a
+//! fresh test identity is generated, which only matches a server
+//! sharing it (in-process tests).
 //!
 //! On Windows the real backends are used (DXGI / SendInput / monitor
 //! power — unverified, see lib docs); elsewhere, or with `--mock`,
 //! synthetic backends run so the loop can be exercised on Linux.
-//! The file-service root defaults to the current directory; it is
-//! the path boundary until the allowlist line lands, so choose it
-//! deliberately.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use qfcore_agent::agent::run_client;
+use qfcore_agent::agent::{run_client, AgentIdentity};
 use qfcore_agent::capture::MockCaptureBackend;
 use qfcore_agent::codec::DiffRleEncoder;
-use qfcore_agent::files::{FileService, RootedPathPolicy};
+use qfcore_agent::files::{AllowlistPathPolicy, FileService};
 use qfcore_agent::input::MockInputBackend;
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock};
 use qfcore_agent::{Agent, AgentConfig};
+use qfcore_transport::TestTls;
 
 struct Args {
     server: SocketAddr,
     device_name: String,
+    device_id: Option<String>,
     fps: u32,
-    root: PathBuf,
+    allow_read: Vec<PathBuf>,
+    allow_write: Vec<PathBuf>,
+    server_cert_der: Option<PathBuf>,
+    test_keys: bool,
     mock: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut server: Option<SocketAddr> = None;
     let mut device_name: Option<String> = None;
+    let mut device_id: Option<String> = None;
     let mut fps: u32 = 30;
-    let mut root = PathBuf::from(".");
+    let mut allow_read: Vec<PathBuf> = Vec::new();
+    let mut allow_write: Vec<PathBuf> = Vec::new();
+    let mut server_cert_der: Option<PathBuf> = None;
+    let mut test_keys = false;
     let mut mock = false;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
+        let mut value = |name: &str| iter.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--server" => {
-                let value = iter.next().ok_or("--server needs a value")?;
-                server = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("--server {value} is not ip:port"))?,
-                );
+                let v = value("--server")?;
+                server = Some(v.parse().map_err(|_| format!("--server {v} is not ip:port"))?);
             }
-            "--device-name" => {
-                device_name = Some(iter.next().ok_or("--device-name needs a value")?);
-            }
+            "--device-name" => device_name = Some(value("--device-name")?),
+            "--device-id" => device_id = Some(value("--device-id")?),
             "--fps" => {
-                let value = iter.next().ok_or("--fps needs a value")?;
-                fps = value
-                    .parse()
-                    .map_err(|_| format!("--fps {value} invalid"))?;
+                let v = value("--fps")?;
+                fps = v.parse().map_err(|_| format!("--fps {v} invalid"))?;
             }
+            "--allow-read" => allow_read.push(PathBuf::from(value("--allow-read")?)),
+            "--allow-write" => allow_write.push(PathBuf::from(value("--allow-write")?)),
             "--root" => {
-                root = PathBuf::from(iter.next().ok_or("--root needs a value")?);
+                let root = PathBuf::from(value("--root")?);
+                allow_read.push(root.clone());
+                allow_write.push(root);
             }
+            "--server-cert-der" => {
+                server_cert_der = Some(PathBuf::from(value("--server-cert-der")?))
+            }
+            "--test-keys" => test_keys = true,
             "--mock" => mock = true,
             "--help" | "-h" => {
                 return Err(
                     "usage: qfcore-agent --server <ip:port> --device-name <name> \
-                     [--fps <1-240>] [--root <dir>] [--mock]"
+                     [--device-id <id>] [--fps <1-240>] [--allow-read <dir>]... \
+                     [--allow-write <dir>]... [--root <dir>] \
+                     [--server-cert-der <file>] [--test-keys] [--mock]"
                         .into(),
                 );
             }
@@ -73,8 +98,12 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         server: server.ok_or("--server is required")?,
         device_name: device_name.ok_or("--device-name is required")?,
+        device_id,
         fps,
-        root,
+        allow_read,
+        allow_write,
+        server_cert_der,
+        test_keys,
         mock,
     })
 }
@@ -87,9 +116,65 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if !args.test_keys {
+        eprintln!(
+            "qfcore-agent: device-key provisioning is not implemented yet; \
+             refusing to run without --test-keys (development only)"
+        );
+        return ExitCode::from(2);
+    }
+    let identity = AgentIdentity {
+        device_key: qfcore_protocol::signature::test_device_signing_key(),
+        issuer_verifying_key: ed25519_dalek::SigningKey::from_bytes(
+            &qfcore_protocol::credential::TEST_ISSUER_SEED,
+        )
+        .verifying_key(),
+    };
+    let tls = match &args.server_cert_der {
+        Some(path) => {
+            let cert = match std::fs::read(path) {
+                Ok(cert) => cert,
+                Err(e) => {
+                    eprintln!("qfcore-agent: cannot read {}: {e}", path.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let dummy = match TestTls::generate() {
+                Ok(dummy) => dummy,
+                Err(e) => {
+                    eprintln!("qfcore-agent: test TLS: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match TestTls::from_parts(cert, dummy.to_parts().1) {
+                Ok(tls) => tls,
+                Err(e) => {
+                    eprintln!("qfcore-agent: server cert: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        None => match TestTls::generate() {
+            Ok(tls) => tls,
+            Err(e) => {
+                eprintln!("qfcore-agent: test TLS: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+
     let mut config = AgentConfig::new(args.server, args.device_name);
+    if let Some(device_id) = args.device_id {
+        config.device_id = device_id;
+    }
     config.fps = args.fps;
-    let policy = match RootedPathPolicy::new(&args.root) {
+    if args.allow_read.is_empty() && args.allow_write.is_empty() {
+        eprintln!(
+            "qfcore-agent: no --allow-read/--allow-write roots; \
+             all file operations will be denied (default-deny)"
+        );
+    }
+    let policy = match AllowlistPathPolicy::new(&args.allow_read, &args.allow_write) {
         Ok(policy) => policy,
         Err(e) => {
             eprintln!("qfcore-agent: {e}");
@@ -131,7 +216,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return match runtime.block_on(run_client(&mut agent)) {
+        return match runtime.block_on(run_client(&mut agent, identity, &tls)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("qfcore-agent: {e}");
@@ -157,7 +242,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match runtime.block_on(run_client(&mut agent)) {
+    match runtime.block_on(run_client(&mut agent, identity, &tls)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("qfcore-agent: {e}");

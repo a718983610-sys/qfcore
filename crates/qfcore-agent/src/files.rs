@@ -3,21 +3,23 @@
 //! bitmap machinery (QFTM manifest, 32 KiB chunks, SHA-256 per chunk
 //! and per file, atomic rename on finish).
 //!
-//! Path safety this round: every controller-supplied path is treated
-//! as relative to a service root, normalized component-wise, and
-//! rejected if it is absolute or contains `..`; existing targets are
-//! canonicalized and must stay under the canonical root (symlink
-//! escape included). The directory **allowlist** is another line's
-//! work: it plugs in behind [`PathPolicy`] without touching this
-//! service. TODO(agent-files): replace/augment [`RootedPathPolicy`]
-//! with the allowlist policy when that line lands; until then the
-//! root itself is the boundary and must be chosen accordingly.
+//! Path safety: every controller-supplied path is a string relative
+//! to the allowlist root namespace and is authorized by the protocol
+//! crate's `path_policy` allowlist (default-deny, read/write roots
+//! separate, Windows-semantics string checks, canonicalization and
+//! link-escape detection). Listing/download resolve via
+//! `check_read` semantics, upload destinations via `check_write`;
+//! downloads build manifests with `Manifest::from_file_authorized`
+//! and uploads create receivers with `FileReceiver::new_authorized`,
+//! so authorization is re-checked at construction. No roots
+//! configured = every file operation denied.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 use qfcore_protocol::file_transfer::{read_chunk_at, ConfirmedBitmap, FileReceiver, Manifest};
+use qfcore_protocol::path_policy::{PathAccess, PathAllowlist};
 
 use crate::error::{AgentError, AgentResult};
 
@@ -25,85 +27,97 @@ use crate::error::{AgentError, AgentResult};
 /// and resolves it to a real filesystem path.
 pub trait PathPolicy {
     /// Resolve `relative` for reading (target must exist).
-    fn resolve_existing(&self, relative: &Path) -> AgentResult<PathBuf>;
+    fn resolve_read(&self, relative: &str) -> AgentResult<PathBuf>;
     /// Resolve `relative` as a directory that will receive an upload
     /// (directory must exist; the file name comes from the manifest
     /// and is validated by the protocol crate).
-    fn resolve_dir(&self, relative: &Path) -> AgentResult<PathBuf>;
+    fn resolve_write_dir(&self, relative: &str) -> AgentResult<PathBuf>;
+    /// The backing allowlist, when the policy is allowlist-based
+    /// (enables authorized manifest/receiver construction).
+    fn allowlist(&self) -> Option<&PathAllowlist> {
+        None
+    }
 }
 
-/// Root-confined policy: normalization + traversal rejection +
-/// canonical containment. See module docs for the allowlist TODO.
+/// Allowlist policy over `qfcore_protocol::path_policy::PathAllowlist`.
+///
+/// Peer paths are relative to the root namespace: a relative path is
+/// tried against each root for the access in order, first success
+/// wins; `""` / `"."` name the first root itself. Absolute paths,
+/// `..`, UNC/device/ADS/reserved-name injections and link escapes
+/// are denied by the protocol policy. Default-deny: with no roots
+/// for an access, everything is refused.
 #[derive(Debug, Clone)]
-pub struct RootedPathPolicy {
-    root: PathBuf, // canonical
+pub struct AllowlistPathPolicy {
+    allowlist: PathAllowlist,
 }
 
-impl RootedPathPolicy {
-    pub fn new(root: &Path) -> AgentResult<Self> {
-        let root = root
-            .canonicalize()
-            .map_err(|e| AgentError::File(format!("service root unusable: {e}")))?;
-        if !root.is_dir() {
-            return Err(AgentError::File("service root is not a directory".into()));
+impl AllowlistPathPolicy {
+    pub fn new(read_roots: &[PathBuf], write_roots: &[PathBuf]) -> AgentResult<Self> {
+        let allowlist = PathAllowlist::new(read_roots, write_roots)
+            .map_err(|e| AgentError::File(format!("allowlist roots unusable: {e}")))?;
+        Ok(Self { allowlist })
+    }
+
+    pub fn deny_all() -> Self {
+        Self {
+            allowlist: PathAllowlist::deny_all(),
         }
-        Ok(Self { root })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    pub fn from_allowlist(allowlist: PathAllowlist) -> Self {
+        Self { allowlist }
     }
 
-    /// Lexical normalization: reject absolute paths, `..`, root/prefix
-    /// components; drop `.`. Returns the joined (not yet canonical)
-    /// path under the root.
-    fn join_normalized(&self, relative: &Path) -> AgentResult<PathBuf> {
-        let mut joined = self.root.clone();
-        for component in relative.components() {
-            match component {
-                Component::Normal(part) => joined.push(part),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    return Err(AgentError::File(
-                        "path traversal rejected: '..' component".into(),
-                    ));
+    fn resolve(&self, access: PathAccess, relative: &str) -> AgentResult<PathBuf> {
+        let roots = match access {
+            PathAccess::Read => self.allowlist.read_roots(),
+            PathAccess::Write => self.allowlist.write_roots(),
+        };
+        if roots.is_empty() {
+            return Err(AgentError::File(format!(
+                "path denied ({} PATH_NOT_ALLOWLISTED): {relative}",
+                access.as_str()
+            )));
+        }
+        let mut last_err = None;
+        for root in roots {
+            let result = if relative.is_empty() || relative == "." {
+                match access {
+                    PathAccess::Read => self.allowlist.check_read(root),
+                    PathAccess::Write => self.allowlist.check_write(root),
                 }
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(AgentError::File(
-                        "absolute paths are rejected; paths are root-relative".into(),
-                    ));
-                }
+            } else {
+                self.allowlist.resolve_relative(access, root, relative)
+            };
+            match result {
+                Ok(authorized) => return Ok(authorized.resolved),
+                Err(e) => last_err = Some(e),
             }
         }
-        Ok(joined)
-    }
-
-    fn contained(&self, canonical: &Path) -> AgentResult<PathBuf> {
-        if canonical == self.root || canonical.starts_with(&self.root) {
-            Ok(canonical.to_path_buf())
-        } else {
-            Err(AgentError::File(
-                "path escapes the service root (symlink or traversal)".into(),
-            ))
-        }
+        Err(AgentError::File(
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "path denied".into()),
+        ))
     }
 }
 
-impl PathPolicy for RootedPathPolicy {
-    fn resolve_existing(&self, relative: &Path) -> AgentResult<PathBuf> {
-        let joined = self.join_normalized(relative)?;
-        let canonical = joined
-            .canonicalize()
-            .map_err(|e| AgentError::File(format!("path not accessible: {e}")))?;
-        self.contained(&canonical)
+impl PathPolicy for AllowlistPathPolicy {
+    fn resolve_read(&self, relative: &str) -> AgentResult<PathBuf> {
+        self.resolve(PathAccess::Read, relative)
     }
 
-    fn resolve_dir(&self, relative: &Path) -> AgentResult<PathBuf> {
-        let resolved = self.resolve_existing(relative)?;
+    fn resolve_write_dir(&self, relative: &str) -> AgentResult<PathBuf> {
+        let resolved = self.resolve(PathAccess::Write, relative)?;
         if !resolved.is_dir() {
             return Err(AgentError::File("upload target is not a directory".into()));
         }
         Ok(resolved)
+    }
+
+    fn allowlist(&self) -> Option<&PathAllowlist> {
+        Some(&self.allowlist)
     }
 }
 
@@ -124,19 +138,19 @@ struct DownloadState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileRequest {
     ListDir {
-        path: PathBuf,
+        path: String,
     },
     /// Begin a download: returns the manifest; chunks follow via
     /// [`FileService::download_chunk`].
     Download {
-        path: PathBuf,
+        path: String,
     },
     /// Begin (or resume) an upload into `dest_dir`. Re-beginning the
     /// same transfer id returns the still-missing chunks — that is
     /// the resume path.
     UploadBegin {
         manifest: Manifest,
-        dest_dir: PathBuf,
+        dest_dir: String,
     },
     UploadChunk {
         transfer_id: [u8; 16],
@@ -218,8 +232,8 @@ impl<P: PathPolicy> FileService<P> {
         }
     }
 
-    pub fn list_dir(&self, relative: &Path) -> AgentResult<Vec<DirEntryInfo>> {
-        let dir = self.policy.resolve_existing(relative)?;
+    pub fn list_dir(&self, relative: &str) -> AgentResult<Vec<DirEntryInfo>> {
+        let dir = self.policy.resolve_read(relative)?;
         if !dir.is_dir() {
             return Err(AgentError::File("not a directory".into()));
         }
@@ -240,8 +254,8 @@ impl<P: PathPolicy> FileService<P> {
     /// Build the manifest for a download and remember the source.
     /// The manifest file name is the on-disk bare name, validated by
     /// the protocol crate.
-    pub fn begin_download(&mut self, relative: &Path) -> AgentResult<Manifest> {
-        let path = self.policy.resolve_existing(relative)?;
+    pub fn begin_download(&mut self, relative: &str) -> AgentResult<Manifest> {
+        let path = self.policy.resolve_read(relative)?;
         if !path.is_file() {
             return Err(AgentError::File("not a regular file".into()));
         }
@@ -249,7 +263,10 @@ impl<P: PathPolicy> FileService<P> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| AgentError::File("file has no name".into()))?;
-        let manifest = Manifest::from_file(&path, &name)?;
+        let manifest = match self.policy.allowlist() {
+            Some(allowlist) => Manifest::from_file_authorized(&path, &name, allowlist)?,
+            None => Manifest::from_file(&path, &name)?,
+        };
         self.downloads.insert(
             manifest.transfer_id,
             DownloadState {
@@ -281,7 +298,7 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     /// Begin or resume an upload. Returns missing chunk indices.
-    pub fn begin_upload(&mut self, manifest: Manifest, dest_dir: &Path) -> AgentResult<Vec<u32>> {
+    pub fn begin_upload(&mut self, manifest: Manifest, dest_dir: &str) -> AgentResult<Vec<u32>> {
         manifest.validate()?;
         if let Some(existing) = self.uploads.get(&manifest.transfer_id) {
             // Resume: same transfer, report what is still missing.
@@ -298,11 +315,16 @@ impl<P: PathPolicy> FileService<P> {
             }
             return Ok(existing.bitmap.missing());
         }
-        let dir = self.policy.resolve_dir(dest_dir)?;
+        let dir = self.policy.resolve_write_dir(dest_dir)?;
         let bitmap = ConfirmedBitmap::new(manifest.chunk_count());
         let missing = bitmap.missing();
         let transfer_id = manifest.transfer_id;
-        let receiver = FileReceiver::new(manifest.clone(), &dir)?;
+        let receiver = match self.policy.allowlist() {
+            Some(allowlist) => {
+                FileReceiver::new_authorized(manifest.clone(), &dir, allowlist)?
+            }
+            None => FileReceiver::new(manifest.clone(), &dir)?,
+        };
         self.uploads.insert(
             transfer_id,
             UploadState {

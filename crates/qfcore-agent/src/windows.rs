@@ -891,6 +891,9 @@ impl InputBackend for WindowsInputBackend {
                 inputs.extend(keys.iter().rev().map(|k| self.key_event(*k, false)));
                 self.send(&inputs)
             }
+            InputEvent::ReleaseAll => {
+                return self.release_all();
+            }
             InputEvent::Text { text } => {
                 let mut inputs = Vec::new();
                 for unit in text.encode_utf16() {

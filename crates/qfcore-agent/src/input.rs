@@ -74,6 +74,8 @@ pub enum InputEvent {
     Text {
         text: String,
     },
+    /// Release every logically pressed key/button (QFCT RELEASE_ALL).
+    ReleaseAll,
 }
 
 impl InputEvent {
@@ -83,7 +85,9 @@ impl InputEvent {
         match self {
             InputEvent::MouseMove { .. } => InputKind::PointerMove,
             InputEvent::MouseButton { .. } | InputEvent::Wheel { .. } => InputKind::PointerClick,
-            InputEvent::Key { .. } | InputEvent::Combo { .. } => InputKind::Key,
+            InputEvent::Key { .. } | InputEvent::Combo { .. } | InputEvent::ReleaseAll => {
+                InputKind::Key
+            }
             InputEvent::Text { .. } => InputKind::Text,
         }
     }
@@ -156,6 +160,10 @@ impl InputBackend for MockInputBackend {
                 }
             }
             InputEvent::Wheel { .. } | InputEvent::Text { .. } => {}
+            InputEvent::ReleaseAll => {
+                self.pressed_keys.clear();
+                self.pressed_buttons.clear();
+            }
         }
         self.events.push(event.clone());
         Ok(())

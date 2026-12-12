@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 qfcore-protocol = { path = "../qfcore-protocol" }
 qfcore-transport = { path = "../qfcore-transport" }
+qfcore-session = { path = "../qfcore-session" }
+p256 = "0.14"
+ed25519-dalek = "2"
 # Async runtime for the QUIC client loop (same tokio line the transport
 # adapter already locks; no new runtime family enters the workspace).
 tokio = { version = "1", features = ["full"] }
