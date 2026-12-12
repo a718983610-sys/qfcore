@@ -717,7 +717,8 @@ async fn handle_agent(
                 }
             }
             msg::SESSION_CLOSE => {
-                if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+                let active = *conn.active_session.lock().expect("conn mutex");
+                if let Some(session_id) = active {
                     shared.teardown_session(session_id, "agent_closed");
                 }
             }
@@ -1002,7 +1003,8 @@ async fn handle_controller(
                 }
             }
             msg::SESSION_CLOSE => {
-                if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+                let active = *conn.active_session.lock().expect("conn mutex");
+                if let Some(session_id) = active {
                     shared.teardown_session(session_id, "controller_closed");
                 }
             }
@@ -1010,7 +1012,8 @@ async fn handle_controller(
         }
     }
 
-    if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+    let active = *conn.active_session.lock().expect("conn mutex");
+    if let Some(session_id) = active {
         shared.teardown_session(session_id, "controller_disconnected");
     }
     Ok(())
@@ -1028,12 +1031,12 @@ async fn open_session(
     if requested.is_empty() || requested.contains(&Capability::AutomationExecute) {
         return Err(ServerError::Unauthorized);
     }
-    if controller_conn
+    let already_active = controller_conn
         .active_session
         .lock()
         .expect("conn mutex")
-        .is_some()
-    {
+        .is_some();
+    if already_active {
         return Err(ServerError::DeviceBusy);
     }
 

@@ -1,0 +1,477 @@
+//! In-process end-to-end evidence (no UDP): detached server, agent
+//! and controller connected by in-memory session pairs. Covers
+//! registration, device list, session open + protocol handshake,
+//! desktop frame decode, input landing in the agent mock, file
+//! list/download/resume/upload, and the three rejections (offline,
+//! unauthorized, outside-allowlist path).
+//!
+//! The QUIC variant at the bottom is the same flow over real QUIC
+//! loopback; it SKIPs where UDP is blocked (local sandbox) and is
+//! authoritative in CI.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+use qfcore_agent::capture::MockCaptureBackend;
+use qfcore_agent::codec::DiffRleEncoder;
+use qfcore_agent::files::{AllowlistPathPolicy, FileService};
+use qfcore_agent::input::{InputBackend, InputEvent as AgentInputEvent, MockInputBackend};
+use qfcore_agent::privacy::{MockScreenPower, PrivacyLock};
+use qfcore_agent::{run_session, Agent, AgentConfig, AgentIdentity};
+use qfcore_controller::display_compat::{DisplayId, LogicalPoint};
+use qfcore_controller::frame_codec::DecodedFrame;
+use qfcore_controller::{Controller, DownloadState, InputEvent, ServerAuth};
+use qfcore_protocol::credential::TEST_ISSUER_SEED;
+use qfcore_protocol::Capability;
+use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig, ServerHandle};
+use qfcore_session::{Session, SessionConfig};
+use qfcore_transport::TestTls;
+
+const ALL_CAPS: &[Capability] = &[
+    Capability::ViewDesktop,
+    Capability::InputKeyboard,
+    Capability::InputPointer,
+    Capability::FileRead,
+    Capability::FileWrite,
+];
+
+/// Input backend that records into shared state the test can read
+/// while the agent task owns the agent.
+#[derive(Clone, Default)]
+struct SharedInput(Arc<Mutex<MockInputBackend>>);
+
+impl InputBackend for SharedInput {
+    fn inject(&mut self, event: &AgentInputEvent) -> qfcore_agent::AgentResult<()> {
+        self.0.lock().expect("input lock").inject(event)
+    }
+    fn release_all(&mut self) -> qfcore_agent::AgentResult<()> {
+        self.0.lock().expect("input lock").release_all()
+    }
+}
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("qfcore-e2e-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp root");
+    dir
+}
+
+struct Fixture {
+    handle: ServerHandle,
+    input: SharedInput,
+    root: PathBuf,
+    agent_task: tokio::task::JoinHandle<()>,
+}
+
+fn start_server() -> ServerHandle {
+    let mut authorizer = AllowlistAuthorizer::new();
+    authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut config = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        TestTls::generate().expect("test tls"),
+        SigningKey::from_bytes(&TEST_ISSUER_SEED),
+        Arc::new(authorizer),
+    );
+    config.heartbeat_timeout = Duration::from_secs(10);
+    Server::start_detached(config).expect("detached server")
+}
+
+async fn start_agent(handle: &ServerHandle, root: PathBuf) -> (SharedInput, tokio::task::JoinHandle<()>) {
+    let input = SharedInput::default();
+    let input_clone = input.clone();
+    let (agent_side, server_side) = Session::pair_memory(SessionConfig::default());
+    handle.serve_session(server_side);
+    let task = tokio::spawn(async move {
+        let mut config = AgentConfig::new("127.0.0.1:9".parse().unwrap(), "Desk PC");
+        config.device_id = "dev-1".into();
+        config.fps = 30;
+        config.heartbeat_interval = Duration::from_millis(200);
+        let policy =
+            AllowlistPathPolicy::new(&[root.clone()], &[root]).expect("allowlist policy");
+        let mut agent = Agent::new(
+            config,
+            MockCaptureBackend::new(),
+            input_clone,
+            DiffRleEncoder::new(),
+            PrivacyLock::new(MockScreenPower::default()),
+            FileService::new(policy),
+        )
+        .expect("agent");
+        let identity = AgentIdentity {
+            device_key: qfcore_protocol::signature::test_device_signing_key(),
+            issuer_verifying_key: SigningKey::from_bytes(&TEST_ISSUER_SEED).verifying_key(),
+        };
+        let _ = run_session(&mut agent, identity, agent_side).await;
+    });
+    // Wait until registered + online.
+    for _ in 0..100 {
+        if handle
+            .list_devices()
+            .iter()
+            .any(|d| d.device_id == "dev-1" && d.online)
+        {
+            return (input, task);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("agent did not come online");
+}
+
+async fn connect_controller(handle: &ServerHandle, account: &str) -> Controller {
+    let (controller_side, server_side) = Session::pair_memory(SessionConfig::default());
+    handle.serve_session(server_side);
+    Controller::from_session(
+        controller_side,
+        ServerAuth {
+            account_id: account.into(),
+            credential: None,
+        },
+    )
+    .await
+    .expect("controller auth")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_to_end_in_process() {
+    let root = temp_root("main");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("sub/data.bin"), &payload).unwrap();
+    std::fs::write(root.join("note.txt"), b"hello").unwrap();
+
+    let handle = start_server();
+    let (input, agent_task) = start_agent(&handle, root.clone()).await;
+    let fixture = Fixture {
+        handle,
+        input,
+        root: root.clone(),
+        agent_task,
+    };
+
+    // Device list: alice sees dev-1 online; bob sees nothing.
+    let mut controller = connect_controller(&fixture.handle, "alice").await;
+    let devices = controller.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, "dev-1");
+    assert!(devices[0].online);
+    let mut bob = connect_controller(&fixture.handle, "bob").await;
+    assert!(bob.list_devices().await.expect("bob list").is_empty());
+
+    // Unauthorized open is refused.
+    let err = bob
+        .open_session("dev-1", ALL_CAPS)
+        .await
+        .err()
+        .expect("bob must be refused");
+    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+
+    // Offline / unknown device is refused.
+    let err = controller
+        .open_session("no-such-device", ALL_CAPS)
+        .await
+        .err()
+        .expect("offline must be refused");
+    assert_eq!(err.code(), "DEVICE_OFFLINE", "got {err}");
+
+    // Open the real session (matchmake + offer + handshake).
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(10),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open within timeout")
+    .expect("open session");
+    assert_eq!(session.granted_capabilities.len(), ALL_CAPS.len());
+
+    // Desktop: first frame is a keyframe and decodes pixel-exact
+    // dimensions; second frame follows (delta or keyframe).
+    let mut frames: Vec<DecodedFrame> = Vec::new();
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.desktop.next_frame(&mut |frame: &DecodedFrame| frames.push(frame.clone())),
+    )
+    .await
+    .expect("frame within timeout")
+    .expect("first frame");
+    assert!(first.keyframe, "first frame must be a keyframe");
+    assert_eq!((first.width, first.height), (320, 200));
+    assert_eq!(first.bgra.len(), 320 * 200 * 4);
+    session
+        .send_first_frame_marker()
+        .await
+        .expect("first frame marker");
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    )
+    .await
+    .expect("second frame within timeout")
+    .expect("second frame");
+    assert!(second.seq > first.seq);
+
+    // Input: pointer move + key land in the agent mock, in order.
+    session
+        .input
+        .send_event(&InputEvent::PointerMove {
+            display: DisplayId(0),
+            logical: LogicalPoint { x: 10, y: 20 },
+        })
+        .await
+        .expect("send move");
+    session
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x41,
+            down: true,
+        })
+        .await
+        .expect("send key");
+    session
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x41,
+            down: false,
+        })
+        .await
+        .expect("send key up");
+    let mut landed = false;
+    for _ in 0..100 {
+        {
+            let mock = fixture.input.0.lock().expect("input lock");
+            if mock.events.len() >= 3 {
+                assert!(matches!(
+                    mock.events[0],
+                    AgentInputEvent::MouseMove { x: 10, y: 20 }
+                ));
+                assert!(matches!(
+                    mock.events[1],
+                    AgentInputEvent::Key { down: true, .. }
+                ));
+                landed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(landed, "input did not land in agent mock");
+
+    // File list + download (hash-verified by the controller).
+    let entries = session.file.list(".").await.expect("list root");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"note.txt") && names.contains(&"sub"), "{names:?}");
+    let mut state = DownloadState::new();
+    let mut progress_calls = 0usize;
+    let data = session
+        .file
+        .download("sub/data.bin", &mut state, &mut |_| progress_calls += 1)
+        .await
+        .expect("download");
+    assert_eq!(data, payload);
+    let manifest = state.manifest().expect("manifest retained").clone();
+    let chunk_count = manifest.chunk_count();
+    assert!(chunk_count > 1);
+    assert_eq!(progress_calls, chunk_count as usize);
+
+    // Download resume: seed chunk 0 as already confirmed; only the
+    // missing chunks cross the wire (progress call count proves it).
+    let first_chunk = payload[..32_768].to_vec();
+    let mut resumed_state =
+        DownloadState::seed_partial(manifest, session.generation, &[(0, first_chunk)])
+            .expect("seed partial");
+    let mut resume_progress = 0usize;
+    let data = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.file.download("sub/data.bin", &mut resumed_state, &mut |_| {
+            resume_progress += 1
+        }),
+    )
+    .await
+    .expect("resumed download within timeout")
+    .expect("resumed download");
+    assert_eq!(data, payload);
+    assert_eq!(resume_progress, (chunk_count - 1) as usize);
+
+    // Upload with hash verification on the agent side.
+    let upload_data: Vec<u8> = (0..70_000u32).map(|i| (255 - (i % 256)) as u8).collect();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        session
+            .file
+            .upload_with_id("sub", "up.bin", upload_data.clone(), [9u8; 16], &mut |_| {}),
+    )
+    .await
+    .expect("upload within timeout")
+    .expect("upload");
+    assert_eq!(
+        std::fs::read(fixture.root.join("sub/up.bin")).unwrap(),
+        upload_data
+    );
+    // Re-presenting the same transfer resumes by bitmap (already
+    // complete) and finishes without re-sending chunks.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        session
+            .file
+            .upload_with_id("sub", "up.bin", upload_data.clone(), [9u8; 16], &mut |_| {}),
+    )
+    .await
+    .expect("upload resume within timeout")
+    .expect("upload resume");
+
+    // Outside-allowlist paths are refused (traversal + absolute).
+    let mut state = DownloadState::new();
+    let err = session
+        .file
+        .download("../outside.txt", &mut state, &mut |_| {})
+        .await
+        .err()
+        .expect("traversal must be refused");
+    assert!(
+        err.to_string().contains("PATH_") || err.code() == "FILE",
+        "got {err}"
+    );
+    let err = session
+        .file
+        .list("/etc")
+        .await
+        .err()
+        .expect("absolute path must be refused");
+    assert!(
+        err.to_string().contains("PATH_") || err.code() == "FILE",
+        "got {err}"
+    );
+
+    // Clean close frees the device.
+    tokio::time::timeout(Duration::from_secs(10), session.close())
+        .await
+        .expect("close within timeout")
+        .expect("close session");
+    for _ in 0..100 {
+        if fixture.handle.active_sessions() == 0
+            && !fixture.handle.list_devices()[0].busy
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.handle.active_sessions(), 0);
+    assert!(!fixture.handle.list_devices()[0].busy);
+
+    fixture.agent_task.abort();
+    fixture.handle.shutdown();
+}
+
+async fn udp_available() -> bool {
+    let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        return false;
+    };
+    sock.send_to(b"qfcore-udp-probe", "127.0.0.1:9")
+        .await
+        .is_ok()
+}
+
+/// Same flow over real QUIC loopback. SKIPPED where UDP is blocked;
+/// authoritative in CI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_to_end_quic_loopback() {
+    if !udp_available().await {
+        eprintln!(
+            "SKIPPED: UDP send blocked in this environment; \
+             QUIC e2e evidence must come from CI"
+        );
+        return;
+    }
+    let root = temp_root("quic");
+    std::fs::write(root.join("note.txt"), b"hello quic").unwrap();
+
+    let tls = TestTls::generate().expect("test tls");
+    let (cert, key) = tls.to_parts();
+    let server_tls = TestTls::from_parts(cert.clone(), key.clone()).expect("server tls");
+    let agent_tls = TestTls::from_parts(cert.clone(), key.clone()).expect("agent tls");
+    let tls = TestTls::from_parts(cert, key).expect("controller tls");
+    let mut authorizer = AllowlistAuthorizer::new();
+    authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut config = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        server_tls,
+        SigningKey::from_bytes(&TEST_ISSUER_SEED),
+        Arc::new(authorizer),
+    );
+    config.heartbeat_timeout = Duration::from_secs(10);
+    let handle = Server::start(config).expect("server start");
+    let addr = handle.local_addr();
+
+    let input = SharedInput::default();
+    let input_clone = input.clone();
+    let agent_root = root.clone();
+    let agent_task = tokio::spawn(async move {
+        let mut config = AgentConfig::new(addr, "Desk PC");
+        config.device_id = "dev-1".into();
+        config.heartbeat_interval = Duration::from_millis(200);
+        let policy =
+            AllowlistPathPolicy::new(&[agent_root.clone()], &[agent_root]).expect("policy");
+        let mut agent = Agent::new(
+            config,
+            MockCaptureBackend::new(),
+            input_clone,
+            DiffRleEncoder::new(),
+            PrivacyLock::new(MockScreenPower::default()),
+            FileService::new(policy),
+        )
+        .expect("agent");
+        let identity = AgentIdentity {
+            device_key: qfcore_protocol::signature::test_device_signing_key(),
+            issuer_verifying_key: SigningKey::from_bytes(&TEST_ISSUER_SEED).verifying_key(),
+        };
+        let _ = qfcore_agent::run_client(&mut agent, identity, &agent_tls).await;
+    });
+
+    for _ in 0..100 {
+        if handle
+            .list_devices()
+            .iter()
+            .any(|d| d.device_id == "dev-1" && d.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut controller = Controller::connect(
+        addr,
+        &tls,
+        ServerAuth {
+            account_id: "alice".into(),
+            credential: None,
+        },
+    )
+    .await
+    .expect("controller connect");
+    let devices = controller.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1);
+    let mut session = controller
+        .open_session("dev-1", ALL_CAPS)
+        .await
+        .expect("open");
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    )
+    .await
+    .expect("frame timeout")
+    .expect("frame");
+    assert!(frame.keyframe);
+    session.send_first_frame_marker().await.expect("marker");
+    let mut state = DownloadState::new();
+    let data = session
+        .file
+        .download("note.txt", &mut state, &mut |_| {})
+        .await
+        .expect("download");
+    assert_eq!(data, b"hello quic");
+    session.close().await.expect("close");
+    agent_task.abort();
+    handle.shutdown();
+}

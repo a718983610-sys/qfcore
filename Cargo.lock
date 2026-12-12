@@ -1130,6 +1130,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qfcore-e2e"
+version = "0.1.0-alpha"
+dependencies = [
+ "ed25519-dalek",
+ "qfcore-agent",
+ "qfcore-controller",
+ "qfcore-protocol",
+ "qfcore-server",
+ "qfcore-session",
+ "qfcore-transport",
+ "tokio",
+]
+
+[[package]]
 name = "qfcore-protocol"
 version = "0.1.0-alpha"
 dependencies = [

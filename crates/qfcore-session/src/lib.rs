@@ -816,7 +816,7 @@ impl ChannelReceiver {
     pub async fn drain(&mut self) {
         loop {
             match tokio::time::timeout(std::time::Duration::ZERO, self.recv()).await {
-                Ok(Ok(_)) => continue,
+                Ok(Ok(Some(_))) => continue,
                 _ => break,
             }
         }

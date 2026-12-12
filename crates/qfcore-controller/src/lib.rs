@@ -795,6 +795,28 @@ impl DownloadState {
     pub fn confirmed_count(&self) -> usize {
         self.receiver.as_ref().map_or(0, |r| r.confirmed_count())
     }
+    /// Manifest of the in-progress download, if any.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.receiver.as_ref().and_then(|r| r.manifest())
+    }
+    /// Restore a partial download (e.g. persisted across a restart):
+    /// the manifest plus already-confirmed chunks, in index order.
+    /// The next `download` presents manifest + bitmap and only the
+    /// missing chunks are transferred.
+    pub fn seed_partial(
+        manifest: Manifest,
+        generation: u64,
+        confirmed_chunks: &[(u32, Vec<u8>)],
+    ) -> Result<Self> {
+        let mut receiver = ResumeReceiver::new(generation);
+        receiver.accept_manifest(manifest, generation)?;
+        for (index, data) in confirmed_chunks {
+            receiver.accept_chunk(generation, *index, data)?;
+        }
+        Ok(Self {
+            receiver: Some(receiver),
+        })
+    }
 }
 
 pub struct FileChannel {
@@ -882,7 +904,23 @@ impl FileChannel {
             .map_err(|e| ControllerError::HashMismatch(format!("bad manifest: {e}")))?;
         r.finish()?;
         match &mut state.receiver {
-            Some(recv) => recv.accept_manifest(manifest, self.generation)?,
+            Some(recv) => {
+                // Resume: the receiver already holds this manifest
+                // (seeded partial state). Accepting again would be
+                // a state error; verify identity instead. A
+                // different file under a resume request is refused.
+                match recv.manifest() {
+                    Some(existing)
+                        if existing.file_sha256 == manifest.file_sha256
+                            && existing.file_len == manifest.file_len => {}
+                    Some(_) => {
+                        return Err(ControllerError::decode(
+                            "agent sent a different manifest than the resume state",
+                        ))
+                    }
+                    None => recv.accept_manifest(manifest, self.generation)?,
+                }
+            }
             None => {
                 let mut recv = ResumeReceiver::new(self.generation);
                 recv.accept_manifest(manifest, self.generation)?;
