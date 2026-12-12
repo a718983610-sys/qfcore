@@ -21,22 +21,33 @@
 //!    still be inside an allow-listed root. A path that is lexically
 //!    inside a root but resolves outside it is `LinkEscape`.
 //!
-//! Known limitation (TODO, registered not silently relaxed): there
-//! is a TOCTOU window between [`PathAllowlist::check_write`] /
-//! [`PathAllowlist::check_read`] and the actual open — a local
-//! attacker who can swap a directory for a symlink in between could
-//! redirect the open. Mitigation available today:
-//! [`PathAllowlist::recheck_after_open`] re-evaluates the resolved
-//! path after opening. The complete fix is handle-based final-path
-//! verification (Windows `GetFinalPathNameByHandle`, Linux
-//! `/proc/self/fd/<fd>`), reserved as a follow-up interface; it is
-//! NOT implemented here and must not be claimed as done.
+//! Object layer (P0-16): authorization is not finished at the path
+//! check. [`PathAllowlist::open_read`] /
+//! [`PathAllowlist::open_write_file`] / [`PathAllowlist::open_dir`]
+//! open the resolved path and then verify the *opened object* —
+//! its final path (Linux `/proc/self/fd/<fd>`, Windows
+//! `GetFinalPathNameByHandleW`) must still be inside an
+//! allow-listed root for the access, and the object identity
+//! (device+inode / volume+file-index) must match the identity the
+//! final path currently names. A symlink swapped in between the
+//! path check and the open, an unlinked object, or a replaced
+//! object is denied (`PATH_OBJECT_MISMATCH` / `PATH_LINK_ESCAPE`)
+//! before any byte is read or written through the handle. Callers
+//! keep the handle (never re-open by path) and re-verify with
+//! [`PathAllowlist::verify_opened`] before rename / chunk reads.
+//! Residual window: none for data through the verified handle —
+//! the handle pins the object. Rename-into-place additionally
+//! re-verifies destination-directory identity and, after the
+//! rename, final-object identity (see `file_transfer`).
+//! The Windows handle path is implemented via direct FFI but is
+//! **unverified** (no Windows host yet, P0-14).
 //!
 //! Configuration: this crate has no `serde` dependency, so the
 //! allow-list uses a hand-written line format (see
 //! [`PathAllowlist::parse_config`]); adding serde later must keep
 //! default-deny semantics.
 
+use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
 /// Which access is being authorized. Read and write roots are
@@ -92,6 +103,9 @@ pub enum PathDenyKind {
     /// Lexically inside a root, but symlink/junction resolution
     /// lands outside every root.
     LinkEscape,
+    /// The opened object's final path / identity does not match
+    /// what was authorized (swapped, replaced or unlinked object).
+    ObjectMismatch,
     /// Allow-list configuration error (root missing / not a
     /// directory / unparseable config line).
     InvalidRoot,
@@ -114,6 +128,7 @@ impl PathDenyKind {
             PathDenyKind::ShortName => "PATH_SHORT_NAME",
             PathDenyKind::InvalidComponent => "PATH_INVALID_COMPONENT",
             PathDenyKind::LinkEscape => "PATH_LINK_ESCAPE",
+            PathDenyKind::ObjectMismatch => "PATH_OBJECT_MISMATCH",
             PathDenyKind::InvalidRoot => "PATH_INVALID_ROOT",
             PathDenyKind::Io => "PATH_IO",
         }
@@ -198,6 +213,106 @@ pub struct AuthorizedPath {
     pub resolved: PathBuf,
     pub matched_root: PathBuf,
     pub decision: PathDecision,
+}
+
+/// Stable identity of one filesystem object: (device, inode) on
+/// Unix, (volume serial, file index) on Windows. Two handles with
+/// the same identity are the same object regardless of path.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct FileIdentity {
+    pub volume: u64,
+    pub index: u64,
+}
+
+/// Identity of the object a metadata record describes.
+pub fn identity_of(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            volume: metadata.dev(),
+            index: metadata.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // std exposes volume serial + file index only via unstable
+        // APIs; identity for open handles comes from
+        // GetFileInformationByHandle (see handle_identity). A bare
+        // metadata record cannot prove identity on Windows.
+        let _ = metadata;
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// Identity of the object currently named by `path` (follows
+/// symlinks). `None` when it cannot be established — callers must
+/// fail closed, never treat `None` as a match.
+pub fn identity_at(path: &Path) -> Option<FileIdentity> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(path)
+            .ok()?;
+        handle_identity(&file)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::metadata(path).ok().and_then(|m| identity_of(&m))
+    }
+}
+
+/// Result of verifying an opened object against the allow-list.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct VerifiedObject {
+    pub identity: FileIdentity,
+    pub final_path: PathBuf,
+    pub matched_root: PathBuf,
+}
+
+/// An opened, object-verified file or directory. Data must flow
+/// through this handle; re-opening by path would reopen the
+/// TOCTOU window this type exists to close.
+#[derive(Debug)]
+pub struct OpenedObject {
+    file: File,
+    identity: FileIdentity,
+    final_path: PathBuf,
+    matched_root: PathBuf,
+    access: PathAccess,
+}
+
+impl OpenedObject {
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+    pub const fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+    pub fn final_path(&self) -> &Path {
+        &self.final_path
+    }
+    pub fn matched_root(&self) -> &Path {
+        &self.matched_root
+    }
+    pub const fn access(&self) -> PathAccess {
+        self.access
+    }
+    pub fn into_file(self) -> File {
+        self.file
+    }
 }
 
 const RESERVED: &[&str] = &[
@@ -529,26 +644,331 @@ impl PathAllowlist {
         self.check(access, &joined)
     }
 
-    /// TOCTOU mitigation available today: after opening, re-evaluate
-    /// the path that was authorized; if it no longer resolves inside
-    /// the allow-list, the caller must close and deny. See module
-    /// docs for the reserved handle-based follow-up (TODO).
-    pub fn recheck_after_open(
+    /// Verify an already-open object: final path (from the handle,
+    /// never from a caller-supplied string) must be inside a root
+    /// for `access`, the handle identity must equal the identity
+    /// the final path currently names (not unlinked / replaced),
+    /// and, when `expected` is given, must equal it. Fail-closed:
+    /// any inability to establish final path or identity denies.
+    pub fn verify_opened(
         &self,
         access: PathAccess,
-        authorized: &AuthorizedPath,
-    ) -> Result<(), PathPolicyError> {
-        let decision = self.evaluate(access, &authorized.resolved);
-        if decision.allowed && decision.resolved.as_ref() == Some(&authorized.resolved) {
-            Ok(())
+        file: &File,
+        expected: Option<FileIdentity>,
+    ) -> Result<VerifiedObject, PathPolicyError> {
+        self.verify_opened_at(access, file, expected, None)
+    }
+
+    /// [`Self::verify_opened`] plus expected final path: the
+    /// object must still be at the exact path that was authorized.
+    /// An object moved/renamed after authorization — even inside
+    /// the root — or a different object swapped into its place is
+    /// denied. Callers that authorized a specific path (download
+    /// source, upload temp) must use this form.
+    pub fn verify_opened_at(
+        &self,
+        access: PathAccess,
+        file: &File,
+        expected: Option<FileIdentity>,
+        expected_path: Option<&Path>,
+    ) -> Result<VerifiedObject, PathPolicyError> {
+        let err = |kind: PathDenyKind, resolved: Option<PathBuf>| PathPolicyError {
+            kind,
+            access,
+            requested: resolved
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            resolved,
+        };
+        let identity = handle_identity(file).ok_or_else(|| err(PathDenyKind::Io, None))?;
+        if let Some(expected) = expected {
+            if identity != expected {
+                return Err(err(PathDenyKind::ObjectMismatch, None));
+            }
+        }
+        let final_path =
+            handle_final_path(file).ok_or_else(|| err(PathDenyKind::ObjectMismatch, None))?;
+        if let Some(expected_path) = expected_path {
+            let same = if cfg!(windows) {
+                final_path
+                    .display()
+                    .to_string()
+                    .eq_ignore_ascii_case(&expected_path.display().to_string())
+            } else {
+                final_path == expected_path
+            };
+            if !same {
+                return Err(err(PathDenyKind::ObjectMismatch, Some(final_path)));
+            }
+        }
+        // The path must still name this very object: a replaced or
+        // unlinked object fails here even if its old path was fine.
+        match identity_at(&final_path) {
+            Some(current) if current == identity => {}
+            _ => return Err(err(PathDenyKind::ObjectMismatch, Some(final_path))),
+        }
+        let case_insensitive = cfg!(windows);
+        for root in self.roots(access) {
+            if lexically_within(&final_path, root, case_insensitive) {
+                return Ok(VerifiedObject {
+                    identity,
+                    final_path,
+                    matched_root: root.clone(),
+                });
+            }
+        }
+        Err(err(PathDenyKind::LinkEscape, Some(final_path)))
+    }
+
+    fn open_verified(
+        &self,
+        access: PathAccess,
+        authorized: AuthorizedPath,
+        file: File,
+    ) -> Result<OpenedObject, PathPolicyError> {
+        let verified = self.verify_opened(access, &file, None)?;
+        // The object actually opened must be the object that was
+        // authorized: same final path as the resolved candidate.
+        // (An in-root symlink resolves to its target in `resolved`,
+        // so legitimate links still match.)
+        let same = if cfg!(windows) {
+            verified
+                .final_path
+                .display()
+                .to_string()
+                .eq_ignore_ascii_case(&authorized.resolved.display().to_string())
         } else {
-            Err(PathPolicyError {
-                kind: PathDenyKind::LinkEscape,
+            verified.final_path == authorized.resolved
+        };
+        if !same {
+            return Err(PathPolicyError {
+                kind: PathDenyKind::ObjectMismatch,
                 access,
                 requested: authorized.decision.requested.clone(),
-                resolved: decision.resolved,
-            })
+                resolved: Some(verified.final_path),
+            });
         }
+        Ok(OpenedObject {
+            file,
+            identity: verified.identity,
+            final_path: verified.final_path,
+            matched_root: verified.matched_root,
+            access,
+        })
+    }
+
+    /// Authorize + open for reading; the returned handle is the
+    /// verified object. Denied before any byte is read.
+    pub fn open_read(&self, candidate: &Path) -> Result<OpenedObject, PathPolicyError> {
+        let authorized = self.check_read(candidate)?;
+        let file = File::open(&authorized.resolved).map_err(|_| PathPolicyError {
+            kind: PathDenyKind::Io,
+            access: PathAccess::Read,
+            requested: candidate.display().to_string(),
+            resolved: Some(authorized.resolved.clone()),
+        })?;
+        self.open_verified(PathAccess::Read, authorized, file)
+    }
+
+    /// Authorize + open a directory for `access` (listing / upload
+    /// destination). The directory object is verified like a file.
+    pub fn open_dir(
+        &self,
+        access: PathAccess,
+        candidate: &Path,
+    ) -> Result<OpenedObject, PathPolicyError> {
+        let authorized = self.check(access, candidate)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS: required to open a directory.
+            options.custom_flags(0x0200_0000);
+        }
+        let file = options
+            .open(&authorized.resolved)
+            .map_err(|_| PathPolicyError {
+                kind: PathDenyKind::Io,
+                access,
+                requested: candidate.display().to_string(),
+                resolved: Some(authorized.resolved.clone()),
+            })?;
+        if !file.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+            return Err(PathPolicyError {
+                kind: PathDenyKind::Io,
+                access,
+                requested: candidate.display().to_string(),
+                resolved: Some(authorized.resolved.clone()),
+            });
+        }
+        self.open_verified(access, authorized, file)
+    }
+
+    /// Authorize + open for writing, creating the file if needed.
+    /// Never truncates before verification: a pre-planted symlink
+    /// to outside the write roots is denied with the outside file
+    /// untouched. Callers size/truncate via the verified handle.
+    pub fn open_write_file(&self, candidate: &Path) -> Result<OpenedObject, PathPolicyError> {
+        let authorized = self.check_write(candidate)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&authorized.resolved)
+            .map_err(|_| PathPolicyError {
+                kind: PathDenyKind::Io,
+                access: PathAccess::Write,
+                requested: candidate.display().to_string(),
+                resolved: Some(authorized.resolved.clone()),
+            })?;
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err(PathPolicyError {
+                kind: PathDenyKind::ObjectMismatch,
+                access: PathAccess::Write,
+                requested: candidate.display().to_string(),
+                resolved: Some(authorized.resolved.clone()),
+            });
+        }
+        self.open_verified(PathAccess::Write, authorized, file)
+    }
+}
+
+/// Identity of an open handle's object.
+fn handle_identity(file: &File) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        file.metadata().ok().and_then(|m| identity_of(&m))
+    }
+    #[cfg(windows)]
+    {
+        windows_handle::identity(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// Final path of an open handle's object, from the OS — never from
+/// a caller string. `None` (fail-closed) when unavailable or when
+/// the object has been unlinked.
+fn handle_final_path(file: &File) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        let text = link.to_string_lossy();
+        // An unlinked-but-open object reads back as "<path> (deleted)".
+        if text.ends_with(" (deleted)") {
+            return None;
+        }
+        Some(link)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // No portable std final-path API on other Unixes; fail
+        // closed rather than claim object verification.
+        let _ = file;
+        None
+    }
+    #[cfg(windows)]
+    {
+        windows_handle::final_path(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// Windows handle queries via direct FFI (no new dependency).
+/// **Unverified**: never compiled or run on Windows yet (P0-14);
+/// the Linux path is the tested one.
+#[cfg(windows)]
+mod windows_handle {
+    use super::FileIdentity;
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            handle: *mut std::ffi::c_void,
+            buffer: *mut u16,
+            buffer_len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    pub fn identity(file: &File) -> Option<FileIdentity> {
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle is a live File handle; info is a valid
+        // out-pointer of the documented struct layout.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        Some(FileIdentity {
+            volume: u64::from(info.volume_serial_number),
+            index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+        })
+    }
+
+    pub fn final_path(file: &File) -> Option<PathBuf> {
+        let handle = file.as_raw_handle();
+        // SAFETY: null buffer + 0 length queries the required size.
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+        if needed == 0 || needed > 32_768 {
+            return None;
+        }
+        let mut buffer = vec![0u16; needed as usize];
+        // SAFETY: buffer holds `needed` u16s as queried above.
+        let written = unsafe { GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), needed, 0) };
+        if written == 0 || written >= needed {
+            return None;
+        }
+        buffer.truncate(written as usize);
+        let text = OsString::from_wide(&buffer).to_string_lossy().into_owned();
+        // Strip the extended-length prefix the API returns.
+        let stripped = text
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| text.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or(text);
+        Some(PathBuf::from(stripped))
     }
 }
 
@@ -566,6 +986,7 @@ fn kind_from_code(code: &str) -> PathDenyKind {
         "PATH_SHORT_NAME" => ShortName,
         "PATH_INVALID_COMPONENT" => InvalidComponent,
         "PATH_LINK_ESCAPE" => LinkEscape,
+        "PATH_OBJECT_MISMATCH" => ObjectMismatch,
         "PATH_INVALID_ROOT" => InvalidRoot,
         "PATH_IO" => Io,
         _ => NotAllowlisted,
@@ -855,5 +1276,112 @@ mod tests {
         assert!(fields
             .iter()
             .any(|(k, v)| *k == "deny_code" && v == "PATH_NOT_ALLOWLISTED"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opened_object_verified_and_read_write_separated() {
+        use std::io::Read;
+        let tree = TempTree::new("object");
+        let list = tree.allowlist();
+        // Legitimate read: handle pins the authorized object.
+        let mut opened = list
+            .open_read(&tree.base.join("read/sub/file.txt"))
+            .unwrap();
+        let mut text = String::new();
+        opened.file_mut().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hi");
+        assert_eq!(
+            opened.identity(),
+            identity_at(&tree.base.join("read/sub/file.txt")).unwrap()
+        );
+        // Read root never grants a write open and vice versa.
+        assert_eq!(
+            list.open_write_file(&tree.base.join("read/sub/file.txt"))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::NotAllowlisted
+        );
+        fs::write(tree.base.join("write/only.bin"), b"w").unwrap();
+        assert_eq!(
+            list.open_read(&tree.base.join("write/only.bin"))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::NotAllowlisted
+        );
+        // Outside / traversal denied at open, not just at check.
+        assert!(list
+            .open_read(&tree.base.join("outside/secret.txt"))
+            .is_err());
+        assert!(list
+            .open_read(&tree.base.join("read/../outside/secret.txt"))
+            .is_err());
+        // Directory object opens and verifies.
+        let dir = list
+            .open_dir(PathAccess::Read, &tree.base.join("read/sub"))
+            .unwrap();
+        assert!(dir.file().metadata().unwrap().is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opened_object_symlink_escape_and_planted_link_denied() {
+        let tree = TempTree::new("object-link");
+        let list = tree.allowlist();
+        std::os::unix::fs::symlink(
+            tree.base.join("outside/secret.txt"),
+            tree.base.join("read/escape.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            list.open_read(&tree.base.join("read/escape.txt"))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::LinkEscape
+        );
+        // Pre-planted write symlink to outside: denied and the
+        // outside file is untouched (no truncate before verify).
+        std::os::unix::fs::symlink(
+            tree.base.join("outside/secret.txt"),
+            tree.base.join("write/planted.bin"),
+        )
+        .unwrap();
+        assert!(list
+            .open_write_file(&tree.base.join("write/planted.bin"))
+            .is_err());
+        assert_eq!(
+            fs::read(tree.base.join("outside/secret.txt")).unwrap(),
+            b"no"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opened_object_replaced_or_unlinked_after_check_denied() {
+        let tree = TempTree::new("object-swap");
+        let list = tree.allowlist();
+        let path = tree.base.join("read/sub/file.txt");
+        let opened = list.open_read(&path).unwrap();
+        let identity = opened.identity();
+        // Swap the object after authorization: path now names a
+        // different file (still inside the root). Re-verification
+        // must deny — the authorized object is no longer there.
+        fs::rename(&path, tree.base.join("read/sub/orig.txt")).unwrap();
+        fs::write(&path, b"swapped").unwrap();
+        assert_eq!(
+            list.verify_opened_at(PathAccess::Read, opened.file(), Some(identity), Some(&path))
+                .unwrap_err()
+                .kind,
+            PathDenyKind::ObjectMismatch
+        );
+        // Unlink: final path is "(deleted)" — denied, fail-closed.
+        fs::remove_file(tree.base.join("read/sub/orig.txt")).unwrap();
+        assert!(list
+            .verify_opened_at(PathAccess::Read, opened.file(), Some(identity), Some(&path))
+            .is_err());
+        // A fresh open of the swapped-in file is a new authorization
+        // of a different identity, never confused with the old one.
+        let reopened = list.open_read(&path).unwrap();
+        assert_ne!(reopened.identity(), identity);
     }
 }

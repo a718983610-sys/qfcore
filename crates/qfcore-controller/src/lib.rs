@@ -907,8 +907,8 @@ impl FileChannel {
                 // different file under a resume request is refused.
                 match recv.manifest() {
                     Some(existing)
-                        if existing.file_sha256 == manifest.file_sha256
-                            && existing.file_len == manifest.file_len => {}
+                        if existing.content_identity_sha256()
+                            == manifest.content_identity_sha256() => {}
                     Some(_) => {
                         return Err(ControllerError::decode(
                             "agent sent a different manifest than the resume state",

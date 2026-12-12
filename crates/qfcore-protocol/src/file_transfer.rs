@@ -57,14 +57,19 @@
 //! SHA-256 matches the manifest; the rename is atomic within one
 //! directory, so the destination never observes a partial file.
 //!
-//! Path authorization (P0-3): use [`FileReceiver::new_authorized`]
-//! / [`Manifest::from_file_authorized`] with a
-//! [`crate::path_policy::PathAllowlist`] — the destination / source
-//! must resolve inside an allow-listed root or construction is
-//! denied before any file is created. The unauthenticated
-//! constructors remain for model tests only. Capability
-//! (`file.read` / `file.write`) checks stay with the session layer
-//! (`authorization.rs`); both gates are required.
+//! Path authorization (P0-3 + P0-16): use
+//! [`FileReceiver::new_authorized`] /
+//! [`Manifest::from_file_authorized`] with a
+//! [`crate::path_policy::PathAllowlist`] — destination / source
+//! objects are opened through the allow-list and the opened
+//! object's final path + identity verified before any byte moves;
+//! chunk writes, resume re-verification and finish/rename
+//! re-verify. The unauthenticated constructors remain for model
+//! tests only. Capability (`file.read` / `file.write`) checks stay
+//! with the session layer (`authorization.rs`); both gates are
+//! required. Resume identity binding (P0-17) lives in the agent
+//! file service; [`FileReceiver::reverify_confirmed`] is the
+//! receiver-side half (confirmed bits are re-hashed on resume).
 
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -418,9 +423,20 @@ impl Manifest {
     /// buffers (bounded memory regardless of file size). The manifest
     /// `file_name` is the caller-supplied bare name, validated here;
     /// it is never derived from the on-disk path.
+    /// Unauthenticated: model tests only — production paths use
+    /// [`Self::from_file_authorized`] (object-verified open).
     pub fn from_file(path: &Path, file_name: &str) -> FileTransferResult<Self> {
         validate_file_name(file_name)?;
         let mut file = File::open(path)?;
+        Self::from_opened_file(&mut file, file_name)
+    }
+
+    /// Build a manifest by streaming an already-open file handle.
+    /// The handle must already be the authorized object (see
+    /// `path_policy::OpenedObject`); this never re-opens by path.
+    pub fn from_opened_file(file: &mut File, file_name: &str) -> FileTransferResult<Self> {
+        validate_file_name(file_name)?;
+        file.seek(SeekFrom::Start(0))?;
         let metadata = file.metadata()?;
         let file_len = metadata.len();
         let expected_count = chunk_count_for_len(file_len).ok_or_else(|| {
@@ -457,18 +473,43 @@ impl Manifest {
         )
     }
 
-    /// [`Self::from_file`] gated by the P0-3 read allow-list: the
-    /// source path must resolve inside a read root before the file
-    /// is opened.
+    /// [`Self::from_file`] gated by the read allow-list with
+    /// opened-object verification (P0-16): the source is opened
+    /// through the allow-list, the opened object's final path and
+    /// identity are verified before hashing, hashing streams the
+    /// verified handle (never re-opens by path), and the object is
+    /// re-verified afterwards so a mid-hash swap is denied rather
+    /// than manifested.
     pub fn from_file_authorized(
         path: &Path,
         file_name: &str,
         allowlist: &crate::path_policy::PathAllowlist,
     ) -> FileTransferResult<Self> {
-        let authorized = allowlist
-            .check_read(path)
+        let mut opened = allowlist
+            .open_read(path)
             .map_err(|e| FileTransferError::PathDenied(e.code()))?;
-        Self::from_file(&authorized.resolved, file_name)
+        let identity = opened.identity();
+        let manifest = Self::from_opened_file(opened.file_mut(), file_name)?;
+        allowlist
+            .verify_opened(
+                crate::path_policy::PathAccess::Read,
+                opened.file(),
+                Some(identity),
+            )
+            .map_err(|e| FileTransferError::PathDenied(e.code()))?;
+        Ok(manifest)
+    }
+
+    /// SHA-256 binding the manifest's *content* identity: file
+    /// name, length, whole-file hash and every chunk hash/length
+    /// (the encoding with `transfer_id` zeroed). Resume contexts
+    /// bind to this so a different manifest under the same
+    /// transfer id — or the same id re-pointed at another file —
+    /// is detected (P0-17).
+    pub fn content_identity_sha256(&self) -> [u8; 32] {
+        let mut probe = self.clone();
+        probe.transfer_id = [0u8; 16];
+        sha256_of(&probe.encode())
     }
 
     /// Number of chunks in this manifest.
@@ -695,6 +736,18 @@ impl ConfirmedBitmap {
         true
     }
 
+    /// Un-mark chunk `index` (resume re-verification found the
+    /// stored bytes do not match the manifest: a confirmed bit is
+    /// a claim, not proof, until re-hashed).
+    pub fn clear(&mut self, index: u32) -> bool {
+        if index >= self.total {
+            return false;
+        }
+        let byte = &mut self.bits[(index / 8) as usize];
+        *byte &= !(1 << (index % 8));
+        true
+    }
+
     /// Whether chunk `index` is confirmed.
     pub fn is_confirmed(&self, index: u32) -> bool {
         if index >= self.total {
@@ -783,6 +836,17 @@ pub fn read_chunk_at(file: &mut File, file_len: u64, index: u32) -> FileTransfer
 /// atomically renames it to the final name. Cancelling (or dropping
 /// an unfinished receiver) removes the temp file, so no half-written
 /// file ever remains at the destination.
+/// Object authorization captured at receiver construction (P0-16).
+/// Present only for [`FileReceiver::new_authorized`]; every later
+/// step (chunk write, resume re-verify, finish/rename, cancel)
+/// re-checks the temp object and destination directory against it.
+struct ReceiverAuthorization {
+    allowlist: crate::path_policy::PathAllowlist,
+    dest_dir: PathBuf,
+    dest_dir_identity: crate::path_policy::FileIdentity,
+    temp_identity: crate::path_policy::FileIdentity,
+}
+
 pub struct FileReceiver {
     manifest: Manifest,
     temp_path: PathBuf,
@@ -791,6 +855,7 @@ pub struct FileReceiver {
     bitmap: ConfirmedBitmap,
     cancelled: bool,
     finished: bool,
+    authorization: Option<ReceiverAuthorization>,
 }
 
 impl FileReceiver {
@@ -810,7 +875,12 @@ impl FileReceiver {
             manifest.file_name,
             manifest.transfer_id_hex()
         ));
-        let mut file = File::create(&temp_path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)?;
         // Pre-size the temp file so a short write can never be
         // mistaken for a complete chunk region; sparse on most
         // filesystems, and the final hash check still governs.
@@ -824,13 +894,18 @@ impl FileReceiver {
             file: Some(file),
             cancelled: false,
             finished: false,
+            authorization: None,
         })
     }
 
-    /// [`Self::new`] gated by the P0-3 write allow-list: the final
-    /// destination (`dest_dir` + manifest `file_name`) must resolve
-    /// inside a write root before any temp file is created, so a
-    /// denied transfer has no file side effects (§9.3).
+    /// [`Self::new`] gated by the write allow-list with
+    /// opened-object verification (P0-16): the destination
+    /// directory object and the created temp object are verified
+    /// (final path inside a write root, identity recorded) before
+    /// the temp file is sized; a pre-planted symlink at the temp
+    /// or final name pointing outside is denied with no write to
+    /// the outside file. A denied transfer has no file side
+    /// effects (§9.3).
     pub fn new_authorized(
         manifest: Manifest,
         dest_dir: &Path,
@@ -846,7 +921,82 @@ impl FileReceiver {
             .parent()
             .ok_or(FileTransferError::PathDenied("PATH_NOT_ALLOWLISTED"))?
             .to_path_buf();
-        Self::new(manifest, &authorized_dir)
+        let dir_object = allowlist
+            .open_dir(crate::path_policy::PathAccess::Write, &authorized_dir)
+            .map_err(|e| FileTransferError::PathDenied(e.code()))?;
+        let final_path = authorized.resolved.clone();
+        let temp_path = authorized_dir.join(format!(
+            ".{}.part-{}",
+            manifest.file_name,
+            manifest.transfer_id_hex()
+        ));
+        let mut temp_object = allowlist
+            .open_write_file(&temp_path)
+            .map_err(|e| FileTransferError::PathDenied(e.code()))?;
+        // Verified object only from here: size via the handle.
+        temp_object.file_mut().set_len(manifest.file_len)?;
+        temp_object.file_mut().seek(SeekFrom::Start(0))?;
+        let authorization = ReceiverAuthorization {
+            allowlist: allowlist.clone(),
+            dest_dir: authorized_dir,
+            dest_dir_identity: dir_object.identity(),
+            temp_identity: temp_object.identity(),
+        };
+        Ok(Self {
+            bitmap: ConfirmedBitmap::new(manifest.chunk_count()),
+            manifest,
+            temp_path,
+            final_path,
+            file: Some(temp_object.into_file()),
+            cancelled: false,
+            finished: false,
+            authorization: Some(authorization),
+        })
+    }
+
+    /// Re-verify the temp object (and destination directory) is
+    /// still the authorized object. No-op for unauthenticated
+    /// model-test receivers.
+    fn verify_objects(&self) -> FileTransferResult<()> {
+        let Some(auth) = &self.authorization else {
+            return Ok(());
+        };
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| FileTransferError::Io("receiver file handle is gone".to_string()))?;
+        auth.allowlist
+            .verify_opened_at(
+                crate::path_policy::PathAccess::Write,
+                file,
+                Some(auth.temp_identity),
+                Some(&self.temp_path),
+            )
+            .map_err(|e| FileTransferError::PathDenied(e.code()))?;
+        // Destination directory must still be the same object: a
+        // swapped directory would redirect the final rename.
+        match crate::path_policy::identity_at(&auth.dest_dir) {
+            Some(identity) if identity == auth.dest_dir_identity => Ok(()),
+            _ => Err(FileTransferError::PathDenied("PATH_OBJECT_MISMATCH")),
+        }
+    }
+
+    /// Destination directory + temp/final identities captured at
+    /// construction (authorized receivers only).
+    pub fn authorized_target(
+        &self,
+    ) -> Option<(
+        &Path,
+        crate::path_policy::FileIdentity,
+        crate::path_policy::FileIdentity,
+    )> {
+        self.authorization.as_ref().map(|auth| {
+            (
+                auth.dest_dir.as_path(),
+                auth.dest_dir_identity,
+                auth.temp_identity,
+            )
+        })
     }
 
     /// The manifest this receiver is fulfilling.
@@ -913,6 +1063,8 @@ impl FileReceiver {
         if self.bitmap.is_confirmed(index) {
             return Ok(false);
         }
+        // Object re-verification before any byte lands (P0-16).
+        self.verify_objects()?;
         let file = self
             .file
             .as_mut()
@@ -924,15 +1076,65 @@ impl FileReceiver {
         Ok(true)
     }
 
+    /// Resume re-verification (P0-17): a confirmed bit is a claim,
+    /// not proof. Re-read every confirmed chunk from the temp
+    /// object and re-hash it; chunks that no longer match are
+    /// un-confirmed so resume re-requests them instead of
+    /// impersonating verified data. Returns invalidated indices.
+    pub fn reverify_confirmed(&mut self) -> FileTransferResult<Vec<u32>> {
+        if self.cancelled {
+            return Err(FileTransferError::Cancelled);
+        }
+        if self.finished {
+            return Err(FileTransferError::AlreadyFinished);
+        }
+        self.verify_objects()?;
+        let mut invalidated = Vec::new();
+        for index in 0..self.manifest.chunk_count() {
+            if !self.bitmap.is_confirmed(index) {
+                continue;
+            }
+            let entry = self.manifest.chunks[index as usize];
+            let mut buf = vec![0u8; entry.len as usize];
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| FileTransferError::Io("receiver file handle is gone".to_string()))?;
+            file.seek(SeekFrom::Start(u64::from(index) * CHUNK_SIZE as u64))?;
+            let ok = file.read_exact(&mut buf).is_ok() && sha256_of(&buf) == entry.sha256;
+            if !ok {
+                self.bitmap.clear(index);
+                invalidated.push(index);
+            }
+        }
+        Ok(invalidated)
+    }
+
     /// Cancel the transfer immediately: further writes are refused
-    /// and the temp file is removed. Idempotent.
+    /// and the temp file is removed. Idempotent. For authorized
+    /// receivers the temp path is removed only while it still
+    /// names the authorized temp object — a swapped-in file is
+    /// never deleted by cancel.
     pub fn cancel(&mut self) {
         if self.finished {
             return;
         }
         self.cancelled = true;
         self.file = None;
-        let _ = std::fs::remove_file(&self.temp_path);
+        self.remove_temp_if_ours();
+    }
+
+    fn remove_temp_if_ours(&self) {
+        match &self.authorization {
+            Some(auth) => {
+                if crate::path_policy::identity_at(&self.temp_path) == Some(auth.temp_identity) {
+                    let _ = std::fs::remove_file(&self.temp_path);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.temp_path);
+            }
+        }
     }
 
     /// Finish the transfer: requires every chunk confirmed, then
@@ -953,18 +1155,53 @@ impl FileReceiver {
         if confirmed != total {
             return Err(FileTransferError::IncompleteTransfer { confirmed, total });
         }
-        // Drop the write handle before re-reading (and before the
-        // rename on Windows-style semantics); the temp file stays.
-        self.file = None;
-        let actual = stream_file_sha256(&self.temp_path)?;
+        // Object re-verification before the rename (P0-16): temp
+        // object and destination directory must still be the
+        // authorized objects.
+        self.verify_objects()?;
+        // Hash through the verified handle, never by re-opening
+        // the path (a path swap must not substitute hashed bytes).
+        let actual = {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| FileTransferError::Io("receiver file handle is gone".to_string()))?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; CHUNK_SIZE];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            digest
+        };
         if actual != self.manifest.file_sha256 {
-            let _ = std::fs::remove_file(&self.temp_path);
+            self.file = None;
+            self.remove_temp_if_ours();
             return Err(FileTransferError::FileHashMismatch {
                 expected_hex: sha256_hex(&self.manifest.file_sha256),
                 actual_hex: sha256_hex(&actual),
             });
         }
+        // Drop the write handle before the rename (Windows-style
+        // semantics); the temp object identity is re-checked at
+        // the final path immediately after.
+        self.file = None;
         std::fs::rename(&self.temp_path, &self.final_path)?;
+        if let Some(auth) = &self.authorization {
+            // The object now at the final path must be the verified
+            // temp object. On mismatch we report and leave the file
+            // in place: deleting a possibly foreign object would be
+            // worse than leaving it for the owner to inspect.
+            if crate::path_policy::identity_at(&self.final_path) != Some(auth.temp_identity) {
+                self.cancelled = true;
+                return Err(FileTransferError::PathDenied("PATH_OBJECT_MISMATCH"));
+            }
+        }
         self.finished = true;
         Ok(actual)
     }
@@ -973,7 +1210,7 @@ impl FileReceiver {
 impl Drop for FileReceiver {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = std::fs::remove_file(&self.temp_path);
+            self.remove_temp_if_ours();
         }
     }
 }
@@ -1309,5 +1546,106 @@ mod tests {
         assert!(validate_file_name("NUL.txt").is_err());
         assert!(validate_file_name("file.txt:hidden").is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authorized_receiver_planted_temp_symlink_denied_outside_untouched() {
+        use crate::path_policy::PathAllowlist;
+        let base = std::env::temp_dir().join(format!("qfcore-p016-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim.bin"), b"victim").unwrap();
+        let allowlist = PathAllowlist::new(&[], std::slice::from_ref(&inside)).unwrap();
+        let data = pattern_bytes(100);
+        let manifest = manifest_for(&data, "ok.bin");
+        // Attacker pre-plants the temp name as a symlink outside.
+        let temp_name = format!(".ok.bin.part-{}", manifest.transfer_id_hex());
+        std::os::unix::fs::symlink(outside.join("victim.bin"), inside.join(&temp_name)).unwrap();
+        assert!(matches!(
+            FileReceiver::new_authorized(manifest, &inside, &allowlist),
+            Err(FileTransferError::PathDenied(_))
+        ));
+        assert_eq!(
+            std::fs::read(outside.join("victim.bin")).unwrap(),
+            b"victim",
+            "outside file must not be truncated or written"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authorized_receiver_swapped_temp_object_denied_at_finish() {
+        use crate::path_policy::PathAllowlist;
+        let base = std::env::temp_dir().join(format!("qfcore-p016-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let inside = base.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let allowlist = PathAllowlist::new(&[], std::slice::from_ref(&inside)).unwrap();
+        let data = pattern_bytes(70_000);
+        let manifest = manifest_for(&data, "swap.bin");
+        let mut receiver = FileReceiver::new_authorized(manifest, &inside, &allowlist).unwrap();
+        for index in 0..3u32 {
+            let start = index as usize * CHUNK_SIZE;
+            let end = (start + CHUNK_SIZE).min(data.len());
+            receiver.write_chunk(index, &data[start..end]).unwrap();
+        }
+        // Swap the temp object for a different in-root file after
+        // all chunks confirmed: finish must deny, final must not
+        // appear, and the swapped-in file must not be deleted.
+        let temp_path = receiver.temp_path().to_path_buf();
+        std::fs::rename(&temp_path, inside.join("orig.part")).unwrap();
+        std::fs::write(&temp_path, b"attacker").unwrap();
+        assert!(matches!(
+            receiver.finish(),
+            Err(FileTransferError::PathDenied("PATH_OBJECT_MISMATCH"))
+        ));
+        assert!(!inside.join("swap.bin").exists());
+        assert_eq!(std::fs::read(&temp_path).unwrap(), b"attacker");
+        drop(receiver);
+        assert_eq!(
+            std::fs::read(&temp_path).unwrap(),
+            b"attacker",
+            "drop must not delete a swapped-in foreign file"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reverify_confirmed_invalidates_tampered_chunk() {
+        let dir = std::env::temp_dir().join(format!("qfcore-p017-reverify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = pattern_bytes(70_000);
+        let manifest = manifest_for(&data, "reverify.bin");
+        let mut receiver = FileReceiver::new(manifest, &dir).unwrap();
+        receiver.write_chunk(0, &data[..CHUNK_SIZE]).unwrap();
+        receiver
+            .write_chunk(1, &data[CHUNK_SIZE..2 * CHUNK_SIZE])
+            .unwrap();
+        assert_eq!(receiver.reverify_confirmed().unwrap(), Vec::<u32>::new());
+        // Tamper with stored chunk 1 behind the receiver's back:
+        // the confirmed bit must not impersonate verified data.
+        {
+            let mut raw = std::fs::OpenOptions::new()
+                .write(true)
+                .open(receiver.temp_path())
+                .unwrap();
+            raw.seek(SeekFrom::Start(CHUNK_SIZE as u64)).unwrap();
+            raw.write_all(b"XXXX").unwrap();
+        }
+        assert_eq!(receiver.reverify_confirmed().unwrap(), vec![1]);
+        assert!(!receiver.confirmed().is_confirmed(1));
+        assert!(receiver.confirmed().is_confirmed(0));
+        // Re-sending the real chunk re-confirms it.
+        receiver
+            .write_chunk(1, &data[CHUNK_SIZE..2 * CHUNK_SIZE])
+            .unwrap();
+        assert!(receiver.confirmed().is_confirmed(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

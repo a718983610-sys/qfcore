@@ -22,7 +22,9 @@ use crate::capture::DisplayId;
 use crate::capture::{CaptureBackend, FrameRateLimiter};
 use crate::codec::{EncodedFrame, FrameEncoder};
 use crate::error::{AgentError, AgentResult};
-use crate::files::{FileRequest, FileResponse, FileService, PathPolicy};
+use crate::files::{
+    validate_download_resume, FileRequest, FileResponse, FileService, PathPolicy, TransferContext,
+};
 use crate::input::{InputBackend, InputEvent, InputGate, KeyCode, MouseButton, SequencedInput};
 use crate::privacy::{PrivacyLock, ScreenPowerBackend};
 
@@ -226,10 +228,18 @@ where
             gate.close();
         }
         self.gate = None;
+        // All transfer contexts terminate with the session (P0-17).
+        self.files.clear_session_context();
         self.input.release_all()?;
         self.privacy.on_session_end()?;
         self.state = AgentState::Registered;
         Ok(())
+    }
+
+    /// Agent shutdown: terminate every transfer context (temp
+    /// files removed, ids tombstoned) before exit.
+    pub fn shutdown_files(&mut self) {
+        self.files.shutdown();
     }
 
     /// One desktop-loop tick: capture (rate-limited) → encode.
@@ -280,6 +290,10 @@ where
     /// The privacy lock stays as-is (panel remains off) until the
     /// session is recovered or ended.
     pub fn on_transport_lost(&mut self) -> u64 {
+        // Transfers bind session+generation: transport loss
+        // terminates them; recovery (generation+1) starts fresh
+        // transfer ids, never resumes the old contexts (P0-17).
+        self.files.clear_session_context();
         let dropped = match self.gate.as_mut() {
             Some(gate) => gate.on_transport_lost(),
             None => 0,
@@ -318,6 +332,7 @@ where
             gate.close();
         }
         self.gate = None;
+        self.files.clear_session_context();
         self.input.release_all()?;
         self.privacy.on_session_end()?;
         self.state = AgentState::Registered;
@@ -421,8 +436,8 @@ impl HandshakeChannel for HandshakeInboxChannel {
 }
 
 struct ActiveSession {
-    #[allow(dead_code)] // retained for audit/logging of the active session
     session_id: [u8; 16],
+    account_id: String,
     generation: u64,
     granted: Vec<Capability>,
     authorized: bool,
@@ -519,6 +534,18 @@ where
                     if let Ok(granted) = rx.try_recv() {
                         session_state.authorized = true;
                         session_state.granted = granted;
+                        // File transfers bind to this authorized
+                        // session context (P0-17); nothing file-
+                        // related may run before this point.
+                        let device_id = agent.config().device_id.clone();
+                        agent.files_mut().set_session_context(TransferContext {
+                            account_id: session_state.account_id.clone(),
+                            device_id,
+                            session_id: session_state.session_id,
+                            generation: session_state.generation,
+                            can_read: session_state.granted.contains(&Capability::FileRead),
+                            can_write: session_state.granted.contains(&Capability::FileWrite),
+                        });
                     }
                 }
             }
@@ -749,14 +776,20 @@ async fn handle_offer<C, I, E, S, P>(
 {
     let parsed = (|| {
         let session_id = reader.fixed::<16>()?;
-        let _account_id = reader.str()?;
+        let account_id = reader.str()?;
         let generation = reader.u64()?;
         let granted = reader.capabilities()?;
         let lock_required = reader.bool()?;
         reader.finish()?;
-        Ok::<_, qfcore_session::wire::WireError>((session_id, generation, granted, lock_required))
+        Ok::<_, qfcore_session::wire::WireError>((
+            session_id,
+            account_id,
+            generation,
+            granted,
+            lock_required,
+        ))
     })();
-    let Ok((session_id, generation, granted, lock_required)) = parsed else {
+    let Ok((session_id, account_id, generation, granted, lock_required)) = parsed else {
         return;
     };
 
@@ -822,6 +855,7 @@ async fn handle_offer<C, I, E, S, P>(
 
     *active = Some(ActiveSession {
         session_id,
+        account_id,
         generation,
         granted,
         authorized: false,
@@ -1034,25 +1068,51 @@ async fn handle_file_message<C, I, E, S, P>(
                     return;
                 }
             };
-            // Resume: if the controller presented the same manifest
-            // plus a confirmed bitmap, send only missing chunks.
+            // Resume (P0-17): a presented manifest+bitmap is a
+            // claim bound to this source object's manifest content
+            // identity. Mismatch is an error, never a silent full
+            // download under a false resume claim.
             let mut confirmed: Vec<bool> = vec![false; manifest.chunk_count() as usize];
-            if let (Some(manifest_bytes), Some(bitmap_bytes)) = (resume_manifest, resume_bitmap) {
-                if let Ok(presented) =
-                    qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes)
-                {
-                    if presented.transfer_id == manifest.transfer_id
-                        || (presented.file_sha256 == manifest.file_sha256
-                            && presented.file_len == manifest.file_len)
-                    {
-                        if let Ok(bitmap) =
-                            qfcore_protocol::file_transfer::ConfirmedBitmap::decode(&bitmap_bytes)
-                        {
-                            for index in 0..manifest.chunk_count() {
-                                confirmed[index as usize] = bitmap.is_confirmed(index);
+            match (resume_manifest, resume_bitmap) {
+                (Some(manifest_bytes), Some(bitmap_bytes)) => {
+                    let presented =
+                        match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
+                            Ok(presented) => presented,
+                            Err(e) => {
+                                send_error(file_send, "FILE", &e.to_string()).await;
+                                agent.files_mut().finish_download(manifest.transfer_id);
+                                return;
                             }
+                        };
+                    let bitmap = match qfcore_protocol::file_transfer::ConfirmedBitmap::decode(
+                        &bitmap_bytes,
+                    ) {
+                        Ok(bitmap) => bitmap,
+                        Err(e) => {
+                            send_error(file_send, "FILE", &e.to_string()).await;
+                            agent.files_mut().finish_download(manifest.transfer_id);
+                            return;
+                        }
+                    };
+                    match validate_download_resume(&presented, &bitmap, &manifest) {
+                        Ok(flags) => confirmed = flags,
+                        Err(e) => {
+                            send_error(file_send, e.reason(), &e.to_string()).await;
+                            agent.files_mut().finish_download(manifest.transfer_id);
+                            return;
                         }
                     }
+                }
+                (None, None) => {}
+                _ => {
+                    send_error(
+                        file_send,
+                        "FILE",
+                        "download resume needs both manifest and bitmap",
+                    )
+                    .await;
+                    agent.files_mut().finish_download(manifest.transfer_id);
+                    return;
                 }
             }
             let mut w = Writer::new(msg::FILE_MANIFEST);

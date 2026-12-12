@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use qfcore_agent::capture::DisplayId;
 use qfcore_agent::capture::{CaptureBackend, FrameRateLimiter, MockCaptureBackend};
 use qfcore_agent::codec::{DiffRleDecoder, DiffRleEncoder};
-use qfcore_agent::files::{AllowlistPathPolicy, FileRequest, FileResponse, FileService};
+use qfcore_agent::files::{
+    AllowlistPathPolicy, FileRequest, FileResponse, FileService, TransferContext,
+};
 use qfcore_agent::input::{InputEvent, KeyCode, MockInputBackend, MouseButton, SequencedInput};
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock, PrivacyState};
 use qfcore_agent::{Agent, AgentConfig, AgentState};
@@ -19,6 +21,17 @@ fn temp_root(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp root");
     dir
+}
+
+fn test_context(session: u8, generation: u64) -> TransferContext {
+    TransferContext {
+        account_id: "acct-1".into(),
+        device_id: "test-device".into(),
+        session_id: [session; 16],
+        generation,
+        can_read: true,
+        can_write: true,
+    }
 }
 
 fn make_agent(
@@ -286,6 +299,7 @@ fn file_round_trip_list_download_upload_resume() {
     let mut service = FileService::new(
         AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
     );
+    service.set_session_context(test_context(1, 1));
 
     // List.
     match service
@@ -412,6 +426,7 @@ fn path_traversal_and_symlink_escape_rejected() {
     let mut service = FileService::new(
         AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
     );
+    service.set_session_context(test_context(1, 1));
     for evil in [
         "../outside/secret.txt",
         "sub/../../etc/passwd",
@@ -452,4 +467,184 @@ fn path_traversal_and_symlink_escape_rejected() {
             path: "./inside.txt".into(),
         })
         .is_ok());
+}
+
+#[test]
+fn file_service_requires_context_and_separates_read_write() {
+    let root = temp_root("ctx");
+    std::fs::write(root.join("a.txt"), b"hello").unwrap();
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
+    // No authorized session context: everything denied.
+    assert!(service
+        .handle(FileRequest::Download {
+            path: "a.txt".into()
+        })
+        .is_err());
+    // Read-only grant: download works, upload denied.
+    let mut ctx = test_context(1, 1);
+    ctx.can_write = false;
+    service.set_session_context(ctx);
+    assert!(service
+        .handle(FileRequest::Download {
+            path: "a.txt".into()
+        })
+        .is_ok());
+    let manifest = Manifest::build([21u8; 16], "up.bin", b"data").unwrap();
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest,
+            dest_dir: ".".into()
+        })
+        .is_err());
+}
+
+#[test]
+fn upload_resume_binding_mismatch_and_terminal_states_rejected() {
+    let root = temp_root("binding");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+    let manifest = Manifest::build([31u8; 16], "up.bin", &data).unwrap();
+    let chunk0 = data[..32_768].to_vec();
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
+    service.set_session_context(test_context(1, 1));
+    service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest.clone(),
+            dest_dir: "sub".into(),
+        })
+        .unwrap();
+    service
+        .handle(FileRequest::UploadChunk {
+            transfer_id: [31u8; 16],
+            index: 0,
+            data: chunk0,
+        })
+        .unwrap();
+    // Same binding resume: chunk 0 not re-asked (re-verified).
+    match service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest.clone(),
+            dest_dir: "sub".into(),
+        })
+        .unwrap()
+    {
+        FileResponse::UploadMissing(missing) => assert!(!missing.contains(&0)),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Changed target directory: resume refused, state untouched.
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest.clone(),
+            dest_dir: ".".into(),
+        })
+        .is_err());
+    // Changed manifest under same id: refused.
+    let other = Manifest::build([31u8; 16], "up.bin", b"different").unwrap();
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: other,
+            dest_dir: "sub".into(),
+        })
+        .is_err());
+    // Session change terminates the transfer: temp removed, and
+    // resuming the same id in the new session is refused.
+    service.set_session_context(test_context(2, 1));
+    assert_eq!(service.active_transfers(), 0);
+    assert!(!root.join("sub/up.bin").exists());
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest.clone(),
+            dest_dir: "sub".into(),
+        })
+        .is_err());
+    // Cancel is terminal too.
+    let manifest2 = Manifest::build([32u8; 16], "up2.bin", &data).unwrap();
+    service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest2.clone(),
+            dest_dir: "sub".into(),
+        })
+        .unwrap();
+    service
+        .handle(FileRequest::UploadCancel {
+            transfer_id: [32u8; 16],
+        })
+        .unwrap();
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest2,
+            dest_dir: "sub".into(),
+        })
+        .is_err());
+    // Revocation terminates and withdraws grants.
+    let manifest3 = Manifest::build([33u8; 16], "up3.bin", &data).unwrap();
+    service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest3.clone(),
+            dest_dir: "sub".into(),
+        })
+        .unwrap();
+    service.revoke_all();
+    assert_eq!(service.active_transfers(), 0);
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest3,
+            dest_dir: "sub".into(),
+        })
+        .is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_source_swapped_after_begin_denied() {
+    let root = temp_root("dl-swap");
+    std::fs::write(root.join("a.bin"), vec![7u8; 70_000]).unwrap();
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
+    service.set_session_context(test_context(1, 1));
+    let manifest = match service
+        .handle(FileRequest::Download {
+            path: "a.bin".into(),
+        })
+        .unwrap()
+    {
+        FileResponse::DownloadManifest(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(service.download_chunk(manifest.transfer_id, 0).is_ok());
+    // Replace the source object after authorization.
+    std::fs::rename(root.join("a.bin"), root.join("orig.bin")).unwrap();
+    std::fs::write(root.join("a.bin"), vec![9u8; 70_000]).unwrap();
+    assert!(service.download_chunk(manifest.transfer_id, 1).is_err());
+    assert_eq!(service.active_transfers(), 0, "transfer terminated");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn listing_does_not_disclose_escaping_symlink_metadata() {
+    let root = temp_root("list-link");
+    let outside = temp_root("list-outside");
+    std::fs::write(outside.join("secret.bin"), vec![1u8; 12345]).unwrap();
+    std::fs::write(root.join("inside.txt"), b"x").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.bin"), root.join("escape.bin")).unwrap();
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
+    service.set_session_context(test_context(1, 1));
+    match service
+        .handle(FileRequest::ListDir { path: ".".into() })
+        .unwrap()
+    {
+        FileResponse::Listing(entries) => {
+            let escape = entries.iter().find(|e| e.name == "escape.bin").unwrap();
+            assert!(!escape.is_dir);
+            assert_eq!(escape.len, 0, "outside length must not leak");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
