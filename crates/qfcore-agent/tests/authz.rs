@@ -233,6 +233,20 @@ fn stale_generation_denied_and_recovery_gated() {
         AuthzDeny::StaleGeneration
     );
     agent.on_recovered(2, 0).unwrap();
+    // New generation starts pending: the old handshake does not
+    // authorize it, so no frame pumps (seq-0 keyframe cannot be
+    // dropped ahead of the new decoder) and no input executes
+    // until the fresh handshake verifies (CI fix8).
+    assert_eq!(deny_of(agent.pump_frame(0)), AuthzDeny::NotAuthorized);
+    assert_eq!(
+        deny_of(agent.handle_input(key_input(2, 1), 0)),
+        AuthzDeny::NotAuthorized
+    );
+    agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
+    // First frame of the new generation is the seq-0 keyframe.
+    let frame = agent.pump_frame(0).unwrap().expect("keyframe");
+    assert!(frame.keyframe);
+    assert_eq!(frame.frame_seq, 0);
     assert_eq!(
         deny_of(agent.handle_input(key_input(1, 1), 0)),
         AuthzDeny::StaleGeneration

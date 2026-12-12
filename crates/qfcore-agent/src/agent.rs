@@ -666,6 +666,15 @@ where
             authz.generation = new_generation;
             authz.lease_deadline_ms =
                 now_ms.saturating_add(self.config.lease_duration.as_millis() as u64);
+            // The old generation's handshake does not authorize
+            // the new one: back to pending until the fresh
+            // credential handshake verifies (`mark_authorized`).
+            // Otherwise frames pump before the controller's new
+            // relay/decoder exist, the seq-0 keyframe is dropped
+            // from the bounded desktop queue, and the first delta
+            // arrives as a FrameGap (CI fix8).
+            authz.authorized = false;
+            authz.granted.clear();
         }
         self.encoder.reset();
         self.limiter.reset();

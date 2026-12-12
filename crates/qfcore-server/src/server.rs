@@ -475,7 +475,19 @@ impl Shared {
         }
     }
 
+    /// Terminal close decision: overrides a recoverable parking
+    /// decision already taken (clean close racing transport-loss
+    /// detection must release, never park until lease expiry).
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
+        self.teardown_session_inner(session_id, reason, true);
+    }
+
+    fn teardown_session_inner(
+        &self,
+        session_id: [u8; 16],
+        reason: &str,
+        override_recoverable: bool,
+    ) {
         let (cancel, device_id, notify_agent) = {
             let mut inner = self.inner.lock().expect("state mutex");
             inner.pending_offers.remove(&session_id);
@@ -510,6 +522,21 @@ impl Shared {
                         Some(session.agent_conn),
                     )
                 }
+                // Relay already draining after a transport-loss
+                // decision, but a terminal close decision arrived
+                // meanwhile (SESSION_CLOSE queued on the control
+                // channel behind the channel closures): cancel
+                // the parking so the supervisor releases instead.
+                Some(session)
+                    if override_recoverable
+                        && matches!(
+                            session.phase,
+                            SessionPhase::Closing | SessionPhase::Draining
+                        ) =>
+                {
+                    session.recoverable = false;
+                    (None, None, None)
+                }
                 _ => (None, None, None),
             }
         };
@@ -540,6 +567,20 @@ impl Shared {
     /// teardown when recovery is not possible (no relay yet,
     /// lease already expired, revoked).
     fn transport_lost_session(&self, session_id: [u8; 16]) {
+        // A decision is already taken (closing/draining/parked):
+        // a second transport-loss signal for the same loss (relay
+        // end + control-loop exit, in either order) must not
+        // release a session parked for recovery.
+        let already_decided = self
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.phase != SessionPhase::Active);
+        if already_decided {
+            return;
+        }
         let cancel = {
             let mut inner = self.inner.lock().expect("state mutex");
             let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
@@ -565,8 +606,38 @@ impl Shared {
                 let _ = cancel.send(Some("controller_transport_lost".to_owned()));
                 self.log("session_transport_lost", "recoverable until lease deadline");
             }
-            None => self.teardown_session(session_id, "controller_disconnected"),
+            // Not recoverable (or already decided): terminal
+            // teardown, but never override a parking decision
+            // already taken for this same transport loss.
+            None => self.teardown_session_inner(session_id, "controller_disconnected", false),
         }
+    }
+
+    /// Session bound to this connection, for SESSION_CLOSE
+    /// handling: the conn's active marker is cleared when a
+    /// session parks, but a SESSION_CLOSE queued behind the
+    /// channel closures must still find (and terminally close)
+    /// its session instead of leaving it parked (CI fix8).
+    fn session_for_conn(&self, conn: &Arc<ConnState>, agent_side: bool) -> Option<[u8; 16]> {
+        if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+            return Some(session_id);
+        }
+        self.inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .iter()
+            .find(|(_, s)| {
+                Arc::ptr_eq(
+                    if agent_side {
+                        &s.agent_conn
+                    } else {
+                        &s.controller_conn
+                    },
+                    conn,
+                )
+            })
+            .map(|(id, _)| *id)
     }
 
     fn is_recoverable(&self, session_id: [u8; 16]) -> bool {
@@ -1127,8 +1198,7 @@ async fn handle_agent(
                 }
             }
             msg::SESSION_CLOSE => {
-                let active = *conn.active_session.lock().expect("conn mutex");
-                if let Some(session_id) = active {
+                if let Some(session_id) = shared.session_for_conn(&conn, true) {
                     shared.teardown_session(session_id, "agent_closed");
                 }
             }
@@ -1447,8 +1517,7 @@ async fn handle_controller(
                 }
             }
             msg::SESSION_CLOSE => {
-                let active = *conn.active_session.lock().expect("conn mutex");
-                if let Some(session_id) = active {
+                if let Some(session_id) = shared.session_for_conn(&conn, false) {
                     shared.teardown_session(session_id, "controller_closed");
                 }
             }
@@ -2357,5 +2426,57 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("session never released after drain");
+    }
+
+    #[tokio::test]
+    async fn clean_close_overrides_parking_decision() {
+        // CI fix8 race: channel closures reach the relay before
+        // the queued SESSION_CLOSE reaches the control loop, so
+        // transport loss is decided first. The clean close must
+        // still win: no parking until lease expiry.
+        let handle = test_handle(0);
+        let (session_id, _agent_conn, controller_conn, ..) = insert_session(&handle, true);
+        handle.shared.transport_lost_session(session_id);
+        assert!(handle.shared.is_recoverable(session_id));
+        // SESSION_CLOSE arrives during drain: found via the conn
+        // even though parking would clear the active marker.
+        let found = handle.shared.session_for_conn(&controller_conn, false);
+        assert_eq!(found, Some(session_id));
+        handle
+            .shared
+            .teardown_session(session_id, "controller_closed");
+        assert!(
+            !handle.shared.is_recoverable(session_id),
+            "clean close cancels parking; supervisor releases"
+        );
+        assert!(
+            handle.shared.park_recoverable(session_id).is_none(),
+            "cancelled parking never parks"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn clean_close_after_park_releases_immediately() {
+        // SESSION_CLOSE processed only after the supervisor
+        // parked the session: marker cleared, but the close must
+        // still find and release the session at once.
+        let handle = test_handle(0);
+        let (session_id, _agent_conn, controller_conn, ..) = insert_session(&handle, true);
+        handle.shared.transport_lost_session(session_id);
+        assert!(handle.shared.park_recoverable(session_id).is_some());
+        assert_eq!(handle.active_sessions(), 1, "parked, device busy");
+        assert!(handle.list_devices()[0].busy);
+        // A second transport-loss signal must not release it.
+        handle.shared.transport_lost_session(session_id);
+        assert_eq!(handle.active_sessions(), 1, "still parked");
+        let found = handle.shared.session_for_conn(&controller_conn, false);
+        assert_eq!(found, Some(session_id));
+        handle
+            .shared
+            .teardown_session(session_id, "controller_closed");
+        assert_eq!(handle.active_sessions(), 0, "released at once");
+        assert!(!handle.list_devices()[0].busy);
+        handle.shutdown();
     }
 }

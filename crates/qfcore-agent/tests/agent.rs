@@ -262,6 +262,8 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
 
     agent.on_recovered(2, 0).unwrap();
     assert_eq!(agent.state(), AgentState::InSession);
+    // Fresh handshake verifies before anything executes again.
+    agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     // Old-generation input (the would-be replay) is rejected...
     assert!(agent
         .handle_input(
