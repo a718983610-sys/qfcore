@@ -992,8 +992,9 @@ fn handle_final_path(file: &File) -> Option<PathBuf> {
 }
 
 /// Windows handle queries via direct FFI (no new dependency).
-/// **Unverified**: never compiled or run on Windows yet (P0-14);
-/// the Linux path is the tested one.
+/// Compiled and exercised on Windows CI by the opened-object
+/// tests (see docs/PLATFORM-TEST-DIFF.md); real-machine backend
+/// acceptance remains P0-14.
 #[cfg(windows)]
 mod windows_handle {
     use super::FileIdentity;
@@ -1190,6 +1191,26 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Symlink creation, Unix/Windows equivalent (see
+    /// docs/PLATFORM-TEST-DIFF.md). Hard-fails if the platform
+    /// refuses; never silently skips.
+    #[cfg(any(unix, windows))]
+    fn make_symlink(target: &std::path::Path, link: &std::path::Path, is_dir: bool) {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if is_dir {
+                std::os::windows::fs::symlink_dir(target, link).unwrap();
+            } else {
+                std::os::windows::fs::symlink_file(target, link).unwrap();
+            }
+        }
+    }
+
     struct TempTree {
         base: PathBuf,
     }
@@ -1320,26 +1341,35 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn symlink_escape_denied_and_inside_link_allowed() {
         let tree = TempTree::new("link");
         let list = tree.allowlist();
-        std::os::unix::fs::symlink(tree.base.join("outside"), tree.base.join("read/escape"))
-            .unwrap();
+        make_symlink(
+            &tree.base.join("outside"),
+            &tree.base.join("read/escape"),
+            true,
+        );
         let err = list
             .check_read(&tree.base.join("read/escape/secret.txt"))
             .unwrap_err();
         assert_eq!(err.kind, PathDenyKind::LinkEscape);
         // Link that stays inside the root is fine.
-        std::os::unix::fs::symlink(tree.base.join("read/sub"), tree.base.join("read/inside"))
-            .unwrap();
+        make_symlink(
+            &tree.base.join("read/sub"),
+            &tree.base.join("read/inside"),
+            true,
+        );
         assert!(list
             .check_read(&tree.base.join("read/inside/file.txt"))
             .is_ok());
         // Write through an escaping link in the write root.
-        std::os::unix::fs::symlink(tree.base.join("outside"), tree.base.join("write/escape"))
-            .unwrap();
+        make_symlink(
+            &tree.base.join("outside"),
+            &tree.base.join("write/escape"),
+            true,
+        );
         assert_eq!(
             list.check_write(&tree.base.join("write/escape/new.bin"))
                 .unwrap_err()
@@ -1495,7 +1525,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn short_name_root_link_escape_still_denied() {
         // Canonicalize-then-judge must not become allow-by-alias:
@@ -1510,7 +1540,7 @@ mod tests {
         fs::create_dir_all(&read_root).unwrap();
         fs::create_dir_all(base.join("outside")).unwrap();
         fs::write(base.join("outside/secret.txt"), b"no").unwrap();
-        std::os::unix::fs::symlink(base.join("outside"), read_root.join("escape")).unwrap();
+        make_symlink(&base.join("outside"), &read_root.join("escape"), true);
         let list = PathAllowlist::new(std::slice::from_ref(&read_root), &[]).unwrap();
         assert_eq!(
             list.check_read(&read_root.join("escape/secret.txt"))
@@ -1535,7 +1565,7 @@ mod tests {
             .any(|(k, v)| *k == "deny_code" && v == "PATH_NOT_ALLOWLISTED"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn opened_object_verified_and_read_write_separated() {
         use std::io::Read;
@@ -1580,16 +1610,16 @@ mod tests {
         assert!(dir.file().metadata().unwrap().is_dir());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn opened_object_symlink_escape_and_planted_link_denied() {
         let tree = TempTree::new("object-link");
         let list = tree.allowlist();
-        std::os::unix::fs::symlink(
-            tree.base.join("outside/secret.txt"),
-            tree.base.join("read/escape.txt"),
-        )
-        .unwrap();
+        make_symlink(
+            &tree.base.join("outside/secret.txt"),
+            &tree.base.join("read/escape.txt"),
+            false,
+        );
         assert_eq!(
             list.open_read(&tree.base.join("read/escape.txt"))
                 .unwrap_err()
@@ -1598,11 +1628,11 @@ mod tests {
         );
         // Pre-planted write symlink to outside: denied and the
         // outside file is untouched (no truncate before verify).
-        std::os::unix::fs::symlink(
-            tree.base.join("outside/secret.txt"),
-            tree.base.join("write/planted.bin"),
-        )
-        .unwrap();
+        make_symlink(
+            &tree.base.join("outside/secret.txt"),
+            &tree.base.join("write/planted.bin"),
+            false,
+        );
         assert!(list
             .open_write_file(&tree.base.join("write/planted.bin"))
             .is_err());
@@ -1612,7 +1642,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn opened_object_replaced_or_unlinked_after_check_denied() {
         let tree = TempTree::new("object-swap");
