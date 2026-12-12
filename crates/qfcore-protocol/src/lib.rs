@@ -99,6 +99,7 @@ pub mod contract;
 pub mod credential;
 pub mod desktop_loop;
 pub mod dev_mode;
+pub mod diag;
 pub mod display_compat;
 pub mod file_transfer;
 pub mod frame;
