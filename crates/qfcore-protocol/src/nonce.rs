@@ -7,7 +7,7 @@
 //!    already carried nonces as raw `u128` (`Session::seen_nonces`,
 //!    `NonceWindow`); there is no `u64` nonce placeholder left anywhere
 //!    in the model — this type makes the 128-bit identity explicit, adds
-//!    operating-system randomness (`/dev/urandom`, fail-closed: no
+//!    operating-system randomness (OS CSPRNG, fail-closed: no
 //!    fallback to time/PID mixing) and a canonical hex wire form.
 //! 2. [`SequenceTracker`] — `frame_seq` (first frame 0) and `input_seq`
 //!    (first input 1) tracked independently, per direction / channel /
@@ -45,15 +45,71 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Nonce128(pub [u8; 16]);
 
+/// Fill `bytes` from the operating system's CSPRNG: `/dev/urandom`
+/// on Unix, `BCryptGenRandom` with the system-preferred RNG on
+/// Windows. Fails closed on any error — never a fallback to
+/// time/PID mixing (P0-03). Platforms with neither source fail
+/// closed rather than inventing randomness.
+///
+/// (CI 48954639083: the previous unconditional `/dev/urandom`
+/// open made every download manifest fail on Windows with
+/// os error 3 — the path does not exist there.)
+pub(crate) fn fill_os_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open("/dev/urandom")?.read_exact(bytes)
+    }
+    #[cfg(windows)]
+    {
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG: hAlgorithm must be NULL.
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                buffer_len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        let len = u32::try_from(bytes.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "random request too large")
+        })?;
+        // SAFETY: null algorithm + system-preferred flag is the
+        // documented form; buffer/len describe the live slice.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::other(format!(
+                "BCryptGenRandom failed: NTSTATUS {status:#010x}"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no OS CSPRNG source on this platform",
+        ))
+    }
+}
+
 impl Nonce128 {
-    /// Fresh nonce from the operating system's CSPRNG (`/dev/urandom`).
+    /// Fresh nonce from the operating system's CSPRNG.
     ///
-    /// Fails closed: any read failure is an error, never a fallback to a
+    /// Fails closed: any failure is an error, never a fallback to a
     /// predictable value.
     pub fn try_random() -> std::io::Result<Self> {
-        let mut file = File::open("/dev/urandom")?;
         let mut bytes = [0u8; 16];
-        file.read_exact(&mut bytes)?;
+        fill_os_random(&mut bytes)?;
         Ok(Self(bytes))
     }
 
@@ -493,6 +549,20 @@ mod tests {
         let b = Nonce128::try_random().unwrap();
         assert_ne!(a, b);
         assert_eq!(a.to_hex().len(), 32);
+    }
+
+    #[test]
+    fn os_random_fills_buffer_and_varies() {
+        // Cross-platform: Unix /dev/urandom, Windows
+        // BCryptGenRandom. Regression for CI 48954639083, where
+        // the unconditional /dev/urandom open broke every
+        // download manifest on Windows (os error 3).
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a).unwrap();
+        fill_os_random(&mut b).unwrap();
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
     }
 
     #[test]
