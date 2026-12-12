@@ -73,11 +73,10 @@
 //! asserted here — same scope as Sprint 03.
 //!
 //! Environment gate: same as `tests/s03_quic.rs` — the local sandbox
-//! blocks UDP transmission (seccomp EPERM), so tests probe first and
-//! print `SKIPPED` instead of failing with a misleading timeout. A
-//! local `SKIPPED` is not evidence; the authoritative run is GitHub
-//! Actions (ubuntu-latest), recorded in
-//! `sprint-04-e8-report-20261122.md`.
+//! blocks UDP transmission (seccomp EPERM), so these tests are
+//! #[ignore]d by default (NOT_RUN, never counted passed). CI sets
+//! QFCORE_REQUIRE_UDP=1 and runs --include-ignored; unavailable UDP
+//! there panics and fails the test.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
@@ -140,16 +139,17 @@ async fn udp_available() -> bool {
         .is_ok()
 }
 
-/// Skip the calling test (loudly) when UDP transmission is unavailable.
-/// A skip is not evidence; see the module docs.
+/// Fail the calling test when UDP transmission is unavailable.
+/// #[ignore]d by default (NOT_RUN); CI requires real execution.
 macro_rules! require_udp {
     ($rt:expr) => {
         if !$rt.block_on(udp_available()) {
-            eprintln!(
-                "SKIPPED: UDP send is blocked in this environment (seccomp EPERM); \
-                 run on GitHub Actions for real evidence — see sprint-04-e8-report-20261122.md"
+            panic!(
+                "NOT_RUN: UDP send blocked in this environment; \
+                 QFCORE_REQUIRE_UDP={:?} - UDP tests are #[ignore]d by default and \
+                 must really run in CI (QFCORE_REQUIRE_UDP=1, --include-ignored)",
+                std::env::var("QFCORE_REQUIRE_UDP").ok()
             );
-            return;
         }
     };
 }
@@ -494,6 +494,7 @@ fn wire_for(conn: &mut EchoConn) -> impl FnMut(&[u8]) -> Option<Vec<u8>> + '_ {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w1_direct_connection_all_inputs_execute_in_order() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -516,6 +517,7 @@ fn e8q_w1_direct_connection_all_inputs_execute_in_order() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w2_loss_5_percent_retransmission_recovers_everything_once() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -549,6 +551,7 @@ fn e8q_w2_loss_5_percent_retransmission_recovers_everything_once() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w3_loss_20_percent_retransmission_recovers_everything_once() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -578,6 +581,7 @@ fn e8q_w3_loss_20_percent_retransmission_recovers_everything_once() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w4_loss_50_percent_recovers_then_reauth_after_loss() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -621,6 +625,7 @@ fn e8q_w4_loss_50_percent_recovers_then_reauth_after_loss() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w5_delay_100ms_with_jitter_all_inputs_execute_in_order() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -651,6 +656,7 @@ fn e8q_w5_delay_100ms_with_jitter_all_inputs_execute_in_order() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w6_delay_500ms_with_jitter_all_inputs_execute_in_order() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -685,6 +691,7 @@ fn e8q_w6_delay_500ms_with_jitter_all_inputs_execute_in_order() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w7_reorder_arrives_out_of_order_but_executes_in_order() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -738,6 +745,7 @@ fn e8q_w7b_out_of_order_frame_submitted_directly_is_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w8_short_blackout_5s_quic_idle_timeout_kills_connection_then_reauth() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -820,6 +828,7 @@ fn e8q_w8_short_blackout_5s_quic_idle_timeout_kills_connection_then_reauth() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w8b_default_idle_timeout_15s_blackout_kills_connection() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -878,6 +887,7 @@ fn e8q_w8b_default_idle_timeout_15s_blackout_kills_connection() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w9_long_blackout_three_transient_failures_close_session() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1034,6 +1044,7 @@ fn e8q_w9d_permanent_rejection_closes_at_once_without_retry() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w10_udp_blocked_datagrams_drop_control_channel_unaffected() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1072,6 +1083,7 @@ fn e8q_w10_udp_blocked_datagrams_drop_control_channel_unaffected() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w10b_udp_blackhole_quic_cannot_connect_no_input_executes() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1115,6 +1127,7 @@ fn e8q_w10b_udp_blackhole_quic_cannot_connect_no_input_executes() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w11_interface_switch_new_quic_connection_requires_reauth() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1171,6 +1184,7 @@ fn e8q_w11_interface_switch_new_quic_connection_requires_reauth() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_w12_connection_migration_same_quic_connection_survives_rebind() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1240,6 +1254,7 @@ fn e8q_w12_connection_migration_same_quic_connection_survives_rebind() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_stale_input_after_loss_is_never_executed() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1265,6 +1280,7 @@ fn e8q_stale_input_after_loss_is_never_executed() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_closed_session_never_revives() {
     let _serial = serial_guard();
     let rt = runtime();
@@ -1308,6 +1324,7 @@ fn e8q_closed_session_never_revives() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn e8q_real_quic_roundtrip_loss_matches_injected_rate() {
     let _serial = serial_guard();
     let rt = runtime();

@@ -68,16 +68,37 @@ cargo run -p qfcore-controller -- connect \
 
 ## 端到端证据
 
-`crates/qfcore-e2e`：进程内（内存传输、无 UDP）全流程测试覆盖注册、
-列表、未授权/离线拒绝、开会话+握手、桌面关键帧解码、输入落入
-agent mock、文件列表/下载/下载续传（只传缺失块）/上传/上传续传、
-白名单外路径拒绝、干净关闭。QUIC 回环版同流程，UDP 被禁环境
-SKIPPED 并注明，CI 为准。
+`crates/qfcore-e2e`：内存传输版与 QUIC 回环版共用同一
+`exercise_flow` 函数，断言逐字相同：注册、列表、未授权/离线拒绝、
+开会话+握手、桌面关键帧解码+第二帧、输入落入 agent mock、文件
+列表/下载/下载续传（只传缺失块）/上传/上传续传、白名单外路径
+拒绝、干净关闭。内存版本地真跑；QUIC 版默认 `#[ignore]`
+（NOT_RUN），CI 真跑（见下）。
+
+## 测试执行真实性（P0-18）
+
+UDP/QUIC 测试共 **59 个**默认 `#[ignore]`，本地 `cargo test`
+报告为 ignored / NOT_RUN，**不计入 passed**：transport s03 13、
+s04 握手 15、s04 弱网 17、session 6、server 6、e2e QUIC 1、
+protocol 真 UDP 黑洞 1。本地全量口径：503 passed / 59 ignored /
+0 failed（合计 562，与总裁决前「562 passed」为同一批测试，区别
+只在 59 个 UDP 测试不再冒充 passed）。CI（Linux 与 Windows）
+设 `QFCORE_REQUIRE_UDP=1` 并 `--include-ignored` 真跑这 59 个；
+UDP 不可用时探针直接 panic 失败，不许跳过算过。
+
+## CI（P0-19）
+
+`.github/workflows/ci.yml`：push 分支过滤含 `feat/k-*`；Linux
+fmt/clippy/test（含 UDP 真跑）、sim、gitleaks、Linux Release
+构建；Windows job（windows-latest）编译+测试全 workspace，
+`cfg(windows)` 后端至少在 CI 编译过。CI 是否已绿以 GitHub
+Actions 实际运行为准，本地不冒认 CI-PASS。
 
 ## 已知限制与 TODO（如实登记）
 
 - **Windows 后端未验证**：DXGI 截屏、SendInput、熄屏原始 FFI，
-  `#[cfg(windows)]` 隔离，本机 Linux 从未编译运行。
+  `#[cfg(windows)]` 隔离；CI 已加 windows-latest 编译+测试 job，
+  但真机截屏/输入/DPI/锁屏行为仍未验证，CI 绿前连编译都不算过。
 - **TLS/ALPN**：现为自签钉扎形状（TestTls）；生产 CA 证书、冻结
   ALPN、PEM 加载、客户端证书策略待 transport 适配层。
 - **密钥 provisioning 未定**：agent/controller 无 `--test-keys`

@@ -5,11 +5,13 @@
 //! list/download/resume/upload, and the three rejections (offline,
 //! unauthorized, outside-allowlist path).
 //!
-//! The QUIC variant at the bottom is the same flow over real QUIC
-//! loopback; it SKIPs where UDP is blocked (local sandbox) and is
-//! authoritative in CI.
+//! The QUIC variant at the bottom runs the identical
+//! `exercise_flow` assertions over real QUIC loopback. It is
+//! #[ignore]d by default (NOT_RUN where UDP is blocked, reported
+//! ignored, never passed); CI sets QFCORE_REQUIRE_UDP=1 and runs
+//! --include-ignored, where blocked UDP fails the test.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,13 +58,6 @@ fn temp_root(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp root");
     dir
-}
-
-struct Fixture {
-    handle: ServerHandle,
-    input: SharedInput,
-    root: PathBuf,
-    agent_task: tokio::task::JoinHandle<()>,
 }
 
 fn start_server() -> ServerHandle {
@@ -137,30 +132,34 @@ async fn connect_controller(handle: &ServerHandle, account: &str) -> Controller 
     .expect("controller auth")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn end_to_end_in_process() {
-    let root = temp_root("main");
+fn payload() -> Vec<u8> {
+    (0..100_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+fn seed_files(root: &Path) {
     std::fs::create_dir_all(root.join("sub")).unwrap();
-    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-    std::fs::write(root.join("sub/data.bin"), &payload).unwrap();
+    std::fs::write(root.join("sub/data.bin"), payload()).unwrap();
     std::fs::write(root.join("note.txt"), b"hello").unwrap();
+}
 
-    let handle = start_server();
-    let (input, agent_task) = start_agent(&handle, root.clone()).await;
-    let fixture = Fixture {
-        handle,
-        input,
-        root: root.clone(),
-        agent_task,
-    };
-
+/// The full assertion flow, shared verbatim by the in-memory and
+/// real-QUIC variants: device list, unauthorized/offline rejection,
+/// session open + handshake, desktop keyframe + second frame, input
+/// landing in the agent mock, file list/download/download-resume/
+/// upload/upload-resume, outside-allowlist rejection, clean close.
+async fn exercise_flow(
+    handle: &ServerHandle,
+    input: &SharedInput,
+    root: &Path,
+    mut controller: Controller,
+    mut bob: Controller,
+) {
+    let payload = payload();
     // Device list: alice sees dev-1 online; bob sees nothing.
-    let mut controller = connect_controller(&fixture.handle, "alice").await;
     let devices = controller.list_devices().await.expect("list");
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id, "dev-1");
     assert!(devices[0].online);
-    let mut bob = connect_controller(&fixture.handle, "bob").await;
     assert!(bob.list_devices().await.expect("bob list").is_empty());
 
     // Unauthorized open is refused.
@@ -245,7 +244,7 @@ async fn end_to_end_in_process() {
     let mut landed = false;
     for _ in 0..100 {
         {
-            let mock = fixture.input.0.lock().expect("input lock");
+            let mock = input.0.lock().expect("input lock");
             if mock.events.len() >= 3 {
                 assert!(matches!(
                     mock.events[0],
@@ -315,10 +314,7 @@ async fn end_to_end_in_process() {
     .await
     .expect("upload within timeout")
     .expect("upload");
-    assert_eq!(
-        std::fs::read(fixture.root.join("sub/up.bin")).unwrap(),
-        upload_data
-    );
+    assert_eq!(std::fs::read(root.join("sub/up.bin")).unwrap(), upload_data);
     // Re-presenting the same transfer resumes by bitmap (already
     // complete) and finishes without re-sending chunks.
     tokio::time::timeout(
@@ -360,16 +356,26 @@ async fn end_to_end_in_process() {
         .expect("close within timeout")
         .expect("close session");
     for _ in 0..100 {
-        if fixture.handle.active_sessions() == 0 && !fixture.handle.list_devices()[0].busy {
+        if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(fixture.handle.active_sessions(), 0);
-    assert!(!fixture.handle.list_devices()[0].busy);
+    assert_eq!(handle.active_sessions(), 0);
+    assert!(!handle.list_devices()[0].busy);
+}
 
-    fixture.agent_task.abort();
-    fixture.handle.shutdown();
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_to_end_in_process() {
+    let root = temp_root("main");
+    seed_files(&root);
+    let handle = start_server();
+    let (input, agent_task) = start_agent(&handle, root.clone()).await;
+    let controller = connect_controller(&handle, "alice").await;
+    let bob = connect_controller(&handle, "bob").await;
+    exercise_flow(&handle, &input, &root, controller, bob).await;
+    agent_task.abort();
+    handle.shutdown();
 }
 
 async fn udp_available() -> bool {
@@ -381,19 +387,23 @@ async fn udp_available() -> bool {
         .is_ok()
 }
 
-/// Same flow over real QUIC loopback. SKIPPED where UDP is blocked;
-/// authoritative in CI.
+/// Identical `exercise_flow` over real QUIC loopback.
+/// #[ignore]d by default (NOT_RUN where UDP is blocked); CI sets
+/// QFCORE_REQUIRE_UDP=1 and --include-ignored, where blocked UDP
+/// fails instead of skipping.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn end_to_end_quic_loopback() {
     if !udp_available().await {
-        eprintln!(
-            "SKIPPED: UDP send blocked in this environment; \
-             QUIC e2e evidence must come from CI"
+        panic!(
+            "NOT_RUN: UDP send blocked in this environment; \
+             QFCORE_REQUIRE_UDP={:?} - QUIC e2e is #[ignore]d by default \
+             and must really run in CI",
+            std::env::var("QFCORE_REQUIRE_UDP").ok()
         );
-        return;
     }
     let root = temp_root("quic");
-    std::fs::write(root.join("note.txt"), b"hello quic").unwrap();
+    seed_files(&root);
 
     let tls = TestTls::generate().expect("test tls");
     let (cert, key) = tls.to_parts();
@@ -451,7 +461,7 @@ async fn end_to_end_quic_loopback() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let mut controller = Controller::connect(
+    let controller = Controller::connect(
         addr,
         &tls,
         ServerAuth {
@@ -461,29 +471,17 @@ async fn end_to_end_quic_loopback() {
     )
     .await
     .expect("controller connect");
-    let devices = controller.list_devices().await.expect("list");
-    assert_eq!(devices.len(), 1);
-    let mut session = controller
-        .open_session("dev-1", ALL_CAPS)
-        .await
-        .expect("open");
-    let frame = tokio::time::timeout(
-        Duration::from_secs(10),
-        session.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    let bob = Controller::connect(
+        addr,
+        &tls,
+        ServerAuth {
+            account_id: "bob".into(),
+            credential: None,
+        },
     )
     .await
-    .expect("frame timeout")
-    .expect("frame");
-    assert!(frame.keyframe);
-    session.send_first_frame_marker().await.expect("marker");
-    let mut state = DownloadState::new();
-    let data = session
-        .file
-        .download("note.txt", &mut state, &mut |_| {})
-        .await
-        .expect("download");
-    assert_eq!(data, b"hello quic");
-    session.close().await.expect("close");
+    .expect("bob connect");
+    exercise_flow(&handle, &input, &root, controller, bob).await;
     agent_task.abort();
     handle.shutdown();
 }

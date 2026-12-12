@@ -3,10 +3,10 @@
 //! server through the public agent/controller client helpers.
 //!
 //! Environment gate (same as qfcore-transport tests): the local
-//! sandbox blocks UDP transmission with EPERM, so tests probe first
-//! and print SKIPPED instead of failing with a misleading handshake
-//! timeout. A local skip is not evidence; the authoritative run is
-//! CI where loopback UDP works.
+//! sandbox blocks UDP transmission with EPERM, so these tests are
+//! #[ignore]d by default (cargo reports them ignored / NOT_RUN, never
+//! passed). CI sets QFCORE_REQUIRE_UDP=1 and runs --include-ignored;
+//! if UDP is unavailable there the probe panics and the test fails.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,8 +35,12 @@ async fn udp_available() -> bool {
 macro_rules! require_udp {
     () => {
         if !udp_available().await {
-            eprintln!("SKIPPED: UDP send blocked in this environment (seccomp EPERM); run in CI for real evidence");
-            return;
+            panic!(
+                "NOT_RUN: UDP send blocked in this environment; \
+                 QFCORE_REQUIRE_UDP={:?} - UDP tests are #[ignore]d by default and \
+                 must really run in CI (QFCORE_REQUIRE_UDP=1, --include-ignored)",
+                std::env::var("QFCORE_REQUIRE_UDP").ok()
+            );
         }
     };
 }
@@ -135,6 +139,7 @@ async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn registration_heartbeat_offline_and_list() {
     require_udp!();
     let fixture = start_server(|_| {});
@@ -192,6 +197,7 @@ async fn registration_heartbeat_offline_and_list() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn registration_with_wrong_key_is_denied() {
     require_udp!();
     let fixture = start_server(|_| {});
@@ -232,6 +238,7 @@ async fn registration_with_wrong_key_is_denied() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn matchmaking_rejections_offline_unauthorized_busy() {
     require_udp!();
     let fixture = start_server(|_| {});
@@ -325,6 +332,7 @@ async fn matchmaking_rejections_offline_unauthorized_busy() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn relay_forwarding_integrity_all_channels() {
     require_udp!();
     let fixture = start_server(|_| {});
@@ -365,6 +373,7 @@ async fn relay_forwarding_integrity_all_channels() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn revocation_stops_forwarding_and_blocks_new_sessions() {
     require_udp!();
     let fixture = start_server(|_| {});
@@ -413,6 +422,7 @@ async fn revocation_stops_forwarding_and_blocks_new_sessions() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn agent_rejection_and_session_timeout() {
     require_udp!();
     let fixture = start_server(|config| {

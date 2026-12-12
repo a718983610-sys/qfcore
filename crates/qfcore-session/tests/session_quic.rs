@@ -1,8 +1,10 @@
 //! Session channel layer over real QUIC loopback (127.0.0.1 UDP).
 //!
 //! Same environment gate as `qfcore-transport` tests: where UDP send is
-//! blocked (local sandbox seccomp EPERM) tests print `SKIPPED` and
-//! return; a local skip is not evidence, CI is the authoritative run.
+//! blocked (local sandbox seccomp EPERM) these tests are #[ignore]d
+//! by default (NOT_RUN, never counted passed). CI sets
+//! QFCORE_REQUIRE_UDP=1 and runs --include-ignored; unavailable UDP
+//! there panics and fails the test.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -22,8 +24,12 @@ async fn udp_available() -> bool {
 macro_rules! require_udp {
     () => {
         if !udp_available().await {
-            eprintln!("SKIPPED: UDP send blocked in this environment; run on CI for real evidence");
-            return;
+            panic!(
+                "NOT_RUN: UDP send blocked in this environment; \
+                 QFCORE_REQUIRE_UDP={:?} - UDP tests are #[ignore]d by default and \
+                 must really run in CI (QFCORE_REQUIRE_UDP=1, --include-ignored)",
+                std::env::var("QFCORE_REQUIRE_UDP").ok()
+            );
         }
     };
 }
@@ -79,6 +85,7 @@ async fn next_event(
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn four_channels_concurrent_roundtrip() {
     require_udp!();
     let config = SessionConfig {
@@ -142,6 +149,7 @@ async fn four_channels_concurrent_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn desktop_drop_oldest_keeps_newest() {
     require_udp!();
     let config = SessionConfig {
@@ -190,6 +198,7 @@ async fn desktop_drop_oldest_keeps_newest() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn reliable_channel_backpressures_without_loss() {
     require_udp!();
     let config = SessionConfig {
@@ -233,6 +242,7 @@ async fn reliable_channel_backpressures_without_loss() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn oversize_rejected_without_disconnect() {
     require_udp!();
     // Server cap deliberately tiny; client keeps protocol defaults.
@@ -280,6 +290,7 @@ async fn oversize_rejected_without_disconnect() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn transport_lost_discards_input_and_releases_keys() {
     require_udp!();
     let config = SessionConfig {
@@ -356,6 +367,7 @@ async fn transport_lost_discards_input_and_releases_keys() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn half_close_keeps_reverse_direction() {
     require_udp!();
     let (client, server, _eps) =

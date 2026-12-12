@@ -16,11 +16,10 @@
 //! (see [`QuicChannel`]).
 //!
 //! Environment gate: same as `tests/s03_quic.rs` — the local sandbox
-//! blocks UDP transmission (seccomp EPERM), so tests probe first and
-//! print `SKIPPED` instead of failing with a misleading timeout. A
-//! local `SKIPPED` is not evidence; the authoritative run is GitHub
-//! Actions (ubuntu-latest), recorded in
-//! `sprint-04-quic-handshake-report-20261122.md`.
+//! blocks UDP transmission (seccomp EPERM), so these tests are
+//! #[ignore]d by default (NOT_RUN, never counted passed). CI sets
+//! QFCORE_REQUIRE_UDP=1 and runs --include-ignored; unavailable UDP
+//! there panics and fails the test.
 //!
 //! Threading: the tests are plain `#[test]`s with an explicit tokio
 //! runtime. The accept loop runs on a std thread (it drives the
@@ -116,16 +115,17 @@ async fn udp_available() -> bool {
         .is_ok()
 }
 
-/// Skip the calling test (loudly) when UDP transmission is unavailable.
-/// A skip is not evidence; see the module docs.
+/// Fail the calling test when UDP transmission is unavailable.
+/// #[ignore]d by default (NOT_RUN); CI requires real execution.
 macro_rules! require_udp {
     ($rt:expr) => {
         if !$rt.block_on(udp_available()) {
-            eprintln!(
-                "SKIPPED: UDP send is blocked in this environment (seccomp EPERM); \
-                 run on GitHub Actions for real evidence — see sprint-04-quic-handshake-report-20261122.md"
+            panic!(
+                "NOT_RUN: UDP send blocked in this environment; \
+                 QFCORE_REQUIRE_UDP={:?} - UDP tests are #[ignore]d by default and \
+                 must really run in CI (QFCORE_REQUIRE_UDP=1, --include-ignored)",
+                std::env::var("QFCORE_REQUIRE_UDP").ok()
             );
-            return;
         }
     };
 }
@@ -485,6 +485,7 @@ fn kid_of(signing_key: &P256SigningKey) -> [u8; 32] {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q01_legal_handshake_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -544,6 +545,7 @@ fn s04_q01_legal_handshake_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q02_version_mismatch_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -603,6 +605,7 @@ fn s04_q02_version_mismatch_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q03_forged_device_identity_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -660,6 +663,7 @@ fn s04_q03_forged_device_identity_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q04_expired_and_reused_credentials_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -740,6 +744,7 @@ fn s04_q04_expired_and_reused_credentials_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q05_zero_rtt_probe_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -826,6 +831,7 @@ fn hello_envelope_bytes(session: [u8; 16]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q06_double_lp4_rejected_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -869,6 +875,7 @@ fn s04_q06_double_lp4_rejected_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q07_oversized_prefix_rejected_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -935,6 +942,7 @@ fn control_envelope_bytes(parameters_len: usize, session: [u8; 16]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q08_control_64kib_boundary_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -1024,6 +1032,7 @@ fn hello_envelope_with(capabilities: Vec<i32>, alg: i32, session: [u8; 16]) -> V
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q09_unknown_enum_illegal_alg_duplicate_field_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -1084,6 +1093,7 @@ fn s04_q09_unknown_enum_illegal_alg_duplicate_field_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q10_lease_expiry_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -1139,6 +1149,7 @@ fn s04_q10_lease_expiry_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q11a_k01_matching_cert_key_passes() {
     let rt = runtime();
     require_udp!(rt);
@@ -1198,6 +1209,7 @@ fn s04_q11a_k01_matching_cert_key_passes() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q11b_k01_other_cert_key_refused() {
     let rt = runtime();
     require_udp!(rt);
@@ -1247,6 +1259,7 @@ fn s04_q11b_k01_other_cert_key_refused() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q12_revocation_blocks_new_handshake_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -1301,6 +1314,7 @@ fn s04_q12_revocation_blocks_new_handshake_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q13_closed_session_and_old_generation_over_quic() {
     let rt = runtime();
     require_udp!(rt);
@@ -1395,6 +1409,7 @@ fn s04_q13_closed_session_and_old_generation_over_quic() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn s04_q14_default_idle_timeout_is_15s() {
     let rt = runtime();
     require_udp!(rt);
