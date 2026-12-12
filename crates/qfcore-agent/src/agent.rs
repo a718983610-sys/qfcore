@@ -806,6 +806,17 @@ struct UploadInProgress {
     transfer_id: [u8; 16],
 }
 
+/// Outcome of checking for handshake authorization completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorizationPoll {
+    /// No session, or handshake still in flight.
+    Pending,
+    /// Session is authorized (just activated or already was).
+    Authorized,
+    /// Handshake task ended without authorizing: fail closed.
+    Failed,
+}
+
 /// Consume a completed handshake authorization, if it has landed:
 /// mark the session authorized and bind the file-transfer context
 /// (P0-17). Idempotent; called at the loop top and again before
@@ -816,7 +827,8 @@ fn poll_authorization<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
     now_ms: u64,
-) where
+) -> AuthorizationPoll
+where
     C: CaptureBackend,
     I: InputBackend,
     E: FrameEncoder,
@@ -824,29 +836,63 @@ fn poll_authorization<C, I, E, S, P, B>(
     P: PathPolicy,
     B: ClipboardBackend,
 {
-    if let Some(session_state) = active.as_mut() {
-        if !session_state.authorized {
-            if let Some(rx) = session_state.authorized_rx.as_mut() {
-                if let Ok(granted) = rx.try_recv() {
-                    session_state.authorized = true;
-                    session_state.granted = granted.clone();
-                    // Activate continuous per-operation
-                    // authorization in the core (P0-04).
-                    let _ = agent.mark_authorized(granted, now_ms);
-                    let device_id = agent.config().device_id.clone();
-                    agent.files_mut().set_session_context(TransferContext {
-                        account_id: session_state.account_id.clone(),
-                        device_id,
-                        session_id: session_state.session_id,
-                        generation: session_state.generation,
-                        can_read: session_state.granted.contains(&Capability::FileRead),
-                        can_write: session_state.granted.contains(&Capability::FileWrite),
-                    });
-                }
-            }
+    let Some(session_state) = active.as_mut() else {
+        return AuthorizationPoll::Pending;
+    };
+    if session_state.authorized {
+        return AuthorizationPoll::Authorized;
+    }
+    let Some(rx) = session_state.authorized_rx.as_mut() else {
+        return AuthorizationPoll::Pending;
+    };
+    match rx.try_recv() {
+        Ok(granted) => {
+            session_state.authorized = true;
+            session_state.granted = granted.clone();
+            // Activate continuous per-operation
+            // authorization in the core (P0-04).
+            let _ = agent.mark_authorized(granted, now_ms);
+            let device_id = agent.config().device_id.clone();
+            agent.files_mut().set_session_context(TransferContext {
+                account_id: session_state.account_id.clone(),
+                device_id,
+                session_id: session_state.session_id,
+                generation: session_state.generation,
+                can_read: session_state.granted.contains(&Capability::FileRead),
+                can_write: session_state.granted.contains(&Capability::FileWrite),
+            });
+            AuthorizationPoll::Authorized
+        }
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => AuthorizationPoll::Pending,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            session_state.authorized_rx = None;
+            AuthorizationPoll::Failed
         }
     }
 }
+
+/// A file-channel request that arrived before handshake
+/// authorization landed. The controller considers the session
+/// open once its side of the handshake completes, but the final
+/// handshake frame still has to be forwarded by this runner to
+/// the handshake task — so a legitimate request can beat
+/// authorization here, especially over real QUIC where the file
+/// channel is a separate stream. Such requests queue (bounded,
+/// with a deadline) instead of being refused; the runner must
+/// never block waiting for authorization, because blocking
+/// starves the very control-channel forwarding the handshake
+/// needs to complete (the CI clipboard deadlock).
+struct PendingFileRequest {
+    /// Session the request belongs to, if an offer had been
+    /// accepted when it arrived; `None` when it beat even the
+    /// offer on the control channel.
+    session_id: Option<[u8; 16]>,
+    message: Message,
+    queued_at: std::time::Instant,
+}
+
+const PENDING_FILE_CAPACITY: usize = 64;
+const PENDING_FILE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Connect to the server over QUIC and serve until the connection
 /// closes. `tls` pins the server certificate (see binary flags).
@@ -927,11 +973,82 @@ where
     let started = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     let mut active: Option<ActiveSession> = None;
+    let mut pending_file: std::collections::VecDeque<PendingFileRequest> =
+        std::collections::VecDeque::new();
 
     loop {
         // Authorization completion (handshake verified): only now
         // may desktop/input/file traffic flow.
-        poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
+        let poll = poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
+        if poll == AuthorizationPoll::Failed {
+            // Handshake ended without authorizing: queued requests
+            // fail closed and the session ends.
+            for _ in pending_file.drain(..) {
+                send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
+            }
+            if active.is_some() {
+                end_active(agent, &mut active).await;
+            }
+        }
+        // Drain queued file/clipboard requests once authorized;
+        // expire or fail requests whose session ended, was
+        // replaced, or never authorized within the deadline.
+        if !pending_file.is_empty() {
+            let now = std::time::Instant::now();
+            let mut ready: Vec<Message> = Vec::new();
+            let mut failed = 0usize;
+            pending_file.retain(|pending| {
+                let expired = now.duration_since(pending.queued_at) >= PENDING_FILE_DEADLINE;
+                match active.as_ref() {
+                    Some(session_state) if session_state.authorized => {
+                        if pending.session_id.is_none()
+                            || pending.session_id == Some(session_state.session_id)
+                        {
+                            ready.push(pending.message.clone());
+                        } else {
+                            failed += 1;
+                        }
+                        false
+                    }
+                    Some(session_state) => {
+                        if expired
+                            || (pending.session_id.is_some()
+                                && pending.session_id != Some(session_state.session_id))
+                        {
+                            failed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    None => {
+                        // Session ended (or never offered): requests
+                        // bound to a dead session fail at once;
+                        // unbound ones may still belong to an offer
+                        // in flight on the control channel.
+                        if expired || pending.session_id.is_some() {
+                            failed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            });
+            for _ in 0..failed {
+                send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
+            }
+            for message in ready {
+                handle_file_message(
+                    agent,
+                    &mut active,
+                    &file_send,
+                    &message,
+                    started.elapsed().as_millis() as u64,
+                )
+                .await;
+            }
+        }
 
         tokio::select! {
             incoming = control_rx.recv() => {
@@ -1006,6 +1123,11 @@ where
                                     agent.on_transport_lost();
                                     session_state.authorized = false;
                                     session_state.upload = None;
+                                    // Queued pre-authorization requests
+                                    // belong to the lost transport;
+                                    // the controller re-issues after
+                                    // recovery, never replay them.
+                                    pending_file.clear();
                                     // End the old handshake task; a
                                     // fresh one spawns on recovery.
                                     session_state.handshake_inbox = None;
@@ -1070,7 +1192,23 @@ where
                 match incoming {
                     Ok(Some(message)) => {
                         poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
-                        handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await;
+                        if active.as_ref().is_some_and(|s| s.authorized) {
+                            handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await;
+                        } else if pending_file.len() < PENDING_FILE_CAPACITY {
+                            // Beat authorization (or even the offer):
+                            // queue bounded; drained at the loop top
+                            // once the handshake lands, failed closed
+                            // on deadline/session end. Never block
+                            // here — this loop forwards the handshake
+                            // frames authorization depends on.
+                            pending_file.push_back(PendingFileRequest {
+                                session_id: active.as_ref().map(|s| s.session_id),
+                                message,
+                                queued_at: std::time::Instant::now(),
+                            });
+                        } else {
+                            send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
+                        }
                     }
                     _ => {
                         if active.is_some() {
@@ -1628,32 +1766,11 @@ async fn handle_file_message<C, I, E, S, P, B>(
     P: PathPolicy,
     B: ClipboardBackend,
 {
-    // A request can legitimately arrive in the same instant the
-    // handshake completes on the controller side, before the
-    // authorization lands here. Wait briefly for it instead of
-    // refusing a session that is about to be authorized; a
-    // handshake that never completes still fails closed.
-    if active.as_ref().is_some_and(|s| !s.authorized) {
-        let rx = active.as_mut().and_then(|s| s.authorized_rx.take());
-        if let Some(rx) = rx {
-            if let Ok(Ok(granted)) = tokio::time::timeout(Duration::from_secs(5), rx).await {
-                if let Some(session_state) = active.as_mut() {
-                    session_state.authorized = true;
-                    session_state.granted = granted.clone();
-                    let _ = agent.mark_authorized(granted, now_ms);
-                    let device_id = agent.config().device_id.clone();
-                    agent.files_mut().set_session_context(TransferContext {
-                        account_id: session_state.account_id.clone(),
-                        device_id,
-                        session_id: session_state.session_id,
-                        generation: session_state.generation,
-                        can_read: session_state.granted.contains(&Capability::FileRead),
-                        can_write: session_state.granted.contains(&Capability::FileWrite),
-                    });
-                }
-            }
-        }
-    }
+    // Caller guarantees authorization has landed (requests that
+    // arrive earlier queue in the runner; see PendingFileRequest).
+    // Never wait for authorization here: this runs on the runner
+    // loop that forwards handshake frames, so waiting would
+    // deadlock the handshake it waits for.
     let Some(session_state) = active.as_mut() else {
         return;
     };
