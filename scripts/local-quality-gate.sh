@@ -14,7 +14,7 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Sprint 05 主分支 feat/s05-file 及各线 feat/s05-*）
 BRANCH="$(git branch --show-current)"
 case "$BRANCH" in
-  feat/s01-foundation|feat/s02-auth|feat/s02-*|feat/s03-quic|feat/s03-*|feat/s04-win|feat/s04-*|feat/s05-file|feat/s05-*) ;;
+  feat/s01-foundation|feat/s02-auth|feat/s02-*|feat/s03-quic|feat/s03-*|feat/s04-win|feat/s04-*|feat/s05-file|feat/s05-*|feat/k-*) ;;
   *) echo "unexpected branch: $BRANCH" >&2; exit 1 ;;
 esac
 
