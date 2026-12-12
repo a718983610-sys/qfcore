@@ -1107,7 +1107,16 @@ struct ActiveSession {
 
 struct UploadInProgress {
     transfer_id: [u8; 16],
+    /// Accepted chunks since the last batched selective ACK
+    /// (P1-04 pipelining): the controller keeps a window of
+    /// chunks in flight instead of stop-and-wait per chunk.
+    since_ack: u32,
 }
+
+/// Upload chunks accepted between batched selective ACKs. Must
+/// stay below the controller's in-flight window so the window
+/// never stalls waiting for an ACK that only more sends trigger.
+const FILE_ACK_BATCH: u32 = 16;
 
 /// Outcome of checking for handshake authorization completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2525,7 +2534,10 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 now_ms,
             ) {
                 Ok(FileResponse::UploadMissing(_)) => {
-                    session_state.upload = Some(UploadInProgress { transfer_id });
+                    session_state.upload = Some(UploadInProgress {
+                        transfer_id,
+                        since_ack: 0,
+                    });
                     match agent.files_mut().upload_bitmap(transfer_id) {
                         Ok(bitmap) => {
                             let complete = bitmap.missing().is_empty();
@@ -2574,13 +2586,28 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 now_ms,
             ) {
                 Ok(FileResponse::UploadChunkAccepted { missing }) => {
-                    let mut w = Writer::new(msg::FILE_ACK);
-                    w.u32(index);
-                    if send_qfct(file_send, w.finish()).await.is_err() {
-                        return;
-                    }
                     if missing == 0 {
+                        // FILE_DONE is the final acknowledgement.
                         finish_upload(agent, session_state, file_send, now_ms).await;
+                    } else if let Some(upload) = session_state.upload.as_mut() {
+                        upload.since_ack += 1;
+                        if upload.since_ack >= FILE_ACK_BATCH {
+                            upload.since_ack = 0;
+                            // Batched selective ACK: the full
+                            // confirmed bitmap, so the controller
+                            // slides its window over exactly the
+                            // chunks that landed (P1-04).
+                            match agent.files_mut().upload_bitmap(transfer_id) {
+                                Ok(bitmap) => {
+                                    let mut w = Writer::new(msg::FILE_ACK);
+                                    w.bytes(&bitmap.encode());
+                                    let _ = send_qfct(file_send, w.finish()).await;
+                                }
+                                Err(e) => {
+                                    send_error(file_send, e.reason(), &e.to_string()).await;
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(_) => send_error(file_send, "FILE", "unexpected response").await,

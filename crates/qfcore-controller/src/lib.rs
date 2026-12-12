@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 use crate::display_compat::{DisplayId, DisplaySet, LogicalPoint, PhysicalPoint};
 use qfcore_protocol::authorization::Capability;
 use qfcore_protocol::credential::IssuedAuthorization;
-use qfcore_protocol::file_transfer::{random_transfer_id, Manifest};
+use qfcore_protocol::file_transfer::{
+    random_transfer_id, read_chunk_at, sha256_of, ConfirmedBitmap, FileReceiver, Manifest,
+};
 use qfcore_protocol::handshake::{
     random_challenge, run_controller_handshake, ControllerParams, ControllerSession,
     HandshakeChannel, HandshakeConfig, HandshakeError,
@@ -1515,6 +1517,19 @@ impl FileChannel {
                 state.receiver = Some(recv);
             }
         }
+        // Incremental progress accounting (P1-04): seed from any
+        // resumed confirmed set once, then add per accepted chunk
+        // instead of rescanning the bitmap for every chunk.
+        let mut confirmed_bytes: u64 = {
+            let recv = state.receiver.as_ref().unwrap();
+            let m = recv.manifest().unwrap();
+            recv.confirmed_bitmap()
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b)
+                .map(|(i, _)| u64::from(m.chunks[i].len))
+                .sum()
+        };
         loop {
             let bytes = recv_msg(&mut self.recv).await?;
             let (kind, mut r) = Reader::new(&bytes)?;
@@ -1527,17 +1542,12 @@ impl FileChannel {
                         .ok_or_else(|| ControllerError::decode("bad chunk frame"))?;
                     let recv = state.receiver.as_mut().unwrap();
                     recv.accept_chunk(gen, index, &payload)?;
+                    confirmed_bytes += payload.len() as u64;
                     let m = recv.manifest().unwrap();
                     progress(TransferProgress {
                         confirmed_chunks: recv.confirmed_count() as u32,
                         total_chunks: m.chunk_count(),
-                        confirmed_bytes: recv
-                            .confirmed_bitmap()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, b)| **b)
-                            .map(|(i, _)| u64::from(m.chunks[i].len))
-                            .sum(),
+                        confirmed_bytes,
                         total_bytes: m.file_len,
                     });
                 }
@@ -1558,6 +1568,12 @@ impl FileChannel {
         }
     }
 
+    /// Download to a local file, streaming chunk-by-chunk into a
+    /// temp file (P1-04): memory stays bounded by one chunk
+    /// regardless of file size, per-chunk hashes verify on write,
+    /// and the whole-file hash is the receiver's incremental
+    /// digest. A seeded resume `state` keeps the in-memory
+    /// resumable path; a fresh state streams.
     pub async fn download_to_file(
         &mut self,
         remote_path: &str,
@@ -1565,9 +1581,77 @@ impl FileChannel {
         state: &mut DownloadState,
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<()> {
-        let data = self.download(remote_path, state, progress).await?;
-        std::fs::write(local, data)?;
-        Ok(())
+        if state.receiver.is_some() {
+            let data = self.download(remote_path, state, progress).await?;
+            std::fs::write(local, data)?;
+            return Ok(());
+        }
+        let mut w = Writer::new(msg::FILE_GET_REQ);
+        w.str(remote_path);
+        w.opt_bytes(None);
+        w.opt_bytes(None);
+        send_msg(&self.send, w.finish()).await?;
+        let bytes = recv_msg(&mut self.recv).await?;
+        let (kind, mut r) = Reader::new(&bytes)?;
+        expect_not_error(kind, &mut r)?;
+        if kind != msg::FILE_MANIFEST {
+            return Err(ControllerError::decode(format!(
+                "expected FILE_MANIFEST, got {kind}"
+            )));
+        }
+        let manifest = Manifest::decode(&r.bytes()?)
+            .map_err(|e| ControllerError::HashMismatch(format!("bad manifest: {e}")))?;
+        r.finish()?;
+        let total_chunks = manifest.chunk_count();
+        let total_bytes = manifest.file_len;
+        let dest_dir = local.parent().unwrap_or_else(|| Path::new("."));
+        let mut receiver = FileReceiver::new(manifest, dest_dir)
+            .map_err(|e| ControllerError::Io(std::io::Error::other(e.to_string())))?;
+        let mut confirmed_bytes: u64 = 0;
+        loop {
+            let bytes = recv_msg(&mut self.recv).await?;
+            let (kind, mut r) = Reader::new(&bytes)?;
+            expect_not_error(kind, &mut r)?;
+            match kind {
+                msg::FILE_CHUNK => {
+                    let frame = r.bytes()?;
+                    r.finish()?;
+                    let (gen, index, payload) = decode_chunk_frame(&frame)
+                        .ok_or_else(|| ControllerError::decode("bad chunk frame"))?;
+                    if gen != self.generation {
+                        return Err(ControllerError::decode("chunk generation mismatch"));
+                    }
+                    let written = receiver
+                        .write_chunk(index, &payload)
+                        .map_err(|e| ControllerError::HashMismatch(e.to_string()))?;
+                    if written {
+                        confirmed_bytes += payload.len() as u64;
+                    }
+                    progress(TransferProgress {
+                        confirmed_chunks: receiver.confirmed().confirmed_count(),
+                        total_chunks,
+                        confirmed_bytes,
+                        total_bytes,
+                    });
+                }
+                msg::FILE_DONE => {
+                    r.finish()?;
+                    receiver
+                        .finish()
+                        .map_err(|e| ControllerError::HashMismatch(e.to_string()))?;
+                    let landed = receiver.final_path().to_path_buf();
+                    if landed != local {
+                        std::fs::rename(&landed, local)?;
+                    }
+                    return Ok(());
+                }
+                other => {
+                    return Err(ControllerError::decode(format!(
+                        "unexpected file message type {other}"
+                    )))
+                }
+            }
+        }
     }
 
     /// Upload `data` as `file_name` to `remote_path`. The receiver's
@@ -1591,6 +1675,8 @@ impl FileChannel {
     }
     /// Upload with a caller-chosen transfer id, so a retry after a
     /// drop re-presents the same manifest and resumes by bitmap.
+    /// Chunks are pipelined: up to [`UPLOAD_WINDOW`] in flight,
+    /// sliding on the agent's batched selective ACKs (P1-04).
     pub async fn upload_with_id(
         &mut self,
         remote_path: &str,
@@ -1601,8 +1687,82 @@ impl FileChannel {
     ) -> Result<()> {
         let manifest = Manifest::build(transfer_id, file_name, &data)
             .map_err(|e| ControllerError::InvalidInput(e.to_string()))?;
-        let total_chunks = manifest.chunk_count();
-        let total_bytes = manifest.file_len;
+        let bitmap = self.begin_upload(remote_path, &manifest).await?;
+        let confirmed: Vec<bool> = (0..manifest.chunk_count())
+            .map(|i| bitmap.is_confirmed(i))
+            .collect();
+        let mut sender = ResumeSender::resume(manifest.clone(), data, &confirmed, self.generation)?;
+        self.upload_pipeline(&manifest, &bitmap, progress, &mut |index| {
+            sender
+                .chunk_payload(index)
+                .ok_or_else(|| ControllerError::decode("chunk already confirmed"))
+        })
+        .await
+    }
+
+    /// Stream-upload a local file (P1-04): the manifest is built by
+    /// streaming hash, chunks are read from disk one at a time and
+    /// hash-checked against the manifest before sending — the file
+    /// is never held whole in memory.
+    pub async fn upload_file(
+        &mut self,
+        local: &Path,
+        remote_path: &str,
+        progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<()> {
+        self.upload_file_with_id(
+            local,
+            remote_path,
+            random_transfer_id()
+                .map_err(|e| ControllerError::decode(format!("secure random unavailable: {e}")))?,
+            progress,
+        )
+        .await
+    }
+
+    /// [`Self::upload_file`] with a caller-chosen transfer id, so a
+    /// retry re-presents the same manifest and resumes by bitmap:
+    /// only missing chunks are read and sent.
+    pub async fn upload_file_with_id(
+        &mut self,
+        local: &Path,
+        remote_path: &str,
+        transfer_id: [u8; 16],
+        progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<()> {
+        let name = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ControllerError::InvalidInput("local path has no file name".into()))?
+            .to_string();
+        let mut file = std::fs::File::open(local)?;
+        let manifest = Manifest::from_opened_file_with_id(&mut file, &name, transfer_id)
+            .map_err(|e| ControllerError::InvalidInput(e.to_string()))?;
+        let bitmap = self.begin_upload(remote_path, &manifest).await?;
+        let file_len = manifest.file_len;
+        let chunks = manifest.chunks.clone();
+        self.upload_pipeline(&manifest, &bitmap, progress, &mut |index| {
+            let payload = read_chunk_at(&mut file, file_len, index)
+                .map_err(|e| ControllerError::Io(std::io::Error::other(e.to_string())))?;
+            // The local file must not change under the manifest:
+            // verify each chunk incrementally before it leaves.
+            if sha256_of(&payload) != chunks[index as usize].sha256 {
+                return Err(ControllerError::HashMismatch(format!(
+                    "local file changed during upload at chunk {index}"
+                )));
+            }
+            Ok(payload)
+        })
+        .await
+    }
+
+    /// FILE_PUT_REQ + resume bitmap exchange. Only missing chunks
+    /// are ever queued afterwards (bitmap is the resume contract).
+    async fn begin_upload(
+        &mut self,
+        remote_path: &str,
+        manifest: &Manifest,
+    ) -> Result<ConfirmedBitmap> {
         let mut w = Writer::new(msg::FILE_PUT_REQ);
         w.str(remote_path);
         w.bytes(&manifest.encode());
@@ -1615,73 +1775,79 @@ impl FileChannel {
                 "expected FILE_BITMAP, got {kind}"
             )));
         }
-        let bitmap = qfcore_protocol::file_transfer::ConfirmedBitmap::decode(&r.bytes()?)
+        let bitmap = ConfirmedBitmap::decode(&r.bytes()?)
             .map_err(|e| ControllerError::decode(e.to_string()))?;
         r.finish()?;
-        if bitmap.total() != total_chunks {
+        if bitmap.total() != manifest.chunk_count() {
             return Err(ControllerError::decode(
                 "bitmap size does not match manifest",
             ));
         }
-        let confirmed: Vec<bool> = (0..total_chunks).map(|i| bitmap.is_confirmed(i)).collect();
-        let mut sender = ResumeSender::resume(manifest, data, &confirmed, self.generation)?;
-        while let Some((index, payload)) = sender.next_chunk() {
-            let mut w = Writer::new(msg::FILE_CHUNK);
-            w.bytes(&encode_chunk_frame(self.generation, index, &payload));
-            send_msg(&self.send, w.finish()).await?;
+        Ok(bitmap)
+    }
+
+    /// Pipelined chunk pump (P1-04): keeps up to [`UPLOAD_WINDOW`]
+    /// chunks in flight, slides on batched selective ACK bitmaps,
+    /// and treats FILE_DONE as the final acknowledgement. In-flight
+    /// payload memory is bounded by the window; the bounded channel
+    /// queue applies backpressure below that.
+    async fn upload_pipeline(
+        &mut self,
+        manifest: &Manifest,
+        bitmap: &ConfirmedBitmap,
+        progress: &mut dyn FnMut(TransferProgress),
+        source: &mut dyn FnMut(u32) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let total_chunks = manifest.chunk_count();
+        let total_bytes = manifest.file_len;
+        let mut window = UploadWindow::new(manifest, bitmap);
+        let report = |window: &UploadWindow, progress: &mut dyn FnMut(TransferProgress)| {
+            progress(TransferProgress {
+                confirmed_chunks: window.confirmed_count(),
+                total_chunks,
+                confirmed_bytes: window.confirmed_bytes(),
+                total_bytes,
+            });
+        };
+        loop {
+            while let Some(index) = window.next_to_send() {
+                let payload = source(index)?;
+                let mut w = Writer::new(msg::FILE_CHUNK);
+                w.bytes(&encode_chunk_frame(self.generation, index, &payload));
+                send_msg(&self.send, w.finish()).await?;
+            }
             let bytes = recv_msg(&mut self.recv).await?;
             let (kind, mut r) = Reader::new(&bytes)?;
             expect_not_error(kind, &mut r)?;
-            if kind != msg::FILE_ACK {
-                return Err(ControllerError::decode(format!(
-                    "expected FILE_ACK, got {kind}"
-                )));
+            match kind {
+                msg::FILE_ACK => {
+                    let ack = ConfirmedBitmap::decode(&r.bytes()?)
+                        .map_err(|e| ControllerError::decode(e.to_string()))?;
+                    r.finish()?;
+                    if ack.total() != total_chunks {
+                        return Err(ControllerError::decode("ack bitmap size mismatch"));
+                    }
+                    window.apply_ack(&ack);
+                    report(&window, progress);
+                }
+                msg::FILE_DONE => {
+                    r.finish()?;
+                    if !window.all_sent() {
+                        return Err(ControllerError::decode(
+                            "FILE_DONE before all missing chunks were sent",
+                        ));
+                    }
+                    window.confirm_all();
+                    report(&window, progress);
+                    return Ok(());
+                }
+                other => {
+                    return Err(ControllerError::decode(format!(
+                        "unexpected file message type {other}"
+                    )))
+                }
             }
-            let acked = r.u32()?;
-            r.finish()?;
-            if acked != index {
-                return Err(ControllerError::decode(format!(
-                    "ack for {acked}, sent {index}"
-                )));
-            }
-            sender.mark_confirmed(index);
-            progress(TransferProgress {
-                confirmed_chunks: sender.confirmed_count() as u32,
-                total_chunks,
-                confirmed_bytes: sender
-                    .confirmed_bitmap()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| **b)
-                    .map(|(i, _)| u64::from(sender.manifest().chunks[i].len))
-                    .sum(),
-                total_bytes,
-            });
         }
-        let bytes = recv_msg(&mut self.recv).await?;
-        let (kind, mut r) = Reader::new(&bytes)?;
-        expect_not_error(kind, &mut r)?;
-        if kind != msg::FILE_DONE {
-            return Err(ControllerError::decode(format!(
-                "expected FILE_DONE, got {kind}"
-            )));
-        }
-        r.finish()?;
-        Ok(())
-    }
-
-    pub async fn upload_file(
-        &mut self,
-        local: &Path,
-        remote_path: &str,
-        progress: &mut dyn FnMut(TransferProgress),
-    ) -> Result<()> {
-        let data = std::fs::read(local)?;
-        let name = local
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| ControllerError::InvalidInput("local path has no file name".into()))?;
-        self.upload(remote_path, name, data, progress).await
     }
 
     /// Read the agent clipboard as text (needs `clipboard.read`).
@@ -1772,3 +1938,163 @@ fn encode_bitmap(bits: &[bool]) -> Vec<u8> {
 
 /// Convenience: connect timeout used by the CLI.
 pub const CONNECT_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
+
+/// Upload in-flight window (P1-04): at most this many 32 KiB
+/// chunks (1 MiB of payload) are unacknowledged at once. The
+/// agent's ACK batch (16) is half the window, so ACKs arrive
+/// before the window can stall.
+pub const UPLOAD_WINDOW: usize = 32;
+
+/// Pure pipelining state for one upload: the missing-chunk queue
+/// (resume bitmap applied — confirmed chunks are never queued),
+/// the bounded in-flight set, and incremental confirmed
+/// accounting. Backpressure is structural: `next_to_send` yields
+/// nothing while the window is full.
+struct UploadWindow {
+    queue: VecDeque<u32>,
+    in_flight: HashSet<u32>,
+    confirmed: Vec<bool>,
+    chunk_lens: Vec<u32>,
+    confirmed_chunks: u32,
+    confirmed_bytes: u64,
+    max_in_flight: usize,
+}
+
+impl UploadWindow {
+    fn new(manifest: &Manifest, bitmap: &ConfirmedBitmap) -> Self {
+        let total = manifest.chunk_count();
+        let mut window = Self {
+            queue: VecDeque::new(),
+            in_flight: HashSet::new(),
+            confirmed: vec![false; total as usize],
+            chunk_lens: manifest.chunks.iter().map(|c| c.len).collect(),
+            confirmed_chunks: 0,
+            confirmed_bytes: 0,
+            max_in_flight: 0,
+        };
+        for index in 0..total {
+            if bitmap.is_confirmed(index) {
+                window.mark_confirmed(index);
+            } else {
+                window.queue.push_back(index);
+            }
+        }
+        window
+    }
+
+    fn mark_confirmed(&mut self, index: u32) {
+        if !self.confirmed[index as usize] {
+            self.confirmed[index as usize] = true;
+            self.confirmed_chunks += 1;
+            self.confirmed_bytes += u64::from(self.chunk_lens[index as usize]);
+        }
+        self.in_flight.remove(&index);
+    }
+
+    /// Next chunk to put on the wire, or `None` while the window
+    /// is full / the queue is drained.
+    fn next_to_send(&mut self) -> Option<u32> {
+        if self.in_flight.len() >= UPLOAD_WINDOW {
+            return None;
+        }
+        let index = self.queue.pop_front()?;
+        self.in_flight.insert(index);
+        self.max_in_flight = self.max_in_flight.max(self.in_flight.len());
+        Some(index)
+    }
+
+    /// Apply a batched selective ACK bitmap: exactly the chunks
+    /// the agent confirmed leave the in-flight set.
+    fn apply_ack(&mut self, ack: &ConfirmedBitmap) {
+        for index in 0..ack.total() {
+            if ack.is_confirmed(index) {
+                self.mark_confirmed(index);
+            }
+        }
+    }
+
+    /// FILE_DONE: the agent holds every chunk.
+    fn confirm_all(&mut self) {
+        for index in 0..self.confirmed.len() as u32 {
+            self.mark_confirmed(index);
+        }
+    }
+
+    fn all_sent(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn confirmed_count(&self) -> u32 {
+        self.confirmed_chunks
+    }
+
+    fn confirmed_bytes(&self) -> u64 {
+        self.confirmed_bytes
+    }
+}
+
+#[cfg(test)]
+mod upload_window_tests {
+    use super::*;
+
+    fn manifest_of(chunks: u32) -> Manifest {
+        let data = vec![7u8; chunks as usize * 32_768];
+        Manifest::build([3u8; 16], "big.bin", &data).unwrap()
+    }
+
+    #[test]
+    fn window_bounds_in_flight_and_slides_on_batched_acks() {
+        let manifest = manifest_of(200);
+        let bitmap = ConfirmedBitmap::new(200);
+        let mut window = UploadWindow::new(&manifest, &bitmap);
+        let mut sent = 0u32;
+        let mut acked = ConfirmedBitmap::new(200);
+        // Pump: fill window, ack in batches of 16 like the agent.
+        loop {
+            while let Some(index) = window.next_to_send() {
+                assert_eq!(index, sent);
+                sent += 1;
+                assert!(window.in_flight.len() <= UPLOAD_WINDOW);
+            }
+            if sent == 200 && window.in_flight.is_empty() {
+                break;
+            }
+            // Agent confirms the oldest 16 in flight per ACK.
+            let mut batch: Vec<u32> = window.in_flight.iter().copied().collect();
+            batch.sort_unstable();
+            for index in batch.into_iter().take(16) {
+                acked.set(index);
+            }
+            if sent == 200 {
+                // Final DONE confirms the tail.
+                window.confirm_all();
+                break;
+            }
+            window.apply_ack(&acked);
+        }
+        assert_eq!(sent, 200);
+        assert_eq!(window.max_in_flight, UPLOAD_WINDOW);
+        assert_eq!(window.confirmed_count(), 200);
+        assert_eq!(window.confirmed_bytes(), 200 * 32_768);
+    }
+
+    #[test]
+    fn resume_queues_only_missing_chunks() {
+        let manifest = manifest_of(100);
+        let mut bitmap = ConfirmedBitmap::new(100);
+        for index in 0..100 {
+            if index % 3 != 0 {
+                bitmap.set(index);
+            }
+        }
+        let mut window = UploadWindow::new(&manifest, &bitmap);
+        let mut queued = Vec::new();
+        while let Some(index) = window.next_to_send() {
+            queued.push(index);
+            window.mark_confirmed(index);
+        }
+        let expected: Vec<u32> = (0..100).filter(|i| i % 3 == 0).collect();
+        assert_eq!(queued, expected);
+        assert_eq!(window.confirmed_count(), 100);
+    }
+}
