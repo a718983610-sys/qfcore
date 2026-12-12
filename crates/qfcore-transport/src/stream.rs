@@ -56,7 +56,80 @@ pub const MAX_ENVELOPE_BYTES: usize = MAX_WIRE_FRAME_BYTES - FRAME_LEN_BYTES;
 pub struct QuicSendStream(quinn::SendStream);
 
 /// Receiving half of a QUIC bidirectional stream.
-pub struct QuicRecvStream(quinn::RecvStream);
+///
+/// Frame reception is **cancel-safe**: partial frame bytes live in
+/// an internal buffer, so dropping the `recv_frame` future (for
+/// example a `tokio::select!` branch losing to a timer tick) loses
+/// nothing — the next call resumes exactly where the bytes stopped.
+/// This matters because quinn's `read_exact` is explicitly *not*
+/// cancel-safe: bytes it already consumed vanish with the dropped
+/// future, desynchronising the stream (the next "length prefix" is
+/// mid-payload garbage). That was the CI QUIC upload stall: the
+/// agent's main loop selects file reception against a 5 ms tick, so
+/// a 32 KiB upload chunk was cancelled mid-read, its consumed bytes
+/// lost, and no ACK was ever produced. Only quinn's `read` (which
+/// is cancel-safe) is used here.
+pub struct QuicRecvStream {
+    inner: quinn::RecvStream,
+    buffer: FrameBuffer,
+}
+
+/// Incremental LP4 frame buffer: feed bytes as they arrive, take
+/// complete frames out. Kept separate from the QUIC stream so the
+/// partial-frame / cancellation behaviour is unit-testable without
+/// UDP.
+#[derive(Default)]
+struct FrameBuffer {
+    buf: Vec<u8>,
+}
+
+impl FrameBuffer {
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// Declared payload length once the prefix is complete.
+    fn declared_len(&self) -> Option<usize> {
+        (self.buf.len() >= FRAME_LEN_BYTES).then(|| {
+            u32::from_be_bytes(self.buf[..FRAME_LEN_BYTES].try_into().expect("4")) as usize
+        })
+    }
+
+    /// Bytes still needed to complete the current frame (prefix
+    /// first). Callers read at most this much, so the buffer never
+    /// holds more than one maximum frame.
+    fn want(&self) -> usize {
+        match self.declared_len() {
+            None => FRAME_LEN_BYTES - self.buf.len(),
+            Some(len) => (FRAME_LEN_BYTES + len).saturating_sub(self.buf.len()),
+        }
+    }
+
+    /// Take one complete frame, if buffered. The length prefix is
+    /// validated as soon as it is complete — before the payload is
+    /// read — so an illegal declared length is refused without
+    /// buffering the payload it claims.
+    fn take_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        let Some(len) = self.declared_len() else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Err(TransportError::MalformedFrame("zero-length frame prefix"));
+        }
+        if len > MAX_ENVELOPE_BYTES {
+            return Err(TransportError::FrameTooLarge { size: len });
+        }
+        if self.buf.len() < FRAME_LEN_BYTES + len {
+            return Ok(None);
+        }
+        let frame: Vec<u8> = self
+            .buf
+            .drain(..FRAME_LEN_BYTES + len)
+            .skip(FRAME_LEN_BYTES)
+            .collect();
+        Ok(Some(frame))
+    }
+}
 
 impl QuicSendStream {
     pub(crate) fn new(inner: quinn::SendStream) -> Self {
@@ -106,39 +179,73 @@ impl QuicSendStream {
 
 impl QuicRecvStream {
     pub(crate) fn new(inner: quinn::RecvStream) -> Self {
-        Self(inner)
+        Self {
+            inner,
+            buffer: FrameBuffer::default(),
+        }
     }
 
     /// Receive one length-prefixed frame.
     ///
-    /// The length prefix is read and validated first; a declared length
-    /// of 0 is `MalformedFrame`, a declared length over
-    /// [`MAX_ENVELOPE_BYTES`] is `FrameTooLarge` — in both cases without
-    /// allocating a payload buffer. The returned bytes are the bare
-    /// Envelope (prefix stripped); the caller decodes them with
-    /// `qfcore_protocol::proto::decode_trusted_envelope`, never by
-    /// stripping a second prefix (there is none — single LP4, frozen).
+    /// The length prefix is validated as soon as it arrives; a
+    /// declared length of 0 is `MalformedFrame`, a declared length
+    /// over [`MAX_ENVELOPE_BYTES`] is `FrameTooLarge` — in both
+    /// cases without reading the claimed payload. The returned
+    /// bytes are the bare Envelope (prefix stripped); the caller
+    /// decodes them with `qfcore_protocol::proto::decode_trusted_envelope`,
+    /// never by stripping a second prefix (there is none — single
+    /// LP4, frozen).
+    ///
+    /// Cancel-safe: dropping this future mid-frame (e.g. losing a
+    /// `tokio::select!` race) keeps the partial bytes buffered for
+    /// the next call. See the type-level docs.
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>, TransportError> {
-        let mut len_buf = [0u8; FRAME_LEN_BYTES];
-        self.read_exact(&mut len_buf).await?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 {
-            return Err(TransportError::MalformedFrame("zero-length frame prefix"));
+        loop {
+            if let Some(frame) = self.buffer.take_frame()? {
+                return Ok(frame);
+            }
+            self.fill().await?;
         }
-        if len > MAX_ENVELOPE_BYTES {
-            return Err(TransportError::FrameTooLarge { size: len });
-        }
-        let mut payload = vec![0u8; len];
-        self.read_exact(&mut payload).await?;
-        Ok(payload)
     }
 
-    /// Read exactly `buf.len()` bytes (test helper for raw wire reads).
+    /// Read exactly `buf.len()` bytes (test helper for raw wire
+    /// reads). Goes through the same internal buffer as
+    /// [`Self::recv_frame`], so the two never desynchronise each
+    /// other and a cancelled call loses no stream bytes.
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
-        self.0.read_exact(buf).await.map_err(|e| match e {
-            quinn::ReadExactError::FinishedEarly(_) => TransportError::UnexpectedEndOfStream,
-            quinn::ReadExactError::ReadError(e) => TransportError::from(e),
-        })
+        while self.buffer.buf.len() < buf.len() {
+            // Read only what is still missing so bytes belonging to
+            // later frames stay in the stream, not the buffer.
+            let want = buf.len() - self.buffer.buf.len();
+            self.read_into_buffer(want).await?;
+        }
+        buf.copy_from_slice(&self.buffer.buf[..buf.len()]);
+        self.buffer.buf.drain(..buf.len());
+        Ok(())
+    }
+
+    /// Buffer more bytes toward the current frame: at most what
+    /// the frame still needs (capped per read), via quinn's
+    /// cancel-safe `read`.
+    async fn fill(&mut self) -> Result<(), TransportError> {
+        let want = self.buffer.want();
+        debug_assert!(want > 0, "fill called with a complete frame buffered");
+        self.read_into_buffer(want).await
+    }
+
+    async fn read_into_buffer(&mut self, want: usize) -> Result<(), TransportError> {
+        let mut chunk = vec![0u8; want.min(64 * 1024)];
+        match self.inner.read(&mut chunk).await {
+            Ok(Some(n)) => {
+                self.buffer.push(&chunk[..n]);
+                Ok(())
+            }
+            // Stream finished (clean FIN) before the frame was
+            // complete — including at a frame boundary, matching
+            // the previous read_exact semantics.
+            Ok(None) => Err(TransportError::UnexpectedEndOfStream),
+            Err(e) => Err(TransportError::from(e)),
+        }
     }
 }
 
@@ -155,5 +262,72 @@ mod tests {
         assert_eq!(MAX_ENVELOPE_BYTES, 1_048_572);
         assert_eq!(MAX_WIRE_FRAME_BYTES, MAX_ENVELOPE_BYTES + FRAME_LEN_BYTES);
         assert_eq!(FRAME_LEN_BYTES, 4);
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Regression (CI QUIC upload stall): a frame arriving in
+    /// pieces — with the receiving future cancelled between pieces,
+    /// as happens when the agent's select loop loses to its 5 ms
+    /// tick — must reassemble exactly. Partial bytes are retained,
+    /// never lost or reinterpreted as a new length prefix.
+    #[test]
+    fn frame_buffer_reassembles_partial_frame_across_cancellations() {
+        let payload: Vec<u8> = (0..32_768u32).map(|i| (i % 251) as u8).collect();
+        let wire = framed(&payload);
+        let mut buffer = FrameBuffer::default();
+        // Feed in uneven pieces, "cancelling" (take attempt) after
+        // each: no frame until the last byte, then the exact frame.
+        let mut offset = 0;
+        for piece in [2usize, 2, 1, 14_000, 9, 18_000] {
+            let end = (offset + piece).min(wire.len());
+            buffer.push(&wire[offset..end]);
+            offset = end;
+            assert!(buffer.take_frame().expect("no error").is_none());
+            // want() is the next read size: prefix remainder first,
+            // then the frame remainder.
+            let expected_want = if offset < FRAME_LEN_BYTES {
+                FRAME_LEN_BYTES - offset
+            } else {
+                wire.len() - offset
+            };
+            assert_eq!(buffer.want(), expected_want);
+        }
+        buffer.push(&wire[offset..]);
+        assert_eq!(buffer.want(), 0);
+        assert_eq!(
+            buffer.take_frame().expect("frame").expect("complete"),
+            payload
+        );
+        assert!(buffer.take_frame().expect("empty").is_none());
+    }
+
+    #[test]
+    fn frame_buffer_sticky_frames_and_illegal_prefix() {
+        let mut buffer = FrameBuffer::default();
+        let mut wire = framed(b"one");
+        wire.extend_from_slice(&framed(b"two"));
+        buffer.push(&wire);
+        assert_eq!(buffer.take_frame().unwrap().unwrap(), b"one");
+        assert_eq!(buffer.take_frame().unwrap().unwrap(), b"two");
+
+        // Zero length and oversize are refused from the prefix
+        // alone, before any payload is buffered.
+        let mut buffer = FrameBuffer::default();
+        buffer.push(&0u32.to_be_bytes());
+        assert!(matches!(
+            buffer.take_frame(),
+            Err(TransportError::MalformedFrame(_))
+        ));
+        let mut buffer = FrameBuffer::default();
+        buffer.push(&((MAX_ENVELOPE_BYTES + 1) as u32).to_be_bytes());
+        assert!(matches!(
+            buffer.take_frame(),
+            Err(TransportError::FrameTooLarge { .. })
+        ));
     }
 }
