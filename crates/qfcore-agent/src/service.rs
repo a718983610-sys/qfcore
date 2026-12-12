@@ -108,14 +108,16 @@ impl ServiceSpec {
         {
             return Err(ServiceError::InvalidName(self.name.clone()));
         }
-        // Accept Windows drive-absolute paths on any host: specs are
-        // constructed cross-platform (print-commands on Linux, etc.).
+        // Accept Windows drive-absolute and Unix-absolute paths on any
+        // host: specs are constructed cross-platform (print-commands
+        // on Linux, systemd unit generation on Windows, etc.).
         let text = self.exe_path.to_string_lossy();
         let windows_absolute = text.len() >= 3
             && text.as_bytes()[0].is_ascii_alphabetic()
             && text.as_bytes()[1] == b':'
             && (text.as_bytes()[2] == b'\\' || text.as_bytes()[2] == b'/');
-        if !self.exe_path.is_absolute() && !windows_absolute {
+        let unix_absolute = text.starts_with('/');
+        if !self.exe_path.is_absolute() && !windows_absolute && !unix_absolute {
             return Err(ServiceError::ExeNotAbsolute(self.exe_path.clone()));
         }
         Ok(())
