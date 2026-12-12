@@ -26,7 +26,7 @@ pub mod frame_codec;
 /// three ends).
 pub use qfcore_session::wire;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -57,7 +57,7 @@ use frame_codec::{
     DecodedFrame, EncodedFrame, FrameChunk, FrameDecoder, FrameReassembler, FrameSink,
 };
 
-pub use qfcore_session::wire::{DeviceInfo, RemoteEntry};
+pub use qfcore_session::wire::{DeviceInfo, InputReceipt, RemoteEntry};
 
 #[derive(Debug)]
 pub enum ControllerError {
@@ -121,6 +121,9 @@ impl ControllerError {
                             // QFCT audio extensions (P1-07).
                             | "AUDIO_FORMAT_UNSUPPORTED"
                             | "AUDIO_UNAVAILABLE"
+                            // QFCT input-receipt extension (P1-09):
+                            // local timeout report, never a peer claim.
+                            | "INPUT_UNCONFIRMED"
                     )
                 {
                     code
@@ -565,7 +568,7 @@ impl Controller {
             Ok((self.session.sender(kind), recv))
         };
         let (desktop_send, desktop_recv) = take(ChannelKind::Desktop)?;
-        let (input_send, _input_recv) = take(ChannelKind::Input)?;
+        let (input_send, input_recv) = take(ChannelKind::Input)?;
         let (file_send, file_recv) = take(ChannelKind::File)?;
         Ok(Session {
             control_send: self.control_send.clone(),
@@ -587,7 +590,7 @@ impl Controller {
                 selected: std::collections::HashSet::new(),
                 displays_changed: Vec::new(),
             },
-            input: InputChannel::new(input_send, display_set, generation),
+            input: InputChannel::new(input_send, input_recv, display_set, generation),
             file: FileChannel {
                 send: file_send,
                 recv: file_recv,
@@ -1071,21 +1074,148 @@ pub enum InputEvent {
 
 pub struct InputChannel {
     send: ChannelSender,
+    recv: ChannelReceiver,
     generation: u64,
     sequencer: InputSequencer,
     displays: Arc<RwLock<DisplaySet>>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u8>,
+    /// Sent-but-unconfirmed input batches (P1-09): seq -> sent-at.
+    /// A batch leaves only via its agent receipt (executed or
+    /// rejected); timeout reports it, never assumes success, and
+    /// transport loss drops the whole map with the channel —
+    /// unconfirmed input is never replayed after recovery
+    /// (fresh channel, fresh generation, fresh sequence space).
+    pending: BTreeMap<u64, Instant>,
+    /// Receipts received but not yet consumed by `await_receipt`.
+    receipts: VecDeque<InputReceipt>,
 }
 impl InputChannel {
-    fn new(send: ChannelSender, displays: Arc<RwLock<DisplaySet>>, generation: u64) -> Self {
+    fn new(
+        send: ChannelSender,
+        recv: ChannelReceiver,
+        displays: Arc<RwLock<DisplaySet>>,
+        generation: u64,
+    ) -> Self {
         Self {
             send,
+            recv,
             generation,
             sequencer: InputSequencer::new(),
             displays,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            pending: BTreeMap::new(),
+            receipts: VecDeque::new(),
+        }
+    }
+    /// Sequence numbers sent but not yet receipt-confirmed.
+    pub fn unconfirmed(&self) -> Vec<u64> {
+        self.pending.keys().copied().collect()
+    }
+    /// Unconfirmed batches older than `max_age`: explicit timeout
+    /// report (P1-09). They stay pending — reported, not assumed
+    /// executed and not silently dropped.
+    pub fn unconfirmed_older_than(&self, max_age: Duration) -> Vec<u64> {
+        let now = Instant::now();
+        self.pending
+            .iter()
+            .filter(|(_, sent)| now.duration_since(**sent) >= max_age)
+            .map(|(seq, _)| *seq)
+            .collect()
+    }
+    fn apply_receipt(&mut self, receipt: InputReceipt) {
+        // A stale-generation receipt never confirms this
+        // generation's same-numbered batch (seq space restarts).
+        if receipt.generation == self.generation {
+            self.pending.remove(&receipt.input_seq);
+            self.sequencer.acknowledge(receipt.input_seq);
+        }
+        self.receipts.push_back(receipt);
+    }
+    /// Drain already-arrived receipts without blocking.
+    async fn drain_receipts(&mut self) {
+        while let Ok(Ok(Some(message))) =
+            tokio::time::timeout(Duration::ZERO, self.recv.recv()).await
+        {
+            if let Ok((kind, mut r)) = Reader::new(&message.payload) {
+                if kind == msg::INPUT_RECEIPT {
+                    if let Ok(receipt) = InputReceipt::decode(&mut r) {
+                        self.apply_receipt(receipt);
+                    }
+                }
+            }
+        }
+    }
+    /// Receive one receipt into the buffer, waiting up to
+    /// `timeout`. `Ok(false)` = none arrived.
+    async fn recv_receipt_buffered(&mut self, timeout: Duration) -> Result<bool> {
+        self.drain_receipts().await;
+        if !self.receipts.is_empty() {
+            return Ok(true);
+        }
+        match tokio::time::timeout(timeout, self.recv.recv()).await {
+            Err(_) => Ok(false),
+            Ok(Err(e)) => Err(e.into()),
+            Ok(Ok(None)) => Err(ControllerError::Remote {
+                code: "TRANSPORT_LOST".into(),
+                detail: format!(
+                    "input channel closed with unconfirmed batches {:?}",
+                    self.unconfirmed()
+                ),
+                retryable: true,
+            }),
+            Ok(Ok(Some(message))) => {
+                let (kind, mut r) = Reader::new(&message.payload)?;
+                if kind != msg::INPUT_RECEIPT {
+                    return Err(ControllerError::decode(format!(
+                        "expected INPUT_RECEIPT, got {kind}"
+                    )));
+                }
+                let receipt = InputReceipt::decode(&mut r)?;
+                self.apply_receipt(receipt);
+                Ok(true)
+            }
+        }
+    }
+    /// Next input receipt, waiting up to `timeout` (`Ok(None)` =
+    /// none arrived; pending batches stay unconfirmed).
+    pub async fn next_receipt(&mut self, timeout: Duration) -> Result<Option<InputReceipt>> {
+        if self.recv_receipt_buffered(timeout).await? {
+            Ok(self.receipts.pop_front())
+        } else {
+            Ok(None)
+        }
+    }
+    /// Wait for the receipt of batch `input_seq`. On timeout the
+    /// batch is reported INPUT_UNCONFIRMED — explicitly not
+    /// assumed executed — and stays pending for a late receipt.
+    pub async fn await_receipt(
+        &mut self,
+        input_seq: u64,
+        timeout: Duration,
+    ) -> Result<InputReceipt> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(pos) = self
+                .receipts
+                .iter()
+                .position(|r| r.generation == self.generation && r.input_seq == input_seq)
+            {
+                return Ok(self.receipts.remove(pos).expect("position found"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !self.recv_receipt_buffered(remaining).await? {
+                return Err(ControllerError::Remote {
+                    code: "INPUT_UNCONFIRMED".into(),
+                    detail: format!(
+                        "no receipt for input batch {input_seq} (generation {}) within {timeout:?}; unconfirmed={:?}",
+                        self.generation,
+                        self.unconfirmed()
+                    ),
+                    retryable: false,
+                });
+            }
         }
     }
     pub fn displays(&self) -> DisplaySet {
@@ -1105,6 +1235,7 @@ impl InputChannel {
     /// display's logical space to virtual-screen physical pixels via
     /// `display_compat` (multi-monitor / DPI aware).
     pub async fn send_event(&mut self, event: &InputEvent) -> Result<u64> {
+        self.drain_receipts().await;
         let (kind, numbered_kind) = match event {
             InputEvent::PointerMove { .. } => (1u8, InputKind::PointerMove),
             InputEvent::PointerButton { .. } => (2, InputKind::PointerClick),
@@ -1177,7 +1308,9 @@ impl InputChannel {
             self.release_local();
             return Err(e);
         }
-        self.sequencer.acknowledge(numbered.input_seq);
+        // Unconfirmed until the agent's effect receipt arrives
+        // (P1-09); the sequencer ack happens in apply_receipt.
+        self.pending.insert(numbered.input_seq, Instant::now());
         match event {
             InputEvent::Key { code, down } => {
                 if *down {
@@ -1218,6 +1351,9 @@ impl InputChannel {
             w.u8(*b);
         }
         let res = send_msg(&self.send, w.finish()).await;
+        if res.is_ok() {
+            self.pending.insert(numbered.input_seq, Instant::now());
+        }
         self.release_local();
         res
     }
