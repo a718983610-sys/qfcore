@@ -1107,6 +1107,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "qfcore-controller"
+version = "0.1.0-alpha"
+dependencies = [
+ "p256",
+ "qfcore-protocol",
+ "qfcore-transport",
+ "tokio",
+]
+
+[[package]]
 name = "qfcore-protocol"
 version = "0.1.0-alpha"
 dependencies = [

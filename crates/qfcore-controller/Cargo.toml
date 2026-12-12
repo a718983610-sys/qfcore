@@ -1,0 +1,15 @@
+[package]
+name = "qfcore-controller"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+qfcore-protocol = { path = "../qfcore-protocol" }
+qfcore-transport = { path = "../qfcore-transport" }
+tokio = { version = "1", features = ["full"] }
+# Device verifying-key type appearing in protocol ControllerParams.
+p256 = "0.14"
+
+[lints.rust]
+warnings = "deny"
