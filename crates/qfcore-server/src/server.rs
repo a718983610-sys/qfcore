@@ -10,7 +10,7 @@
 //! paired controller and agent; desktop/input/file messages are
 //! relayed per channel while a session is active.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -303,6 +303,11 @@ struct DeviceRecord {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum SessionPhase {
     Active,
+    /// Controller transport lost; session retained for recovery
+    /// until its lease deadline (P0-11). Device stays busy, relay
+    /// is down, agent has dropped unconfirmed input and released
+    /// keys. Recovery advances generation by exactly one.
+    TransportLost,
     Closing,
     Draining,
     Released,
@@ -322,6 +327,21 @@ struct SessionRecord {
     agent_conn: Arc<ConnState>,
     controller_conn: Arc<ConnState>,
     phase: SessionPhase,
+    /// Capabilities granted at open; recovery re-issues exactly
+    /// these, never more (recovery is not a new authorization).
+    granted: Vec<Capability>,
+    /// Single-use recovery token held by the controller (P0-11).
+    /// Rotated on every successful recovery.
+    recovery_token: [u8; 16],
+    /// The token consumed by the last successful recovery, kept so
+    /// a duplicate presentation is recognized and never advances
+    /// the generation a second time.
+    consumed_token: Option<[u8; 16]>,
+    /// Set when the relay is being torn down because the
+    /// controller transport was lost (recoverable), as opposed to
+    /// a close decision (terminal). The supervisor parks the
+    /// session instead of releasing it when this is set.
+    recoverable: bool,
     /// Relay supervisor spawned: it owns draining and calls
     /// `release_session`. Before that, teardown releases directly.
     relay_started: bool,
@@ -340,6 +360,10 @@ struct Inner {
     sessions: HashMap<[u8; 16], SessionRecord>,
     pending_offers: HashMap<[u8; 16], oneshot::Sender<OfferReply>>,
     credential_registry: SingleUseRegistry,
+    /// Closed session ids (tombstones): a Closed session can never
+    /// be recovered or reactivated; recovery must open a new
+    /// session (P0-11). FIFO-bounded.
+    closed_sessions: VecDeque<[u8; 16]>,
     revoked_devices: HashSet<String>,
     revoked_accounts: HashSet<String>,
     next_conn_id: u64,
@@ -440,25 +464,53 @@ impl Shared {
     /// relay/queues/channels are still draining. Sessions whose
     /// relay never started hold no channel resources and release
     /// immediately.
+    /// Record a session id as Closed forever (bounded FIFO).
+    fn tombstone(inner: &mut Inner, session_id: [u8; 16]) {
+        const MAX_TOMBSTONES: usize = 4096;
+        if !inner.closed_sessions.contains(&session_id) {
+            inner.closed_sessions.push_back(session_id);
+            while inner.closed_sessions.len() > MAX_TOMBSTONES {
+                inner.closed_sessions.pop_front();
+            }
+        }
+    }
+
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
-        let (cancel, device_id) = {
+        let (cancel, device_id, notify_agent) = {
             let mut inner = self.inner.lock().expect("state mutex");
             inner.pending_offers.remove(&session_id);
             match inner.sessions.get_mut(&session_id) {
                 Some(session) if session.phase == SessionPhase::Active => {
                     session.phase = SessionPhase::Closing;
+                    session.recoverable = false;
                     if !session.relay_started {
                         let session = inner.sessions.remove(&session_id).expect("present above");
                         Self::clear_busy_markers(&mut inner, session_id, &session);
-                        (Some(session.cancel), Some(session.device_id))
+                        Self::tombstone(&mut inner, session_id);
+                        (Some(session.cancel), Some(session.device_id), None)
                     } else {
                         (
                             Some(session.cancel.clone()),
                             Some(session.device_id.clone()),
+                            None,
                         )
                     }
                 }
-                _ => (None, None),
+                // Parked recoverable session: no relay is running,
+                // so close is immediate. The agent is notified
+                // SESSION_CLOSED (it abandons the retained state);
+                // the id is tombstoned and can never recover.
+                Some(session) if session.phase == SessionPhase::TransportLost => {
+                    let session = inner.sessions.remove(&session_id).expect("present above");
+                    Self::clear_busy_markers(&mut inner, session_id, &session);
+                    Self::tombstone(&mut inner, session_id);
+                    (
+                        Some(session.cancel),
+                        Some(session.device_id),
+                        Some(session.agent_conn),
+                    )
+                }
+                _ => (None, None, None),
             }
         };
         if let Some(cancel) = cancel {
@@ -468,6 +520,115 @@ impl Shared {
                 &format!("device={} reason={reason}", device_id.unwrap_or_default()),
             );
         }
+        if let Some(agent_conn) = notify_agent {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let reason = reason.to_owned();
+                handle.spawn(async move {
+                    let mut w = Writer::new(msg::SESSION_CLOSED);
+                    w.str(&reason);
+                    let _ = send_qfct(&agent_conn.control_send, w.finish()).await;
+                });
+            }
+        }
+    }
+
+    /// Controller transport lost (P0-11): retain the session for
+    /// recovery until its lease deadline instead of closing it.
+    /// The relay is cancelled and drained by the supervisor, which
+    /// then parks the session (`park_recoverable`) and notifies
+    /// the agent SESSION_TRANSPORT_LOST. Falls back to a terminal
+    /// teardown when recovery is not possible (no relay yet,
+    /// lease already expired, revoked).
+    fn transport_lost_session(&self, session_id: [u8; 16]) {
+        let cancel = {
+            let mut inner = self.inner.lock().expect("state mutex");
+            let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
+                inner.revoked_devices.contains(&s.device_id)
+                    || inner.revoked_accounts.contains(&s.account_id)
+            });
+            match inner.sessions.get_mut(&session_id) {
+                Some(session)
+                    if session.phase == SessionPhase::Active
+                        && session.relay_started
+                        && !revoked
+                        && Instant::now() < session.lease_deadline =>
+                {
+                    session.phase = SessionPhase::Closing;
+                    session.recoverable = true;
+                    Some(session.cancel.clone())
+                }
+                _ => None,
+            }
+        };
+        match cancel {
+            Some(cancel) => {
+                let _ = cancel.send(Some("controller_transport_lost".to_owned()));
+                self.log("session_transport_lost", "recoverable until lease deadline");
+            }
+            None => self.teardown_session(session_id, "controller_disconnected"),
+        }
+    }
+
+    fn is_recoverable(&self, session_id: [u8; 16]) -> bool {
+        self.inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.recoverable)
+    }
+
+    /// Supervisor: relay drained after controller transport loss.
+    /// Park the session in TransportLost: device stays busy, agent
+    /// keeps the retained state, controller marker cleared, fresh
+    /// cancel channel for the next relay. A watcher closes the
+    /// session (tombstone) if the lease deadline passes without
+    /// recovery. Returns (agent_conn, generation) for the
+    /// SESSION_TRANSPORT_LOST notification, or None if the
+    /// session vanished meanwhile.
+    fn park_recoverable(self: &Arc<Self>, session_id: [u8; 16]) -> Option<(Arc<ConnState>, u64)> {
+        let (agent_conn, generation, lease_deadline) = {
+            let mut inner = self.inner.lock().expect("state mutex");
+            let session = inner.sessions.get_mut(&session_id)?;
+            if !session.recoverable {
+                return None;
+            }
+            session.phase = SessionPhase::TransportLost;
+            session.relay_started = false;
+            session.recoverable = false;
+            let (cancel_tx, _cancel_rx) = watch::channel(None);
+            session.cancel = cancel_tx;
+            let mut active = session
+                .controller_conn
+                .active_session
+                .lock()
+                .expect("conn mutex");
+            if *active == Some(session_id) {
+                *active = None;
+            }
+            (
+                Arc::clone(&session.agent_conn),
+                session.generation,
+                session.lease_deadline,
+            )
+        };
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(lease_deadline.into()).await;
+            let still_parked = shared
+                .inner
+                .lock()
+                .expect("state mutex")
+                .sessions
+                .get(&session_id)
+                .is_some_and(|s| {
+                    s.phase == SessionPhase::TransportLost && s.generation == generation
+                });
+            if still_parked {
+                shared.teardown_session(session_id, "recovery_lease_expired");
+            }
+        });
+        Some((agent_conn, generation))
     }
 
     fn clear_busy_markers(inner: &mut Inner, session_id: [u8; 16], session: &SessionRecord) {
@@ -503,6 +664,7 @@ impl Shared {
         if let Some(mut session) = inner.sessions.remove(&session_id) {
             session.phase = SessionPhase::Released;
             Self::clear_busy_markers(&mut inner, session_id, &session);
+            Self::tombstone(&mut inner, session_id);
         }
     }
 }
@@ -933,7 +1095,10 @@ async fn handle_agent(
                     if inner.revoked_devices.contains(&device_id) || account_revoked {
                         None
                     } else if let Some(session) = inner.sessions.get_mut(&session_id) {
-                        if session.device_id == device_id && session.generation == generation {
+                        if session.device_id == device_id
+                            && session.generation == generation
+                            && session.phase == SessionPhase::Active
+                        {
                             session.lease_deadline = Instant::now() + shared.lease_duration;
                             Some(shared.lease_duration)
                         } else {
@@ -1259,6 +1424,28 @@ async fn handle_controller(
                     Err(err) => send_error(&conn.control_send, &err).await,
                 }
             }
+            msg::RECOVER_REQ => {
+                let parsed = (|| -> Result<([u8; 16], [u8; 16])> {
+                    let session_id = reader.fixed::<16>()?;
+                    let token = reader.fixed::<16>()?;
+                    reader.finish()?;
+                    Ok((session_id, token))
+                })();
+                match parsed {
+                    Ok((session_id, token)) => {
+                        if let Err(err) =
+                            recover_session(&shared, &conn, &account_id, session_id, token).await
+                        {
+                            shared.log(
+                                "session_recovery_rejected",
+                                &format!("account={account_id} code={}", err.code()),
+                            );
+                            send_error(&conn.control_send, &err).await;
+                        }
+                    }
+                    Err(err) => send_error(&conn.control_send, &err).await,
+                }
+            }
             msg::SESSION_CLOSE => {
                 let active = *conn.active_session.lock().expect("conn mutex");
                 if let Some(session_id) = active {
@@ -1271,7 +1458,10 @@ async fn handle_controller(
 
     let active = *conn.active_session.lock().expect("conn mutex");
     if let Some(session_id) = active {
-        shared.teardown_session(session_id, "controller_disconnected");
+        // Transport loss, not a close decision: the session is
+        // retained for recovery until its lease deadline (P0-11).
+        // An explicit SESSION_CLOSE above remains terminal.
+        shared.transport_lost_session(session_id);
     }
     Ok(())
 }
@@ -1297,7 +1487,7 @@ async fn open_session(
         return Err(ServerError::DeviceBusy);
     }
 
-    let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx) = {
+    let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx, recovery_token) = {
         let mut inner = shared.inner.lock().expect("state mutex");
         if inner.revoked_accounts.contains(account_id) || inner.revoked_devices.contains(device_id)
         {
@@ -1328,11 +1518,14 @@ async fn open_session(
 
         // Issue the short-term credential and verify it through the
         // existing path; only a verified snapshot enters the session.
-        // Generation is 1 for every new session: the protocol
-        // handshake requires hello.generation == 1.
-        // TODO(lease-generation): session resume / lease renewal
-        // generations are not implemented end-to-end yet.
+        // Generation is 1 for every new session; recovery of a
+        // transport-lost session advances it by exactly one
+        // (P0-11, see recover_session).
         let session_id = random_challenge().map_err(|e| ServerError::Protocol {
+            code: "ERROR_CODE_UNSPECIFIED",
+            detail: format!("secure random unavailable: {e}"),
+        })?;
+        let recovery_token = random_challenge().map_err(|e| ServerError::Protocol {
             code: "ERROR_CODE_UNSPECIFIED",
             detail: format!("secure random unavailable: {e}"),
         })?;
@@ -1380,6 +1573,10 @@ async fn open_session(
                 agent_conn: Arc::clone(&agent_conn),
                 controller_conn: Arc::clone(controller_conn),
                 phase: SessionPhase::Active,
+                granted: granted.clone(),
+                recovery_token,
+                consumed_token: None,
+                recoverable: false,
                 relay_started: false,
             },
         );
@@ -1395,6 +1592,7 @@ async fn open_session(
             issued,
             device_public_key,
             cancel_rx,
+            recovery_token,
         )
     };
 
@@ -1453,7 +1651,7 @@ async fn open_session(
     }
 
     // Take both sides' channel receivers and start the relay.
-    let (controller_receivers, agent_receivers) = match (
+    let (mut controller_receivers, mut agent_receivers) = match (
         controller_conn.take_receivers(shared.channel_timeout).await,
         agent_conn.take_receivers(shared.channel_timeout).await,
     ) {
@@ -1485,6 +1683,16 @@ async fn open_session(
             session.relay_started = true;
         }
     }
+    // Drop anything queued before this (re)connection: stale
+    // old-generation frames/input must never enter the new relay
+    // (P0-11). The agent sends nothing until the fresh handshake
+    // authorizes it, and the controller waits for the OK below.
+    for recv in controller_receivers
+        .iter_mut()
+        .chain(agent_receivers.iter_mut())
+    {
+        recv.drain().await;
+    }
     spawn_relay_supervisor(
         Arc::clone(shared),
         session_id,
@@ -1502,6 +1710,7 @@ async fn open_session(
     wire::write_credential(&mut w, &credential);
     w.bytes(&device_public_key);
     w.displays(&displays);
+    w.fixed(&recovery_token);
     if send_qfct(&controller_conn.control_send, w.finish())
         .await
         .is_err()
@@ -1512,6 +1721,289 @@ async fn open_session(
     shared.log(
         "session_started",
         &format!("account={account_id} device={device_id}"),
+    );
+    Ok(())
+}
+
+/// Recover a transport-lost session (P0-11). The controller has
+/// re-authenticated on a fresh connection; the recovery token
+/// proves it held the session. On success the SAME session_id
+/// continues at generation+1 (exactly one advance — the token is
+/// consumed and rotated, so a duplicate presentation can never
+/// advance it again), with a fresh short-term credential binding
+/// the new generation and exactly the originally granted
+/// capabilities. The agent is re-offered the session at the new
+/// generation and must re-authenticate via the protocol handshake
+/// before any traffic flows; unconfirmed operations from the old
+/// generation were dropped at transport loss and are never
+/// replayed. A Closed (tombstoned) or unknown session id is
+/// refused SESSION_EXPIRED: recovery after close must open a new
+/// session.
+async fn recover_session(
+    shared: &Arc<Shared>,
+    controller_conn: &Arc<ConnState>,
+    account_id: &str,
+    session_id: [u8; 16],
+    token: [u8; 16],
+) -> Result<()> {
+    if controller_conn
+        .active_session
+        .lock()
+        .expect("conn mutex")
+        .is_some()
+    {
+        return Err(ServerError::DeviceBusy);
+    }
+    let expired = || ServerError::Protocol {
+        code: "SESSION_EXPIRED",
+        detail: "session is closed or unknown; open a new session".into(),
+    };
+
+    // Validate and advance atomically: exactly one generation step
+    // per consumed token.
+    let (
+        agent_conn,
+        device_id,
+        granted,
+        generation,
+        credential,
+        device_public_key,
+        cancel_rx,
+        new_token,
+    ) = {
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if inner.closed_sessions.contains(&session_id) {
+            return Err(expired());
+        }
+        let Some(session) = inner.sessions.get(&session_id) else {
+            return Err(expired());
+        };
+        if session.account_id != account_id {
+            return Err(ServerError::Unauthorized);
+        }
+        if session.phase == SessionPhase::Active && session.consumed_token == Some(token) {
+            // Duplicate presentation of the just-consumed
+            // token: the generation already advanced exactly
+            // once; never advance it again.
+            return Err(ServerError::DeviceBusy);
+        }
+        if session.phase != SessionPhase::TransportLost {
+            return Err(ServerError::DeviceBusy);
+        }
+        if session.recovery_token != token {
+            return Err(ServerError::Unauthorized);
+        }
+        if inner.revoked_accounts.contains(account_id)
+            || inner.revoked_devices.contains(&session.device_id)
+        {
+            drop(inner);
+            shared.teardown_session(session_id, "revoked_before_recovery");
+            return Err(ServerError::Revoked);
+        }
+        if Instant::now() >= session.lease_deadline {
+            drop(inner);
+            shared.teardown_session(session_id, "recovery_lease_expired");
+            return Err(expired());
+        }
+        // Recovery is not a new authorization: the authorizer
+        // must still cover every originally granted capability.
+        let ceiling = shared
+            .authorizer
+            .authorize(account_id, &session.device_id)
+            .ok_or(ServerError::Unauthorized)?;
+        if !session.granted.iter().all(|c| ceiling.contains(c)) {
+            drop(inner);
+            shared.teardown_session(session_id, "authorization_narrowed");
+            return Err(ServerError::Unauthorized);
+        }
+        let device = inner
+            .devices
+            .get(&session.device_id)
+            .filter(|d| d.conn.is_some() && d.last_seen.elapsed() < shared.heartbeat_timeout)
+            .ok_or(ServerError::DeviceOffline)?;
+        let device_public_key = device.public_key.clone();
+        let agent_conn = Arc::clone(&session.agent_conn);
+        let device_id = session.device_id.clone();
+        let granted = session.granted.clone();
+        let generation = session.generation + 1;
+        let new_token = random_challenge().map_err(|e| ServerError::Protocol {
+            code: "ERROR_CODE_UNSPECIFIED",
+            detail: format!("secure random unavailable: {e}"),
+        })?;
+        // Fresh credential binding the new generation.
+        let now = now_unix_ms();
+        let payload = AuthorizationPayloadV1 {
+            issuer: shared.issuer_id.clone(),
+            kid: shared.issuer_kid.clone(),
+            account_id: account_id.to_owned(),
+            device_id: device_id.clone(),
+            session_id,
+            generation,
+            capabilities: granted.clone(),
+            issued_at_ms: now,
+            not_before_ms: now,
+            expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
+            credential_id: random_challenge().map_err(|e| ServerError::Protocol {
+                code: "ERROR_CODE_UNSPECIFIED",
+                detail: format!("secure random unavailable: {e}"),
+            })?,
+            has_unknown_security_field: false,
+        };
+        let issued = IssuedAuthorization::issue(payload, &shared.issuer_signing_key)
+            .map_err(|e| ServerError::protocol(e.reason()))?;
+        let verified = verify_issued_authorization(
+            &issued,
+            &shared.issuer_signing_key.verifying_key(),
+            now,
+            &mut inner.credential_registry,
+        )
+        .map_err(|e| ServerError::protocol(e.reason()))?;
+        let snapshot = AuthorizationSnapshot::verified(&verified)
+            .map_err(|e| ServerError::protocol(e.reason()))?;
+        let session = inner
+            .sessions
+            .get_mut(&session_id)
+            .expect("validated above");
+        session.generation = generation;
+        session.snapshot = snapshot;
+        session.consumed_token = Some(token);
+        session.recovery_token = new_token;
+        session.phase = SessionPhase::Active;
+        session.lease_deadline = Instant::now() + shared.lease_duration;
+        session.controller_conn = Arc::clone(controller_conn);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        session.cancel = cancel_tx;
+        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        (
+            agent_conn,
+            device_id,
+            granted,
+            generation,
+            issued,
+            device_public_key,
+            cancel_rx,
+            new_token,
+        )
+    };
+
+    // Re-offer to the agent at the new generation; it must accept
+    // and re-authenticate (handshake) before traffic flows. Any
+    // failure here is permanent for this session: it closes and
+    // the controller must open a new one.
+    let (offer_tx, offer_rx) = oneshot::channel::<OfferReply>();
+    shared
+        .inner
+        .lock()
+        .expect("state mutex")
+        .pending_offers
+        .insert(session_id, offer_tx);
+    let mut w = Writer::new(msg::SESSION_OFFER);
+    w.fixed(&session_id);
+    w.str(account_id);
+    w.u64(generation);
+    w.capabilities(&granted);
+    w.bool(shared.require_privacy_lock);
+    if send_qfct(&agent_conn.control_send, w.finish())
+        .await
+        .is_err()
+    {
+        shared.teardown_session(session_id, "recovery_offer_undeliverable");
+        return Err(ServerError::DeviceOffline);
+    }
+    let reply = match tokio::time::timeout(shared.offer_timeout, offer_rx).await {
+        Ok(Ok(reply)) => reply,
+        _ => {
+            shared.teardown_session(session_id, "recovery_offer_timeout");
+            return Err(ServerError::Timeout);
+        }
+    };
+    if !reply.accepted {
+        shared.teardown_session(session_id, "recovery_agent_rejected");
+        return Err(ServerError::AgentRejected);
+    }
+    let displays = if reply.displays.is_empty() {
+        shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .devices
+            .get(&device_id)
+            .map(|d| d.displays.clone())
+            .unwrap_or_default()
+    } else {
+        reply.displays
+    };
+    if displays.is_empty() {
+        shared.teardown_session(session_id, "recovery_agent_no_displays");
+        return Err(ServerError::AgentRejected);
+    }
+
+    let (mut controller_receivers, mut agent_receivers) = match (
+        controller_conn.take_receivers(shared.channel_timeout).await,
+        agent_conn.take_receivers(shared.channel_timeout).await,
+    ) {
+        (Some(c), Some(a)) => (c, a),
+        (controller_taken, agent_taken) => {
+            if let Some(mut receivers) = controller_taken {
+                for recv in &mut receivers {
+                    recv.drain().await;
+                }
+                controller_conn.return_receivers(receivers).await;
+            }
+            if let Some(mut receivers) = agent_taken {
+                for recv in &mut receivers {
+                    recv.drain().await;
+                }
+                agent_conn.return_receivers(receivers).await;
+            }
+            shared.teardown_session(session_id, "recovery_channel_setup_timeout");
+            return Err(ServerError::Timeout);
+        }
+    };
+    {
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if let Some(session) = inner.sessions.get_mut(&session_id) {
+            session.relay_started = true;
+        }
+    }
+    // Drop anything queued before this (re)connection: stale
+    // old-generation frames/input must never enter the new relay
+    // (P0-11). The agent sends nothing until the fresh handshake
+    // authorizes it, and the controller waits for the OK below.
+    for recv in controller_receivers
+        .iter_mut()
+        .chain(agent_receivers.iter_mut())
+    {
+        recv.drain().await;
+    }
+    spawn_relay_supervisor(
+        Arc::clone(shared),
+        session_id,
+        Arc::clone(controller_conn),
+        Arc::clone(&agent_conn),
+        controller_receivers,
+        agent_receivers,
+        cancel_rx,
+    );
+
+    let mut w = Writer::new(msg::RECOVER_OK);
+    w.str(&device_id);
+    w.fixed(&session_id);
+    w.u64(generation);
+    wire::write_credential(&mut w, &credential);
+    w.bytes(&device_public_key);
+    w.displays(&displays);
+    w.fixed(&new_token);
+    if send_qfct(&controller_conn.control_send, w.finish())
+        .await
+        .is_err()
+    {
+        shared.teardown_session(session_id, "recovery_controller_gone");
+        return Err(ServerError::Transport("controller control closed".into()));
+    }
+    shared.log(
+        "session_recovered",
+        &format!("account={account_id} device={device_id} generation={generation}"),
     );
     Ok(())
 }
@@ -1563,14 +2055,23 @@ fn spawn_relay_supervisor(
                 "max_duration".to_owned()
             }
             joined = tasks.join_next() => {
-                // One direction ended on its own (channel closed):
-                // the session is over as a whole. Put its receiver
-                // back into the collection below via a marker task.
+                // One direction ended on its own (channel closed).
+                // Put its receiver back into the collection below
+                // via a marker task. A controller-side end is
+                // transport loss (recoverable, P0-11); an
+                // agent-side end closes the session.
+                let mut controller_side = false;
                 if let Some(Ok((side, index, recv))) = joined {
+                    controller_side = side == 0;
                     tasks.spawn(async move { (side, index, recv) });
                 }
-                shared.teardown_session(session_id, "channel_closed");
-                "channel_closed".to_owned()
+                if controller_side {
+                    shared.transport_lost_session(session_id);
+                    "controller_transport_lost".to_owned()
+                } else {
+                    shared.teardown_session(session_id, "channel_closed");
+                    "channel_closed".to_owned()
+                }
             }
         };
 
@@ -1629,6 +2130,23 @@ fn spawn_relay_supervisor(
                     agent_back[2].take().expect("checked"),
                 ])
                 .await;
+        }
+
+        if shared.is_recoverable(session_id) {
+            // Controller transport lost (P0-11): park the session
+            // for recovery until its lease deadline. The agent is
+            // told SESSION_TRANSPORT_LOST (drop unconfirmed input,
+            // release keys, retain state) — never SESSION_CLOSED,
+            // and the device stays busy.
+            if let Some((agent_conn, generation)) = shared.park_recoverable(session_id) {
+                let mut w = Writer::new(msg::SESSION_TRANSPORT_LOST);
+                w.fixed(&session_id);
+                w.u64(generation);
+                let _ = send_qfct(&agent_conn.control_send, w.finish()).await;
+            } else {
+                shared.release_session(session_id);
+            }
+            return;
         }
 
         // Notify both ends (best effort) before release, so
@@ -1737,6 +2255,10 @@ mod tests {
                 agent_conn: Arc::clone(&agent_conn),
                 controller_conn: Arc::clone(&controller_conn),
                 phase: SessionPhase::Active,
+                granted: vec![Capability::ViewDesktop],
+                recovery_token: [3u8; 16],
+                consumed_token: None,
+                recoverable: false,
                 relay_started,
             },
         );

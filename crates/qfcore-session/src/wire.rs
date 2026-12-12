@@ -32,13 +32,13 @@
 //!  5 LIST_RESP       {devices[]}
 //!  6 OPEN_REQ        {device_id, requested_capabilities[]}
 //!  7 OPEN_OK         {device_id, session_id, generation, credential,
-//!                      device_public_key, displays[]}
+//!                      device_public_key, displays[], recovery_token}
 //!  8 CHANNEL_HELLO   reserved (superseded by the session-layer hello)
 //!  9 DESKTOP_FRAME   {seq, width, height, keyframe, base_seq, codec, payload}
 //! 10 KEYFRAME_REQ    {last_good_seq}
-//! 11 INPUT_EVENT     {input_seq, kind, fields}  kinds: 1 move, 2 button,
+//! 11 INPUT_EVENT     {generation, input_seq, kind, fields}  kinds: 1 move, 2 button,
 //!                      3 wheel, 4 key, 5 text (see controller/agent code)
-//! 12 RELEASE_ALL     {input_seq, keys[], buttons[]}
+//! 12 RELEASE_ALL     {generation, input_seq, keys[], buttons[]}
 //! 13 FILE_LIST_REQ   {path}
 //! 14 FILE_LIST_RESP  {entries[]}
 //! 15 FILE_GET_REQ    {path, manifest: opt<bytes>, bitmap: opt<bytes>}
@@ -58,6 +58,18 @@
 //! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
 //! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
 //! 30 SESSION_CLOSED  {reason}   (server -> both ends: session is over)
+//! 31 LEASE_RENEW_REQ {session_id, generation}  (agent -> server)
+//! 32 LEASE_RENEW_OK  {session_id, lease_ms}    (server -> agent)
+//! 33 RECOVER_REQ     {session_id, recovery_token} (controller -> server:
+//!                      re-authenticated recovery of a transport-lost
+//!                      session; token is single-use, rotated per
+//!                      successful recovery, duplicate presentation
+//!                      of the just-consumed token is idempotent)
+//! 34 RECOVER_OK      {device_id, session_id, generation, credential,
+//!                      device_public_key, displays[], recovery_token}
+//! 35 SESSION_TRANSPORT_LOST {session_id, generation} (server -> agent:
+//!                      controller transport lost; drop unconfirmed
+//!                      input, release keys, await recovery offer)
 //! ```
 //! File paths are strings interpreted by the agent against its
 //! allow-list roots (relative paths resolve under a root; see the
@@ -116,6 +128,19 @@ pub mod msg {
     /// Server -> agent: lease renewed {session_id, lease_ms}.
     /// The agent caps lease_ms at its local 30 s maximum.
     pub const LEASE_RENEW_OK: u8 = 32;
+    /// Controller -> server: recover a transport-lost session
+    /// {session_id, recovery_token} (P0-11). The token proves this
+    /// controller held the session; account identity comes from the
+    /// re-authenticated connection, never from the request body.
+    pub const RECOVER_REQ: u8 = 33;
+    /// Server -> controller: recovery accepted, same shape as
+    /// OPEN_OK with generation advanced by exactly one and a fresh
+    /// recovery token.
+    pub const RECOVER_OK: u8 = 34;
+    /// Server -> agent: controller transport lost
+    /// {session_id, generation}; the session is recoverable until
+    /// its lease deadline, it is NOT closed.
+    pub const SESSION_TRANSPORT_LOST: u8 = 35;
 }
 
 /// QFCT decode failure class, mapped to PROTOCOL-v1 §8 semantics.
@@ -268,10 +293,10 @@ pub struct Reader<'a> {
     pos: usize,
 }
 
-/// True for defined QFCT v1 message types (1..=32). Unknown types
+/// True for defined QFCT v1 message types (1..=35). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::LEASE_RENEW_OK
+    kind >= msg::AUTH_REQ && kind <= msg::SESSION_TRANSPORT_LOST
 }
 
 impl<'a> Reader<'a> {

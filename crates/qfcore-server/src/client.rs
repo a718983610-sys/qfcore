@@ -298,6 +298,9 @@ pub struct SessionChannels {
     session: Session,
     control_send: ChannelSender,
     pub session_id: [u8; 16],
+    pub generation: u64,
+    /// Single-use recovery token (P0-11), rotated per recovery.
+    pub recovery_token: [u8; 16],
     pub granted: Vec<Capability>,
     pub desktop: Channel,
     pub input: Channel,
@@ -413,12 +416,21 @@ impl ControllerClient {
         let session_id = reader
             .fixed::<16>()
             .map_err(|e| ServerError::protocol(e.to_string()))?;
-        let _generation = reader
+        let generation = reader
             .u64()
             .map_err(|e| ServerError::protocol(e.to_string()))?;
         let credential = qfcore_session::wire::read_credential(&mut reader)
             .map_err(|e| ServerError::protocol(e.to_string()))?;
         let granted = credential.payload().capabilities.clone();
+        let _device_public_key = reader
+            .bytes()
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
+        let _displays = reader
+            .displays()
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
+        let recovery_token = reader
+            .fixed::<16>()
+            .map_err(|e| ServerError::protocol(e.to_string()))?;
         let make = |kind: ChannelKind| -> Result<Channel> {
             let recv = session
                 .take_receiver(kind)
@@ -435,6 +447,8 @@ impl ControllerClient {
             session,
             control_send,
             session_id,
+            generation,
+            recovery_token,
             granted,
         })
     }
