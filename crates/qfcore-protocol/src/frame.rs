@@ -504,13 +504,14 @@ fn repeated_enum_values(
 }
 
 /// Validate a capability list: values must come from the v1
-/// `Capability` enum (1–7), in any order here, with no duplicates
-/// and no `automation.execute` (8, reserved) or unknown value
+/// `Capability` enum (1–7 and 9 `audio.listen`), in any order
+/// here, with no duplicates and no `automation.execute` (8,
+/// reserved) or unknown value
 /// (§2.9 / §2.10.3). `0` (`UNSPECIFIED`) is also rejected.
 fn validate_capabilities(values: &[u64]) -> Result<(), FrameRejection> {
     let mut seen: Vec<u64> = Vec::new();
     for &v in values {
-        if !(1..=7).contains(&v) {
+        if !(1..=7).contains(&v) && v != 9 {
             return Err(FrameRejection::new(
                 FrameError::PolicyDenied,
                 RejectLayer::EnumCheck,
@@ -634,7 +635,7 @@ fn parse_handshake(bytes: &[u8]) -> Result<(), FrameRejection> {
             RejectLayer::AlgorithmCheck,
         ));
     }
-    // requested_capabilities: only v1 capabilities 1–7, no repeats.
+    // requested_capabilities: only v1 capabilities 1–7/9, no repeats.
     let capabilities = repeated_enum_values(&fields, 7)?;
     validate_capabilities(&capabilities)?;
     // error_code (field 10): 0–14, else unknown enum.

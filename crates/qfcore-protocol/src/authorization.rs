@@ -49,6 +49,10 @@ pub enum Capability {
     /// credential that erroneously carries it can be represented and
     /// rejected; it is never granted.
     AutomationExecute,
+    /// `audio.listen` (proto 9, P1-07): receive the device audio
+    /// stream. Independent of `view.desktop` — seeing the screen
+    /// never implies hearing it.
+    AudioListen,
 }
 
 impl Capability {
@@ -63,6 +67,7 @@ impl Capability {
             Capability::FileRead => 6,
             Capability::FileWrite => 7,
             Capability::AutomationExecute => 8,
+            Capability::AudioListen => 9,
         }
     }
 
@@ -93,6 +98,8 @@ pub enum Action {
     FileWrite,
     /// Automation execution — forbidden in v1, always denied.
     AutomationExecute,
+    /// Listen to the device audio stream.
+    AudioListen,
 }
 
 impl Action {
@@ -108,6 +115,7 @@ impl Action {
             Action::FileRead => Some(Capability::FileRead),
             Action::FileWrite => Some(Capability::FileWrite),
             Action::AutomationExecute => None,
+            Action::AudioListen => Some(Capability::AudioListen),
         }
     }
 }

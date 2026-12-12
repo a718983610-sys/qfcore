@@ -1105,3 +1105,46 @@ impl ClipboardBackend for WindowsClipboard {
         }
     }
 }
+
+/// Windows audio source (P1-07): WASAPI loopback capture of the
+/// default render endpoint, converted to the negotiated PCM
+/// s16le shape.
+///
+/// **UNVERIFIED / NOT YET IMPLEMENTED （未验证登记）**: the COM
+/// activation sequence (MMDeviceEnumerator -> IMMDevice ->
+/// IAudioClient loopback -> IAudioCaptureClient) is designed but
+/// not written; until it lands and is verified on a Windows
+/// machine, `start` refuses explicitly with `AUDIO_UNAVAILABLE`
+/// — never a silent or fake stream. TODO(agent-windows-audio):
+/// implement WASAPI loopback + resample/downmix to the
+/// negotiated rate/channels, verify on device.
+pub struct WindowsWasapiSource;
+
+impl WindowsWasapiSource {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for WindowsWasapiSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::audio::AudioSource for WindowsWasapiSource {
+    fn start(
+        &mut self,
+        _config: qfcore_session::wire::AudioConfig,
+    ) -> AgentResult<qfcore_session::wire::AudioConfig> {
+        Err(AgentError::Audio(
+            "WASAPI loopback not yet implemented (unverified, P1-07 TODO)".into(),
+        ))
+    }
+
+    fn next_pcm(&mut self) -> AgentResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn stop(&mut self) {}
+}

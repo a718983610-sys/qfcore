@@ -91,6 +91,11 @@ pub enum AgentError {
     /// `docs/ERROR-CODE-MAPPING.md`); format and size refusals are
     /// decided by the runner before the backend is touched.
     Clipboard(String),
+    /// Audio source unavailable / OS audio failure. Wire code
+    /// `AUDIO_UNAVAILABLE` (QFCT extension, P1-07); format and
+    /// capability refusals are decided before the source is
+    /// touched.
+    Audio(String),
     /// Privacy-lock failure; fail-closed: the session must not proceed
     /// in an unlocked-but-claimed-locked state.
     Privacy(String),
@@ -126,6 +131,7 @@ impl AgentError {
             },
             AgentError::Privacy(_) => "PRIVACY_LOCK",
             AgentError::Clipboard(_) => "CLIPBOARD_UNAVAILABLE",
+            AgentError::Audio(_) => "AUDIO_UNAVAILABLE",
             AgentError::Transport(_) => "TRANSPORT",
             AgentError::State(_) => "STATE",
             AgentError::Unauthorized(_) => "UNAUTHORIZED",
@@ -147,6 +153,7 @@ impl AgentError {
             }
             AgentError::File(f) => f.protocol_code(),
             AgentError::Clipboard(_) => "CLIPBOARD_UNAVAILABLE",
+            AgentError::Audio(_) => "AUDIO_UNAVAILABLE",
             AgentError::Privacy(_) => "POLICY_DENIED",
             AgentError::Unauthorized(deny) => deny.protocol_code(),
             AgentError::Transport(_) => "TRANSPORT_LOST",
@@ -164,6 +171,7 @@ impl fmt::Display for AgentError {
             | AgentError::InputClosed(d)
             | AgentError::Privacy(d)
             | AgentError::Clipboard(d)
+            | AgentError::Audio(d)
             | AgentError::Transport(d)
             | AgentError::State(d)
             | AgentError::Cleanup(d) => d,

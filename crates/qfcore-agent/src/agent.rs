@@ -22,6 +22,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::audio::{stamp_frame, AudioSource, MockAudioSource};
 use crate::authz::{authorize_op, ProtectedOp, SessionAuthorization};
 use crate::capture::DisplayId;
 
@@ -68,6 +69,7 @@ impl AgentConfig {
                 qfcore_protocol::Capability::FileWrite,
                 qfcore_protocol::Capability::ClipboardRead,
                 qfcore_protocol::Capability::ClipboardWrite,
+                qfcore_protocol::Capability::AudioListen,
             ],
             fps: 30,
             heartbeat_interval: Duration::from_secs(10),
@@ -205,6 +207,13 @@ where
     privacy: PrivacyLock<S>,
     files: FileService<P>,
     clipboard: B,
+    /// Audio source (P1-07). Boxed trait object (not a generic
+    /// parameter) so existing backend-generic signatures stay
+    /// stable; defaults to the mock, the binary installs the
+    /// Windows WASAPI source on Windows.
+    audio: Box<dyn AudioSource>,
+    audio_config: Option<qfcore_session::wire::AudioConfig>,
+    audio_seq: u64,
     limiter: FrameRateLimiter,
     gate: Option<InputGate>,
     /// Live per-operation authorization facts (P0-04); `None`
@@ -245,6 +254,9 @@ where
             privacy,
             files,
             clipboard,
+            audio: Box::new(MockAudioSource::new()),
+            audio_config: None,
+            audio_seq: 0,
             limiter,
             gate: None,
             authz: None,
@@ -286,6 +298,81 @@ where
 
     pub fn clipboard_mut(&mut self) -> &mut B {
         &mut self.clipboard
+    }
+
+    /// Install the platform audio source (binary: WASAPI on
+    /// Windows; tests/mock runs keep the default mock).
+    pub fn set_audio_source(&mut self, source: Box<dyn AudioSource>) {
+        self.stop_audio();
+        self.audio = source;
+    }
+
+    pub fn audio_active(&self) -> bool {
+        self.audio_config.is_some()
+    }
+
+    /// Start the audio stream (P1-07): continuous-authorization
+    /// gate first (`audio.listen`, lease, revocation,
+    /// generation), then shape validation, then the source.
+    /// `Err(code)` is the exact wire refusal code
+    /// (`UNAUTHORIZED`/`LEASE_EXPIRED` from the gate,
+    /// `AUDIO_FORMAT_UNSUPPORTED`/`FRAME_TOO_LARGE` for the
+    /// shape, `AUDIO_UNAVAILABLE` from the source) — families
+    /// never collapse into one another.
+    pub fn start_audio(
+        &mut self,
+        config: qfcore_session::wire::AudioConfig,
+        generation: u64,
+        now_ms: u64,
+    ) -> Result<qfcore_session::wire::AudioConfig, &'static str> {
+        self.authorize_op(ProtectedOp::AudioListen, Some(generation), now_ms)
+            .map_err(|e| e.protocol_code())?;
+        let config = config.validate()?;
+        let running = self.audio.start(config).map_err(|e| e.protocol_code())?;
+        self.audio_config = Some(running);
+        self.audio_seq = 0;
+        Ok(running)
+    }
+
+    /// Stop the audio stream. Idempotent; also called on session
+    /// close and transport loss so capture never outlives the
+    /// authorization that permitted it.
+    pub fn stop_audio(&mut self) {
+        if self.audio_config.take().is_some() {
+            self.audio.stop();
+        }
+    }
+
+    /// One audio tick: gate re-checked per frame (P0-04) — lease
+    /// expiry/revocation stops the stream at the next frame,
+    /// not at teardown. `Ok(None)` = not streaming/no frame yet.
+    pub fn pump_audio(
+        &mut self,
+        now_ms: u64,
+    ) -> AgentResult<Option<qfcore_session::wire::AudioFrame>> {
+        let Some(config) = self.audio_config else {
+            return Ok(None);
+        };
+        if let Err(e) = self.authorize_op(ProtectedOp::AudioListen, None, now_ms) {
+            self.stop_audio();
+            return Err(e);
+        }
+        match self.audio.next_pcm() {
+            Ok(Some(pcm)) => {
+                if pcm.len() > qfcore_session::wire::AUDIO_FRAME_MAX_BYTES {
+                    self.stop_audio();
+                    return Err(AgentError::Audio("FRAME_TOO_LARGE".into()));
+                }
+                let frame = stamp_frame(self.audio_seq, config, pcm);
+                self.audio_seq += 1;
+                Ok(Some(frame))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                self.stop_audio();
+                Err(e)
+            }
+        }
     }
 
     pub const fn heartbeats_sent(&self) -> u64 {
@@ -461,6 +548,7 @@ where
             }
             self.gate = None;
             self.authz = None;
+            self.stop_audio();
             if self.cleanup.is_none() {
                 self.cleanup = Some(CleanupReport::new());
             }
@@ -609,6 +697,7 @@ where
         // terminates them; recovery (generation+1) starts fresh
         // transfer ids, never resumes the old contexts (P0-17).
         self.files.clear_session_context();
+        self.stop_audio();
         let dropped = match self.gate.as_mut() {
             Some(gate) => gate.on_transport_lost(),
             None => 0,
@@ -714,7 +803,8 @@ use qfcore_protocol::signature::{
 };
 use qfcore_protocol::Capability;
 use qfcore_session::wire::{
-    clipboard_format, msg, Reader, Writer, CLIPBOARD_TEXT_MAX_BYTES, DESKTOP_CHUNK_DATA_MAX_BYTES,
+    clipboard_format, msg, read_audio_config, write_audio_config, AudioConfig, Reader, Writer,
+    AUDIO_FRAME_MS, CLIPBOARD_TEXT_MAX_BYTES, DESKTOP_CHUNK_DATA_MAX_BYTES,
     MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
@@ -984,6 +1074,12 @@ where
     let mut active: Option<ActiveSession> = None;
     let mut pending_file: std::collections::VecDeque<PendingFileRequest> =
         std::collections::VecDeque::new();
+    // Audio start that beat handshake authorization (same race
+    // as pending file requests): one slot, bounded deadline,
+    // processed at the loop top once authorized, failed closed
+    // otherwise. Never block waiting — see PendingFileRequest.
+    let mut pending_audio: Option<(AudioConfig, std::time::Instant)> = None;
+    let mut next_audio_due = std::time::Instant::now();
 
     loop {
         // Authorization completion (handshake verified): only now
@@ -1056,6 +1152,31 @@ where
                     started.elapsed().as_millis() as u64,
                 )
                 .await;
+            }
+        }
+
+        if let Some((config, queued_at)) = pending_audio {
+            let expired = queued_at.elapsed() >= PENDING_FILE_DEADLINE;
+            match active.as_ref() {
+                Some(session_state) if session_state.authorized => {
+                    pending_audio = None;
+                    let generation = session_state.generation;
+                    handle_audio_start(
+                        agent,
+                        &desktop_send,
+                        config,
+                        generation,
+                        started.elapsed().as_millis() as u64,
+                    )
+                    .await;
+                }
+                _ if expired
+                    || active.is_none() && queued_at.elapsed() >= PENDING_FILE_DEADLINE =>
+                {
+                    pending_audio = None;
+                    send_error(&desktop_send, "UNAUTHORIZED", "handshake not authorized").await;
+                }
+                _ => {}
             }
         }
 
@@ -1137,6 +1258,7 @@ where
                                     // the controller re-issues after
                                     // recovery, never replay them.
                                     pending_file.clear();
+                                    pending_audio = None;
                                     // End the old handshake task; a
                                     // fresh one spawns on recovery.
                                     session_state.handshake_inbox = None;
@@ -1170,8 +1292,41 @@ where
             incoming = desktop_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        if message.tag == u16::from(msg::KEYFRAME_REQ) {
-                            agent.request_keyframe();
+                        match message.tag {
+                            t if t == u16::from(msg::KEYFRAME_REQ) => {
+                                agent.request_keyframe();
+                            }
+                            t if t == u16::from(msg::AUDIO_START_REQ) => {
+                                poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
+                                if let Ok((_, mut reader)) = Reader::new(&message.payload) {
+                                    if let Ok(config) = read_audio_config(&mut reader) {
+                                        if reader.finish().is_ok() {
+                                            match active.as_ref() {
+                                                Some(session_state) if session_state.authorized => {
+                                                    let generation = session_state.generation;
+                                                    handle_audio_start(
+                                                        agent,
+                                                        &desktop_send,
+                                                        config,
+                                                        generation,
+                                                        started.elapsed().as_millis() as u64,
+                                                    )
+                                                    .await;
+                                                }
+                                                _ => {
+                                                    pending_audio =
+                                                        Some((config, std::time::Instant::now()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            t if t == u16::from(msg::AUDIO_STOP_REQ) => {
+                                pending_audio = None;
+                                agent.stop_audio();
+                            }
+                            _ => {}
                         }
                     }
                     _ => {
@@ -1332,8 +1487,64 @@ where
                             // frame_seq does not advance.
                         }
                     }
+                    // Audio pump (P1-07): one 20 ms frame per due
+                    // tick on the same media channel; the gate is
+                    // re-checked per frame inside pump_audio, so
+                    // lease expiry/revocation stops the stream
+                    // even if no teardown notice arrives.
+                    if agent.audio_active()
+                        && std::time::Instant::now() >= next_audio_due
+                    {
+                        next_audio_due = std::time::Instant::now()
+                            + Duration::from_millis(u64::from(AUDIO_FRAME_MS));
+                        match agent.pump_audio(started.elapsed().as_millis() as u64) {
+                            Ok(Some(frame)) => {
+                                let mut w = Writer::new(msg::AUDIO_FRAME);
+                                w.u64(frame.seq);
+                                w.u64(frame.timestamp_ms);
+                                write_audio_config(&mut w, frame.config);
+                                w.bytes(&frame.pcm);
+                                let _ = send_qfct(&desktop_send, w.finish()).await;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                // Gate denial or source failure:
+                                // pump_audio already stopped the
+                                // stream; desktop continues.
+                            }
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/// AUDIO_START_REQ handling: gate + shape + source in the core;
+/// reply is AUDIO_START_OK with the negotiated shape or ERROR
+/// with the exact refusal code.
+async fn handle_audio_start<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
+    desktop_send: &ChannelSender,
+    config: AudioConfig,
+    generation: u64,
+    now_ms: u64,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+    B: ClipboardBackend,
+{
+    match agent.start_audio(config, generation, now_ms) {
+        Ok(running) => {
+            let mut w = Writer::new(msg::AUDIO_START_OK);
+            write_audio_config(&mut w, running);
+            let _ = send_qfct(desktop_send, w.finish()).await;
+        }
+        Err(code) => {
+            send_error(desktop_send, code, "audio start refused").await;
         }
     }
 }

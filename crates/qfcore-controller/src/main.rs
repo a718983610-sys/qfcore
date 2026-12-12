@@ -32,7 +32,7 @@ fn parse_args() -> Result<Args, String> {
     let command = argv.first().cloned().ok_or_else(usage)?;
     if !matches!(
         command.as_str(),
-        "list-devices" | "connect" | "get" | "put" | "clip-get" | "clip-set"
+        "list-devices" | "connect" | "get" | "put" | "clip-get" | "clip-set" | "audio"
     ) {
         return Err(usage());
     }
@@ -131,6 +131,7 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
     match a.command.as_str() {
         "clip-get" => requested.push(Capability::ClipboardRead),
         "clip-set" => requested.push(Capability::ClipboardWrite),
+        "audio" => requested.push(Capability::AudioListen),
         _ => {}
     }
     let mut session = controller.open_session(&device, &requested).await?;
@@ -207,6 +208,30 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
             let text = a.text.clone().ok_or("--text is required")?;
             session.clipboard_set_text(&text).await?;
             println!("clipboard set ({} bytes)", text.len());
+        }
+        "audio" => {
+            let running = session
+                .desktop
+                .start_audio_default()
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "audio running: format={} rate={} channels={}",
+                running.format, running.sample_rate, running.channels
+            );
+            for _ in 0..a.frames {
+                let frame = session
+                    .next_audio_frame()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "audio seq={} ts={}ms pcm={}B",
+                    frame.seq,
+                    frame.timestamp_ms,
+                    frame.pcm.len()
+                );
+            }
+            session.stop_audio().await.map_err(|e| e.to_string())?;
         }
         _ => unreachable!(),
     }

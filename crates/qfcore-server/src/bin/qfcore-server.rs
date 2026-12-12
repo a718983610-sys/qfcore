@@ -121,6 +121,7 @@ fn parse_capability(name: &str) -> Result<Capability, String> {
         "clipboard-write" => Capability::ClipboardWrite,
         "file-read" => Capability::FileRead,
         "file-write" => Capability::FileWrite,
+        "audio" => Capability::AudioListen,
         // "input"/"file" are operator shorthands for the pair.
         other => return Err(format!("unknown capability: {other}")),
     })
