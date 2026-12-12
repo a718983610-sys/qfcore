@@ -17,6 +17,22 @@ pub const BUILD_COMMIT: &str = env!("QFCORE_BUILD_COMMIT");
 /// HEAD commit time, else 0).
 pub const BUILD_EPOCH: i64 = parse_epoch(env!("QFCORE_BUILD_EPOCH"));
 
+/// Git tree of the source commit, or `"unknown"` outside a checkout.
+pub const BUILD_TREE: &str = env!("QFCORE_BUILD_TREE");
+/// Toolchain identity (`rustc --version`, spaces normalized).
+pub const BUILD_RUSTC: &str = env!("QFCORE_BUILD_RUSTC");
+/// Cargo identity (`cargo --version`, spaces normalized).
+pub const BUILD_CARGO: &str = env!("QFCORE_BUILD_CARGO");
+/// Protoc identity (`protoc --version`, spaces normalized).
+pub const BUILD_PROTOC: &str = env!("QFCORE_BUILD_PROTOC");
+/// Cargo target triple for this artifact.
+pub const BUILD_TARGET: &str = env!("QFCORE_BUILD_TARGET");
+/// Cargo profile (`debug` / `release`).
+pub const BUILD_PROFILE: &str = env!("QFCORE_BUILD_PROFILE");
+/// Sorted protocol-crate Cargo features, or `default`. The signed
+/// release manifest records the workspace feature set separately.
+pub const BUILD_FEATURES: &str = env!("QFCORE_BUILD_FEATURES");
+
 const fn parse_epoch(text: &str) -> i64 {
     let bytes = text.as_bytes();
     let mut value: i64 = 0;
@@ -82,7 +98,11 @@ pub fn startup_line(name: &str, version: &str) -> String {
 pub fn identity_json(name: &str, version: &str) -> String {
     format!(
         "\"event\":\"identity\",\"name\":\"{name}\",\"version\":\"{version}\",\
-         \"commit\":\"{BUILD_COMMIT}\",\"built\":\"{}\"",
+         \"commit\":\"{BUILD_COMMIT}\",\"tree\":\"{BUILD_TREE}\",\
+         \"rustc\":\"{BUILD_RUSTC}\",\"cargo\":\"{BUILD_CARGO}\",\
+         \"protoc\":\"{BUILD_PROTOC}\",\"target\":\"{BUILD_TARGET}\",\
+         \"profile\":\"{BUILD_PROFILE}\",\"features\":\"{BUILD_FEATURES}\",\
+         \"built\":\"{}\"",
         build_time_utc()
     )
 }
@@ -137,6 +157,11 @@ mod tests {
                 "\"name\":",
                 "\"version\":",
                 "\"commit\":",
+                "\"tree\":",
+                "\"rustc\":",
+                "\"target\":",
+                "\"profile\":",
+                "\"features\":",
                 "\"built\":",
             ] {
                 assert!(json.contains(field), "{json} missing {field}");

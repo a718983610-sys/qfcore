@@ -148,6 +148,12 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           cargo build --workspace --release --locked
       - name: Artifact identity + manifest (P1-05)
+        env:
+          QFCORE_RELEASE_PLATFORM: linux
+          QFCORE_RELEASE_PROFILE: release
+          # This job does not run the test suite; record that honestly.
+          # Production release must inject actual counts from the test run.
+          QFCORE_TESTS_NOT_RUN: "1"
         run: |
           for bin in qfcore-server qfcore-agent qfcore-controller; do
             ./target/release/$bin --version

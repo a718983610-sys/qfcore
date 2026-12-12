@@ -66,6 +66,68 @@ fn emit_build_identity() {
 
     println!("cargo:rustc-env=QFCORE_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=QFCORE_BUILD_EPOCH={epoch}");
+    // P1-05 identity chain: tree/toolchain/target/profile/features.
+    // Values are build-controlled identifiers only; no paths/secrets.
+    let tree = std::env::var("QFCORE_BUILD_TREE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_string())
+        .or_else(|| git(&["rev-parse", "HEAD^{tree}"]))
+        .unwrap_or_else(|| "unknown".to_string());
+    let tool_version = |env_name: &str, fallback: &str| {
+        let program = std::env::var(env_name).unwrap_or_else(|_| fallback.to_string());
+        Command::new(program)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| {
+                text.lines()
+                    .next()
+                    .map(|line| line.trim().replace(' ', "-"))
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let mut features: Vec<String> = std::env::vars()
+        .filter_map(|(key, _)| {
+            key.strip_prefix("CARGO_FEATURE_")
+                .map(|name| name.to_ascii_lowercase().replace('_', "-"))
+        })
+        .collect();
+    features.sort();
+    features.dedup();
+    println!("cargo:rerun-if-env-changed=QFCORE_BUILD_TREE");
+    println!("cargo:rustc-env=QFCORE_BUILD_TREE={tree}");
+    println!(
+        "cargo:rustc-env=QFCORE_BUILD_RUSTC={}",
+        tool_version("RUSTC", "rustc")
+    );
+    println!(
+        "cargo:rustc-env=QFCORE_BUILD_CARGO={}",
+        tool_version("CARGO", "cargo")
+    );
+    println!(
+        "cargo:rustc-env=QFCORE_BUILD_PROTOC={}",
+        tool_version("PROTOC", "protoc")
+    );
+    println!(
+        "cargo:rustc-env=QFCORE_BUILD_TARGET={}",
+        std::env::var("TARGET").unwrap_or_else(|_| "unknown".into())
+    );
+    println!(
+        "cargo:rustc-env=QFCORE_BUILD_PROFILE={}",
+        std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into())
+    );
+    println!(
+        "cargo:rustc-env=QFCORE_BUILD_FEATURES={}",
+        if features.is_empty() {
+            "default".to_string()
+        } else {
+            features.join(",")
+        }
+    );
 }
 
 fn main() {
