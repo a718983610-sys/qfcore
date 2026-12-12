@@ -86,4 +86,5 @@ pub use client::{
 };
 pub use qfcore_session::ChannelKind;
 pub use registry::{AllowlistAuthorizer, DeviceInfo, DeviceStatus, SessionAuthorizer};
+pub use relay::{QosClass, QosStatsSnapshot};
 pub use server::{Result, Server, ServerConfig, ServerError, ServerHandle};

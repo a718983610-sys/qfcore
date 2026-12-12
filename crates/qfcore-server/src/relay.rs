@@ -3,56 +3,161 @@
 //!
 //! The relay is *terminating*: the server holds one session to the
 //! controller and one to the agent and forwards QFCT messages
-//! (tag + payload) between them, applying a token-bucket rate limit.
-//! Sequence numbers are per-hop; end-to-end ordering/integrity for
-//! desktop frames rides inside QFCT `DESKTOP_FRAME`, input ordering
-//! inside `INPUT_EVENT`, file integrity inside manifests/hashes.
+//! (tag + payload) between them, applying QoS rate limiting
+//! (P1-02). Sequence numbers are per-hop; end-to-end
+//! ordering/integrity for desktop frames rides inside QFCT
+//! `DESKTOP_FRAME`, input ordering inside `INPUT_EVENT`, file
+//! integrity inside manifests/hashes.
+//!
+//! QoS classes (per session, both directions share one bucket, so
+//! sessions are isolated from each other — per-session fairness):
+//! - **Priority** (input; control is server-terminated, never
+//!   relayed): its own reserved pool, never waits on bulk debt, so
+//!   input latency stays bounded while a file transfer saturates
+//!   the session. Capped at 1/8 of the session rate (floor
+//!   32 KiB/s) so a flooding input channel cannot starve bulk.
+//! - **Media** (desktop): guaranteed 5/8 of the session rate.
+//! - **File**: guaranteed 3/8 of the session rate; a full-speed
+//!   transfer can therefore never starve input or media.
+//!
+//! Unused guaranteed share is not lent across classes: the
+//! guarantee is the point, and the default session rate
+//! (25 MB/s) leaves file transfer ample headroom.
 //!
 //! TODO(relay-contract): the frozen design calls for a transparent
 //! (end-to-end encrypted) relay; this terminating relay is the
 //! bring-up implementation and is registered for the final ruling.
 //! It must not be described as end-to-end encrypted.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
-use qfcore_session::{ChannelReceiver, ChannelSender};
-use tokio::sync::{watch, Mutex};
+use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender};
+use tokio::sync::watch;
 
-/// Token bucket shared by all relay directions of one session
-/// (bytes/second; `None` = unlimited).
+/// QoS class of a relayed channel.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum QosClass {
+    Priority,
+    Media,
+    File,
+}
+
+impl QosClass {
+    pub fn of(kind: ChannelKind) -> Self {
+        match kind {
+            ChannelKind::Control | ChannelKind::Input => QosClass::Priority,
+            ChannelKind::Desktop => QosClass::Media,
+            ChannelKind::File => QosClass::File,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            QosClass::Priority => 0,
+            QosClass::Media => 1,
+            QosClass::File => 2,
+        }
+    }
+}
+
+/// Per-class relay counters (observability + QoS test evidence).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct QosStatsSnapshot {
+    pub bytes: [u64; 3],
+    pub waits: [u64; 3],
+    pub wait_ms: [u64; 3],
+}
+
+struct BucketState {
+    tokens: [f64; 3],
+    last: Instant,
+}
+
+/// Priority-aware token bucket shared by all relay directions of
+/// one session. `None` rate = unlimited (QoS classes still counted).
 pub struct TokenBucket {
-    rate: Option<u64>,
-    state: Mutex<(f64, Instant)>,
+    /// Per-class refill rate, bytes/second (0 = unlimited).
+    rates: [f64; 3],
+    state: StdMutex<BucketState>,
+    bytes: [AtomicU64; 3],
+    waits: [AtomicU64; 3],
+    wait_ms: [AtomicU64; 3],
 }
 
 impl TokenBucket {
     pub fn new(bytes_per_sec: Option<u64>) -> Self {
+        let rates = match bytes_per_sec {
+            None | Some(0) => [0.0; 3],
+            Some(rate) => {
+                let rate = rate as f64;
+                [
+                    (rate / 8.0).max(32.0 * 1024.0),
+                    rate * 5.0 / 8.0,
+                    rate * 3.0 / 8.0,
+                ]
+            }
+        };
         Self {
-            rate: bytes_per_sec,
-            state: Mutex::new((bytes_per_sec.unwrap_or(0) as f64, Instant::now())),
+            state: StdMutex::new(BucketState {
+                // Start each pool with one second of burst.
+                tokens: rates,
+                last: Instant::now(),
+            }),
+            rates,
+            bytes: Default::default(),
+            waits: Default::default(),
+            wait_ms: Default::default(),
         }
     }
 
-    pub async fn acquire(&self, bytes: usize) {
-        let Some(rate) = self.rate else { return };
-        if rate == 0 {
+    pub fn stats(&self) -> QosStatsSnapshot {
+        let load = |a: &[AtomicU64; 3]| {
+            [
+                a[0].load(Ordering::Relaxed),
+                a[1].load(Ordering::Relaxed),
+                a[2].load(Ordering::Relaxed),
+            ]
+        };
+        QosStatsSnapshot {
+            bytes: load(&self.bytes),
+            waits: load(&self.waits),
+            wait_ms: load(&self.wait_ms),
+        }
+    }
+
+    /// Wait until `bytes` of `class` traffic may pass. A class only
+    /// ever waits on its own pool: bulk (media/file) debt can never
+    /// delay priority (input) traffic.
+    pub async fn acquire(&self, class: QosClass, bytes: usize) {
+        let index = class.index();
+        self.bytes[index].fetch_add(bytes as u64, Ordering::Relaxed);
+        let rate = self.rates[index];
+        if rate <= 0.0 {
             return;
         }
         let wait = {
-            let mut state = self.state.lock().await;
+            let mut state = self.state.lock().expect("bucket lock");
             let now = Instant::now();
-            let elapsed = now.duration_since(state.1).as_secs_f64();
-            state.0 = (state.0 + elapsed * rate as f64).min(rate as f64);
-            state.1 = now;
-            state.0 -= bytes as f64;
-            if state.0 < 0.0 {
-                Duration::from_secs_f64(-state.0 / rate as f64)
+            let elapsed = now.duration_since(state.last).as_secs_f64();
+            state.last = now;
+            for (tokens, refill) in state.tokens.iter_mut().zip(self.rates) {
+                if refill > 0.0 {
+                    *tokens = (*tokens + elapsed * refill).min(refill);
+                }
+            }
+            state.tokens[index] -= bytes as f64;
+            if state.tokens[index] < 0.0 {
+                Duration::from_secs_f64(-state.tokens[index] / rate)
             } else {
                 Duration::ZERO
             }
         };
         if !wait.is_zero() {
+            self.waits[index].fetch_add(1, Ordering::Relaxed);
+            self.wait_ms[index].fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
             tokio::time::sleep(wait).await;
         }
     }
@@ -65,12 +170,15 @@ impl TokenBucket {
 ///
 /// Backpressure: reliable channels await send capacity; the desktop
 /// channel's bounded lossy queue drops oldest frames instead.
+/// Rate limiting is per QoS class of `kind` (see module docs).
 pub async fn relay_direction(
     mut recv: ChannelReceiver,
     send: ChannelSender,
     bucket: Arc<TokenBucket>,
+    kind: ChannelKind,
     mut cancel: watch::Receiver<bool>,
 ) -> (ChannelReceiver, u64) {
+    let class = QosClass::of(kind);
     let mut forwarded: u64 = 0;
     loop {
         if *cancel.borrow() {
@@ -83,7 +191,7 @@ pub async fn relay_direction(
                 _ => break,
             },
         };
-        bucket.acquire(message.payload.len()).await;
+        bucket.acquire(class, message.payload.len()).await;
         let bytes = message.payload.len() as u64;
         let send_result = tokio::select! {
             _ = cancel.changed() => break,
@@ -95,4 +203,106 @@ pub async fn relay_direction(
         forwarded += bytes;
     }
     (recv, forwarded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qfcore_session::{Session, SessionConfig};
+
+    #[tokio::test]
+    async fn priority_never_waits_on_bulk_debt() {
+        // 64 KiB/s session: file pool 24 KiB/s, priority floor 32 KiB/s.
+        let bucket = TokenBucket::new(Some(64 * 1024));
+        // Saturate file pool into deep debt (concurrent acquires).
+        let bucket = Arc::new(bucket);
+        let mut flood = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&bucket);
+            flood.push(tokio::spawn(async move {
+                b.acquire(QosClass::File, 32 * 1024).await;
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let start = Instant::now();
+        bucket.acquire(QosClass::Priority, 128).await;
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "input waited {:?} behind file debt",
+            start.elapsed()
+        );
+        let stats = bucket.stats();
+        assert_eq!(stats.waits[QosClass::Priority.index()], 0);
+        assert!(stats.waits[QosClass::File.index()] > 0);
+        for task in flood {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn input_delivered_while_file_saturates_relay() {
+        // controller --relay--> agent over memory sessions.
+        let (controller, relay_in) = Session::pair_memory(SessionConfig::default());
+        let (relay_out, agent) = Session::pair_memory(SessionConfig::default());
+        let bucket = Arc::new(TokenBucket::new(Some(64 * 1024)));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut agent_file = agent.take_receiver(ChannelKind::File).unwrap();
+        let mut agent_input = agent.take_receiver(ChannelKind::Input).unwrap();
+        for kind in [ChannelKind::File, ChannelKind::Input] {
+            tokio::spawn(relay_direction(
+                relay_in.take_receiver(kind).unwrap(),
+                relay_out.sender(kind),
+                Arc::clone(&bucket),
+                kind,
+                cancel_rx.clone(),
+            ));
+        }
+        // Flood file: 8 x 32 KiB at a 24 KiB/s file pool takes ~10 s
+        // to drain; input must still land promptly.
+        let file_send = controller.sender(ChannelKind::File);
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let _ = file_send.send(7, vec![1u8; 32 * 1024]).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        controller
+            .sender(ChannelKind::Input)
+            .send(9, vec![2u8; 64])
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), agent_input.recv())
+            .await
+            .expect("input within 2 s under file flood")
+            .unwrap()
+            .expect("input message");
+        assert_eq!(msg.tag, 9);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "input latency {:?} under file flood",
+            start.elapsed()
+        );
+        // File traffic is progressing, just rate-limited.
+        let first = tokio::time::timeout(Duration::from_secs(2), agent_file.recv())
+            .await
+            .expect("first file chunk within 2 s")
+            .unwrap()
+            .expect("file message");
+        assert_eq!(first.payload.len(), 32 * 1024);
+        let stats = bucket.stats();
+        assert!(stats.bytes[QosClass::File.index()] >= 32 * 1024);
+        assert_eq!(stats.waits[QosClass::Priority.index()], 0);
+    }
+
+    #[test]
+    fn qos_class_ordering() {
+        assert_eq!(QosClass::of(ChannelKind::Control), QosClass::Priority);
+        assert_eq!(QosClass::of(ChannelKind::Input), QosClass::Priority);
+        assert_eq!(QosClass::of(ChannelKind::Desktop), QosClass::Media);
+        assert_eq!(QosClass::of(ChannelKind::File), QosClass::File);
+        assert!(ChannelKind::Control.qos_priority() > ChannelKind::Input.qos_priority());
+        assert!(ChannelKind::Input.qos_priority() > ChannelKind::Desktop.qos_priority());
+        assert!(ChannelKind::Desktop.qos_priority() > ChannelKind::File.qos_priority());
+    }
 }
