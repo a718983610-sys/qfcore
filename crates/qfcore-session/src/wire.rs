@@ -37,8 +37,10 @@
 //!  9 DESKTOP_FRAME   {seq, width, height, keyframe, base_seq, codec, payload}
 //! 10 KEYFRAME_REQ    {last_good_seq}
 //! 11 INPUT_EVENT     {generation, input_seq, kind, fields}  kinds: 1 move, 2 button,
-//!                      3 wheel, 4 key, 5 text (see controller/agent code)
+//!                      3 wheel, 4 key, 5 text (see controller/agent code);
+//!                      input channel (controller -> agent)
 //! 12 RELEASE_ALL     {generation, input_seq, keys[], buttons[]}
+//!                      (input channel)
 //! 13 FILE_LIST_REQ   {path}
 //! 14 FILE_LIST_RESP  {entries[]}
 //! 15 FILE_GET_REQ    {path, manifest: opt<bytes>, bitmap: opt<bytes>}
