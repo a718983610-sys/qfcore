@@ -140,7 +140,29 @@ jobs:
       - name: Install protoc (if missing)
         run: command -v protoc >/dev/null || (sudo apt-get update && sudo apt-get install -y protobuf-compiler)
       - name: Release build (workspace, locked)
-        run: cargo build --workspace --release --locked
+        env:
+          # P1-05 artifact identity: reproducible timestamp from the
+          # commit, commit pinned to the exact CI revision.
+          QFCORE_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          cargo build --workspace --release --locked
+      - name: Artifact identity + manifest (P1-05)
+        run: |
+          for bin in qfcore-server qfcore-agent qfcore-controller; do
+            ./target/release/$bin --version
+          done
+          python3 scripts/artifact_manifest.py \
+            target/release/qfcore-server \
+            target/release/qfcore-agent \
+            target/release/qfcore-controller \
+            | tee artifact-manifest.txt
+      - name: Upload artifact manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifact-manifest
+          path: artifact-manifest.txt
+          retention-days: 30
 
   windows:
     name: "Windows build + test (incl. UDP/QUIC)"

@@ -112,6 +112,19 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|a| qfcore_protocol::build_identity::is_version_arg(&a))
+    {
+        println!(
+            "{}",
+            qfcore_protocol::build_identity::version_line(
+                "qfcore-agent",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        return ExitCode::SUCCESS;
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {
@@ -119,6 +132,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    eprintln!(
+        "qfcore-agent: {}",
+        qfcore_protocol::build_identity::startup_line("qfcore-agent", env!("CARGO_PKG_VERSION"))
+    );
     if !args.test_keys {
         eprintln!(
             "qfcore-agent: device-key provisioning is not implemented yet; \
