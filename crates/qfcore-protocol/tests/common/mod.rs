@@ -43,7 +43,12 @@ pub struct Proc {
 #[allow(dead_code)]
 impl Proc {
     pub fn spawn(name: &str, args: &[&str]) -> Proc {
-        let path = examples_dir().join(name);
+        let exe = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        let path = examples_dir().join(exe);
         assert!(
             path.is_file(),
             "example binary missing: {} (run `cargo build --examples` first)",
