@@ -393,7 +393,10 @@ pub fn capability_from_u8(v: u8) -> WireResult<Capability> {
         5 => Capability::ClipboardWrite,
         6 => Capability::FileRead,
         7 => Capability::FileWrite,
-        // 8 = automation.execute, reserved/forbidden in v1: reject.
+        // 8 = automation.execute: representable so semantic layers can
+        // reject it as UNAUTHORIZED / forbidden (never grantable in v1);
+        // rejecting here would misreport it as a malformed frame.
+        8 => Capability::AutomationExecute,
         _ => return Err(WireError::new(format!("unknown capability {v}"))),
     })
 }
@@ -571,9 +574,23 @@ mod tests {
     }
 
     #[test]
-    fn strictness_unknown_capability_and_trailing() {
+    fn automation_execute_decodes_for_semantic_rejection() {
+        // Capability 8 must round-trip so the authorization layer can
+        // reject it as UNAUTHORIZED; only truly unknown values are
+        // malformed. It is never grantable.
         let mut w = Writer::new(msg::OPEN_REQ);
-        w.str("dev-1").u32(1).u8(8); // automation.execute forbidden
+        w.str("dev-1")
+            .capabilities(&[Capability::AutomationExecute]);
+        let bytes = w.finish();
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        let _ = r.str().unwrap();
+        let caps = r.capabilities().unwrap();
+        assert_eq!(caps, vec![Capability::AutomationExecute]);
+        assert!(!caps[0].is_grantable_in_v1());
+        r.finish().unwrap();
+
+        let mut w = Writer::new(msg::OPEN_REQ);
+        w.str("dev-1").u32(1).u8(9); // unknown capability
         let bytes = w.finish();
         let (_, mut r) = Reader::new(&bytes).unwrap();
         let _ = r.str().unwrap();
