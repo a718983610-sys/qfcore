@@ -1,3 +1,4 @@
+//! Agent/controller client helpers speaking QFCT v1 over the
 //! session channel layer. The production agent and controller crates
 //! implement the full flows themselves; these helpers exist for
 //! server integration tests and simple tooling.
@@ -200,8 +201,13 @@ impl AgentClient {
             let enabled = Arc::clone(&heartbeat_enabled);
             tasks.push(tokio::spawn(async move {
                 let mut counter: u64 = 0;
+                // Deadline-based ticks (P1-11): sleep-after-work
+                // drifts by the send duration every beat.
+                let mut tick = tokio::time::interval(heartbeat_interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await; // first tick is immediate
                 loop {
-                    tokio::time::sleep(heartbeat_interval).await;
+                    tick.tick().await;
                     if enabled.load(Ordering::SeqCst) {
                         counter += 1;
                         let mut w = Writer::new(msg::HEARTBEAT);
@@ -315,12 +321,10 @@ impl SessionChannels {
     }
 
     /// Explicit clean close: SESSION_CLOSE must be written to the
-    /// stream before the connection closes. Fire-and-forget raced
-    /// teardown, the queued message was discarded, and the server
-    /// parked the session for recovery instead of freeing the
-    /// device (CI fix9).
-    /// Wait for the server's terminal close acknowledgement before
-    /// closing the transport, which discards queued messages.
+    /// stream and acknowledged by the server before the connection
+    /// closes. Fire-and-forget raced teardown, the queued message
+    /// was discarded, and the server parked the session for
+    /// recovery instead of freeing the device (CI fix9).
     pub async fn close(mut self) -> Result<()> {
         let mut w = Writer::new(msg::SESSION_CLOSE);
         w.str("controller helper closing");
@@ -465,6 +469,7 @@ impl ControllerClient {
         })
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,7 +479,9 @@ mod tests {
         let (session, peer) = Session::pair_memory(SessionConfig::default());
         let mut channel = Channel {
             send: session.sender(ChannelKind::File),
-            recv: Arc::new(Mutex::new(session.take_receiver(ChannelKind::File))),
+            recv: Arc::new(Mutex::new(Some(
+                session.take_receiver(ChannelKind::File).unwrap(),
+            ))),
         };
         assert!(
             tokio::time::timeout(Duration::from_millis(10), channel.recv_frame())
