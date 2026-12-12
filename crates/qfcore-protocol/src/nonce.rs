@@ -192,6 +192,11 @@ pub enum NonceError {
     InvalidHex,
     /// The nonce was already seen in this generation inside the window.
     Replay,
+    /// In-memory index at its hard cap with nothing prunable:
+    /// refused fail-closed rather than forgetting a live nonce
+    /// (P1-11 bound; the append-only file is compacted by
+    /// re-opening, which re-prunes on load).
+    StoreFull,
     Io(std::io::Error),
     /// A line in the store file does not match the record format. The
     /// store refuses to open rather than silently dropping records.
@@ -206,6 +211,7 @@ impl std::fmt::Display for NonceError {
         match self {
             NonceError::InvalidHex => write!(f, "invalid nonce hex"),
             NonceError::Replay => write!(f, "NONCE_REPLAY"),
+            NonceError::StoreFull => write!(f, "nonce store at capacity"),
             NonceError::Io(err) => write!(f, "nonce store I/O error: {err}"),
             NonceError::CorruptLine { line, content } => {
                 write!(f, "corrupt nonce store line {line}: {content}")
@@ -405,7 +411,11 @@ impl SequenceTracker {
 /// that only acknowledges an input after `observe` returns `Ok` can
 /// therefore never lose an accepted nonce to a crash — the record is
 /// durable first. There is no batching and no in-memory-only accept.
+/// Hard cap on live in-memory nonce records (P1-11).
+pub const NONCE_STORE_MAX_RECORDS: usize = 262_144;
+
 #[derive(Debug)]
+
 pub struct PersistentNonceStore {
     path: PathBuf,
     records: HashMap<(Nonce128, u64), u64>,
@@ -509,6 +519,9 @@ impl PersistentNonceStore {
         self.prune(now_ms);
         if self.contains(nonce, generation, now_ms) {
             return Err(NonceError::Replay);
+        }
+        if self.records.len() >= NONCE_STORE_MAX_RECORDS {
+            return Err(NonceError::StoreFull);
         }
         let line = format!("{} {generation} {now_ms}\n", nonce.to_hex());
         self.file.write_all(line.as_bytes())?;

@@ -255,6 +255,12 @@ impl FrameDecoder {
             )));
         }
         let n = check_dims(frame.width, frame.height)?;
+        // Peer-controlled display ids (P1-11): cap decoder states
+        // like the chunk partials cap (16); each holds a full
+        // baseline frame.
+        if !self.displays.contains_key(&frame.display) && self.displays.len() >= 16 {
+            return Err(ControllerError::decode("too many display streams"));
+        }
         let state = self.displays.entry(frame.display).or_default();
         if let Some(last) = state.last_seq {
             if frame.seq != last + 1 {

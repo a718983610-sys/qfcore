@@ -1,0 +1,52 @@
+# P1-11 长时间稳定性审计登记
+
+全仓无界集合/任务/定时器审计（2026-12-12，基线 feat/k-integration bc12201）。
+原则：对端可控键的集合必须有硬上限＋淘汰；安全记录（撤销）不淘汰；
+淘汰不得重开重放/授权；满时优先失败关闭，不静默丢弃未确认状态。
+
+## 本批修掉的无界点
+
+| 位置 | 问题 |  bound 与淘汰 |
+|---|---|---|
+| protocol ratelimit 四表 + IPC per_caller | 键为攻击者可影响的账号/设备/IP，桶永不删除 | 每表 16,384 硬上限；空闲桶（窗外且非冷却，判定与未知键等价）摊还修剪（60s 一次）；到顶批量淘汰最旧（空闲→非冷却→冷却），伴随 IP/全局桶仍计费 |
+| protocol SingleUseRegistry | 烧毁记录永不删除 | 过期＋300s 保留期后修剪（此后重演必以 Expired 拒，不重开重放）；262,144 硬上限，满时 RegistryFull 失败关闭，不淘汰活记录 |
+| protocol Coordinator used_credentials | 无过期信息的 id 集合无限增长 | FIFO 262,144（凭据 120s 过期，淘汰最旧不重开活重放） |
+| protocol DeviceServer closed_sessions | 墓碑无限增长 | FIFO 4,096（与服务器一致；128 位随机 id＋凭据绑定） |
+| protocol Session seen_nonces | Vec 每输入线性扫描，长会话二次方；窗内无上限 | HashSet 镜像 O(1)＋VecDeque 到期淘汰；300,000 硬上限，满时失败关闭不忘活 nonce |
+| protocol PersistentNonceStore | 窗内记录无上限 | 262,144 硬上限 StoreFull 失败关闭（文件 append-only，重启重开时修剪） |
+| server accept/serve_session | 每连接 spawn 任务，无上限 | 信号量 1,024 并发连接处理，满时丢弃不排队 |
+| server sweeper/accept 任务 | 强引用 Shared，handle 丢弃后任务永生（泄漏） | Weak 引用，handle 丢弃后自停 |
+| server devices | 注册表无限增长 | 100,000 上限（已知设备重注册不受限） |
+| agent files downloads/uploads | 并发传输无上限（每项占文件句柄＋分块状态） | 并发合计 64，超限 Resource 拒；续传已有上传不算新 |
+| controller InputChannel pending | agent 不回执时无限增长 | 4,096 上限，满时拒新输入（未确认不静默丢弃，P1-09） |
+| controller InputChannel receipts | 对端灌回执/调用方不取时无限增长 | 4,096 上限，淘汰最旧未消费回执 |
+| controller FrameDecoder displays | 对端可控 DisplayId，每项占整帧基线 | 16 上限（与分块 partials 一致） |
+
+## 定时器漂移校正
+
+- agent 主循环 5ms tick：MissedTickBehavior::Skip（停滞后不突发追赶）。
+- agent 心跳：sleep-after-work 改 deadline interval + Skip（每拍不再累积发送耗时漂移）。
+- server sweeper：同上 interval + Skip。
+
+## 审计确认已有界（不改）
+
+- session 四通道队列（64/桌面 8）、事件队列 128、解码缓冲一帧上限、内存管道 16。
+- server sessions（每设备至多一忙会话，受设备数与连接上限约束）、pending_offers（回复/超时即删）、closed_sessions FIFO 4,096。
+- agent pending_file 64＋10s 期限、清理账本、文件 tombstones FIFO 1,024、控制收件箱 64、握手收件箱 16。
+- controller pending_frames 上限、audio jitter 容量、FrameReassembler partials 16、pressed_keys/buttons（键码空间有限，释放即删）。
+- protocol nonce 记录保留期修剪、FailureBucket 窗内时间戳修剪。
+
+## 有意持久（登记不淘汰）
+
+- 撤销集合（server revoked_devices/accounts、Coordinator revoked、DeviceServer revoked_devices）：安全状态，淘汰等于解除撤销；增长受管理员/注册动作约束，落盘持久。
+- AllowlistAuthorizer entries：运营配置，非对端可控。
+- store 落盘设备表：运营数据文件；内存侧受 MAX_REGISTERED_DEVICES 约束新注册。
+- weaknet harness evidence/executed：模拟器证据日志，生命周期为单次测试运行。
+- agent encoders/limiters/codec prev：键为本机物理显示器，硬件有界。
+- session writer/monitor 任务：随连接关闭结束；agent handshake_done 回收任务随握手任务结束。
+
+## Soak 验证
+
+crates/qfcore-e2e/tests/soak.rs：30 轮会话开闭＋媒体/输入/剪贴板/文件混合负载，
+每轮断言 active_sessions 回 0、设备不 busy、设备表回基线；
+限流桶键轮换后修剪回落；单次凭据注册表保留期后修剪且重演仍拒。

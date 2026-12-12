@@ -1124,6 +1124,13 @@ impl InputChannel {
             .collect()
     }
     fn apply_receipt(&mut self, receipt: InputReceipt) {
+        // Bounded receipt buffer (P1-11): a peer flooding receipts
+        // (or a caller never awaiting them) must not grow memory;
+        // oldest unconsumed receipts drop first.
+        const RECEIPTS_MAX: usize = 4_096;
+        while self.receipts.len() >= RECEIPTS_MAX {
+            self.receipts.pop_front();
+        }
         // A stale-generation receipt never confirms this
         // generation's same-numbered batch (seq space restarts).
         if receipt.generation == self.generation {
@@ -1242,6 +1249,15 @@ impl InputChannel {
             InputEvent::Key { .. } => (4, InputKind::Key),
             InputEvent::Text(_) => (5, InputKind::Text),
         };
+        // Backpressure (P1-11): unconfirmed batches are never
+        // silently dropped (P1-09), so a full pending map refuses
+        // new input until receipts arrive or the channel rebuilds.
+        const PENDING_INPUT_MAX: usize = 4_096;
+        if self.pending.len() >= PENDING_INPUT_MAX {
+            return Err(ControllerError::InvalidInput(
+                "too many unconfirmed input batches; await receipts".into(),
+            ));
+        }
         // Validate coordinates before consuming a sequence number.
         let physical = match event {
             InputEvent::PointerMove { display, logical }
