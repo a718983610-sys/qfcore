@@ -1107,6 +1107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qfcore-agent"
+version = "0.1.0-alpha"
+dependencies = [
+ "qfcore-protocol",
+ "qfcore-transport",
+ "tokio",
+]
+
+[[package]]
 name = "qfcore-controller"
 version = "0.1.0-alpha"
 dependencies = [
@@ -1126,6 +1135,27 @@ dependencies = [
  "prost",
  "prost-build",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "qfcore-server"
+version = "0.1.0-alpha"
+dependencies = [
+ "ed25519-dalek",
+ "p256",
+ "qfcore-protocol",
+ "qfcore-transport",
+ "tokio",
+]
+
+[[package]]
+name = "qfcore-session"
+version = "0.1.0-alpha"
+dependencies = [
+ "qfcore-protocol",
+ "qfcore-transport",
+ "quinn",
+ "tokio",
 ]
 
 [[package]]
