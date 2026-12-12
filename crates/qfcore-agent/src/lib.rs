@@ -18,6 +18,7 @@ pub mod codec;
 pub mod error;
 pub mod files;
 pub mod input;
+pub mod media_pipeline;
 pub mod platform;
 pub mod privacy;
 pub mod service;
@@ -42,6 +43,12 @@ pub use files::{
 };
 pub use input::{
     InputBackend, InputEvent, InputGate, KeyCode, MockInputBackend, MouseButton, SequencedInput,
+};
+pub use media_pipeline::{
+    default_candidates, encode_error, encode_error_code, probe_hardware_h264, probe_software_h264,
+    select_encoder, AdaptiveBitrate, BitrateSink, CodecKind, DropDecision, EncodeErrorCode,
+    EncoderCandidate, EncoderSelection, FrameDropPolicy, H264FrameEncoder, MediaPipeline,
+    MockBitrateSink, MockH264Encoder, NetworkFeedback, PipelineStats, SelectionAttempt,
 };
 pub use platform::{Availability, CapabilityReport, Feature, PlatformKind};
 pub use privacy::{MockScreenPower, PrivacyLock, PrivacyState, ScreenPowerBackend};
