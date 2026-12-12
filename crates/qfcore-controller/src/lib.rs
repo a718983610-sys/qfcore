@@ -600,6 +600,46 @@ impl Controller {
     }
 }
 
+#[cfg(test)]
+mod controller_receive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_control_receive_keeps_receiver_available() {
+        let (session, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
+        let control_send = session.sender(ChannelKind::Control);
+        let control_recv = session.take_receiver(ChannelKind::Control).unwrap();
+        let controller = Controller {
+            session,
+            control_send,
+            control_recv: Arc::new(Mutex::new(control_recv)),
+            account_id: "alice".into(),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), controller.recv_control())
+                .await
+                .is_err()
+        );
+
+        let mut reply = Writer::new(msg::LIST_RESP);
+        reply.u32(0);
+        let reply = reply.finish();
+        peer.sender(ChannelKind::Control)
+            .send_qfct(reply.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), controller.recv_control())
+                .await
+                .expect("receive after cancellation")
+                .expect("receiver was preserved"),
+            reply
+        );
+        controller.close();
+        peer.close();
+    }
+}
+
 pub struct Session {
     control_send: ChannelSender,
     control_recv: Arc<Mutex<ChannelReceiver>>,
@@ -2123,40 +2163,5 @@ mod upload_window_tests {
         let expected: Vec<u32> = (0..100).filter(|i| i % 3 == 0).collect();
         assert_eq!(queued, expected);
         assert_eq!(window.confirmed_count(), 100);
-    }
-
-    #[tokio::test]
-    async fn cancelled_control_receive_keeps_receiver_available() {
-        let (session, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
-        let control_send = session.sender(ChannelKind::Control);
-        let control_recv = session.take_receiver(ChannelKind::Control).unwrap();
-        let controller = Controller {
-            session,
-            control_send,
-            control_recv: Arc::new(Mutex::new(control_recv)),
-            account_id: "alice".into(),
-        };
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), controller.recv_control())
-                .await
-                .is_err()
-        );
-
-        let mut reply = Writer::new(msg::LIST_RESP);
-        reply.u32(0);
-        let reply = reply.finish();
-        peer.sender(ChannelKind::Control)
-            .send_qfct(reply.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), controller.recv_control())
-                .await
-                .expect("receive after cancellation")
-                .expect("receiver was preserved"),
-            reply
-        );
-        controller.close();
-        peer.close();
     }
 }
