@@ -273,7 +273,13 @@ struct UploadState {
 /// Tombstones are bounded; eviction only forgets very old
 /// terminated ids (a forgotten id re-begins as a fresh transfer
 /// with an empty bitmap, never as a resume of confirmed data).
-const MAX_TOMBSTONES: usize = 1024;
+const MAX_TOMBSTONES: usize = qfcore_protocol::budget::MAX_TRANSFER_TOMBSTONES;
+
+/// Hard cap on concurrent transfers (downloads + uploads, P1-11):
+/// each holds an open file and chunk state, so a peer must not be
+/// able to open transfers without bound. Resume of an existing
+/// upload does not count as new.
+pub const MAX_CONCURRENT_TRANSFERS: usize = qfcore_protocol::budget::MAX_CONCURRENT_TRANSFERS;
 
 pub struct FileService<P: PathPolicy> {
     policy: P,
@@ -500,6 +506,11 @@ impl<P: PathPolicy> FileService<P> {
     /// Begin a download: open + verify the source object, build the
     /// manifest from the verified handle, bind the transfer.
     pub fn begin_download(&mut self, relative: &str) -> AgentResult<Manifest> {
+        if self.downloads.len() + self.uploads.len() >= MAX_CONCURRENT_TRANSFERS {
+            return Err(AgentError::File(FileFailure::Resource(
+                "too many concurrent transfers".into(),
+            )));
+        }
         let context = self.require_context(PathAccess::Read)?;
         let path = self.policy.resolve_read(relative)?;
         let name = path
@@ -665,6 +676,13 @@ impl<P: PathPolicy> FileService<P> {
         if self.downloads.contains_key(&manifest.transfer_id) {
             return Err(AgentError::File(FileFailure::Resource(
                 "transfer id already bound to a download".into(),
+            )));
+        }
+        if !self.uploads.contains_key(&manifest.transfer_id)
+            && self.downloads.len() + self.uploads.len() >= MAX_CONCURRENT_TRANSFERS
+        {
+            return Err(AgentError::File(FileFailure::Resource(
+                "too many concurrent transfers".into(),
             )));
         }
         let dir = self.policy.resolve_write_dir(dest_dir)?;

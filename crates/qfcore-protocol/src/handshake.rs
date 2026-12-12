@@ -1237,8 +1237,16 @@ pub struct DeviceConnectionReport {
 struct DeviceShared {
     registry: SingleUseRegistry,
     closed_sessions: HashSet<[u8; 16]>,
+    closed_order: std::collections::VecDeque<[u8; 16]>,
     revoked_devices: HashSet<String>,
 }
+
+/// FIFO cap on closed-session tombstones (P1-11, mirrors the
+/// server's 4096): session ids are 128-bit random, so forgetting
+/// the oldest tombstone cannot be exploited to reactivate a
+/// session without also presenting a fresh valid credential
+/// bound to that exact id.
+const CLOSED_SESSION_TOMBSTONES_MAX: usize = 4_096;
 
 /// The controlled-device side of the experiment handshake.
 ///
@@ -1279,6 +1287,7 @@ impl DeviceServer {
             shared: Arc::new(Mutex::new(DeviceShared {
                 registry: SingleUseRegistry::new(),
                 closed_sessions: HashSet::new(),
+                closed_order: std::collections::VecDeque::new(),
                 revoked_devices: HashSet::new(),
             })),
             config,
@@ -1331,11 +1340,15 @@ impl DeviceServer {
 
     /// Record a session id as closed (never reactivatable).
     fn mark_closed(&self, session_id: [u8; 16]) {
-        self.shared
-            .lock()
-            .expect("device shared state lock")
-            .closed_sessions
-            .insert(session_id);
+        let mut shared = self.shared.lock().expect("device shared state lock");
+        if shared.closed_sessions.insert(session_id) {
+            shared.closed_order.push_back(session_id);
+            while shared.closed_order.len() > CLOSED_SESSION_TOMBSTONES_MAX {
+                if let Some(old) = shared.closed_order.pop_front() {
+                    shared.closed_sessions.remove(&old);
+                }
+            }
+        }
     }
 
     /// Whether a session id is already closed.

@@ -19,8 +19,11 @@
 //! sharing it (in-process tests).
 //!
 //! On Windows the real backends are used (DXGI / SendInput / monitor
-//! power — unverified, see lib docs); elsewhere, or with `--mock`,
-//! synthetic backends run so the loop can be exercised on Linux.
+//! power — unverified, see lib docs). Elsewhere there is no native
+//! desktop backend yet: the binary refuses to start with
+//! `PLATFORM_UNSUPPORTED` rather than silently substituting mocks
+//! (P1-12); `--mock` selects synthetic backends explicitly for
+//! development. The capability report is printed at startup.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -86,6 +89,9 @@ fn parse_args() -> Result<Args, String> {
             }
             "--test-keys" => test_keys = true,
             "--mock" => mock = true,
+            // Launch marker set by the service manager; service mode
+            // runs the identical core as foreground mode (P1-10).
+            "--service" => {}
             "--help" | "-h" => {
                 return Err(
                     "usage: qfcore-agent --server <ip:port> --device-name <name> \
@@ -112,6 +118,43 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() -> ExitCode {
+    // Service management subcommands (P1-10): `qfcore-agent service
+    // install|uninstall|start|stop|status|print-unit|print-commands
+    // [-- <agent args>...]`. Install registers this binary with the
+    // given agent arguments; the service then launches it with
+    // `--service` plus those arguments, same core as foreground.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("service") {
+        return service_command(&raw[1..]);
+    }
+    if raw
+        .iter()
+        .any(|a| qfcore_protocol::build_identity::is_version_arg(a))
+    {
+        println!(
+            "{}",
+            qfcore_protocol::build_identity::version_line(
+                "qfcore-agent",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        return ExitCode::SUCCESS;
+    }
+    // P1-16: `--rollback-update <dir>` swaps in the retained
+    // previous release and exits (no session is started).
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(result) = qfcore_protocol::update::run_rollback_command(&argv) {
+        return match result {
+            Ok(version) => {
+                println!("qfcore-agent: rolled back to {version}; restart to apply");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("qfcore-agent: rollback failed: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {
@@ -119,6 +162,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    eprintln!(
+        "qfcore-agent: {}",
+        qfcore_protocol::build_identity::startup_line("qfcore-agent", env!("CARGO_PKG_VERSION"))
+    );
     if !args.test_keys {
         eprintln!(
             "qfcore-agent: device-key provisioning is not implemented yet; \
@@ -190,6 +237,16 @@ fn main() -> ExitCode {
         }
     };
 
+    // P1-12: probe first, refuse explicitly. No native desktop
+    // backend + no explicit --mock = PLATFORM_UNSUPPORTED exit,
+    // never a silent mock session presented as real.
+    let report = qfcore_agent::CapabilityReport::probe(args.mock);
+    eprintln!("qfcore-agent capabilities:\n{}", report.render());
+    if let Err(e) = report.require_desktop() {
+        eprintln!("qfcore-agent: {e}");
+        return ExitCode::from(2);
+    }
+
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -238,9 +295,8 @@ fn main() -> ExitCode {
         };
     }
 
-    if !args.mock {
-        eprintln!("qfcore-agent: no native backend on this platform; using mock backends");
-    }
+    // Reached only with explicit --mock (the capability gate above
+    // refused otherwise on platforms without native backends).
     let mut agent = match Agent::new(
         config,
         MockCaptureBackend::new(),
@@ -262,6 +318,93 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("qfcore-agent: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `service <verb> [-- <agent args>...]` — see docs/SERVICE.md.
+/// Registration needs admin/root; the OS error surfaces unchanged.
+/// Nothing is hidden: print-unit / print-commands show exactly what
+/// install would register, before anything is changed.
+fn service_command(rest: &[String]) -> ExitCode {
+    use qfcore_agent::service::{
+        install, start, status, stop, systemd_unit, uninstall, uninstall_manifest, Platform,
+        ServiceSpec,
+    };
+    let Some(verb) = rest.first().map(String::as_str) else {
+        eprintln!(
+            "usage: qfcore-agent service \
+             install|uninstall|start|stop|status|print-unit|print-commands \
+             [-- <agent args>...]"
+        );
+        return ExitCode::from(2);
+    };
+    let agent_args: Vec<String> = match rest.iter().position(|a| a == "--") {
+        Some(pos) => rest[pos + 1..].to_vec(),
+        None => Vec::new(),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("qfcore-agent: current exe: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let spec = ServiceSpec::new(exe, agent_args);
+    let result = match verb {
+        "install" => install(&spec),
+        "uninstall" => uninstall(&spec).inspect(|()| {
+            // Total-removal checklist: registration is gone; state
+            // and install directories are listed, never silently
+            // deleted, so the owner decides on their data.
+            let platform = if cfg!(windows) {
+                Platform::Windows
+            } else {
+                Platform::Linux
+            };
+            eprintln!("qfcore-agent: service registration removed. Remaining artifacts:");
+            for item in uninstall_manifest(&spec, platform) {
+                eprintln!("  {item:?}");
+            }
+        }),
+        "start" => start(&spec),
+        "stop" => stop(&spec),
+        "status" => status(&spec),
+        "print-unit" => match systemd_unit(&spec) {
+            Ok(unit) => {
+                print!("{unit}");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        "print-commands" => match qfcore_agent::service::windows_commands(&spec) {
+            Ok(cmds) => {
+                for argv in [
+                    &cmds.create,
+                    &cmds.set_description,
+                    &cmds.set_failure_actions,
+                    &cmds.set_failure_flag,
+                    &cmds.start,
+                    &cmds.stop,
+                    &cmds.delete,
+                    &cmds.query,
+                ] {
+                    println!("{}", argv.join(" "));
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        other => {
+            eprintln!("qfcore-agent: unknown service verb {other}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("qfcore-agent: service {verb}: {e}");
             ExitCode::from(1)
         }
     }

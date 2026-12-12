@@ -25,6 +25,7 @@ use std::time::Duration;
 use crate::audio::{stamp_frame, AudioSource, MockAudioSource};
 use crate::authz::{authorize_op, ProtectedOp, SessionAuthorization};
 use crate::capture::{DisplayId, DisplayInfo};
+use qfcore_protocol::diag::{diagnostic_bundle, HealthSnapshot, Metrics, MetricsSnapshot};
 use qfcore_protocol::display_compat::{DisplaySet, PhysicalPoint};
 use std::collections::{BTreeSet, HashMap};
 
@@ -246,6 +247,8 @@ where
     cleanup: Option<CleanupReport>,
     heartbeats_sent: u64,
     frames_sent: u64,
+    metrics: Metrics,
+    started: std::time::Instant,
     last_heartbeat_ms: Option<u64>,
 }
 
@@ -290,12 +293,43 @@ where
             cleanup: None,
             heartbeats_sent: 0,
             frames_sent: 0,
+            metrics: Metrics::new(),
+            started: std::time::Instant::now(),
             last_heartbeat_ms: None,
         })
     }
 
     pub const fn state(&self) -> AgentState {
         self.state
+    }
+
+    /// P1-13: metric counters snapshot.
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// P1-13: health snapshot; sessions_active is 1 only InSession.
+    pub fn health_snapshot(&self) -> HealthSnapshot {
+        HealthSnapshot {
+            component: "agent".into(),
+            version: qfcore_protocol::build_identity::version_line(
+                "agent",
+                env!("CARGO_PKG_VERSION"),
+            ),
+            uptime_ms: self.started.elapsed().as_millis() as u64,
+            devices_online: u64::from(self.state != AgentState::Idle),
+            devices_total: 1,
+            sessions_active: u64::from(self.state == AgentState::InSession),
+            metrics: self.metrics.snapshot(),
+        }
+    }
+
+    /// P1-13: redacted diagnostic bundle (no keys/tokens/content).
+    pub fn diagnostic_bundle(&self) -> String {
+        diagnostic_bundle(
+            &self.health_snapshot(),
+            &[("device_name", &self.config.device_name)],
+        )
     }
 
     pub fn config(&self) -> &AgentConfig {
@@ -1107,7 +1141,16 @@ struct ActiveSession {
 
 struct UploadInProgress {
     transfer_id: [u8; 16],
+    /// Accepted chunks since the last batched selective ACK
+    /// (P1-04 pipelining): the controller keeps a window of
+    /// chunks in flight instead of stop-and-wait per chunk.
+    since_ack: u32,
 }
+
+/// Upload chunks accepted between batched selective ACKs. Must
+/// stay below the controller's in-flight window so the window
+/// never stalls waiting for an ACK that only more sends trigger.
+const FILE_ACK_BATCH: u32 = 16;
 
 /// Outcome of checking for handshake authorization completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,7 +1237,7 @@ struct PendingFileRequest {
     queued_at: std::time::Instant,
 }
 
-const PENDING_FILE_CAPACITY: usize = 64;
+const PENDING_FILE_CAPACITY: usize = qfcore_protocol::budget::AGENT_PENDING_REQUEST_CAPACITY;
 const PENDING_FILE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Connect to the server over QUIC and serve until the connection
@@ -1264,7 +1307,7 @@ where
     // budget): a full inbox backpressures the pump, which stops
     // reading the control channel, whose own bounded queue then
     // backpressures the peer — memory stays capped either way.
-    const CONTROL_INBOX_CAPACITY: usize = 64;
+    const CONTROL_INBOX_CAPACITY: usize = qfcore_protocol::budget::AGENT_CONTROL_INBOX_CAPACITY;
     let (control_tx, mut control_rx) = mpsc::channel::<Message>(CONTROL_INBOX_CAPACITY);
     tokio::spawn(async move {
         while let Ok(Some(message)) = control_recv.recv().await {
@@ -1276,6 +1319,9 @@ where
 
     let started = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(5));
+    // Drift correction (P1-11): after a stall, skip missed ticks
+    // instead of bursting catch-up iterations.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active: Option<ActiveSession> = None;
     let mut pending_file: std::collections::VecDeque<PendingFileRequest> =
         std::collections::VecDeque::new();
@@ -1911,7 +1957,7 @@ where
 {
     // Bounded handshake inbox (resource budget): a legitimate
     // handshake is a handful of frames; 16 is ample headroom.
-    const HANDSHAKE_INBOX_CAPACITY: usize = 16;
+    const HANDSHAKE_INBOX_CAPACITY: usize = qfcore_protocol::budget::AGENT_HANDSHAKE_INBOX_CAPACITY;
     let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(HANDSHAKE_INBOX_CAPACITY);
     let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
     let mut device_server = DeviceServer::new(
@@ -2525,7 +2571,10 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 now_ms,
             ) {
                 Ok(FileResponse::UploadMissing(_)) => {
-                    session_state.upload = Some(UploadInProgress { transfer_id });
+                    session_state.upload = Some(UploadInProgress {
+                        transfer_id,
+                        since_ack: 0,
+                    });
                     match agent.files_mut().upload_bitmap(transfer_id) {
                         Ok(bitmap) => {
                             let complete = bitmap.missing().is_empty();
@@ -2574,13 +2623,28 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 now_ms,
             ) {
                 Ok(FileResponse::UploadChunkAccepted { missing }) => {
-                    let mut w = Writer::new(msg::FILE_ACK);
-                    w.u32(index);
-                    if send_qfct(file_send, w.finish()).await.is_err() {
-                        return;
-                    }
                     if missing == 0 {
+                        // FILE_DONE is the final acknowledgement.
                         finish_upload(agent, session_state, file_send, now_ms).await;
+                    } else if let Some(upload) = session_state.upload.as_mut() {
+                        upload.since_ack += 1;
+                        if upload.since_ack >= FILE_ACK_BATCH {
+                            upload.since_ack = 0;
+                            // Batched selective ACK: the full
+                            // confirmed bitmap, so the controller
+                            // slides its window over exactly the
+                            // chunks that landed (P1-04).
+                            match agent.files_mut().upload_bitmap(transfer_id) {
+                                Ok(bitmap) => {
+                                    let mut w = Writer::new(msg::FILE_ACK);
+                                    w.bytes(&bitmap.encode());
+                                    let _ = send_qfct(file_send, w.finish()).await;
+                                }
+                                Err(e) => {
+                                    send_error(file_send, e.reason(), &e.to_string()).await;
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(_) => send_error(file_send, "FILE", "unexpected response").await,

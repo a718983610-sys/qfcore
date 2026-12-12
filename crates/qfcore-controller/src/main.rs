@@ -240,6 +240,19 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|a| qfcore_protocol::build_identity::is_version_arg(&a))
+    {
+        println!(
+            "{}",
+            qfcore_protocol::build_identity::version_line(
+                "qfcore-controller",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        return ExitCode::SUCCESS;
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -247,6 +260,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    eprintln!(
+        "{}",
+        qfcore_protocol::build_identity::startup_line(
+            "qfcore-controller",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

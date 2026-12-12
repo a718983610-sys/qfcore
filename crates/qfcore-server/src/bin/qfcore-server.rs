@@ -150,7 +150,24 @@ fn parse_allow(entry: &str, authorizer: &mut AllowlistAuthorizer) -> Result<(), 
 }
 
 fn run() -> Result<(), String> {
+    if std::env::args()
+        .skip(1)
+        .any(|a| qfcore_protocol::build_identity::is_version_arg(&a))
+    {
+        println!(
+            "{}",
+            qfcore_protocol::build_identity::version_line(
+                "qfcore-server",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        return Ok(());
+    }
     let args = parse_args()?;
+    eprintln!(
+        "{{{}}}",
+        qfcore_protocol::build_identity::identity_json("qfcore-server", env!("CARGO_PKG_VERSION"))
+    );
     // P0-03 test-key isolation: --test-keys only in explicit
     // development mode (debug build + QFCORE_DEV_MODE=1); normal
     // operation refuses the public test issuer seed.

@@ -18,7 +18,9 @@ pub mod codec;
 pub mod error;
 pub mod files;
 pub mod input;
+pub mod platform;
 pub mod privacy;
+pub mod service;
 
 #[cfg(windows)]
 pub mod windows;
@@ -41,4 +43,5 @@ pub use files::{
 pub use input::{
     InputBackend, InputEvent, InputGate, KeyCode, MockInputBackend, MouseButton, SequencedInput,
 };
+pub use platform::{Availability, CapabilityReport, Feature, PlatformKind};
 pub use privacy::{MockScreenPower, PrivacyLock, PrivacyState, ScreenPowerBackend};
