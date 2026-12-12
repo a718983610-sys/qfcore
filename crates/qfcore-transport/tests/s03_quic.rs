@@ -10,12 +10,11 @@
 //! EPERM (seccomp; proven with a dependency-free Rust program —
 //! `send_to` on a loopback UDP socket fails with os error 1, while TCP
 //! loopback works). Tests that need real UDP therefore probe first with
-//! [`udp_available`] and, when UDP is unavailable, print `SKIPPED` and
-//! return instead of failing with a misleading handshake timeout. The
-//! authoritative run for these tests is GitHub Actions (ubuntu-latest,
-//! where loopback UDP works); the Sprint 03 report records the Actions
-//! run number and the per-test results there. A local `SKIPPED` is not
-//! evidence and is never reported as a pass.
+//! [`udp_available`]. These tests are #[ignore]d by default, so a
+//! local run reports them ignored / NOT_RUN, never passed. CI sets
+//! QFCORE_REQUIRE_UDP=1 and runs --include-ignored (ubuntu-latest,
+//! loopback UDP works); if UDP is unavailable there the probe
+//! panics and the test fails instead of skipping.
 //!
 //! Tests:
 //! 1. `handshake_and_bidi_echo` — TLS handshake + bidirectional frame echo.
@@ -67,19 +66,20 @@ async fn udp_available() -> bool {
         .is_ok()
 }
 
-/// Skip the calling test (loudly) when UDP transmission is unavailable.
+/// Fail the calling test when UDP transmission is unavailable.
 ///
-/// See the module docs: a skip is not evidence. The test still counts as
-/// "passed" in cargo's summary, so the Sprint 03 report must list the
-/// skipped tests explicitly and point at the CI run for real evidence.
+/// The test is #[ignore]d by default (NOT_RUN locally, reported as
+/// ignored, never passed); CI runs it with QFCORE_REQUIRE_UDP=1 and
+/// --include-ignored, where unavailable UDP is a hard failure.
 macro_rules! require_udp {
     () => {
         if !udp_available().await {
-            eprintln!(
-                "SKIPPED: UDP send is blocked in this environment (seccomp EPERM); \
-                 run on GitHub Actions for real evidence — see sprint-03-quic-report-20261122.md"
+            panic!(
+                "NOT_RUN: UDP send blocked in this environment; \
+                 QFCORE_REQUIRE_UDP={:?} - UDP tests are #[ignore]d by default and \
+                 must really run in CI (QFCORE_REQUIRE_UDP=1, --include-ignored)",
+                std::env::var("QFCORE_REQUIRE_UDP").ok()
             );
-            return;
         }
     };
 }
@@ -136,6 +136,7 @@ async fn connect_client(
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn handshake_and_bidi_echo() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -170,6 +171,7 @@ async fn handshake_and_bidi_echo() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn graceful_close_propagates_code_and_reason() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -199,6 +201,7 @@ async fn graceful_close_propagates_code_and_reason() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn handshake_timeout_blackhole() {
     require_udp!();
     // A real UDP socket that never reads and never replies: packets go
@@ -233,6 +236,7 @@ async fn handshake_timeout_blackhole() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn idle_timeout_closes_both_sides() {
     require_udp!();
     let idle = Some(Duration::from_secs(2));
@@ -277,6 +281,7 @@ async fn idle_timeout_closes_both_sides() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn zero_rtt_not_offered_after_prior_session() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -328,6 +333,7 @@ async fn zero_rtt_not_offered_after_prior_session() {
 /// might simply never detect 0-RTT). Raw quinn is used here on purpose:
 /// the adapter itself offers no way to enable early data.
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn zero_rtt_control_probe_detects_offered_early_data() {
     require_udp!();
     let tls = TestTls::generate().expect("test cert generation");
@@ -412,6 +418,7 @@ async fn zero_rtt_control_probe_detects_offered_early_data() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn unknown_server_cert_rejected() {
     require_udp!();
     let server_tls = TestTls::generate().expect("server cert");
@@ -440,6 +447,7 @@ async fn unknown_server_cert_rejected() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn frame_too_large_send_rejected() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -469,6 +477,7 @@ async fn frame_too_large_send_rejected() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn frame_roundtrip_64kib_binary() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -485,6 +494,7 @@ async fn frame_roundtrip_64kib_binary() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn oversized_length_prefix_rejected_on_recv() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -520,6 +530,7 @@ async fn oversized_length_prefix_rejected_on_recv() {
 }
 
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn empty_frame_rejected() {
     require_udp!();
     // Sender side: the adapter refuses to write an empty frame.
@@ -572,6 +583,7 @@ async fn empty_frame_rejected() {
 /// 旧常量也会接受这个尺寸，所以判别性在 +1 拒绝侧（测试 7 与 9）；
 /// 本测试把“接受侧边界”钉死。
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn frame_boundary_max_envelope_accepted() {
     require_udp!();
     let (server, addr, client) = pair(None);
@@ -614,6 +626,7 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
 /// 返回——传输层恰好加了一个长度前缀。`recv_frame` 剥掉的也恰好是
 /// 这一个前缀：返回字节与发出的裸 Envelope 逐字节相等，无多余前缀。
 #[tokio::test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn frame_single_lp4_bare_envelope_echoes_unchanged() {
     require_udp!();
     let (server, addr, client) = pair(None);

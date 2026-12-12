@@ -472,15 +472,14 @@ fn w10_udp_blocked_datagrams_drop_control_channel_unaffected() {
 }
 
 #[test]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 fn w10b_real_udp_to_unlistened_port_is_silently_dropped() {
     // Pick a port, then leave it unlistened: UDP to it is blackholed.
     //
-    // Sandbox note: this sandbox blocks UDP egress outright
-    // (`send_to` fails with EPERM, verified 2026-11-22 via Rust and
-    // Python). In that environment the test records the block itself
-    // as the "UDP 不通" evidence — no datagram can leave, so none can
-    // be delivered or executed. On a host where UDP egress works,
-    // the test falls through to the real blackhole probe below.
+    // #[ignore]d by default: the local sandbox blocks UDP egress
+    // (EPERM), so a default run reports NOT_RUN/ignored, never a
+    // pass. CI sets QFCORE_REQUIRE_UDP=1 and --include-ignored,
+    // where blocked UDP panics below instead of returning early.
     let probe = UdpSocket::bind("127.0.0.1:0").expect("probe bind");
     let dead_port = probe.local_addr().expect("probe addr").port();
     drop(probe);
@@ -490,11 +489,11 @@ fn w10b_real_udp_to_unlistened_port_is_silently_dropped() {
         match sender.send_to(&[i], ("127.0.0.1", dead_port)) {
             Ok(_) => sent += 1,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                    "W10b: sandbox blocks UDP egress (EPERM); no datagram \
-                     can leave, so none can be delivered or executed"
+                panic!(
+                    "NOT_RUN: UDP egress blocked (EPERM); QFCORE_REQUIRE_UDP={:?} \
+                     - this test is #[ignore]d by default and must really run in CI",
+                    std::env::var("QFCORE_REQUIRE_UDP").ok()
                 );
-                return;
             }
             Err(error) => panic!("unexpected UDP send error: {error:?}"),
         }

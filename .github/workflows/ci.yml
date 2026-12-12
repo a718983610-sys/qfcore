@@ -4,6 +4,11 @@
 #   [1] verify_layout            [2] cargo fmt --check
 #   [3] cargo clippy -D warnings [4] cargo test --workspace
 #   [5] qfcore-sim               [6] gitleaks git 全历史扫描
+# 另加（总裁决 P0-18/P0-19，2026-12-12）：Linux Release 构建 job、
+# Windows job（windows-latest 编译+测试，Windows 后端 cfg 代码至少
+# 编译过）。UDP/QUIC 测试默认 #[ignore]（本地 NOT_RUN，不冒充
+# passed）；CI 测试步骤设 QFCORE_REQUIRE_UDP=1 并 --include-ignored
+# 真跑，UDP 不可用直接失败。
 # 工具链：Rust 1.100.0（与本地已核实版本一致）；Gitleaks v8.30.1（与本地一致）。
 # prost-build 需要 protoc：ubuntu-latest 是否自带 protoc 未核实，rust-checks
 # 与 qfcore-sim 两个需编译的 job 在 cargo 步骤前先“缺失则安装
@@ -47,7 +52,7 @@ name: QFCore CI
 
 on:
   push:
-    branches: [feat/s01-foundation, feat/s02-auth, 'feat/s02-*', feat/s03-quic, 'feat/s03-*', feat/s04-win, 'feat/s04-*']
+    branches: [feat/s01-foundation, feat/s02-auth, 'feat/s02-*', feat/s03-quic, 'feat/s03-*', feat/s04-win, 'feat/s04-*', 'feat/s05-*', 'feat/k-*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -70,9 +75,9 @@ jobs:
         run: python3 scripts/verify_layout.py
 
   rust-checks:
-    name: "[2-4/6] Rust fmt + clippy + test"
+    name: "[2-4/6] Rust fmt + clippy + test (incl. UDP/QUIC)"
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust 1.100.0
@@ -90,8 +95,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Rust clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Rust tests
-        run: cargo test --workspace --locked
+      - name: Rust tests (UDP/QUIC tests must really run)
+        env:
+          QFCORE_REQUIRE_UDP: "1"
+        run: cargo test --workspace --locked -- --include-ignored
 
   qfcore-sim:
     name: "[5/6] QFCore simulator"
@@ -121,3 +128,40 @@ jobs:
         uses: docker://zricethezav/gitleaks:v8.30.1
         with:
           args: git --redact --verbose --exit-code 1 .
+
+  linux-release:
+    name: "Linux Release build"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+      - name: Install protoc (if missing)
+        run: command -v protoc >/dev/null || (sudo apt-get update && sudo apt-get install -y protobuf-compiler)
+      - name: Release build (workspace, locked)
+        run: cargo build --workspace --release --locked
+
+  windows:
+    name: "Windows build + test (incl. UDP/QUIC)"
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+      - name: Install protoc (if missing)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc -y --no-progress
+          }
+          protoc --version
+      - name: Toolchain versions
+        run: rustc --version && cargo --version
+      - name: Windows build (workspace, locked; cfg(windows) backends compile)
+        run: cargo build --workspace --locked
+      - name: Windows tests (UDP/QUIC tests must really run)
+        env:
+          QFCORE_REQUIRE_UDP: "1"
+        run: cargo test --workspace --locked -- --include-ignored
