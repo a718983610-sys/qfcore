@@ -75,6 +75,34 @@ impl Capability {
     pub const fn is_grantable_in_v1(self) -> bool {
         !matches!(self, Capability::AutomationExecute)
     }
+
+    /// Stable product-facing capability name (P1-15 catalog).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Capability::ViewDesktop => "view.desktop",
+            Capability::InputKeyboard => "input.keyboard",
+            Capability::InputPointer => "input.pointer",
+            Capability::ClipboardRead => "clipboard.read",
+            Capability::ClipboardWrite => "clipboard.write",
+            Capability::FileRead => "file.read",
+            Capability::FileWrite => "file.write",
+            Capability::AutomationExecute => "automation.execute",
+            Capability::AudioListen => "audio.listen",
+        }
+    }
+
+    /// Every capability in canonical (proto-number) order.
+    pub const ALL: [Capability; 9] = [
+        Capability::ViewDesktop,
+        Capability::InputKeyboard,
+        Capability::InputPointer,
+        Capability::ClipboardRead,
+        Capability::ClipboardWrite,
+        Capability::FileRead,
+        Capability::FileWrite,
+        Capability::AutomationExecute,
+        Capability::AudioListen,
+    ];
 }
 
 /// One operation a caller wants to perform. Mirrors [`Capability`] plus

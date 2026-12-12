@@ -111,6 +111,7 @@ pub mod ksp_verify;
 pub mod nonce;
 pub mod path_policy;
 pub mod privacy;
+pub mod product;
 pub mod proto;
 pub mod ratelimit;
 pub mod recovery;
