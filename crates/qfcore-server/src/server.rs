@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
@@ -33,7 +33,7 @@ use qfcore_protocol::{AuthorizationSnapshot, Capability};
 use qfcore_session::wire::{self, msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, SessionConfig};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 use crate::registry::{DeviceInfo, SessionAuthorizer};
 use crate::relay::{relay_direction, TokenBucket};
@@ -385,7 +385,18 @@ struct Shared {
     lease_duration: Duration,
     lease_renewal_enabled: bool,
     verbose_logs: bool,
+    /// Bounds concurrent connection-handler tasks (P1-11): each
+    /// accepted connection spawns a task, so an unbounded accept
+    /// loop is a task/memory exhaustion vector.
+    conn_permits: Arc<Semaphore>,
 }
+
+/// Max concurrent connection handlers (P1-11).
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 1_024;
+
+/// Max registered devices held (P1-11); re-registration of a
+/// known device id is always allowed.
+pub const MAX_REGISTERED_DEVICES: usize = 100_000;
 
 impl Shared {
     fn log(&self, event: &str, detail: &str) {
@@ -836,7 +847,12 @@ impl ServerHandle {
     /// first control message, exactly as on QUIC.
     pub fn serve_session(&self, session: Session) {
         let shared = Arc::clone(&self.shared);
+        let Ok(permit) = Arc::clone(&shared.conn_permits).try_acquire_owned() else {
+            // At capacity: drop unserved (P1-11 bound).
+            return;
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_session(session, shared).await;
         });
     }
@@ -927,15 +943,24 @@ impl Server {
             lease_duration: config.lease_duration,
             lease_renewal_enabled: config.lease_renewal_enabled,
             verbose_logs: config.verbose_logs,
+            conn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }))
     }
 
     fn spawn_sweeper(shared: Arc<Shared>) {
+        // Weak: the sweeper must not keep the server alive after
+        // the handle drops (task leak, P1-11).
+        let weak: Weak<Shared> = Arc::downgrade(&shared);
+        let period =
+            (shared.heartbeat_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
         tokio::spawn(async move {
-            let interval = (shared.heartbeat_timeout / 4)
-                .clamp(Duration::from_millis(50), Duration::from_secs(1));
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tokio::time::sleep(interval).await;
+                tick.tick().await;
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
                 let stale: Vec<[u8; 16]> = {
                     let inner = shared.inner.lock().expect("state mutex");
                     inner
@@ -969,13 +994,22 @@ impl Server {
         shared.log("server_listening", &addr.to_string());
 
         let accept_endpoint = endpoint.clone();
-        let accept_shared = Arc::clone(&shared);
+        let accept_weak: Weak<Shared> = Arc::downgrade(&shared);
         tokio::spawn(async move {
             while let Some(result) = accept_endpoint.accept().await {
                 match result {
                     Ok(conn) => {
-                        let shared = Arc::clone(&accept_shared);
+                        let Some(shared) = accept_weak.upgrade() else {
+                            break;
+                        };
+                        // At capacity the connection is dropped
+                        // unserved rather than queued without bound.
+                        let Ok(permit) = Arc::clone(&shared.conn_permits).try_acquire_owned()
+                        else {
+                            continue;
+                        };
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Ok(session) =
                                 Session::accept(conn, SessionConfig::default()).await
                             {
@@ -1329,6 +1363,12 @@ async fn register_agent(
             .get(&device_id)
             .map(|d| d.displays.clone())
             .unwrap_or_default();
+        if !inner.devices.contains_key(&device_id) && inner.devices.len() >= MAX_REGISTERED_DEVICES
+        {
+            return Err(ServerError::RegistrationDenied(
+                "device registry at capacity".into(),
+            ));
+        }
         let previous = inner.devices.remove(&device_id);
         inner.devices.insert(
             device_id.clone(),

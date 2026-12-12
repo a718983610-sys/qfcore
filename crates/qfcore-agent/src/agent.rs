@@ -1285,6 +1285,9 @@ where
 
     let started = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(5));
+    // Drift correction (P1-11): after a stall, skip missed ticks
+    // instead of bursting catch-up iterations.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active: Option<ActiveSession> = None;
     let mut pending_file: std::collections::VecDeque<PendingFileRequest> =
         std::collections::VecDeque::new();

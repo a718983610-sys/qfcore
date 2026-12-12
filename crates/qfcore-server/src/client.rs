@@ -204,8 +204,13 @@ impl AgentClient {
             let enabled = Arc::clone(&heartbeat_enabled);
             tasks.push(tokio::spawn(async move {
                 let mut counter: u64 = 0;
+                // Deadline-based ticks (P1-11): sleep-after-work
+                // drifts by the send duration every beat.
+                let mut tick = tokio::time::interval(heartbeat_interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await; // first tick is immediate
                 loop {
-                    tokio::time::sleep(heartbeat_interval).await;
+                    tick.tick().await;
                     if enabled.load(Ordering::SeqCst) {
                         counter += 1;
                         let mut w = Writer::new(msg::HEARTBEAT);

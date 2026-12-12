@@ -165,6 +165,67 @@ impl FailureBucket {
         self.failures
             .retain(|&seen_at| now_ms.saturating_sub(seen_at) <= window);
     }
+
+    /// Idle = no failure inside the window and not cooling: the
+    /// bucket decides exactly like an unknown key, so the store may
+    /// forget it without changing any decision (P1-11 bound).
+    fn is_idle(&self, now_ms: u64) -> bool {
+        self.cooled_until_ms.is_none_or(|until| now_ms >= until)
+            && self.failures_in_window(now_ms) == 0
+    }
+
+    fn is_cooling(&self, now_ms: u64) -> bool {
+        self.cooled_until_ms.is_some_and(|until| now_ms < until)
+    }
+
+    fn last_activity_ms(&self) -> u64 {
+        self.failures.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// Hard cap on buckets per rate-limit map (P1-11): keys are
+/// attacker-influenced (account/device ids, source addresses), so
+/// an unbounded map is a memory-exhaustion vector. Idle buckets
+/// are pruned first; at the cap the oldest-activity bucket is
+/// evicted (idle, then non-cooling, then cooling last).
+pub const RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
+
+/// Prune idle buckets at most once per this caller-time interval
+/// (amortizes the retain scan under a key-rotation flood).
+const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 60_000;
+
+fn bound_buckets<K: Clone + Eq + std::hash::Hash>(
+    map: &mut HashMap<K, FailureBucket>,
+    now_ms: u64,
+    last_prune_ms: &mut u64,
+) {
+    if map.len() > 1_024 && now_ms.saturating_sub(*last_prune_ms) >= RATE_LIMIT_PRUNE_INTERVAL_MS {
+        *last_prune_ms = now_ms;
+        map.retain(|_, bucket| !bucket.is_idle(now_ms));
+    }
+    if map.len() >= RATE_LIMIT_MAX_BUCKETS {
+        // Evict a batch (down to cap - 1024) in one pass so a
+        // key-rotation flood cannot force an O(n) scan per record.
+        // Prefer idle, then oldest non-cooling, then oldest cooling.
+        // The per-IP/global companion bucket still charges the same
+        // source, so eviction never fully resets a flooding source.
+        let mut ranked: Vec<(bool, bool, u64, K)> = map
+            .iter()
+            .map(|(k, b)| {
+                (
+                    !b.is_idle(now_ms),
+                    b.is_cooling(now_ms),
+                    b.last_activity_ms(),
+                    k.clone(),
+                )
+            })
+            .collect();
+        ranked.sort_by_key(|(non_idle, cooling, activity, _)| (*non_idle, *cooling, *activity));
+        let evict = map.len() - (RATE_LIMIT_MAX_BUCKETS - 1_024);
+        for (_, _, _, key) in ranked.into_iter().take(evict) {
+            map.remove(&key);
+        }
+    }
 }
 
 /// The stricter of two decisions: cooling wins (longest retry wins),
@@ -210,6 +271,9 @@ pub struct RateLimitStore {
     login_account: HashMap<(String, String), FailureBucket>,
     /// Login buckets, keyed by source IP.
     login_ip: HashMap<String, FailureBucket>,
+    /// Per-map prune stamps (a shared stamp would let the first
+    /// map's prune suppress the second map's).
+    last_prune_ms: [u64; 4],
 }
 
 impl RateLimitStore {
@@ -228,6 +292,12 @@ impl RateLimitStore {
         source: &str,
         now_ms: u64,
     ) -> RateLimitDecision {
+        bound_buckets(
+            &mut self.device_challenge,
+            now_ms,
+            &mut self.last_prune_ms[0],
+        );
+        bound_buckets(&mut self.device_ip, now_ms, &mut self.last_prune_ms[1]);
         let device = self
             .device_challenge
             .entry((device_id.to_string(), source.to_string()))
@@ -261,6 +331,14 @@ impl RateLimitStore {
         stricter(device, ip)
     }
 
+    /// Total buckets held across the four maps (P1-11 soak gauge).
+    pub fn bucket_count(&self) -> usize {
+        self.device_challenge.len()
+            + self.device_ip.len()
+            + self.login_account.len()
+            + self.login_ip.len()
+    }
+
     /// Record a verified device registration for (`device_id`,
     /// `source`): the per-device bucket resets. The per-IP bucket is
     /// shared with other devices and is NOT reset by one success.
@@ -282,6 +360,8 @@ impl RateLimitStore {
         source: &str,
         now_ms: u64,
     ) -> RateLimitDecision {
+        bound_buckets(&mut self.login_account, now_ms, &mut self.last_prune_ms[2]);
+        bound_buckets(&mut self.login_ip, now_ms, &mut self.last_prune_ms[3]);
         let account = self
             .login_account
             .entry((account_id.to_string(), source.to_string()))
@@ -401,6 +481,7 @@ pub struct IpcRateLimitStore {
     per_caller: HashMap<(IpcChannel, IpcCallerId), FailureBucket>,
     /// Single per-Broker global bucket (all callers, both channels).
     global: Option<FailureBucket>,
+    last_prune_ms: u64,
 }
 
 impl IpcRateLimitStore {
@@ -438,6 +519,7 @@ impl IpcRateLimitStore {
         caller: &IpcCallerId,
         now_ms: u64,
     ) -> RateLimitDecision {
+        bound_buckets(&mut self.per_caller, now_ms, &mut self.last_prune_ms);
         let caller_decision = self
             .per_caller_bucket(channel, caller)
             .record_failure(now_ms);

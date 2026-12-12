@@ -36,6 +36,10 @@ pub enum CredentialError {
     /// The credential's validity window exceeds the v1 maximum
     /// (120 s for a connect credential).
     ValidityTooLong,
+    /// The consumption registry is at its hard cap with no entry
+    /// old enough to prune: presentation refused fail-closed
+    /// rather than evicting a live burn record (P1-11 bound).
+    RegistryFull,
 }
 
 impl CredentialError {
@@ -46,6 +50,7 @@ impl CredentialError {
             CredentialError::Expired => "SESSION_EXPIRED",
             CredentialError::NotYetValid => "POLICY_DENIED",
             CredentialError::ValidityTooLong => "POLICY_DENIED",
+            CredentialError::RegistryFull => "POLICY_DENIED",
         }
     }
 }
@@ -226,6 +231,10 @@ pub enum CredentialVerificationError {
     NotYetValid,
     /// The validity window exceeds the v1 maximum (120 s).
     ValidityTooLong,
+    /// The consumption registry is at its hard cap with no entry
+    /// old enough to prune: presentation refused fail-closed
+    /// rather than evicting a live burn record (P1-11 bound).
+    RegistryFull,
 }
 
 impl CredentialVerificationError {
@@ -237,6 +246,7 @@ impl CredentialVerificationError {
             CredentialVerificationError::Expired => "SESSION_EXPIRED",
             CredentialVerificationError::NotYetValid => "POLICY_DENIED",
             CredentialVerificationError::ValidityTooLong => "POLICY_DENIED",
+            CredentialVerificationError::RegistryFull => "POLICY_DENIED",
         }
     }
 
@@ -248,6 +258,7 @@ impl CredentialVerificationError {
             CredentialVerificationError::Expired => "EXPIRED",
             CredentialVerificationError::NotYetValid => "NOT_YET_VALID",
             CredentialVerificationError::ValidityTooLong => "VALIDITY_TOO_LONG",
+            CredentialVerificationError::RegistryFull => "REGISTRY_FULL",
         }
     }
 }
@@ -265,6 +276,7 @@ impl From<CredentialError> for CredentialVerificationError {
             CredentialError::Expired => CredentialVerificationError::Expired,
             CredentialError::NotYetValid => CredentialVerificationError::NotYetValid,
             CredentialError::ValidityTooLong => CredentialVerificationError::ValidityTooLong,
+            CredentialError::RegistryFull => CredentialVerificationError::RegistryFull,
         }
     }
 }
@@ -273,14 +285,20 @@ impl From<CredentialError> for CredentialVerificationError {
 ///
 /// The registry is the device-side memory of which credential ids have
 /// been presented. A presentation burns its id whether it then
-/// succeeds or fails, so a replayed id is always refused. Entries are
-/// never removed inside one experiment run: the nonce-retention rule
-/// (300 s) belongs to the S-04 line, which owns persistence; this
-/// registry is the in-memory consumption half.
+/// succeeds or fails, so a replayed id is always refused. Entries
+/// are pruned once the credential is expired AND the 300 s
+/// nonce-retention window has passed (P1-11): after that point a
+/// re-presentation is refused as `Expired` regardless of the burn
+/// record, so pruning never reopens a replay. A hard cap refuses
+/// new presentations fail-closed instead of evicting live burns.
 #[derive(Debug, Default)]
 pub struct SingleUseRegistry {
     consumed: HashMap<[u8; 16], SingleUseCredential>,
+    last_prune_ms: u64,
 }
+
+/// Hard cap on live burn records (P1-11).
+pub const SINGLE_USE_REGISTRY_MAX: usize = 262_144;
 
 impl SingleUseRegistry {
     /// Empty registry: no credential has been presented yet.
@@ -303,6 +321,22 @@ impl SingleUseRegistry {
     ) -> Result<(), CredentialError> {
         if self.consumed.contains_key(&id) {
             return Err(CredentialError::AlreadyUsed);
+        }
+        // Amortized prune (at most once per 60 s of caller time,
+        // or immediately when at the cap).
+        if self.consumed.len() >= SINGLE_USE_REGISTRY_MAX
+            || (self.consumed.len() > 1_024 && now_ms.saturating_sub(self.last_prune_ms) >= 60_000)
+        {
+            self.last_prune_ms = now_ms;
+            self.consumed.retain(|_, c| {
+                now_ms
+                    < c.issued_at_ms()
+                        .saturating_add(c.valid_ms())
+                        .saturating_add(crate::NONCE_RETENTION_MS)
+            });
+        }
+        if self.consumed.len() >= SINGLE_USE_REGISTRY_MAX {
+            return Err(CredentialError::RegistryFull);
         }
         let mut credential = SingleUseCredential::new(id, issued_at_ms, valid_ms);
         let outcome = credential.consume(now_ms);

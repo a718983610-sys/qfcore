@@ -142,6 +142,10 @@ pub const LEASE_RENEW_INTERVAL_MS: u64 = 10_000;
 pub const REVOCATION_P99_MS: u64 = 10_000;
 /// Minimum nonce-window retention (ms): a nonce is kept for at least 5 min.
 pub const NONCE_RETENTION_MS: u64 = 300_000;
+
+/// Hard cap on per-generation seen nonces (P1-11): at 1,000
+/// inputs/s this covers the full 300 s retention window.
+pub const SEEN_NONCES_MAX: usize = 300_000;
 /// Cumulative anomaly threshold (PROTOCOL-v1 §9, U-06): 3 repeated nonces
 /// or 3 sequence violations in one session close the session.
 pub const ANOMALY_CLOSE_THRESHOLD: u64 = 3;
@@ -338,7 +342,13 @@ pub struct Session {
     last_frame_seq: Option<u64>,
     /// 128-bit nonces seen in this generation, with the monotonic ms they
     /// were seen at. Retained at least 300 s (`NONCE_RETENTION_MS`).
-    seen_nonces: Vec<(u128, u64)>,
+    /// Nonces seen this generation inside the retention window:
+    /// FIFO order for expiry + set mirror for O(1) replay checks
+    /// (a Vec scan per input is quadratic over a long session,
+    /// P1-11). Hard-capped; at the cap new inputs are refused
+    /// rather than forgetting a live nonce.
+    seen_nonces: std::collections::VecDeque<(u128, u64)>,
+    seen_nonce_set: std::collections::HashSet<u128>,
     /// Read-only authorization snapshot from an already-verified short-term
     /// credential (synthetic in model tests). `None` means no authorization
     /// is attached and every guarded operation is denied.
@@ -387,7 +397,8 @@ impl Session {
             last_valid_user_action_ms: None,
             last_input_seq: 0,
             last_frame_seq: None,
-            seen_nonces: Vec::new(),
+            seen_nonces: std::collections::VecDeque::new(),
+            seen_nonce_set: std::collections::HashSet::new(),
             authorization: None,
             logical_keys_held: false,
             pending_unconfirmed: 0,
@@ -702,8 +713,13 @@ impl Session {
 
     fn prune_nonces(&mut self) {
         let now = self.now_ms;
-        self.seen_nonces
-            .retain(|&(_, seen_at)| now.saturating_sub(seen_at) <= NONCE_RETENTION_MS);
+        while let Some(&(nonce, seen_at)) = self.seen_nonces.front() {
+            if now.saturating_sub(seen_at) <= NONCE_RETENTION_MS {
+                break;
+            }
+            self.seen_nonces.pop_front();
+            self.seen_nonce_set.remove(&nonce);
+        }
     }
 
     pub fn apply(&mut self, event: SessionEvent) -> Result<SessionState, InvalidTransition> {
@@ -824,6 +840,7 @@ impl Session {
                 self.last_input_seq = 0;
                 self.last_frame_seq = None;
                 self.seen_nonces.clear();
+                self.seen_nonce_set.clear();
                 // The old authorization is void with the old generation: a
                 // fresh snapshot (new credential) must be attached before
                 // any further guarded operation can succeed.
@@ -1053,7 +1070,7 @@ impl Session {
             return Err(InputRejection::GenerationMismatch);
         }
         self.prune_nonces();
-        if self.seen_nonces.iter().any(|&(n, _)| n == nonce) {
+        if self.seen_nonce_set.contains(&nonce) {
             self.note_replay();
             return Err(InputRejection::NonceReplay);
         }
@@ -1074,7 +1091,14 @@ impl Session {
             self.note_sequence_violation();
             return Err(InputRejection::SequenceViolation);
         }
-        self.seen_nonces.push((nonce, self.now_ms));
+        if self.seen_nonces.len() >= SEEN_NONCES_MAX {
+            // Fail closed: never forget a live nonce to make room.
+            // The caller must rebuild the channel (new generation).
+            self.note_sequence_violation();
+            return Err(InputRejection::SequenceViolation);
+        }
+        self.seen_nonces.push_back((nonce, self.now_ms));
+        self.seen_nonce_set.insert(nonce);
         self.last_input_seq = input_seq;
         // An accepted input is a valid user action (F-06): it refreshes
         // the idle clock.

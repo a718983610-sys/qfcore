@@ -159,7 +159,14 @@ pub struct Coordinator {
     revoked: HashMap<String, (RevocationReason, u64)>,
     leases: HashMap<String, Lease>,
     used_credentials: HashMap<String, ()>,
+    used_order: std::collections::VecDeque<String>,
 }
+
+/// FIFO cap on remembered credential ids (P1-11). Credentials
+/// expire within 120 s, so evicting the oldest ids after this
+/// many handshakes cannot reopen a live replay; revocation
+/// records are security state and are never evicted.
+pub const COORDINATOR_USED_CREDENTIALS_MAX: usize = 262_144;
 
 impl Coordinator {
     pub fn new() -> Self {
@@ -235,6 +242,12 @@ impl Coordinator {
             return Err(RevocationError::CredentialAlreadyUsed);
         }
         self.used_credentials.insert(credential_id.to_string(), ());
+        self.used_order.push_back(credential_id.to_string());
+        while self.used_order.len() > COORDINATOR_USED_CREDENTIALS_MAX {
+            if let Some(old) = self.used_order.pop_front() {
+                self.used_credentials.remove(&old);
+            }
+        }
         Ok(())
     }
 
