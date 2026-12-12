@@ -50,3 +50,15 @@
 crates/qfcore-e2e/tests/soak.rs：30 轮会话开闭＋媒体/输入/剪贴板/文件混合负载，
 每轮断言 active_sessions 回 0、设备不 busy、设备表回基线；
 限流桶键轮换后修剪回落；单次凭据注册表保留期后修剪且重演仍拒。
+
+## 并发与长稳压力（P1-01/02/11、P0-12 复审补强）
+
+crates/qfcore-e2e/tests/longrun.rs：
+- 多设备并发会话（默认 4 设备 × 3 轮，媒体/输入回执/剪贴板/文件混合负载），
+  每轮断言 active_sessions 回 0、设备不 busy、metrics opened==closed、
+  health sessions_active=0、进程 fd 数回基线（+16 容差）。
+- QoS 实测：512 KiB/s 中继上限下 2 MiB 文件饱和下载期间，输入回执
+  延迟 <2s 且远早于下载完成，媒体帧同时到达（优先级池不被 bulk 债务饿死）。
+- 内存预算超限：剪贴板超 256 KiB 反复拒绝、原值保留、会话存活。
+- 放大：QFCORE_LONGRUN_DEVICES / QFCORE_LONGRUN_ROUNDS 环境变量
+  （默认规模约 13s，CI 时限内）。
