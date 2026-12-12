@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/qfcore-protocol", "crates/qfcore-transport", "crates/qfcore-session", "apps/qfcore-sim"]
+members = ["crates/qfcore-protocol", "crates/qfcore-transport", "crates/qfcore-session", "crates/qfcore-server", "crates/qfcore-agent", "crates/qfcore-controller", "apps/qfcore-sim"]
 
 [workspace.package]
 version = "0.1.0-alpha"
