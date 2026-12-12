@@ -22,9 +22,14 @@
 //!   capture, no file access and no command execution anywhere in this
 //!   crate. The layout gate (`scripts/verify_layout.py`) and this doc
 //!   both forbid those references.
-//! - **Not production TLS.** All certificates are TEST-ONLY self-signed
-//!   identities minted per run (see [`tls::TestTls`]); the client pins
-//!   exactly that one certificate and trusts no system roots.
+//! - **Not production TLS (except the P0-05 seam).** The loopback
+//!   experiments use TEST-ONLY self-signed identities minted per run
+//!   (see [`tls::TestTls`]); the client pins exactly that one
+//!   certificate and trusts no system roots. A production pinned
+//!   identity with the frozen ALPN [`tls::PRODUCTION_ALPN`] and an
+//!   issuance seam [`tls::CertIssuer`] exists as [`tls::ProductionTls`],
+//!   but this crate connects no production CA and mints no production
+//!   certificate.
 //! - **Not 0-RTT.** The v1 control channel disables 0-RTT (hard line
 //!   R-0, QFCORE-G2-001 §三): the client config sets
 //!   `enable_early_data = false`, the server config sets
@@ -98,6 +103,6 @@ pub use stream::{
     QuicRecvStream, QuicSendStream, FRAME_LEN_BYTES, MAX_ENVELOPE_BYTES, MAX_WIRE_FRAME_BYTES,
 };
 pub use tls::{
-    TestTls, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_IDLE_TIMEOUT, TEST_ONLY_ALPN,
-    TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
+    CertIssuer, ProductionTls, TestTls, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_IDLE_TIMEOUT,
+    PRODUCTION_ALPN, TEST_ONLY_ALPN, TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
 };

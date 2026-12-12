@@ -40,7 +40,7 @@ test: 后跟测试函数名，必须在 crates/ 源码中出现。
 | nonce 128 位、300s 精确边界、持久去重 | `impl:crates/qfcore-protocol/src/nonce.rs` | `test:duplicate_nonce_is_rejected` `test:timer_boundaries` | 无 |
 | input_seq/frame_seq 严格连续（U-13） | `impl:crates/qfcore-session/src/lib.rs` | `test:old_sequence_is_rejected` `test:input_sequence_gap_is_rejected` | 无 |
 | 版本不兼容拒绝不降级（M-01） | `impl:crates/qfcore-session/src/wire.rs` | `test:cannot_skip_authorization` | 无 |
-| ALPN 冻结 qfcore/1（ADR-018） | `impl:crates/qfcore-transport/src/tls.rs` | `test:timer_boundaries` | 缺口 G-4：现实验 ALPN qfcore-test-v1，生产 TLS/ALPN 未定（P0-05） |
+| ALPN 冻结 qfcore/1（ADR-018） | `impl:crates/qfcore-transport/src/tls.rs` | `test:timer_boundaries` | 已解决（2026-12-13）：新增 `PRODUCTION_ALPN=qfcore/1`、`ProductionTls`（钉扎身份）与 `CertIssuer` 发放接口，测试值 `qfcore-test-v1` 保持独立；见 `feat/k-prod-tls`。原缺口 G-4（P0-05）的“生产 TLS/ALPN 未定”关闭，真实 CA 发放仍留待部署 |
 | 通道划分（PROTOCOL §2.3） | `impl:crates/qfcore-session/src/wire.rs` | `test:end_to_end_quic_loopback` | 缺口 G-5：QFCT v1 与 PROTOCOL §2.3 输入独立通道二选一未定（P0-07） |
 | 中继合同 | `impl:crates/qfcore-server/src/relay.rs` `impl:docs/TRANSPORT-RELAY-CONTRACT-v1.md` | `test:matchmaking_rejections_offline_unauthorized_busy` | 缺口 G-6：现终止式中继，透明中继合同未落地（P0-06） |
 
