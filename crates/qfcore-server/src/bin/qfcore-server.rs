@@ -1,0 +1,182 @@
+//! QFCore coordination server binary.
+//!
+//! Usage:
+//!   qfcore-server --listen 0.0.0.0:4433 \
+//!       --cert-der server-cert.der --key-der server-key.der \
+//!       --issuer-seed-file issuer-seed.bin \
+//!       --allow alice=dev-1:view,input,file [--allow ...] \
+//!       [--bandwidth-bytes-per-sec 25000000]
+//!
+//! Certificate/key are DER files (the transport adapter's current
+//! shape; see crate docs TODO(production-tls)). The issuer seed file
+//! is exactly 32 raw bytes: the Ed25519 seed that signs short-term
+//! authorization credentials. Treat it as a production secret.
+//! `--allow` entries are the deny-by-default development authorizer;
+//! capability names: view, keyboard, pointer, clipboard-read,
+//! clipboard-write, file-read, file-write.
+//! Logs are one JSON object per lifecycle event on stderr.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use ed25519_dalek::SigningKey;
+use qfcore_protocol::Capability;
+use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig};
+use qfcore_transport::TestTls;
+
+struct Args {
+    listen: SocketAddr,
+    cert_der: PathBuf,
+    key_der: PathBuf,
+    issuer_seed_file: PathBuf,
+    allow: Vec<String>,
+    bandwidth: Option<u64>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut listen = None;
+    let mut cert_der = None;
+    let mut key_der = None;
+    let mut issuer_seed_file = None;
+    let mut allow = Vec::new();
+    let mut bandwidth = None;
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        let mut value = |name: &str| {
+            iter.next()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match arg.as_str() {
+            "--listen" => {
+                listen = Some(
+                    value("--listen")?
+                        .parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --listen: {e}"))?,
+                )
+            }
+            "--cert-der" => cert_der = Some(PathBuf::from(value("--cert-der")?)),
+            "--key-der" => key_der = Some(PathBuf::from(value("--key-der")?)),
+            "--issuer-seed-file" => {
+                issuer_seed_file = Some(PathBuf::from(value("--issuer-seed-file")?))
+            }
+            "--allow" => allow.push(value("--allow")?),
+            "--bandwidth-bytes-per-sec" => {
+                bandwidth = Some(
+                    value("--bandwidth-bytes-per-sec")?
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid bandwidth: {e}"))?,
+                )
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: qfcore-server --listen <addr> --cert-der <path> --key-der <path> \
+                     --issuer-seed-file <path> [--allow account=device:view,input,file] \
+                     [--bandwidth-bytes-per-sec <n>]"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Args {
+        listen: listen.ok_or("--listen is required")?,
+        cert_der: cert_der.ok_or("--cert-der is required")?,
+        key_der: key_der.ok_or("--key-der is required")?,
+        issuer_seed_file: issuer_seed_file.ok_or("--issuer-seed-file is required")?,
+        allow,
+        bandwidth,
+    })
+}
+
+fn parse_capability(name: &str) -> Result<Capability, String> {
+    Ok(match name {
+        "view" => Capability::ViewDesktop,
+        "keyboard" => Capability::InputKeyboard,
+        "pointer" => Capability::InputPointer,
+        "clipboard-read" => Capability::ClipboardRead,
+        "clipboard-write" => Capability::ClipboardWrite,
+        "file-read" => Capability::FileRead,
+        "file-write" => Capability::FileWrite,
+        // "input"/"file" are operator shorthands for the pair.
+        other => return Err(format!("unknown capability: {other}")),
+    })
+}
+
+fn parse_allow(entry: &str, authorizer: &mut AllowlistAuthorizer) -> Result<(), String> {
+    let (account, rest) = entry
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --allow (want account=device:caps): {entry}"))?;
+    let (device, caps) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --allow (want account=device:caps): {entry}"))?;
+    let mut ceiling = Vec::new();
+    for name in caps.split(',').filter(|s| !s.is_empty()) {
+        match name {
+            "input" => ceiling.extend([Capability::InputKeyboard, Capability::InputPointer]),
+            "file" => ceiling.extend([Capability::FileRead, Capability::FileWrite]),
+            other => ceiling.push(parse_capability(other)?),
+        }
+    }
+    if account.is_empty() || device.is_empty() || ceiling.is_empty() {
+        return Err(format!("invalid --allow entry: {entry}"));
+    }
+    authorizer.allow(account, device, &ceiling);
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let cert = std::fs::read(&args.cert_der)
+        .map_err(|e| format!("cannot read {}: {e}", args.cert_der.display()))?;
+    let key = std::fs::read(&args.key_der)
+        .map_err(|e| format!("cannot read {}: {e}", args.key_der.display()))?;
+    let tls = TestTls::from_parts(cert, key).map_err(|e| format!("invalid TLS material: {e}"))?;
+    let seed = std::fs::read(&args.issuer_seed_file)
+        .map_err(|e| format!("cannot read {}: {e}", args.issuer_seed_file.display()))?;
+    let seed: [u8; 32] = seed
+        .try_into()
+        .map_err(|_| "issuer seed file must be exactly 32 raw bytes".to_string())?;
+    let mut authorizer = AllowlistAuthorizer::new();
+    for entry in &args.allow {
+        parse_allow(entry, &mut authorizer)?;
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start runtime: {e}"))?;
+    runtime.block_on(async move {
+        let mut config = ServerConfig::new(
+            args.listen,
+            tls,
+            SigningKey::from_bytes(&seed),
+            Arc::new(authorizer),
+        );
+        config.verbose_logs = true;
+        if let Some(bandwidth) = args.bandwidth {
+            config.session_bandwidth_bytes_per_sec = bandwidth;
+        }
+        let handle = Server::start(config).map_err(|e| e.to_string())?;
+        eprintln!(
+            "{{\"event\":\"ready\",\"listen\":\"{}\"}}",
+            handle.local_addr()
+        );
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("signal wait failed: {e}"))?;
+        handle.shutdown();
+        Ok::<(), String>(())
+    })
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{{\"event\":\"fatal\",\"error\":\"{message}\"}}");
+            ExitCode::FAILURE
+        }
+    }
+}
