@@ -1237,7 +1237,7 @@ struct PendingFileRequest {
     queued_at: std::time::Instant,
 }
 
-const PENDING_FILE_CAPACITY: usize = 64;
+const PENDING_FILE_CAPACITY: usize = qfcore_protocol::budget::AGENT_PENDING_REQUEST_CAPACITY;
 const PENDING_FILE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Connect to the server over QUIC and serve until the connection
@@ -1307,7 +1307,7 @@ where
     // budget): a full inbox backpressures the pump, which stops
     // reading the control channel, whose own bounded queue then
     // backpressures the peer — memory stays capped either way.
-    const CONTROL_INBOX_CAPACITY: usize = 64;
+    const CONTROL_INBOX_CAPACITY: usize = qfcore_protocol::budget::AGENT_CONTROL_INBOX_CAPACITY;
     let (control_tx, mut control_rx) = mpsc::channel::<Message>(CONTROL_INBOX_CAPACITY);
     tokio::spawn(async move {
         while let Ok(Some(message)) = control_recv.recv().await {
@@ -1957,7 +1957,7 @@ where
 {
     // Bounded handshake inbox (resource budget): a legitimate
     // handshake is a handful of frames; 16 is ample headroom.
-    const HANDSHAKE_INBOX_CAPACITY: usize = 16;
+    const HANDSHAKE_INBOX_CAPACITY: usize = qfcore_protocol::budget::AGENT_HANDSHAKE_INBOX_CAPACITY;
     let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(HANDSHAKE_INBOX_CAPACITY);
     let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
     let mut device_server = DeviceServer::new(

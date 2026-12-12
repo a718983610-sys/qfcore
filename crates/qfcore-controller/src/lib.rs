@@ -943,7 +943,8 @@ impl DesktopChannel {
     }
 
     fn queue_frame(&mut self, frame: DecodedFrame) {
-        const PENDING_FRAME_CAPACITY: usize = 8;
+        const PENDING_FRAME_CAPACITY: usize =
+            qfcore_protocol::budget::CONTROLLER_PENDING_FRAME_CAPACITY;
         if self.pending_frames.len() >= PENDING_FRAME_CAPACITY {
             self.pending_frames.pop_front();
         }
@@ -1959,7 +1960,7 @@ pub const CONNECT_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
 /// chunks (1 MiB of payload) are unacknowledged at once. The
 /// agent's ACK batch (16) is half the window, so ACKs arrive
 /// before the window can stall.
-pub const UPLOAD_WINDOW: usize = 32;
+pub const UPLOAD_WINDOW: usize = qfcore_protocol::budget::UPLOAD_WINDOW_CHUNKS;
 
 /// Pure pipelining state for one upload: the missing-chunk queue
 /// (resume bitmap applied — confirmed chunks are never queued),

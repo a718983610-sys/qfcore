@@ -330,11 +330,12 @@ impl InputReceipt {
 /// chunk data. A frame exceeding the encoded cap is dropped whole
 /// by the sender (keyframe requested); a receiver rejects chunk
 /// headers declaring more before allocating.
-pub const MAX_DESKTOP_RAW_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_DESKTOP_ENCODED_BYTES: usize = 72 * 1024 * 1024;
+pub const MAX_DESKTOP_RAW_BYTES: usize = qfcore_protocol::budget::MAX_DESKTOP_RAW_BYTES;
+pub const MAX_DESKTOP_ENCODED_BYTES: usize = qfcore_protocol::budget::MAX_DESKTOP_ENCODED_BYTES;
 /// Per-chunk payload cap: half the 1 MiB envelope, leaving ample
 /// room for QFCT + session headers inside one message.
-pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize = 512 * 1024;
+pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize =
+    qfcore_protocol::budget::DESKTOP_CHUNK_DATA_MAX_BYTES;
 pub const MAX_DESKTOP_CHUNKS: usize =
     MAX_DESKTOP_ENCODED_BYTES.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
 
@@ -352,7 +353,7 @@ pub mod clipboard_format {
 /// (QFCORE-AI-001). Enforced by the agent on read and write and
 /// pre-checked by the controller on write; refusal code is
 /// `FRAME_TOO_LARGE`.
-pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 256 * 1024;
+pub const CLIPBOARD_TEXT_MAX_BYTES: usize = qfcore_protocol::budget::CLIPBOARD_TEXT_MAX_BYTES;
 
 /// Audio formats. Only PCM s16le is implemented; Opus is reserved
 /// so peers can probe it and get an explicit
@@ -368,7 +369,7 @@ pub const AUDIO_FRAME_MS: u32 = 20;
 /// 20 ms is 3,840 B; the cap leaves headroom for higher rates
 /// while bounding a hostile/buggy sender. Oversize is
 /// `FRAME_TOO_LARGE`, never truncated audio.
-pub const AUDIO_FRAME_MAX_BYTES: usize = 64 * 1024;
+pub const AUDIO_FRAME_MAX_BYTES: usize = qfcore_protocol::budget::AUDIO_FRAME_MAX_BYTES;
 /// Supported PCM sample rates (Hz); anything else is
 /// `AUDIO_FORMAT_UNSUPPORTED`.
 pub const AUDIO_SAMPLE_RATES: [u32; 4] = [8_000, 16_000, 44_100, 48_000];
