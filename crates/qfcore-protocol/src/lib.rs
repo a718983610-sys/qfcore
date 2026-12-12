@@ -123,7 +123,8 @@ pub use input::{InputKind, InputSequencer, NumberedInput, SequencerError};
 pub use ksp_verify::{KspError, ECC_PUBLIC_BLOB_LEN, SEC1_UNCOMPRESSED_LEN};
 pub use nonce::{Nonce128, PersistentNonceStore, SequenceTracker};
 pub use path_policy::{
-    AuthorizedPath, PathAccess, PathAllowlist, PathDecision, PathDenyKind, PathPolicyError,
+    AuthorizedPath, FileIdentity, OpenedObject, PathAccess, PathAllowlist, PathDecision,
+    PathDenyKind, PathPolicyError, VerifiedObject,
 };
 pub use ratelimit::{FailureBucket, RateLimitDecision, RateLimitStore};
 pub use recovery::{RecoveryAction, RecoveryCloseReason, RecoveryController};

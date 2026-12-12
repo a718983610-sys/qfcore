@@ -3,23 +3,40 @@
 //! bitmap machinery (QFTM manifest, 32 KiB chunks, SHA-256 per chunk
 //! and per file, atomic rename on finish).
 //!
-//! Path safety: every controller-supplied path is a string relative
-//! to the allowlist root namespace and is authorized by the protocol
-//! crate's `path_policy` allowlist (default-deny, read/write roots
-//! separate, Windows-semantics string checks, canonicalization and
-//! link-escape detection). Listing/download resolve via
-//! `check_read` semantics, upload destinations via `check_write`;
-//! downloads build manifests with `Manifest::from_file_authorized`
-//! and uploads create receivers with `FileReceiver::new_authorized`,
-//! so authorization is re-checked at construction. No roots
+//! Path safety (P0-16, actual-object authorization): every
+//! controller-supplied path is authorized by the protocol crate's
+//! `path_policy` allowlist (default-deny, read/write roots
+//! separate), and the *opened object* is then verified — final
+//! path from the handle inside the root, identity recorded —
+//! before any byte moves. Downloads stream from the verified
+//! handle (re-verified per chunk), uploads write through the
+//! receiver's verified temp handle, listings open the directory
+//! object first and never follow escaping symlinks. No roots
 //! configured = every file operation denied.
+//!
+//! Resume identity (P0-17): a transfer context exists only inside
+//! an authorized session ([`TransferContext`]: account, device,
+//! session, generation, read/write grants). Every download/upload
+//! binds manifest content identity, account/device, access,
+//! session+generation and target object identity. Resume must
+//! match the full binding; confirmed upload chunks are re-hashed
+//! on resume (`reverify_confirmed`) so a confirmed bit never
+//! impersonates verified data. Cancel / revoke / session end /
+//! transport loss terminate all transfers: temp files are removed
+//! and the transfer ids are tombstoned — resuming them (same or
+//! different session) is refused; a new transfer id is required.
+//! Cross-session upload resume is therefore deliberately not
+//! supported; download resume is controller-side state re-presented
+//! against a fresh, identity-checked manifest.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::PathBuf;
 
-use qfcore_protocol::file_transfer::{read_chunk_at, ConfirmedBitmap, FileReceiver, Manifest};
-use qfcore_protocol::path_policy::{PathAccess, PathAllowlist};
+use qfcore_protocol::file_transfer::{
+    read_chunk_at, sha256_of, ConfirmedBitmap, FileReceiver, Manifest,
+};
+use qfcore_protocol::path_policy::{FileIdentity, OpenedObject, PathAccess, PathAllowlist};
 
 use crate::error::{AgentError, AgentResult, FileFailure};
 
@@ -33,7 +50,9 @@ pub trait PathPolicy {
     /// and is validated by the protocol crate).
     fn resolve_write_dir(&self, relative: &str) -> AgentResult<PathBuf>;
     /// The backing allowlist, when the policy is allowlist-based
-    /// (enables authorized manifest/receiver construction).
+    /// (enables opened-object verification). Without it the service
+    /// falls back to path-based opens and the custom policy owns
+    /// object safety — production uses the allowlist.
     fn allowlist(&self) -> Option<&PathAllowlist> {
         None
     }
@@ -126,6 +145,59 @@ impl PathPolicy for AllowlistPathPolicy {
     }
 }
 
+/// Authorized-session context every transfer binds to (P0-17).
+/// Set by the runner only after the protocol handshake authorized
+/// the session; cleared on session end / transport loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferContext {
+    pub account_id: String,
+    pub device_id: String,
+    pub session_id: [u8; 16],
+    pub generation: u64,
+    pub can_read: bool,
+    pub can_write: bool,
+}
+
+impl TransferContext {
+    fn same_session(&self, other: &Self) -> bool {
+        self.account_id == other.account_id
+            && self.device_id == other.device_id
+            && self.session_id == other.session_id
+            && self.generation == other.generation
+    }
+}
+
+/// Full resume binding of one transfer (P0-17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransferBinding {
+    manifest_identity: [u8; 32],
+    account_id: String,
+    device_id: String,
+    access: PathAccess,
+    session_id: [u8; 16],
+    generation: u64,
+    /// Final target path (download source / upload destination).
+    target_path: PathBuf,
+    /// Identity of the target object (download source / upload
+    /// temp object); `None` only for non-allowlist policies.
+    target_identity: Option<FileIdentity>,
+    /// Identity of the upload destination directory object.
+    dir_identity: Option<FileIdentity>,
+}
+
+impl TransferBinding {
+    fn matches_context(&self, context: &TransferContext) -> bool {
+        self.account_id == context.account_id
+            && self.device_id == context.device_id
+            && self.session_id == context.session_id
+            && self.generation == context.generation
+            && match self.access {
+                PathAccess::Read => context.can_read,
+                PathAccess::Write => context.can_write,
+            }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryInfo {
     pub name: String,
@@ -135,11 +207,16 @@ pub struct DirEntryInfo {
 
 struct DownloadState {
     manifest: Manifest,
-    path: PathBuf,
+    binding: TransferBinding,
+    /// Verified source object; chunks stream from this handle.
+    opened: Option<OpenedObject>,
+    /// Fallback handle for non-allowlist policies.
+    file: Option<File>,
 }
 
 /// Controller file requests, already capability-checked by the caller
-/// (`file.read` / `file.write` are separate grants).
+/// (`file.read` / `file.write` are separate grants) and re-checked
+/// against the transfer context here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileRequest {
     ListDir {
@@ -151,8 +228,9 @@ pub enum FileRequest {
         path: String,
     },
     /// Begin (or resume) an upload into `dest_dir`. Re-beginning the
-    /// same transfer id returns the still-missing chunks — that is
-    /// the resume path.
+    /// same transfer id under the identical binding returns the
+    /// still-missing chunks after re-verifying confirmed ones —
+    /// that is the resume path. Any binding mismatch is refused.
     UploadBegin {
         manifest: Manifest,
         dest_dir: String,
@@ -187,28 +265,158 @@ pub enum FileResponse {
 }
 
 struct UploadState {
-    manifest: Manifest,
+    binding: TransferBinding,
     bitmap: ConfirmedBitmap,
     receiver: FileReceiver,
 }
 
+/// Tombstones are bounded; eviction only forgets very old
+/// terminated ids (a forgotten id re-begins as a fresh transfer
+/// with an empty bitmap, never as a resume of confirmed data).
+const MAX_TOMBSTONES: usize = 1024;
+
 pub struct FileService<P: PathPolicy> {
     policy: P,
+    context: Option<TransferContext>,
     downloads: HashMap<[u8; 16], DownloadState>,
     uploads: HashMap<[u8; 16], UploadState>,
+    tombstones: HashMap<[u8; 16], TransferBinding>,
+    tombstone_order: VecDeque<[u8; 16]>,
 }
 
 impl<P: PathPolicy> FileService<P> {
     pub fn new(policy: P) -> Self {
         Self {
             policy,
+            context: None,
             downloads: HashMap::new(),
             uploads: HashMap::new(),
+            tombstones: HashMap::new(),
+            tombstone_order: VecDeque::new(),
         }
     }
 
     pub fn policy(&self) -> &P {
         &self.policy
+    }
+
+    pub fn context(&self) -> Option<&TransferContext> {
+        self.context.as_ref()
+    }
+
+    /// Install the authorized-session context. A different
+    /// account/device/session/generation first terminates every
+    /// existing transfer (tombstoned, temp files removed); a
+    /// narrowed grant terminates transfers of the lost access.
+    pub fn set_session_context(&mut self, context: TransferContext) {
+        if let Some(old) = self.context.clone() {
+            if !old.same_session(&context) {
+                self.terminate_all();
+            } else {
+                if old.can_read && !context.can_read {
+                    self.terminate_downloads();
+                }
+                if old.can_write && !context.can_write {
+                    self.terminate_uploads();
+                }
+            }
+        }
+        self.context = Some(context);
+    }
+
+    /// Session ended / transport lost / agent shutting down:
+    /// terminate every transfer context and drop the session
+    /// context. Temp files are removed; ids are tombstoned.
+    pub fn clear_session_context(&mut self) {
+        self.terminate_all();
+        self.context = None;
+    }
+
+    /// Revocation: terminate every transfer and withdraw both file
+    /// grants for the rest of the session.
+    pub fn revoke_all(&mut self) {
+        self.terminate_all();
+        if let Some(context) = &mut self.context {
+            context.can_read = false;
+            context.can_write = false;
+        }
+    }
+
+    /// Agent shutdown cleanup: same terminal cleanup as session end.
+    pub fn shutdown(&mut self) {
+        self.clear_session_context();
+    }
+
+    fn tombstone(&mut self, transfer_id: [u8; 16], binding: TransferBinding) {
+        if self.tombstones.insert(transfer_id, binding).is_none() {
+            self.tombstone_order.push_back(transfer_id);
+            while self.tombstone_order.len() > MAX_TOMBSTONES {
+                if let Some(old) = self.tombstone_order.pop_front() {
+                    self.tombstones.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn terminate_downloads(&mut self) {
+        let drained: Vec<_> = self.downloads.drain().collect();
+        for (id, state) in drained {
+            self.tombstone(id, state.binding);
+        }
+    }
+
+    fn terminate_uploads(&mut self) {
+        let drained: Vec<_> = self.uploads.drain().collect();
+        for (id, mut state) in drained {
+            state.receiver.cancel();
+            self.tombstone(id, state.binding);
+        }
+    }
+
+    fn terminate_all(&mut self) {
+        self.terminate_downloads();
+        self.terminate_uploads();
+    }
+
+    fn require_context(&self, access: PathAccess) -> AgentResult<TransferContext> {
+        let context = self.context.clone().ok_or_else(|| {
+            AgentError::File(FileFailure::Policy(
+                "no authorized file session context".into(),
+            ))
+        })?;
+        let granted = match access {
+            PathAccess::Read => context.can_read,
+            PathAccess::Write => context.can_write,
+        };
+        if !granted {
+            return Err(AgentError::File(FileFailure::Policy(format!(
+                "file.{} not granted in this session",
+                access.as_str()
+            ))));
+        }
+        Ok(context)
+    }
+
+    fn binding_for(
+        &self,
+        context: &TransferContext,
+        access: PathAccess,
+        manifest: &Manifest,
+        target_path: PathBuf,
+        target_identity: Option<FileIdentity>,
+        dir_identity: Option<FileIdentity>,
+    ) -> TransferBinding {
+        TransferBinding {
+            manifest_identity: manifest.content_identity_sha256(),
+            account_id: context.account_id.clone(),
+            device_id: context.device_id.clone(),
+            access,
+            session_id: context.session_id,
+            generation: context.generation,
+            target_path,
+            target_identity,
+            dir_identity,
+        }
     }
 
     pub fn handle(&mut self, request: FileRequest) -> AgentResult<FileResponse> {
@@ -238,67 +446,201 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     pub fn list_dir(&self, relative: &str) -> AgentResult<Vec<DirEntryInfo>> {
+        self.require_context(PathAccess::Read)?;
         let dir = self.policy.resolve_read(relative)?;
-        if !dir.is_dir() {
+        // Open and verify the directory object itself (P0-16);
+        // listing then reads that object's final path.
+        let (list_path, _opened) = match self.policy.allowlist() {
+            Some(allowlist) => {
+                let opened = allowlist
+                    .open_dir(PathAccess::Read, &dir)
+                    .map_err(|e| AgentError::File(FileFailure::Policy(e.to_string())))?;
+                (opened.final_path().to_path_buf(), Some(opened))
+            }
+            None => (dir, None),
+        };
+        if !list_path.is_dir() {
             return Err(AgentError::File(FileFailure::Resource(
                 "not a directory".into(),
             )));
         }
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
+        for entry in std::fs::read_dir(&list_path)? {
             let entry = entry?;
-            let metadata = entry.metadata()?;
+            // Never follow symlinks for metadata: an escaping link
+            // reports name only, no outside is_dir/len disclosure.
+            let link_meta = std::fs::symlink_metadata(entry.path()).ok();
+            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+            let (is_dir, len) = if is_symlink {
+                match self.policy.allowlist() {
+                    Some(allowlist) if allowlist.check_read(&entry.path()).is_ok() => {
+                        match std::fs::metadata(entry.path()) {
+                            Ok(meta) => (meta.is_dir(), if meta.is_dir() { 0 } else { meta.len() }),
+                            Err(_) => (false, 0),
+                        }
+                    }
+                    _ => (false, 0),
+                }
+            } else {
+                match link_meta {
+                    Some(meta) => (meta.is_dir(), if meta.is_dir() { 0 } else { meta.len() }),
+                    None => (false, 0),
+                }
+            };
             entries.push(DirEntryInfo {
                 name: entry.file_name().to_string_lossy().into_owned(),
-                is_dir: metadata.is_dir(),
-                len: if metadata.is_dir() { 0 } else { metadata.len() },
+                is_dir,
+                len,
             });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
 
-    /// Build the manifest for a download and remember the source.
-    /// The manifest file name is the on-disk bare name, validated by
-    /// the protocol crate.
+    /// Begin a download: open + verify the source object, build the
+    /// manifest from the verified handle, bind the transfer.
     pub fn begin_download(&mut self, relative: &str) -> AgentResult<Manifest> {
+        let context = self.require_context(PathAccess::Read)?;
         let path = self.policy.resolve_read(relative)?;
-        if !path.is_file() {
-            return Err(AgentError::File(FileFailure::Resource(
-                "not a regular file".into(),
-            )));
-        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| AgentError::File(FileFailure::Resource("file has no name".into())))?;
-        let manifest = match self.policy.allowlist() {
-            Some(allowlist) => Manifest::from_file_authorized(&path, &name, allowlist)?,
-            None => Manifest::from_file(&path, &name)?,
+        let (manifest, opened, file, target_path, target_identity) = match self.policy.allowlist() {
+            Some(allowlist) => {
+                let mut opened = allowlist
+                    .open_read(&path)
+                    .map_err(|e| AgentError::File(FileFailure::Policy(e.to_string())))?;
+                if !opened
+                    .file()
+                    .metadata()
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+                {
+                    return Err(AgentError::File(FileFailure::Resource(
+                        "not a regular file".into(),
+                    )));
+                }
+                let identity = opened.identity();
+                let manifest = Manifest::from_opened_file(opened.file_mut(), &name)?;
+                // Re-verify after hashing: a mid-hash swap denies.
+                allowlist
+                    .verify_opened_at(
+                        PathAccess::Read,
+                        opened.file(),
+                        Some(identity),
+                        Some(opened.final_path()),
+                    )
+                    .map_err(|e| AgentError::File(FileFailure::Policy(e.to_string())))?;
+                let target_path = opened.final_path().to_path_buf();
+                (manifest, Some(opened), None, target_path, Some(identity))
+            }
+            None => {
+                let mut file = File::open(&path)?;
+                if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    return Err(AgentError::File(FileFailure::Resource(
+                        "not a regular file".into(),
+                    )));
+                }
+                let identity = file
+                    .metadata()
+                    .ok()
+                    .and_then(|m| qfcore_protocol::path_policy::identity_of(&m));
+                let manifest = Manifest::from_opened_file(&mut file, &name)?;
+                (manifest, None, Some(file), path.clone(), identity)
+            }
         };
+        if self.tombstones.contains_key(&manifest.transfer_id)
+            || self.downloads.contains_key(&manifest.transfer_id)
+            || self.uploads.contains_key(&manifest.transfer_id)
+        {
+            return Err(AgentError::File(FileFailure::Resource(
+                "generated transfer id collides with a terminated transfer".into(),
+            )));
+        }
+        let binding = self.binding_for(
+            &context,
+            PathAccess::Read,
+            &manifest,
+            target_path,
+            target_identity,
+            None,
+        );
         self.downloads.insert(
             manifest.transfer_id,
             DownloadState {
                 manifest: manifest.clone(),
-                path,
+                binding,
+                opened,
+                file,
             },
         );
         Ok(manifest)
     }
 
-    /// Read one download chunk. Out-of-range index is an error here
-    /// (the protocol helper returns empty; the service is stricter).
-    pub fn download_chunk(&self, transfer_id: [u8; 16], index: u32) -> AgentResult<Vec<u8>> {
-        let state = self.downloads.get(&transfer_id).ok_or_else(|| {
-            AgentError::File(FileFailure::Resource("unknown download transfer".into()))
-        })?;
-        if index >= state.manifest.chunk_count() {
+    /// Read one download chunk from the verified source handle.
+    /// The object is re-verified per chunk; a swapped/unlinked
+    /// source terminates the transfer instead of serving bytes.
+    pub fn download_chunk(&mut self, transfer_id: [u8; 16], index: u32) -> AgentResult<Vec<u8>> {
+        let context = self.require_context(PathAccess::Read)?;
+        let (binding_ok, chunk_count, file_len, identity, target_path, entry, handle) = {
+            let state = self.downloads.get(&transfer_id).ok_or_else(|| {
+                AgentError::File(FileFailure::Resource("unknown download transfer".into()))
+            })?;
+            let handle = match (&state.opened, &state.file) {
+                (Some(opened), _) => opened.file().try_clone()?,
+                (None, Some(file)) => file.try_clone()?,
+                (None, None) => {
+                    return Err(AgentError::File(FileFailure::Resource(
+                        "download source handle is gone".into(),
+                    )))
+                }
+            };
+            (
+                state.binding.matches_context(&context),
+                state.manifest.chunk_count(),
+                state.manifest.file_len,
+                state.binding.target_identity,
+                state.binding.target_path.clone(),
+                state.manifest.chunks.get(index as usize).copied(),
+                handle,
+            )
+        };
+        if !binding_ok {
+            return Err(AgentError::File(FileFailure::Policy(
+                "download binding does not match session context".into(),
+            )));
+        }
+        let Some(entry) = entry.filter(|_| index < chunk_count) else {
             return Err(AgentError::File(FileFailure::Resource(format!(
                 "chunk index {index} out of range"
             ))));
+        };
+        if let Some(allowlist) = self.policy.allowlist() {
+            if let Err(e) =
+                allowlist.verify_opened_at(PathAccess::Read, &handle, identity, Some(&target_path))
+            {
+                if let Some(state) = self.downloads.remove(&transfer_id) {
+                    self.tombstone(transfer_id, state.binding);
+                }
+                return Err(AgentError::File(FileFailure::Policy(format!(
+                    "download source object verification failed: {e}"
+                ))));
+            }
         }
-        let mut file = File::open(&state.path)?;
-        Ok(read_chunk_at(&mut file, state.manifest.file_len, index)?)
+        let mut handle = handle;
+        let data = read_chunk_at(&mut handle, file_len, index)?;
+        // The bytes served must be the manifest's chunk: in-place
+        // mutation of the source is detected, never served as-is.
+        if data.len() != entry.len as usize || sha256_of(&data) != entry.sha256 {
+            if let Some(state) = self.downloads.remove(&transfer_id) {
+                self.tombstone(transfer_id, state.binding);
+            }
+            return Err(AgentError::File(FileFailure::Integrity(
+                "download source changed under the manifest".into(),
+            )));
+        }
+        Ok(data)
     }
 
     pub fn finish_download(&mut self, transfer_id: [u8; 16]) {
@@ -306,40 +648,87 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     /// Begin or resume an upload. Returns missing chunk indices.
+    /// Resume requires the identical binding (manifest identity,
+    /// account/device, write grant, session+generation, target
+    /// path and directory identity) and re-hashes confirmed
+    /// chunks before trusting the bitmap.
     pub fn begin_upload(&mut self, manifest: Manifest, dest_dir: &str) -> AgentResult<Vec<u32>> {
+        let context = self.require_context(PathAccess::Write)?;
         manifest.validate()?;
-        if let Some(existing) = self.uploads.get(&manifest.transfer_id) {
-            // Resume: same transfer, report what is still missing.
-            // A different manifest under the same id is refused by
-            // comparing identity fields.
-            let current = &existing.manifest;
-            if current.file_sha256 != manifest.file_sha256
-                || current.file_len != manifest.file_len
-                || current.file_name != manifest.file_name
-            {
-                return Err(AgentError::File(FileFailure::Integrity(
-                    "transfer id reused with a different manifest".into(),
-                )));
-            }
-            return Ok(existing.bitmap.missing());
+        if self.tombstones.contains_key(&manifest.transfer_id) {
+            return Err(AgentError::File(FileFailure::Resource(
+                "transfer was terminated (cancelled/revoked/session ended); \
+                 resume refused, use a new transfer id"
+                    .into(),
+            )));
+        }
+        if self.downloads.contains_key(&manifest.transfer_id) {
+            return Err(AgentError::File(FileFailure::Resource(
+                "transfer id already bound to a download".into(),
+            )));
         }
         let dir = self.policy.resolve_write_dir(dest_dir)?;
-        let bitmap = ConfirmedBitmap::new(manifest.chunk_count());
-        let missing = bitmap.missing();
-        let transfer_id = manifest.transfer_id;
+        let target_path = dir.join(&manifest.file_name);
+        if let Some(existing) = self.uploads.get_mut(&manifest.transfer_id) {
+            let binding = &existing.binding;
+            let dir_identity = qfcore_protocol::path_policy::identity_at(&dir);
+            let target_matches = binding.target_path == target_path
+                && (binding.dir_identity.is_none() || binding.dir_identity == dir_identity);
+            if binding.manifest_identity != manifest.content_identity_sha256()
+                || !binding.matches_context(&context)
+                || !target_matches
+            {
+                return Err(AgentError::File(FileFailure::Policy(
+                    "upload resume binding mismatch (manifest/account/device/\
+                     permission/session/generation/target)"
+                        .into(),
+                )));
+            }
+            // Confirmed bits are claims: re-hash stored chunks.
+            existing.receiver.reverify_confirmed()?;
+            existing.bitmap = existing.receiver.confirmed().clone();
+            return Ok(existing.bitmap.missing());
+        }
         let receiver = match self.policy.allowlist() {
             Some(allowlist) => FileReceiver::new_authorized(manifest.clone(), &dir, allowlist)?,
             None => FileReceiver::new(manifest.clone(), &dir)?,
         };
+        let (target_identity, dir_identity) = match receiver.authorized_target() {
+            Some((_, dir_identity, temp_identity)) => (Some(temp_identity), Some(dir_identity)),
+            None => (None, qfcore_protocol::path_policy::identity_at(&dir)),
+        };
+        let binding = self.binding_for(
+            &context,
+            PathAccess::Write,
+            &manifest,
+            receiver.final_path().to_path_buf(),
+            target_identity,
+            dir_identity,
+        );
+        let bitmap = receiver.confirmed().clone();
+        let missing = bitmap.missing();
         self.uploads.insert(
-            transfer_id,
+            manifest.transfer_id,
             UploadState {
-                manifest,
+                binding,
                 bitmap,
                 receiver,
             },
         );
         Ok(missing)
+    }
+
+    fn upload_state_mut(&mut self, transfer_id: [u8; 16]) -> AgentResult<&mut UploadState> {
+        let context = self.require_context(PathAccess::Write)?;
+        let state = self.uploads.get_mut(&transfer_id).ok_or_else(|| {
+            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
+        })?;
+        if !state.binding.matches_context(&context) {
+            return Err(AgentError::File(FileFailure::Policy(
+                "upload binding does not match session context".into(),
+            )));
+        }
+        Ok(state)
     }
 
     /// Accept one upload chunk (hash-checked by the receiver).
@@ -350,11 +739,9 @@ impl<P: PathPolicy> FileService<P> {
         index: u32,
         data: &[u8],
     ) -> AgentResult<u32> {
-        let state = self.uploads.get_mut(&transfer_id).ok_or_else(|| {
-            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
-        })?;
+        let state = self.upload_state_mut(transfer_id)?;
         state.receiver.write_chunk(index, data)?;
-        state.bitmap.set(index);
+        state.bitmap = state.receiver.confirmed().clone();
         Ok(state.bitmap.missing().len() as u32)
     }
 
@@ -366,18 +753,37 @@ impl<P: PathPolicy> FileService<P> {
         Ok(state.bitmap.clone())
     }
 
-    /// Finish: all chunks confirmed + whole-file hash verified by the
-    /// receiver, then atomic rename into place.
+    /// Finish: all chunks confirmed + whole-file hash verified by
+    /// the receiver over the verified temp object, then atomic
+    /// rename into the verified destination directory.
     pub fn finish_upload(&mut self, transfer_id: [u8; 16]) -> AgentResult<[u8; 32]> {
-        let mut state = self.uploads.remove(&transfer_id).ok_or_else(|| {
-            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
-        })?;
-        Ok(state.receiver.finish()?)
+        {
+            let state = self.upload_state_mut(transfer_id)?;
+            if !state.bitmap.is_complete() {
+                return Err(AgentError::File(FileFailure::Resource(format!(
+                    "transfer incomplete: {}/{} chunks confirmed",
+                    state.bitmap.confirmed_count(),
+                    state.bitmap.total()
+                ))));
+            }
+        }
+        let mut state = self.uploads.remove(&transfer_id).unwrap();
+        match state.receiver.finish() {
+            Ok(digest) => Ok(digest),
+            Err(e) => {
+                // Terminal failure (object/hash): tombstone the id.
+                self.tombstone(transfer_id, state.binding);
+                Err(e.into())
+            }
+        }
     }
 
+    /// Cancel is terminal: temp file removed, id tombstoned,
+    /// resume under this id refused forever (bounded tombstones).
     pub fn cancel_upload(&mut self, transfer_id: [u8; 16]) {
         if let Some(mut state) = self.uploads.remove(&transfer_id) {
             state.receiver.cancel();
+            self.tombstone(transfer_id, state.binding);
         }
     }
 
@@ -393,7 +799,43 @@ impl<P: PathPolicy> FileService<P> {
         cancelled
     }
 
+    /// Number of live transfer contexts (diagnostics/tests).
     pub fn active_transfers(&self) -> usize {
-        self.uploads.len() + self.downloads.len()
+        self.downloads.len() + self.uploads.len()
     }
+}
+
+impl<P: PathPolicy> Drop for FileService<P> {
+    fn drop(&mut self) {
+        // Agent close: every transfer context is cleaned up, temp
+        // files removed (receiver drop is the backstop).
+        self.terminate_all();
+    }
+}
+
+/// Validate a controller-presented download-resume claim against
+/// the manifest the agent just built for the current source object
+/// (P0-17): content identity must match exactly (transfer id
+/// excluded — each download mints a fresh one) and the bitmap must
+/// cover exactly this manifest's chunks. Returns per-chunk
+/// confirmed flags. A mismatch is an error, never a silent
+/// full re-download under a false resume claim.
+pub fn validate_download_resume(
+    presented: &Manifest,
+    bitmap: &ConfirmedBitmap,
+    current: &Manifest,
+) -> AgentResult<Vec<bool>> {
+    if presented.content_identity_sha256() != current.content_identity_sha256() {
+        return Err(AgentError::File(FileFailure::Integrity(
+            "download resume manifest identity mismatch".into(),
+        )));
+    }
+    if bitmap.total() != current.chunk_count() {
+        return Err(AgentError::File(FileFailure::Integrity(
+            "download resume bitmap size does not match manifest".into(),
+        )));
+    }
+    Ok((0..current.chunk_count())
+        .map(|index| bitmap.is_confirmed(index))
+        .collect())
 }

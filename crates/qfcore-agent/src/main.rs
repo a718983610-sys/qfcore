@@ -224,7 +224,9 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return match runtime.block_on(run_client(&mut agent, identity, &tls)) {
+        let result = runtime.block_on(run_client(&mut agent, identity, &tls));
+        agent.shutdown_files();
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("qfcore-agent: {e}");
@@ -250,7 +252,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match runtime.block_on(run_client(&mut agent, identity, &tls)) {
+    let result = runtime.block_on(run_client(&mut agent, identity, &tls));
+    agent.shutdown_files();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("qfcore-agent: {e}");
