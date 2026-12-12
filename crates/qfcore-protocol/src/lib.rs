@@ -115,6 +115,7 @@ pub mod product;
 pub mod proto;
 pub mod ratelimit;
 pub mod recovery;
+pub mod release;
 pub mod resume;
 pub mod revocation;
 pub mod signature;
