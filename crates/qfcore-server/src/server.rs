@@ -41,6 +41,7 @@ use tokio::sync::{oneshot, watch, Semaphore};
 use crate::registry::{DeviceInfo, SessionAuthorizer};
 use crate::relay::{relay_direction, TokenBucket};
 use crate::store::{self, StoredDevice, StoredState};
+use crate::transparent::RelayMode;
 
 /// Server-side failure with a stable wire error code.
 #[derive(Debug)]
@@ -208,6 +209,11 @@ pub struct ServerConfig {
     pub lease_renewal_enabled: bool,
     /// Emit one JSON object per lifecycle event to stderr.
     pub verbose_logs: bool,
+    /// Relay mode: terminating (development candidate, default) or
+    /// transparent end-to-end encrypted envelope forwarding. See
+    /// `docs/TRANSPARENT-RELAY.md`; transparent requires endpoints
+    /// that seal payloads, plaintext is dropped in that mode.
+    pub relay_mode: RelayMode,
 }
 
 impl ServerConfig {
@@ -235,6 +241,7 @@ impl ServerConfig {
             lease_duration: Duration::from_secs(30),
             lease_renewal_enabled: true,
             verbose_logs: false,
+            relay_mode: RelayMode::TerminatingDevCandidate,
         }
     }
 }
@@ -383,6 +390,7 @@ struct Shared {
     channel_timeout: Duration,
     session_max_duration: Duration,
     bandwidth: u64,
+    relay_mode: RelayMode,
     require_privacy_lock: bool,
     state_path: Option<PathBuf>,
     lease_duration: Duration,
@@ -971,6 +979,7 @@ impl Server {
             channel_timeout: config.channel_timeout,
             session_max_duration: config.session_max_duration,
             bandwidth: config.session_bandwidth_bytes_per_sec,
+            relay_mode: config.relay_mode,
             require_privacy_lock: config.require_privacy_lock,
             state_path: config.state_path.clone(),
             lease_duration: config.lease_duration,
@@ -2170,6 +2179,7 @@ fn spawn_relay_supervisor(
         let bucket = Arc::new(TokenBucket::new(
             (shared.bandwidth > 0).then_some(shared.bandwidth),
         ));
+        let relay_mode = shared.relay_mode;
         let mut tasks = tokio::task::JoinSet::new();
         // Relay tasks report (side, index, receiver) back for return.
         let mut controller_receivers = controller_receivers.into_iter();
@@ -2182,7 +2192,8 @@ fn spawn_relay_supervisor(
             let kind = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File][index];
             tasks.spawn(async move {
                 let (recv, _) =
-                    relay_direction(recv, send, bucket_up, kind, cancel_bool(cancel)).await;
+                    relay_direction(recv, send, bucket_up, kind, relay_mode, cancel_bool(cancel))
+                        .await;
                 (0usize, index, recv)
             });
             let cancel = cancel_rx.clone();
@@ -2191,8 +2202,15 @@ fn spawn_relay_supervisor(
             let send = controller_conn.sender(index);
             let kind = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File][index];
             tasks.spawn(async move {
-                let (recv, _) =
-                    relay_direction(recv, send, bucket_down, kind, cancel_bool(cancel)).await;
+                let (recv, _) = relay_direction(
+                    recv,
+                    send,
+                    bucket_down,
+                    kind,
+                    relay_mode,
+                    cancel_bool(cancel),
+                )
+                .await;
                 (1usize, index, recv)
             });
         }

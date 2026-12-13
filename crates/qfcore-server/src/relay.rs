@@ -34,6 +34,8 @@ use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender};
+
+use crate::transparent::{relay_accepts, RelayMode};
 use tokio::sync::watch;
 
 /// QoS class of a relayed channel.
@@ -175,6 +177,7 @@ pub async fn relay_direction(
     send: ChannelSender,
     bucket: Arc<TokenBucket>,
     kind: ChannelKind,
+    mode: RelayMode,
     mut cancel: watch::Receiver<bool>,
 ) -> (ChannelReceiver, u64) {
     let class = QosClass::of(kind);
@@ -190,6 +193,12 @@ pub async fn relay_direction(
                 _ => break,
             },
         };
+        // Transparent mode: forward ciphertext verbatim; anything
+        // that is not a well-formed envelope for this channel is
+        // dropped, never forwarded as plaintext.
+        if mode == RelayMode::Transparent && !relay_accepts(kind, &message.payload) {
+            continue;
+        }
         tokio::select! {
             biased;
             _ = cancel.changed() => break,
@@ -260,6 +269,7 @@ mod tests {
                 relay_out.sender(kind),
                 Arc::clone(&bucket),
                 kind,
+                RelayMode::TerminatingDevCandidate,
                 cancel_rx.clone(),
             ));
         }
@@ -330,6 +340,7 @@ mod tests {
             send,
             Arc::clone(&bucket),
             ChannelKind::File,
+            RelayMode::TerminatingDevCandidate,
             cancel_rx,
         ));
 
@@ -372,5 +383,55 @@ mod tests {
         relay_source.close();
         relay_dest.close();
         dest.close();
+    }
+    #[tokio::test]
+    async fn transparent_relay_forwards_ciphertext_drops_plaintext() {
+        use crate::transparent::{Direction, EndpointKeys};
+        let (controller, relay_in) = Session::pair_memory(SessionConfig::default());
+        let (relay_out, agent) = Session::pair_memory(SessionConfig::default());
+        let bucket = Arc::new(TokenBucket::new(None));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut agent_desktop = agent.take_receiver(ChannelKind::Desktop).unwrap();
+        tokio::spawn(relay_direction(
+            relay_in.take_receiver(ChannelKind::Desktop).unwrap(),
+            relay_out.sender(ChannelKind::Desktop),
+            bucket,
+            ChannelKind::Desktop,
+            RelayMode::Transparent,
+            cancel_rx,
+        ));
+        let session = [9u8; 16];
+        let a = EndpointKeys::generate().unwrap();
+        let b = EndpointKeys::generate().unwrap();
+        let (a_pub, b_pub) = (a.public_key.clone(), b.public_key.clone());
+        let mut seal = a
+            .into_cipher(
+                &b_pub,
+                &session,
+                ChannelKind::Desktop,
+                Direction::ControllerToAgent,
+            )
+            .unwrap();
+        let mut open = b
+            .into_cipher(
+                &a_pub,
+                &session,
+                ChannelKind::Desktop,
+                Direction::AgentToController,
+            )
+            .unwrap();
+        let send = controller.sender(ChannelKind::Desktop);
+        // Plaintext must be dropped by the transparent gate.
+        send.send(1, b"plaintext-frame".to_vec()).await.unwrap();
+        let envelope = seal.seal(b"secret-frame");
+        send.send(1, envelope.clone()).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), agent_desktop.recv())
+            .await
+            .expect("envelope within 2 s")
+            .unwrap()
+            .expect("envelope message");
+        // Byte-identical ciphertext: relay neither read nor rewrote it.
+        assert_eq!(msg.payload, envelope);
+        assert_eq!(open.open(&msg.payload).unwrap(), b"secret-frame");
     }
 }

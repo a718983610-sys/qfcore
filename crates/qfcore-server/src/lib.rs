@@ -80,6 +80,7 @@ mod registry;
 mod relay;
 mod server;
 mod store;
+pub mod transparent;
 
 pub use client::{
     AgentClient, AgentRegistration, Channel, ControllerClient, IncomingChannel, SessionChannels,
@@ -88,3 +89,4 @@ pub use qfcore_session::ChannelKind;
 pub use registry::{AllowlistAuthorizer, DeviceInfo, DeviceStatus, SessionAuthorizer};
 pub use relay::{QosClass, QosStatsSnapshot};
 pub use server::{Result, Server, ServerConfig, ServerError, ServerHandle};
+pub use transparent::RelayMode;
