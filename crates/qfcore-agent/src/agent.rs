@@ -55,6 +55,11 @@ pub struct AgentConfig {
     pub lease_duration: Duration,
     /// Lease renewal rhythm (design 10 s).
     pub lease_renew_interval: Duration,
+    /// Transparent relay (stage 3) opt-in. Default off. When on,
+    /// the agent answers the controller's bound ephemeral key
+    /// exchange (only inside a credential-verified session) and
+    /// seals desktop/input/file end to end.
+    pub transparent_relay: bool,
 }
 
 impl AgentConfig {
@@ -80,6 +85,7 @@ impl AgentConfig {
             display: DisplayId(0),
             lease_duration: Duration::from_secs(30),
             lease_renew_interval: Duration::from_secs(10),
+            transparent_relay: false,
         }
     }
 }
@@ -1044,7 +1050,7 @@ use qfcore_protocol::Capability;
 use qfcore_session::wire::{
     clipboard_format, msg, read_audio_config, write_audio_config, AudioConfig, InputReceipt,
     Reader, Writer, AUDIO_FRAME_MS, CLIPBOARD_TEXT_MAX_BYTES, DESKTOP_CHUNK_DATA_MAX_BYTES,
-    MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME,
+    MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME, TAG_RELAY_KEY_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
 use qfcore_transport::{QuicEndpoint, TestTls};
@@ -1138,6 +1144,24 @@ struct ActiveSession {
     handshake_done: Option<tokio::task::JoinHandle<()>>,
     authorized_rx: Option<tokio::sync::oneshot::Receiver<Vec<Capability>>>,
     upload: Option<UploadInProgress>,
+    /// Transparent-relay key exchange state for this
+    /// session+generation; reset on transport loss / recovery.
+    relay_keys: Option<RelayKeyState>,
+}
+
+/// Stage-3 key exchange progress on the agent side.
+enum RelayKeyState {
+    /// Controller ephemeral key received; waiting for credential
+    /// handshake authorization before accepting it.
+    Offered { controller_public_key: Vec<u8> },
+    /// Accept sent (device-signed transcript); waiting for the
+    /// controller confirm before sealing locally.
+    Accepted {
+        keys: qfcore_session::transparent::EndpointKeys,
+        controller_public_key: Vec<u8>,
+    },
+    /// Both sides sealed; data flows as envelopes.
+    Sealed,
 }
 
 struct UploadInProgress {
@@ -1334,9 +1358,20 @@ where
     let mut next_audio_due = std::time::Instant::now();
 
     loop {
+        // No active session => no transparent ciphers may survive
+        // on the pooled channels (keys are per session+generation).
+        if active.is_none() && session.transparent_enabled() {
+            session.disable_transparent();
+        }
         // Authorization completion (handshake verified): only now
         // may desktop/input/file traffic flow.
         let poll = poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
+        // Transparent key exchange: accept a pending controller
+        // key only once the credential handshake has authorized
+        // this session (the binding anchor on the agent side).
+        if agent.config().transparent_relay {
+            maybe_accept_relay_keys(&identity, &control_send, &mut active).await;
+        }
         if poll == AuthorizationPoll::Failed {
             // Handshake ended without authorizing: queued requests
             // fail closed and the session ends.
@@ -1442,6 +1477,22 @@ where
                     }
                     return Ok(());
                 };
+                if message.tag == TAG_RELAY_KEY_FRAME {
+                    if agent.config().transparent_relay {
+                        handle_relay_key_frame(
+                            &identity,
+                            &control_send,
+                            &session,
+                            &mut active,
+                            &message.payload,
+                        )
+                        .await;
+                    }
+                    // Mode off: ignore. The controller fails closed
+                    // on its exchange timeout; no plaintext fallback
+                    // is negotiated here.
+                    continue;
+                }
                 if message.tag == TAG_HANDSHAKE_FRAME {
                     if let Some(session_state) = active.as_ref() {
                         if let Some(inbox) = &session_state.handshake_inbox {
@@ -1505,6 +1556,8 @@ where
                                     agent.on_transport_lost();
                                     session_state.authorized = false;
                                     session_state.upload = None;
+                                    session_state.relay_keys = None;
+                                    session.disable_transparent();
                                     // Queued pre-authorization requests
                                     // belong to the lost transport;
                                     // the controller re-issues after
@@ -2084,6 +2137,7 @@ async fn handle_offer<C, I, E, S, P, B>(
         session_state.handshake_done = Some(handshake_done);
         session_state.authorized_rx = Some(authorized_rx);
         session_state.upload = None;
+        session_state.relay_keys = None;
         return;
     }
 
@@ -2138,7 +2192,134 @@ async fn handle_offer<C, I, E, S, P, B>(
         handshake_done: Some(handshake_done),
         authorized_rx: Some(authorized_rx),
         upload: None,
+        relay_keys: None,
     });
+}
+
+/// Accept a pending transparent-relay key offer once the session
+/// is credential-authorized: generate our ephemeral key, sign the
+/// transcript (session, generation, both public keys) with the
+/// long-term device key, and send ACCEPT. Sealing locally waits
+/// for the controller CONFIRM, so no ciphertext is ever sent to
+/// an unsealed peer and no plaintext into a sealed channel.
+async fn maybe_accept_relay_keys(
+    identity: &AgentIdentity,
+    control_send: &ChannelSender,
+    active: &mut Option<ActiveSession>,
+) {
+    use p256::ecdsa::signature::Signer;
+    use qfcore_session::transparent::{key_exchange as kx, EndpointKeys};
+
+    let Some(session_state) = active.as_mut() else {
+        return;
+    };
+    if !session_state.authorized {
+        return;
+    }
+    if !matches!(
+        session_state.relay_keys,
+        Some(RelayKeyState::Offered { .. })
+    ) {
+        return;
+    }
+    let Some(RelayKeyState::Offered {
+        controller_public_key,
+    }) = session_state.relay_keys.take()
+    else {
+        return;
+    };
+    let Ok(keys) = EndpointKeys::generate() else {
+        return;
+    };
+    let transcript = kx::transcript(
+        &session_state.session_id,
+        session_state.generation,
+        &controller_public_key,
+        &keys.public_key,
+    );
+    let signature: p256::ecdsa::Signature = identity.device_key.sign(&transcript);
+    let frame = kx::Frame {
+        kind: kx::ACCEPT,
+        session_id: session_state.session_id,
+        generation: session_state.generation,
+        public_key: keys.public_key.clone(),
+        signature: signature.to_bytes().to_vec(),
+    };
+    if control_send
+        .send(TAG_RELAY_KEY_FRAME, kx::encode(&frame))
+        .await
+        .is_ok()
+    {
+        session_state.relay_keys = Some(RelayKeyState::Accepted {
+            keys,
+            controller_public_key,
+        });
+    }
+}
+
+/// One transparent-relay key-exchange frame from the controller.
+/// Strictly bound to the active session+generation; anything else
+/// (wrong session, stale generation, duplicate offer, confirm
+/// without accept) is dropped and the exchange fails closed on
+/// the controller side.
+async fn handle_relay_key_frame(
+    identity: &AgentIdentity,
+    control_send: &ChannelSender,
+    session: &Session,
+    active: &mut Option<ActiveSession>,
+    payload: &[u8],
+) {
+    use qfcore_session::transparent::{key_exchange as kx, Direction};
+
+    let Some(frame) = kx::decode(payload) else {
+        return;
+    };
+    let Some(session_state) = active.as_mut() else {
+        return;
+    };
+    if frame.session_id != session_state.session_id || frame.generation != session_state.generation
+    {
+        return;
+    }
+    match frame.kind {
+        kx::OFFER => {
+            if session_state.relay_keys.is_none() {
+                session_state.relay_keys = Some(RelayKeyState::Offered {
+                    controller_public_key: frame.public_key,
+                });
+                maybe_accept_relay_keys(identity, control_send, active).await;
+            }
+        }
+        kx::CONFIRM => {
+            let Some(RelayKeyState::Accepted {
+                keys,
+                controller_public_key,
+            }) = session_state.relay_keys.take()
+            else {
+                return;
+            };
+            let Ok(ciphers) = keys.into_ciphers(
+                &controller_public_key,
+                &session_state.session_id,
+                Direction::AgentToController,
+            ) else {
+                return;
+            };
+            session.enable_transparent(ciphers);
+            session_state.relay_keys = Some(RelayKeyState::Sealed);
+            let ack = kx::Frame {
+                kind: kx::ACK,
+                session_id: session_state.session_id,
+                generation: session_state.generation,
+                public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            let _ = control_send
+                .send(TAG_RELAY_KEY_FRAME, kx::encode(&ack))
+                .await;
+        }
+        _ => {}
+    }
 }
 
 async fn end_active<C, I, E, S, P, B>(

@@ -33,7 +33,7 @@ use qfcore_protocol::signature::{
     DeviceProofPayloadV1, DeviceProofPurpose,
 };
 use qfcore_protocol::{AuthorizationSnapshot, Capability};
-use qfcore_session::wire::{self, msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
+use qfcore_session::wire::{self, msg, Reader, Writer, TAG_HANDSHAKE_FRAME, TAG_RELAY_KEY_FRAME};
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, SessionConfig};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError};
 use tokio::sync::{oneshot, watch, Semaphore};
@@ -1188,8 +1188,8 @@ async fn handle_agent(
             Ok(Some(message)) => message,
             _ => break,
         };
-        if message.tag == TAG_HANDSHAKE_FRAME {
-            forward_handshake(&shared, &conn, message.payload).await;
+        if message.tag == TAG_HANDSHAKE_FRAME || message.tag == TAG_RELAY_KEY_FRAME {
+            forward_handshake(&shared, &conn, message.payload, message.tag).await;
             continue;
         }
         let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
@@ -1448,7 +1448,12 @@ async fn register_agent(
     Ok((device_id, conn_id))
 }
 
-async fn forward_handshake(shared: &Arc<Shared>, from: &Arc<ConnState>, payload: Vec<u8>) {
+async fn forward_handshake(
+    shared: &Arc<Shared>,
+    from: &Arc<ConnState>,
+    payload: Vec<u8>,
+    tag: u16,
+) {
     let Some(session_id) = *from.active_session.lock().expect("conn mutex") else {
         return;
     };
@@ -1463,7 +1468,7 @@ async fn forward_handshake(shared: &Arc<Shared>, from: &Arc<ConnState>, payload:
         })
     };
     if let Some(peer) = peer {
-        let _ = peer.control_send.send(TAG_HANDSHAKE_FRAME, payload).await;
+        let _ = peer.control_send.send(tag, payload).await;
     }
 }
 
@@ -1522,8 +1527,8 @@ async fn handle_controller(
             Ok(Some(message)) => message,
             _ => break,
         };
-        if message.tag == TAG_HANDSHAKE_FRAME {
-            forward_handshake(&shared, &conn, message.payload).await;
+        if message.tag == TAG_HANDSHAKE_FRAME || message.tag == TAG_RELAY_KEY_FRAME {
+            forward_handshake(&shared, &conn, message.payload, message.tag).await;
             continue;
         }
         let Ok((kind, mut reader)) = Reader::new(&message.payload) else {

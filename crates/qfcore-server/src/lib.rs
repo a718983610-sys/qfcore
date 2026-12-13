@@ -83,7 +83,7 @@ mod registry;
 mod relay;
 mod server;
 mod store;
-pub mod transparent;
+pub use qfcore_session::transparent;
 
 pub use account::{
     AccountAuthority, AccountIdentity, LabAccountAuthority, UnprovisionedAccountAuthority,

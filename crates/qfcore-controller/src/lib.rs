@@ -51,7 +51,7 @@ use qfcore_protocol::signature::device_kid_from_uncompressed_point;
 use qfcore_session::wire::{
     audio_format, clipboard_format, msg, read_audio_config, write_audio_config, AudioConfig,
     AudioFrame, Reader, WireError, Writer, AUDIO_FRAME_MAX_BYTES, CLIPBOARD_TEXT_MAX_BYTES,
-    TAG_HANDSHAKE_FRAME,
+    TAG_HANDSHAKE_FRAME, TAG_RELAY_KEY_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
@@ -336,6 +336,13 @@ pub struct Controller {
     control_send: ChannelSender,
     control_recv: Arc<Mutex<ChannelReceiver>>,
     pub account_id: String,
+    /// Transparent relay (stage 3) opt-in. Default off: the
+    /// terminating relay remains the default until a later stage
+    /// flips it. When on, session open runs the bound ephemeral
+    /// key exchange and seals desktop/input/file end to end; any
+    /// failure refuses the session (fail closed, no plaintext
+    /// fallback).
+    transparent_relay: bool,
 }
 
 impl Controller {
@@ -390,6 +397,7 @@ impl Controller {
             control_send,
             control_recv: Arc::new(Mutex::new(control_recv)),
             account_id: auth.account_id,
+            transparent_relay: false,
         })
     }
 
@@ -410,6 +418,19 @@ impl Controller {
             }
         };
         result
+    }
+
+    /// Opt in/out of transparent-relay sealing for sessions opened
+    /// from this connection. The server must also run
+    /// `RelayMode::Transparent` for the ciphertext-only guarantee;
+    /// with a terminating server the envelopes still seal end to
+    /// end (the server forwards payloads it cannot open).
+    pub fn set_transparent_relay(&mut self, enabled: bool) {
+        self.transparent_relay = enabled;
+    }
+
+    pub fn transparent_relay(&self) -> bool {
+        self.transparent_relay
     }
 
     pub async fn list_devices(&mut self) -> Result<Vec<DeviceInfo>> {
@@ -552,6 +573,22 @@ impl Controller {
         .await
         .map_err(|e| ControllerError::decode(format!("handshake task failed: {e}")))??;
 
+        // Transparent relay stage 3: bound ephemeral key exchange
+        // after the credential handshake, before any data channel
+        // is handed out. Failure refuses the session; there is no
+        // plaintext fallback when the mode was requested.
+        if self.transparent_relay {
+            if let Err(err) = self
+                .transparent_key_exchange(session_id, generation, &device_verifying_key)
+                .await
+            {
+                let mut w = Writer::new(msg::SESSION_CLOSE);
+                w.str("transparent key exchange failed");
+                let _ = send_msg(&self.control_send, w.finish()).await;
+                return Err(err);
+            }
+        }
+
         let take = |kind: ChannelKind| -> Result<(ChannelSender, ChannelReceiver)> {
             let recv = self
                 .session
@@ -593,6 +630,136 @@ impl Controller {
         })
     }
 
+    /// Four-step bound key exchange (see
+    /// `qfcore_session::transparent::key_exchange`): offer our
+    /// ephemeral key, verify the agent's device-key signature over
+    /// the transcript (session, generation, both keys), seal
+    /// locally, confirm, and wait for the agent's ack that it has
+    /// sealed too. Only then may data flow, so neither side ever
+    /// sends plaintext into a sealed channel or ciphertext into
+    /// an unsealed one.
+    async fn transparent_key_exchange(
+        &self,
+        session_id: [u8; 16],
+        generation: u64,
+        device_verifying_key: &p256::ecdsa::VerifyingKey,
+    ) -> Result<()> {
+        use p256::ecdsa::signature::Verifier;
+        use qfcore_session::transparent::{key_exchange as kx, Direction, EndpointKeys};
+
+        let keys = EndpointKeys::generate()
+            .map_err(|_| ControllerError::decode("ephemeral key generation failed"))?;
+        let our_public = keys.public_key.clone();
+        let offer = kx::Frame {
+            kind: kx::OFFER,
+            session_id,
+            generation,
+            public_key: our_public.clone(),
+            signature: Vec::new(),
+        };
+        self.control_send
+            .send(TAG_RELAY_KEY_FRAME, kx::encode(&offer))
+            .await
+            .map_err(|e| ControllerError::decode(format!("key offer send failed: {e}")))?;
+
+        let accept = self
+            .recv_key_frame(kx::ACCEPT, session_id, generation)
+            .await?;
+        let transcript = kx::transcript(&session_id, generation, &our_public, &accept.public_key);
+        let signature = p256::ecdsa::Signature::from_slice(&accept.signature)
+            .map_err(|_| ControllerError::decode("agent key signature malformed"))?;
+        device_verifying_key
+            .verify(&transcript, &signature)
+            .map_err(|_| {
+                ControllerError::decode(
+                    "agent key exchange signature does not verify (possible relay substitution)",
+                )
+            })?;
+
+        let ciphers = keys
+            .into_ciphers(
+                &accept.public_key,
+                &session_id,
+                Direction::ControllerToAgent,
+            )
+            .map_err(|_| ControllerError::decode("key agreement failed"))?;
+        self.session.enable_transparent(ciphers);
+
+        let confirm = kx::Frame {
+            kind: kx::CONFIRM,
+            session_id,
+            generation,
+            public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        if let Err(e) = self
+            .control_send
+            .send(TAG_RELAY_KEY_FRAME, kx::encode(&confirm))
+            .await
+        {
+            self.session.disable_transparent();
+            return Err(ControllerError::decode(format!(
+                "key confirm send failed: {e}"
+            )));
+        }
+        if let Err(err) = self.recv_key_frame(kx::ACK, session_id, generation).await {
+            self.session.disable_transparent();
+            return Err(err);
+        }
+        // Frames the agent sent before sealing were plaintext and
+        // the transparent relay dropped them, including possibly
+        // the first keyframe. Request a fresh keyframe (sealed)
+        // so the desktop stream restarts from a decodable base.
+        let mut w = Writer::new(msg::KEYFRAME_REQ);
+        w.u32(0);
+        let _ = self
+            .session
+            .sender(ChannelKind::Desktop)
+            .send_qfct(w.finish())
+            .await;
+        Ok(())
+    }
+
+    async fn recv_key_frame(
+        &self,
+        want_kind: u8,
+        session_id: [u8; 16],
+        generation: u64,
+    ) -> Result<qfcore_session::transparent::key_exchange::Frame> {
+        use qfcore_session::transparent::key_exchange as kx;
+        let mut recv = self.control_recv.lock().await;
+        let deadline = Duration::from_secs(10);
+        loop {
+            let message = tokio::time::timeout(deadline, recv.recv())
+                .await
+                .map_err(|_| ControllerError::decode("transparent key exchange timed out"))?
+                .map_err(|e| ControllerError::decode(format!("control receive failed: {e}")))?
+                .ok_or_else(|| ControllerError::decode("control channel closed"))?;
+            if message.tag != TAG_RELAY_KEY_FRAME {
+                // SESSION_CLOSED notices and other control traffic
+                // are not key frames; a close here means the
+                // session died mid-exchange.
+                if wire::message_type(&message.payload) == Some(msg::SESSION_CLOSED) {
+                    return Err(ControllerError::decode(
+                        "session closed during key exchange",
+                    ));
+                }
+                continue;
+            }
+            let frame = kx::decode(&message.payload)
+                .ok_or_else(|| ControllerError::decode("malformed key exchange frame"))?;
+            if frame.kind != want_kind
+                || frame.session_id != session_id
+                || frame.generation != generation
+            {
+                return Err(ControllerError::decode(
+                    "key exchange frame does not bind this session/generation",
+                ));
+            }
+            return Ok(frame);
+        }
+    }
+
     /// Close the server connection.
     pub fn close(self) {
         self.session.close();
@@ -613,6 +780,7 @@ mod controller_receive_tests {
             control_send,
             control_recv: Arc::new(Mutex::new(control_recv)),
             account_id: "alice".into(),
+            transparent_relay: false,
         };
         assert!(
             tokio::time::timeout(Duration::from_millis(10), controller.recv_control())
@@ -1009,13 +1177,23 @@ impl DesktopChannel {
             return Ok(frame);
         }
         loop {
-            match self.recv_media().await? {
-                MediaEvent::Desktop(frame) => {
+            match self.recv_media().await {
+                Ok(MediaEvent::Desktop(frame)) => {
                     sink.on_frame(&frame);
                     return Ok(frame);
                 }
-                MediaEvent::Audio | MediaEvent::Pending => continue,
-                MediaEvent::AudioStarted(_) => continue,
+                Ok(MediaEvent::Audio | MediaEvent::Pending) => continue,
+                Ok(MediaEvent::AudioStarted(_)) => continue,
+                // Lossy desktop: a gap (dropped frame, or plaintext
+                // frames the transparent relay dropped before key
+                // exchange sealed the channel) is healed by a fresh
+                // keyframe, never by decoding a delta without its
+                // base and never by failing the session.
+                Err(ControllerError::FrameGap { .. }) => {
+                    let _ = self.request_keyframe().await;
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
     }

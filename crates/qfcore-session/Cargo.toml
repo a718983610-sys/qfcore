@@ -16,6 +16,9 @@ tokio = { version = "1", features = ["full"] }
 # ConnectionError inspection only (graceful vs lost close); same
 # exact version as qfcore-transport.
 quinn = "=0.11.12"
+# Transparent-relay envelope (X25519 + HKDF + ChaCha20-Poly1305),
+# shared by controller/agent endpoints and the server gate.
+ring = "0.17"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

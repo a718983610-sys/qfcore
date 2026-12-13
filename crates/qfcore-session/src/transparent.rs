@@ -5,12 +5,12 @@
 //! candidate only: the server can read relayed QFCT payloads. The
 //! frozen contract (`docs/TRANSPORT-RELAY-CONTRACT-v1.md`) requires
 //! a transparent relay where the server forwards ciphertext it
-//! cannot read or undetectably modify. This module is stage 1+2 of
-//! that migration: the envelope format, endpoint seal/open, and the
-//! server-side gate. It does **not** retroactively bless the
-//! terminating relay, and transparent mode is not the default until
-//! endpoint key exchange is wired through session setup and the
-//! full test suite proves the switch.
+//! cannot read or undetectably modify. This module is stages 1-3 of
+//! that migration: envelope, endpoint seal/open, server gate, and
+//! endpoint key exchange wired through session setup (stage 3).
+//! It does **not** retroactively bless the terminating relay, and
+//! transparent mode is still not the default: endpoints and server
+//! opt in explicitly until a later stage flips it.
 //!
 //! Envelope `QFTE` v1 (payload of one relayed message):
 //! `magic "QFTE" | version u8=1 | channel u8 | seq u64 BE |
@@ -29,7 +29,7 @@ use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::rand::SystemRandom;
 
-use qfcore_session::ChannelKind;
+use crate::ChannelKind;
 
 pub const ENVELOPE_MAGIC: &[u8; 4] = b"QFTE";
 pub const ENVELOPE_VERSION: u8 = 1;
@@ -336,10 +336,244 @@ mod tests {
     }
 
     #[test]
+    fn into_ciphers_triple_roundtrips_each_channel() {
+        let session = [3u8; 16];
+        let a = EndpointKeys::generate().unwrap();
+        let b = EndpointKeys::generate().unwrap();
+        let (a_pub, b_pub) = (a.public_key.clone(), b.public_key.clone());
+        let mut ca = a
+            .into_ciphers(&b_pub, &session, Direction::ControllerToAgent)
+            .unwrap();
+        let mut cb = b
+            .into_ciphers(&a_pub, &session, Direction::AgentToController)
+            .unwrap();
+        for (i, kind) in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File]
+            .into_iter()
+            .enumerate()
+        {
+            let env = ca[i].seal(b"payload");
+            assert!(relay_accepts(kind, &env));
+            assert_eq!(cb[i].open(&env).unwrap(), b"payload");
+            // Cross-channel replay is malformed for other ciphers.
+            let other = (i + 1) % 3;
+            assert_eq!(cb[other].open(&env), Err(EnvelopeError::Malformed));
+        }
+    }
+
+    #[test]
+    fn key_exchange_codec_strict() {
+        use key_exchange as kx;
+        let offer = kx::Frame {
+            kind: kx::OFFER,
+            session_id: [1u8; 16],
+            generation: 2,
+            public_key: vec![9u8; 32],
+            signature: Vec::new(),
+        };
+        assert_eq!(kx::decode(&kx::encode(&offer)), Some(offer.clone()));
+        // Truncated, trailing garbage, wrong key shape, unknown
+        // kind, signature on non-ACCEPT: all refused.
+        let mut bytes = kx::encode(&offer);
+        bytes.pop();
+        assert_eq!(kx::decode(&bytes), None);
+        let mut bytes = kx::encode(&offer);
+        bytes.push(0);
+        assert_eq!(kx::decode(&bytes), None);
+        let mut bad = offer.clone();
+        bad.public_key = vec![9u8; 31];
+        assert_eq!(kx::decode(&kx::encode(&bad)), None);
+        let mut bad = offer.clone();
+        bad.kind = 9;
+        assert_eq!(kx::decode(&kx::encode(&bad)), None);
+        let mut bad = offer;
+        bad.signature = vec![1u8; 64];
+        assert_eq!(kx::decode(&kx::encode(&bad)), None);
+        // Transcript binds both keys + session + generation.
+        let t = kx::transcript(&[1u8; 16], 2, &[9u8; 32], &[8u8; 32]);
+        assert_ne!(t, kx::transcript(&[1u8; 16], 3, &[9u8; 32], &[8u8; 32]));
+        assert_ne!(t, kx::transcript(&[1u8; 16], 2, &[7u8; 32], &[8u8; 32]));
+        assert_ne!(t, kx::transcript(&[2u8; 16], 2, &[9u8; 32], &[8u8; 32]));
+    }
+
+    #[test]
     fn different_session_keys_cannot_open() {
         let (mut c, _a) = pair(ChannelKind::Desktop);
         let (_c2, mut a2) = pair(ChannelKind::Desktop);
         let env = c.seal(b"secret");
         assert_eq!(a2.open(&env), Err(EnvelopeError::AuthenticationFailed));
+    }
+}
+
+/// Envelope overhead: header + AEAD tag. A sealed payload is this
+/// many bytes longer than the plaintext; senders reserve it inside
+/// the channel cap so the relay never sees an over-cap payload.
+pub const ENVELOPE_OVERHEAD: usize = ENVELOPE_HEADER_LEN + TAG_LEN;
+
+impl EndpointKeys {
+    /// Agree once and derive the desktop/input/file cipher triple
+    /// (in that order) for this endpoint. Control is never sealed:
+    /// matchmaking, lease and revocation are server functions.
+    pub fn into_ciphers(
+        self,
+        peer_public_key: &[u8],
+        session_id: &[u8; 16],
+        send_dir: Direction,
+    ) -> Result<[EndpointCipher; 3], EnvelopeError> {
+        let peer = UnparsedPublicKey::new(&X25519, peer_public_key);
+        let recv_dir = match send_dir {
+            Direction::ControllerToAgent => Direction::AgentToController,
+            Direction::AgentToController => Direction::ControllerToAgent,
+        };
+        let kinds = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File];
+        let keys = agree_ephemeral(self.private, &peer, |shared| {
+            kinds.map(|kind| {
+                (
+                    derive_key(shared, session_id, kind, send_dir),
+                    derive_key(shared, session_id, kind, recv_dir),
+                )
+            })
+        })
+        .map_err(|_| EnvelopeError::KeyAgreement)?;
+        let mut out = Vec::with_capacity(3);
+        for (kind, (send_key, recv_key)) in kinds.into_iter().zip(keys) {
+            out.push(EndpointCipher {
+                kind,
+                send_key: LessSafeKey::new(
+                    UnboundKey::new(&CHACHA20_POLY1305, &send_key)
+                        .map_err(|_| EnvelopeError::KeyAgreement)?,
+                ),
+                recv_key: LessSafeKey::new(
+                    UnboundKey::new(&CHACHA20_POLY1305, &recv_key)
+                        .map_err(|_| EnvelopeError::KeyAgreement)?,
+                ),
+                next_seq: 0,
+                highest_seen: None,
+                seen_window: 0,
+            });
+        }
+        Ok(out
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("three ciphers")))
+    }
+}
+
+/// Key-exchange frames (stage 3). They ride the control channel
+/// under `wire::TAG_RELAY_KEY_FRAME`; the server forwards them
+/// verbatim inside an active session and learns only public keys.
+///
+/// Binding against a substituting (MITM) server: the agent signs
+/// the transcript — session id, generation, BOTH ephemeral public
+/// keys — with its long-term device key, and the controller
+/// verifies against the registered device public key before
+/// sealing anything. Substituting either public key breaks the
+/// signature or the echoed controller key. The agent accepts the
+/// controller key only inside a session whose credential
+/// handshake it has already verified (account/device/session/
+/// generation/capabilities), so the controller key is bound to
+/// that authorized session, and the signed transcript proves to
+/// the controller which controller key the agent accepted.
+/// Residual trust: the registered device public key itself comes
+/// from the server registry (existing trust model); a server that
+/// registers its own device is out of scope here and registered
+/// as an honest limit in `docs/TRANSPARENT-RELAY.md`.
+pub mod key_exchange {
+    pub const MAGIC: &[u8; 4] = b"QFKX";
+    pub const VERSION: u8 = 1;
+    /// Controller -> agent: ephemeral public key offer.
+    pub const OFFER: u8 = 1;
+    /// Agent -> controller: ephemeral public key + device-key
+    /// signature over the transcript.
+    pub const ACCEPT: u8 = 2;
+    /// Controller -> agent: signature verified, controller side
+    /// sealed; agent may seal now.
+    pub const CONFIRM: u8 = 3;
+    /// Agent -> controller: agent side sealed; data may flow.
+    pub const ACK: u8 = 4;
+    pub const PUBLIC_KEY_LEN: usize = 32;
+    /// ECDSA P-256 signature, fixed r||s.
+    pub const SIGNATURE_LEN: usize = 64;
+
+    #[derive(Debug, Clone, Eq, PartialEq)]
+    pub struct Frame {
+        pub kind: u8,
+        pub session_id: [u8; 16],
+        pub generation: u64,
+        pub public_key: Vec<u8>,
+        /// ACCEPT only: device-key signature over [`transcript`].
+        pub signature: Vec<u8>,
+    }
+
+    /// The exact bytes the agent signs and the controller verifies.
+    pub fn transcript(
+        session_id: &[u8; 16],
+        generation: u64,
+        controller_public_key: &[u8],
+        agent_public_key: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + 16 + 8 + 64);
+        out.extend_from_slice(b"qfcore-transparent-relay/key-exchange/v1");
+        out.extend_from_slice(session_id);
+        out.extend_from_slice(&generation.to_be_bytes());
+        out.extend_from_slice(controller_public_key);
+        out.extend_from_slice(agent_public_key);
+        out
+    }
+
+    pub fn encode(frame: &Frame) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            4 + 1 + 1 + 16 + 8 + 1 + frame.public_key.len() + 1 + frame.signature.len(),
+        );
+        out.extend_from_slice(MAGIC);
+        out.push(VERSION);
+        out.push(frame.kind);
+        out.extend_from_slice(&frame.session_id);
+        out.extend_from_slice(&frame.generation.to_be_bytes());
+        out.push(frame.public_key.len() as u8);
+        out.extend_from_slice(&frame.public_key);
+        out.push(frame.signature.len() as u8);
+        out.extend_from_slice(&frame.signature);
+        out
+    }
+
+    /// Strict decode: exact lengths, known kind, key/signature
+    /// shapes per kind. Anything else is refused, never guessed.
+    pub fn decode(bytes: &[u8]) -> Option<Frame> {
+        if bytes.len() < 4 + 1 + 1 + 16 + 8 + 1 + 1 || &bytes[..4] != MAGIC || bytes[4] != VERSION {
+            return None;
+        }
+        let kind = bytes[5];
+        if !(OFFER..=ACK).contains(&kind) {
+            return None;
+        }
+        let session_id: [u8; 16] = bytes[6..22].try_into().ok()?;
+        let generation = u64::from_be_bytes(bytes[22..30].try_into().ok()?);
+        let key_len = bytes[30] as usize;
+        let key_end = 31 + key_len;
+        if bytes.len() < key_end + 1 {
+            return None;
+        }
+        let public_key = bytes[31..key_end].to_vec();
+        let sig_len = bytes[key_end] as usize;
+        if bytes.len() != key_end + 1 + sig_len {
+            return None;
+        }
+        let signature = bytes[key_end + 1..].to_vec();
+        let shape_ok = match kind {
+            OFFER | ACCEPT => key_len == PUBLIC_KEY_LEN,
+            _ => key_len == 0,
+        } && match kind {
+            ACCEPT => sig_len == SIGNATURE_LEN,
+            _ => sig_len == 0,
+        };
+        if !shape_ok {
+            return None;
+        }
+        Some(Frame {
+            kind,
+            session_id,
+            generation,
+            public_key,
+            signature,
+        })
     }
 }
