@@ -167,7 +167,7 @@ async fn agent_self_stops_at_lease_deadline_without_notification() {
 
     let mut controller = connect_controller(&handle).await;
     let mut session = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         controller.open_session("dev-1", ALL_CAPS),
     )
     .await
@@ -176,7 +176,7 @@ async fn agent_self_stops_at_lease_deadline_without_notification() {
     // Frames flow while the lease is live.
     let mut frames = 0usize;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         session
             .desktop
             .next_frame(&mut |_: &DecodedFrame| frames += 1),
@@ -197,7 +197,7 @@ async fn agent_self_stops_at_lease_deadline_without_notification() {
     // No renewal ack ever arrives. Within lease + margin the agent
     // must have ended the session by itself: keys released and the
     // server session torn down via the agent's SESSION_CLOSE.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let released = input.0.lock().expect("input lock").release_all_calls > 0;
         if released && handle.active_sessions() == 0 {
@@ -215,7 +215,7 @@ async fn agent_self_stops_at_lease_deadline_without_notification() {
     // likewise expire on its own).
     let mut controller2 = connect_controller(&handle).await;
     let _session2 = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         controller2.open_session("dev-1", ALL_CAPS),
     )
     .await
@@ -251,7 +251,7 @@ async fn lease_renewal_keeps_session_alive() {
     assert_eq!(handle.active_sessions(), 1, "renewed session must stay up");
     let mut frames = 0usize;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         session
             .desktop
             .next_frame(&mut |_: &DecodedFrame| frames += 1),

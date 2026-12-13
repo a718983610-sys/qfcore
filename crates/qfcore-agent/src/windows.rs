@@ -165,13 +165,15 @@ struct IDXGIOutputVtbl {
     GetDesc: unsafe extern "system" fn(*mut c_void, *mut DXGI_OUTPUT_DESC) -> HRESULT,
 }
 
-// IDXGIOutput1: IDXGIOutput(11 more slots after GetDesc) +
-// GetDisplayModeList1, FindClosestMatchingMode1,
-// GetDisplaySurfaceData1, DuplicateOutput.
+// IDXGIOutput1: IDXGIOutput is 20 slots total (IUnknown 3 +
+// IDXGIObject 4 + 13 output methods); then GetDisplayModeList1,
+// FindClosestMatchingMode1, GetDisplaySurfaceData1,
+// DuplicateOutput at slot 23. Real-machine verified 2026-12-13:
+// 15 slots called the wrong method (HRESULT 0x887a0001).
 #[repr(C)]
 struct IDXGIOutput1Vtbl {
     base: IUnknownVtbl,
-    _slots: [ComFn; 15],
+    _slots: [ComFn; 20],
     DuplicateOutput:
         unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
 }

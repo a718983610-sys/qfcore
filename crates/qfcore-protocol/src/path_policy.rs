@@ -250,7 +250,6 @@ pub fn identity_of(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
         // std exposes volume serial + file index only via unstable
         // APIs; identity for open handles comes from
         // GetFileInformationByHandle (see handle_identity). A bare
