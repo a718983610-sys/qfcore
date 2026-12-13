@@ -5,27 +5,15 @@
 目标产品：QFRemote 4.0 的候选内核（是否集成由质量门禁决定）  
 运行环境：**本地离线实验室优先**，不触及 QFRemote 正式安装包、服务端与生产数据库。
 
-## 第一天怎么运行（Windows PowerShell）
+## 从这里开始
 
-1. 安装 Git、Python 3.11+、Rust stable（rustup）；Windows 建议安装 Visual Studio C++ Build Tools / Rust MSVC 所需工具链。请使用可信官方渠道。
-2. 把整个 `qfcore` 文件夹解压到 `D:\QFProjects\qfcore`，不要覆盖 `qfremote-app`。
-3. 在 PowerShell 运行：
+| 想做什么 | 读哪一份 |
+|---|---|
+| 第一次运行、不接真实设备，了解界面之外的状态含义 | [用户手册：本地模拟器](docs/handbook/user.md) |
+| 准备隔离环境、核对构建身份、为交接留证 | [部署手册：候选实验环境](docs/handbook/deployment.md) |
+| 构建失败、断连、检查结果或产物身份不一致 | [故障排查](docs/handbook/troubleshooting.md) |
 
-```powershell
-Set-Location D:\QFProjects\qfcore
-py .\scripts\verify_layout.py
-cargo fmt --all
-cargo fmt --all -- --check
-cargo test --workspace
-cargo run -p qfcore-sim
-git init -b main
-git add .
-git commit -m "chore: bootstrap QFCore Lab foundation"
-```
-
-`qfcore-sim` 仅演示**内存中的会话状态流转**。它没有监听端口、没有设备控制权限、没有截图、没有密钥或真实用户身份验证；不能将它当成远控系统。
-
-> 这一份起点是代码和设计脚手架，不是可用的独立远控内核。由于当前制作环境没有 Rust 编译器，Rust 代码需要在安装 Rust 的开发机上执行上面的 cargo 检验。
+内核已有组件接线；本地模拟器只演示内存状态机，并不是可安装的 QFRemote 成品。不要在现有仓库里重新初始化 Git 或改写主分支。
 
 ## 开发禁令
 
