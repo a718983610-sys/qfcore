@@ -18,6 +18,7 @@ pub mod codec;
 pub mod error;
 pub mod files;
 pub mod input;
+pub mod key_store;
 pub mod media_pipeline;
 pub mod platform;
 pub mod privacy;
