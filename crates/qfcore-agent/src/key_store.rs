@@ -186,8 +186,10 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     fn temp_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "qfcore-agent-keystore-{}-{}",
