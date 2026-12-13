@@ -875,11 +875,14 @@ pub fn read_entry(r: &mut Reader) -> WireResult<RemoteEntry> {
     })
 }
 
-pub fn error_message(code: &str, detail: &str, retryable: bool) -> Vec<u8> {
+/// Encode an ERROR frame. `retryable` is derived from the single
+/// registry table (spider audit B-03) — callers cannot supply a
+/// flag that disagrees with the receiver's recomputation.
+pub fn error_message(code: &str, detail: &str) -> Vec<u8> {
     let mut w = Writer::new(msg::ERROR);
     w.str(code);
     w.str(detail);
-    w.bool(retryable);
+    w.bool(qfcore_protocol::contract::wire_error_retryable(code).unwrap_or(false));
     w.finish()
 }
 
@@ -905,6 +908,25 @@ pub fn message_type(payload: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_message_retryable_comes_from_registry() {
+        // B-03: no caller-supplied flag; registry decides.
+        for (code, expected) in [
+            ("FRAME_TIMEOUT", true),
+            ("POLICY_DENIED", false),
+            ("X", false),
+        ] {
+            let bytes = error_message(code, "detail");
+            let (kind, mut r) = Reader::new(&bytes).unwrap();
+            assert_eq!(kind, msg::ERROR);
+            assert_eq!(
+                read_error(&mut r).unwrap(),
+                (code.to_string(), "detail".to_string(), expected)
+            );
+            r.finish().unwrap();
+        }
+    }
 
     #[test]
     fn register_and_offer_round_trip() {

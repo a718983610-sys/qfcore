@@ -166,23 +166,81 @@ impl QuicEndpoint {
         }
     }
 
-    /// Wait for the next incoming connection.
+    /// Wait for the next incoming connection attempt WITHOUT
+    /// awaiting its handshake (C-02, spider audit 2026-12-13).
     ///
-    /// Returns `None` when the endpoint is closed. The returned future
-    /// resolves to the established connection (handshake done).
-    pub async fn accept(&self) -> Option<Result<QuicConnection, TransportError>> {
+    /// Returns as soon as the first packet of a new connection
+    /// arrives; the handshake completes only when the caller
+    /// drives [`QuicConnecting::establish`], normally in a spawned
+    /// task holding a connection permit. A half-open connection
+    /// (peer sent Initial, then went silent) therefore occupies
+    /// only its own task/permit and can never block acceptance of
+    /// later connections. Returns `None` when the endpoint closes.
+    pub async fn accept_incoming(&self) -> Option<QuicConnecting> {
         let incoming = self.inner.accept().await?;
-        Some(
-            incoming
-                .await
-                .map_err(TransportError::Connection)
-                .map(QuicConnection::from),
-        )
+        Some(QuicConnecting { inner: incoming })
+    }
+
+    /// Wait for the next incoming connection and its handshake.
+    ///
+    /// Returns `None` when the endpoint is closed. Serial: while
+    /// one handshake is pending no later connection is accepted,
+    /// so servers must use [`QuicEndpoint::accept_incoming`] and
+    /// spawn per-connection handshake tasks instead (C-02). Kept
+    /// for single-connection callers and tests.
+    pub async fn accept(&self) -> Option<Result<QuicConnection, TransportError>> {
+        let connecting = self.accept_incoming().await?;
+        Some(connecting.establish(crate::DEFAULT_HANDSHAKE_TIMEOUT).await)
     }
 
     /// Close the endpoint's UDP socket.
     pub fn close(&self) {
         self.inner
             .close(quinn::VarInt::from_u32(0), b"endpoint closed");
+    }
+}
+
+/// One incoming connection whose handshake has not completed yet.
+///
+/// Drive it with [`QuicConnecting::establish`] (with a deadline so
+/// a silent peer cannot pin the task forever), or drop it to
+/// refuse the connection (e.g. at connection-permit capacity).
+pub struct QuicConnecting {
+    inner: quinn::Incoming,
+}
+
+impl QuicConnecting {
+    /// Peer address of the incoming connection attempt.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.inner.remote_address()
+    }
+
+    /// Refuse the connection attempt (at capacity): the peer is
+    /// told promptly instead of timing out.
+    pub fn refuse(self) {
+        self.inner.refuse();
+    }
+
+    /// Complete the TLS handshake, bounded by `handshake_timeout`.
+    pub async fn establish(
+        self,
+        handshake_timeout: Duration,
+    ) -> Result<QuicConnection, TransportError> {
+        let connecting = self.inner.accept().map_err(TransportError::Connection)?;
+        match tokio::time::timeout(handshake_timeout, connecting).await {
+            Ok(Ok(connection)) => Ok(QuicConnection::from(connection)),
+            Ok(Err(e)) => Err(TransportError::Connection(e)),
+            Err(_) => Err(TransportError::HandshakeTimeout {
+                after: handshake_timeout,
+            }),
+        }
+    }
+}
+
+impl fmt::Debug for QuicConnecting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicConnecting")
+            .field("remote_address", &self.remote_address())
+            .finish()
     }
 }

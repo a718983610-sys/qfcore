@@ -379,6 +379,19 @@ pub const PRODUCT_EXTENSION_ERROR_CODES: &[&str] = &[
     "AGENT_REJECTED",
     "REVOKED",
     "REGISTRATION_DENIED",
+    // Server matchmaking outcomes (spider audit B-02: these were
+    // sent on the wire but missing from the catalog/whitelist, so
+    // the controller collapsed them into POLICY_DENIED).
+    "TIMEOUT",
+    "TRANSPORT",
+    "CONFIG",
+    // Controller-local report of a SESSION_CLOSED frame; registered
+    // so it is not collapsed into POLICY_DENIED either.
+    "SESSION_CLOSED",
+    // Local-failure marker (file I/O, capture/encode, server
+    // config): sent only when no §8 meaning exists, registered so
+    // receivers surface it as-is instead of collapsing it.
+    "ERROR_CODE_UNSPECIFIED",
     "CLIPBOARD_FORMAT_UNSUPPORTED",
     "CLIPBOARD_UNAVAILABLE",
     "AUDIO_FORMAT_UNSUPPORTED",
@@ -952,6 +965,36 @@ mod tests {
         let codes = error_code_catalog();
         assert!(codes.contains(&"MALFORMED_FRAME"));
         assert!(codes.contains(&"ACCOUNT_AUTHORITY_UNPROVISIONED"));
+        // B-02: server matchmaking codes are registered, not
+        // collapsed into POLICY_DENIED by receivers.
+        for code in ["TIMEOUT", "TRANSPORT", "CONFIG", "SESSION_CLOSED"] {
+            assert!(codes.contains(&code), "{code} must be catalogued");
+        }
+        // B-03: every catalogued code has exactly one retryability
+        // verdict in the single registry table, and §8 codes agree
+        // with the frozen §8 table.
+        for code in &codes {
+            assert!(
+                crate::contract::wire_error_retryable(code).is_some(),
+                "{code} missing from wire_error_retryable"
+            );
+        }
+        for code in crate::contract::REQUIRED_ERROR_CODES {
+            assert_eq!(
+                crate::contract::wire_error_retryable(code),
+                crate::contract::error_retryable(code),
+                "{code} retryability must match §8"
+            );
+        }
+        assert_eq!(
+            crate::contract::wire_error_retryable("NOT_A_REAL_CODE"),
+            None
+        );
+        assert_eq!(
+            crate::contract::wire_error_retryable("INPUT_UNCONFIRMED"),
+            Some(false),
+            "unconfirmed input must never auto-retry"
+        );
         assert_eq!(
             UnprovisionedAccountAuthority
                 .authorize_account("acct-1")

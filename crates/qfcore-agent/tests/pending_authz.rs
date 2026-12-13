@@ -376,3 +376,54 @@ async fn queued_requests_fail_closed_when_handshake_fails() {
     let (code, _, _) = qfcore_session::wire::read_error(&mut reader).expect("error body");
     assert_eq!(code, "UNAUTHORIZED");
 }
+
+#[tokio::test]
+async fn unknown_control_frame_is_terminal_protocol_violation() {
+    // B-04: a QFCT type with no business on the agent control
+    // channel (LIST_REQ is controller->server) must not be
+    // silently ignored while the agent runs on: explicit
+    // MALFORMED_FRAME error, then the connection ends.
+    let mut peer = start_agent("violation").await;
+    peer.control_send
+        .send_qfct(Writer::new(msg::LIST_REQ).finish())
+        .await
+        .expect("unknown control frame");
+
+    // Skip heartbeats until the terminal ERROR arrives.
+    let payload = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), peer.control_recv.recv())
+            .await
+            .expect("control recv timeout")
+            .expect("control recv")
+            .expect("control open until violation error");
+        let (kind, _) = Reader::new(&message.payload).expect("qfct");
+        if kind == msg::ERROR {
+            break message.payload;
+        }
+        assert_eq!(kind, msg::HEARTBEAT, "only heartbeats may precede");
+    };
+    let (_, mut reader) = Reader::new(&payload).expect("qfct");
+    let (code, _, retryable) = qfcore_session::wire::read_error(&mut reader).expect("error body");
+    assert_eq!(code, "MALFORMED_FRAME");
+    assert!(!retryable);
+
+    // The agent connection is terminated: no further heartbeats,
+    // the control channel closes.
+    let after = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match peer.control_recv.recv().await {
+                Ok(Some(message)) => {
+                    let (kind, _) = Reader::new(&message.payload).expect("qfct");
+                    assert_ne!(
+                        kind,
+                        msg::HEARTBEAT,
+                        "agent must not keep running after a protocol violation"
+                    );
+                }
+                _ => break,
+            }
+        }
+    })
+    .await;
+    assert!(after.is_ok(), "control channel must close after violation");
+}
