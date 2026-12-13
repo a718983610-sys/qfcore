@@ -172,6 +172,19 @@ impl ChannelKind {
         }
     }
 
+    /// Default sender-queue byte cap for this channel (C-03):
+    /// item-count caps alone let 64 x 1 MiB envelopes queue per
+    /// channel. Reliable channels backpressure on bytes, desktop
+    /// drops oldest on bytes. See `qfcore_protocol::budget`.
+    pub const fn default_queue_max_bytes(self) -> usize {
+        match self {
+            ChannelKind::Control => qfcore_protocol::budget::CONTROL_QUEUE_MAX_BYTES,
+            ChannelKind::Desktop => qfcore_protocol::budget::DESKTOP_QUEUE_MAX_BYTES,
+            ChannelKind::Input => qfcore_protocol::budget::INPUT_QUEUE_MAX_BYTES,
+            ChannelKind::File => qfcore_protocol::budget::FILE_QUEUE_MAX_BYTES,
+        }
+    }
+
     const fn index(self) -> usize {
         self as usize
     }
@@ -758,6 +771,8 @@ struct Queued {
 #[derive(Default)]
 struct QueueState {
     items: VecDeque<Queued>,
+    /// Sum of queued payload bytes (C-03 byte cap accounting).
+    queued_bytes: usize,
     /// Last admitted sequence. Assigned under the queue lock so a
     /// cancelled/backpressured send never consumes a wire sequence.
     last_seq: u64,
@@ -779,20 +794,37 @@ struct QueueState {
 struct BoundedQueue {
     state: Mutex<QueueState>,
     capacity: usize,
+    /// Byte cap on queued payloads (C-03). A single item larger
+    /// than this is admitted into an empty queue only, so no
+    /// legal (<= envelope cap) message can deadlock.
+    max_bytes: usize,
     not_empty: Notify,
     not_full: Notify,
     written: Notify,
 }
 
 impl BoundedQueue {
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
+        Self::with_byte_cap(capacity, usize::MAX)
+    }
+
+    fn with_byte_cap(capacity: usize, max_bytes: usize) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
             capacity,
+            max_bytes: max_bytes.max(1),
             not_empty: Notify::new(),
             not_full: Notify::new(),
             written: Notify::new(),
         }
+    }
+
+    /// Would `item_bytes` fit the item+byte caps right now?
+    fn fits(&self, state: &QueueState, item_bytes: usize) -> bool {
+        state.items.len() < self.capacity
+            && (state.items.is_empty()
+                || state.queued_bytes.saturating_add(item_bytes) <= self.max_bytes)
     }
 
     fn len(&self) -> usize {
@@ -810,10 +842,11 @@ impl BoundedQueue {
                 if state.closed || state.aborted {
                     return Err(());
                 }
-                if state.items.len() < self.capacity {
+                if self.fits(&state, item.payload.len()) {
                     let seq = state.last_seq.checked_add(1).ok_or(())?;
                     item.seq = seq;
                     state.last_seq = seq;
+                    state.queued_bytes += item.payload.len();
                     state.items.push_back(item);
                     drop(state);
                     self.not_empty.notify_waiters();
@@ -840,12 +873,15 @@ impl BoundedQueue {
         item.seq = seq;
         state.last_seq = seq;
         let mut dropped = 0;
-        while state.items.len() >= self.capacity {
-            if let Some(old) = state.items.pop_front() {
-                state.dropped_upto = state.dropped_upto.max(old.seq);
-            }
+        while !self.fits(&state, item.payload.len()) {
+            let Some(old) = state.items.pop_front() else {
+                break;
+            };
+            state.queued_bytes -= old.payload.len();
+            state.dropped_upto = state.dropped_upto.max(old.seq);
             dropped += 1;
         }
+        state.queued_bytes += item.payload.len();
         state.items.push_back(item);
         drop(state);
         self.not_empty.notify_waiters();
@@ -863,6 +899,7 @@ impl BoundedQueue {
             {
                 let mut state = self.state.lock().expect("queue lock");
                 if let Some(item) = state.items.pop_front() {
+                    state.queued_bytes -= item.payload.len();
                     drop(state);
                     self.not_full.notify_waiters();
                     return Some(item);
@@ -895,6 +932,7 @@ impl BoundedQueue {
                 state.dropped_upto = state.dropped_upto.max(last.seq);
             }
             state.items.clear();
+            state.queued_bytes = 0;
         }
         drop(state);
         self.not_empty.notify_waiters();
@@ -1146,6 +1184,7 @@ impl ChannelSender {
             state.dropped_upto = state.dropped_upto.max(last.seq);
         }
         state.items.clear();
+        state.queued_bytes = 0;
         drop(state);
         self.queue.not_full.notify_waiters();
         self.queue.written.notify_waiters();
@@ -1160,6 +1199,13 @@ impl ChannelSender {
     /// Messages currently queued unwritten.
     pub fn queued_len(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Payload bytes currently queued unwritten (C-03: never
+    /// exceeds the channel byte cap by more than one maximum
+    /// item admitted into an empty queue).
+    pub fn queued_bytes(&self) -> usize {
+        self.queue.state.lock().expect("queue lock").queued_bytes
     }
 
     pub fn stats(&self) -> ChannelStatsSnapshot {
@@ -1639,7 +1685,10 @@ impl Session {
             let kind = ChannelKind::ALL[index];
             let (send_stream, recv_stream) = slot.expect("all four channels classified");
             let stats = Arc::new(ChannelStats::default());
-            let queue = Arc::new(BoundedQueue::new(config.capacity_for(kind)));
+            let queue = Arc::new(BoundedQueue::with_byte_cap(
+                config.capacity_for(kind),
+                kind.default_queue_max_bytes(),
+            ));
             queues.push(Arc::clone(&queue));
             let cipher: CipherSlot = Arc::new(Mutex::new(None));
             senders.push(ChannelSender {
@@ -2397,6 +2446,65 @@ mod tests {
         assert_eq!(queue.pop().await.expect("pop").seq, 1);
         waiter.await.expect("join").expect("push after space");
         assert_eq!(queue.pop().await.expect("pop").seq, 2);
+    }
+
+    #[tokio::test]
+    async fn queue_byte_cap_bounds_memory_c03() {
+        // C-03: item-count cap (64) alone would queue 64 x 1 MiB.
+        // The byte cap backpressures reliable channels and drops
+        // oldest on the lossy channel, regardless of item count.
+        let item = |n: usize| Queued {
+            tag: 1,
+            seq: 0,
+            payload: vec![0; n],
+        };
+        // Reliable: 4 x 256 KiB fit a 1 MiB byte cap; the 5th waits
+        // even though the item cap is 64.
+        let queue = Arc::new(BoundedQueue::with_byte_cap(64, 1024 * 1024));
+        for _ in 0..4 {
+            queue.push_reliable(item(256 * 1024)).await.expect("fits");
+        }
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.push_reliable(item(256 * 1024)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "byte cap must backpressure");
+        assert_eq!(queue.pop().await.expect("pop").payload.len(), 256 * 1024);
+        waiter.await.expect("join").expect("push after drain");
+        // Lossy: byte cap drops oldest, newest retained.
+        let queue = BoundedQueue::with_byte_cap(64, 1024 * 1024);
+        for _ in 0..4 {
+            queue.push_lossy(item(256 * 1024)).expect("fits");
+        }
+        let (seq, dropped) = queue.push_lossy(item(256 * 1024)).expect("lossy");
+        assert_eq!((seq, dropped), (5, 1));
+        assert_eq!(queue.len(), 4);
+        // A single item larger than the byte cap is admitted into
+        // an empty queue (no deadlock for legal max-size items),
+        // but a second one backpressures.
+        let queue = Arc::new(BoundedQueue::with_byte_cap(64, 256 * 1024));
+        queue
+            .push_reliable(item(1024 * 1024))
+            .await
+            .expect("empty-queue allowance");
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.push_reliable(item(1)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        queue.pop().await.expect("pop");
+        waiter.await.expect("join").expect("push after drain");
+        // Per-session worst case across the four channels is the
+        // budget constant, not 4 x 64 MiB.
+        // Control items are <=64 KiB so its byte cap binds;
+        // input may hold one 1 MiB item in an empty queue.
+        let worst = ChannelKind::Control.default_queue_max_bytes()
+            + 1024 * 1024
+            + ChannelKind::Desktop.default_queue_max_bytes()
+            + ChannelKind::File.default_queue_max_bytes();
+        assert_eq!(worst, qfcore_protocol::budget::SESSION_QUEUE_BUDGET_BYTES);
     }
 
     fn queued_test_sender(kind: ChannelKind, capacity: usize) -> ChannelSender {

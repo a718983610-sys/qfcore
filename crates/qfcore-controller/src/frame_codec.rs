@@ -12,6 +12,9 @@
 
 use std::collections::HashMap;
 
+use qfcore_protocol::budget::{
+    DECODER_BASELINE_BUDGET_BYTES, MAX_DISPLAY_STREAMS, REASSEMBLER_BUDGET_BYTES,
+};
 use qfcore_protocol::display_compat::DisplayId;
 use qfcore_session::wire::{
     DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_CHUNKS, MAX_DESKTOP_ENCODED_BYTES,
@@ -227,6 +230,8 @@ pub struct FrameDecoder {
     pub frames_decoded: u64,
     pub gaps_detected: u64,
     pub keyframes_decoded: u64,
+    /// Baselines evicted by the global byte budget (C-04).
+    pub baselines_evicted: u64,
 }
 
 impl FrameDecoder {
@@ -247,6 +252,12 @@ impl FrameDecoder {
         self.displays.remove(&display);
     }
 
+    /// Baseline bytes retained across ALL displays (C-04: bounded
+    /// by `DECODER_BASELINE_BUDGET_BYTES`, not 16 x 64 MiB).
+    pub fn retained_baseline_bytes(&self) -> usize {
+        self.displays.values().map(|d| d.prev.len()).sum()
+    }
+
     pub fn decode(&mut self, frame: &EncodedFrame) -> Result<DecodedFrame, ControllerError> {
         if frame.codec != CODEC_XOR_RLE {
             return Err(ControllerError::decode(format!(
@@ -258,7 +269,8 @@ impl FrameDecoder {
         // Peer-controlled display ids (P1-11): cap decoder states
         // like the chunk partials cap (16); each holds a full
         // baseline frame.
-        if !self.displays.contains_key(&frame.display) && self.displays.len() >= 16 {
+        if !self.displays.contains_key(&frame.display) && self.displays.len() >= MAX_DISPLAY_STREAMS
+        {
             return Err(ControllerError::decode("too many display streams"));
         }
         let state = self.displays.entry(frame.display).or_default();
@@ -293,6 +305,26 @@ impl FrameDecoder {
             }
             state.prev.iter().zip(&xor).map(|(a, b)| a ^ b).collect()
         };
+        // C-04 global cap: storing this baseline must not push
+        // retained baselines over budget, however many displays
+        // the peer claims. Evict other displays' baselines (they
+        // re-keyframe on their next frame); never refuse the
+        // frame just decoded. One maximum frame always fits.
+        let replaced = state.prev.len();
+        while self.retained_baseline_bytes() - replaced + bgra.len() > DECODER_BASELINE_BUDGET_BYTES
+        {
+            let Some(victim) = self
+                .displays
+                .keys()
+                .copied()
+                .find(|id| *id != frame.display)
+            else {
+                break;
+            };
+            self.displays.remove(&victim);
+            self.baselines_evicted += 1;
+        }
+        let state = self.displays.entry(frame.display).or_default();
         state.prev = bgra.clone();
         state.width = frame.width;
         state.height = frame.height;
@@ -368,6 +400,12 @@ impl FrameReassembler {
         self.partials.remove(&display);
     }
 
+    /// Partial-frame bytes retained across ALL displays (C-04:
+    /// bounded by `REASSEMBLER_BUDGET_BYTES`, not 16 x 72 MiB).
+    pub fn retained_bytes(&self) -> usize {
+        self.partials.values().map(|p| p.received_bytes).sum()
+    }
+
     /// Feed one chunk. `Ok(Some(frame))` when the frame completes,
     /// `Ok(None)` while more chunks are needed. A chunk whose seq
     /// supersedes an incomplete frame abandons that frame and
@@ -437,8 +475,36 @@ impl FrameReassembler {
             }
             None => {}
         }
-        if !self.partials.contains_key(&chunk.display) && self.partials.len() >= 16 {
+        if !self.partials.contains_key(&chunk.display) && self.partials.len() >= MAX_DISPLAY_STREAMS
+        {
             return Err(ControllerError::decode("too many partial display frames"));
+        }
+        // C-04 global cap: evict other displays' partials
+        // (counted abandoned; caller re-keyframes them) rather
+        // than retain 16 x 72 MiB. A duplicate chunk adds no
+        // bytes and needs no eviction.
+        let already = self
+            .partials
+            .get(&chunk.display)
+            .is_some_and(|p| p.chunks.get(index).is_some_and(|c| c.is_some()));
+        if !already {
+            while self.retained_bytes() + chunk.payload.len() > REASSEMBLER_BUDGET_BYTES {
+                let Some(victim) = self
+                    .partials
+                    .keys()
+                    .copied()
+                    .find(|id| *id != chunk.display)
+                else {
+                    break;
+                };
+                self.partials.remove(&victim);
+                self.frames_abandoned += 1;
+            }
+            if self.retained_bytes() + chunk.payload.len() > REASSEMBLER_BUDGET_BYTES {
+                return Err(ControllerError::decode(
+                    "partial frame bytes over global media budget",
+                ));
+            }
         }
         let partial = self
             .partials
@@ -566,6 +632,65 @@ mod tests {
         assert!(dec
             .decode(&encode_delta(DisplayId(2), 1, 0, 32, 32, &b, &b).unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn decoder_baselines_globally_capped_c04() {
+        // C-04: 16 displays x 64 MiB baselines was ~1 GiB. Feed
+        // 16 MiB keyframes (2048x2048) on many displays: retained
+        // baselines must stay within the global budget, evicting
+        // other displays instead of growing without bound.
+        let (w, h) = (2048u32, 2048u32);
+        let bgra = vec![0u8; (w * h * 4) as usize];
+        let mut dec = FrameDecoder::new();
+        for id in 0..16u32 {
+            let frame = encode_keyframe(DisplayId(id), 0, w, h, &bgra).unwrap();
+            dec.decode(&frame).unwrap();
+            assert!(
+                dec.retained_baseline_bytes() <= DECODER_BASELINE_BUDGET_BYTES,
+                "retained {} over budget after display {id}",
+                dec.retained_baseline_bytes()
+            );
+        }
+        assert!(dec.baselines_evicted > 0, "eviction must engage");
+        // The most recent display still decodes deltas.
+        let delta = encode_delta(DisplayId(15), 1, 0, w, h, &bgra, &bgra).unwrap();
+        assert!(dec.decode(&delta).is_ok());
+    }
+
+    #[test]
+    fn reassembler_partials_globally_capped_c04() {
+        // C-04: 16 partials x 72 MiB was >1 GiB. Each display
+        // declares a 72 MiB frame and sends 65 full chunks
+        // (~32.5 MiB); retained bytes must stay within budget by
+        // evicting other displays' partials.
+        let total = MAX_DESKTOP_ENCODED_BYTES;
+        let count = total.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES) as u16;
+        let mut re = FrameReassembler::new();
+        for id in 0..4u32 {
+            for index in 0..65u16 {
+                let chunk = FrameChunk {
+                    display: DisplayId(id),
+                    seq: 0,
+                    width: 64,
+                    height: 48,
+                    keyframe: true,
+                    base_seq: None,
+                    codec: CODEC_XOR_RLE,
+                    chunk_index: index,
+                    chunk_count: count,
+                    total_payload_len: total as u32,
+                    payload: vec![0u8; DESKTOP_CHUNK_DATA_MAX_BYTES],
+                };
+                assert!(re.push(chunk).unwrap().is_none());
+                assert!(
+                    re.retained_bytes() <= REASSEMBLER_BUDGET_BYTES,
+                    "retained {} over budget",
+                    re.retained_bytes()
+                );
+            }
+        }
+        assert!(re.frames_abandoned > 0, "eviction must engage");
     }
 
     #[test]

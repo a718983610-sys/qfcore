@@ -61,6 +61,29 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `docs/TRANSPORT-RELAY-CONTRACT-v1.md` §五 X-12.
 pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
+// --- QUIC resource limits (C-01, spider audit 2026-12-13) ---
+// quinn defaults (100 bidi streams, multi-MiB stream windows,
+// 100 MiB-class send window) let one connection pin ~245 MiB.
+// The session layer uses exactly four bidi streams (control /
+// desktop / input / file), no uni streams and no datagrams, and
+// every wire frame is <= 1 MiB, so the limits below are aligned
+// to that shape with headroom for one maximum envelope per
+// stream. Worst-case QUIC buffering per connection is then
+// receive_window + send_window = 4 MiB. These values mirror
+// `qfcore_protocol::budget::QUIC_*` (this crate is deliberately
+// decoupled from the protocol crate); a session-crate
+// consistency test pins the two declarations equal.
+/// Concurrent bidi streams: the four logical channels, no more.
+pub const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u64 = 4;
+/// Per-stream receive window: one maximum wire frame.
+pub const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Connection receive window across all four streams.
+pub const QUIC_RECEIVE_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+/// Connection send window: bytes retained from application writes.
+pub const QUIC_SEND_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+/// Out-of-order crypto (handshake) data buffered per connection.
+pub const QUIC_CRYPTO_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Build a [`quinn::TransportConfig`] with the requested idle timeout.
 ///
 /// `None` uses [`DEFAULT_MAX_IDLE_TIMEOUT`] (15 s, X-12); tests pass
@@ -73,6 +96,25 @@ pub(crate) fn transport_config(
     let idle = quinn::IdleTimeout::try_from(timeout)
         .map_err(|_| TransportError::InvalidValue("idle timeout does not fit in a QUIC varint"))?;
     config.max_idle_timeout(Some(idle));
+    // C-01: bound streams/windows to the four-channel shape.
+    config.max_concurrent_bidi_streams(
+        quinn::VarInt::from_u64(QUIC_MAX_CONCURRENT_BIDI_STREAMS)
+            .map_err(|_| TransportError::InvalidValue("bidi stream limit does not fit varint"))?,
+    );
+    config.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    config.stream_receive_window(
+        quinn::VarInt::from_u64(QUIC_STREAM_RECEIVE_WINDOW_BYTES)
+            .map_err(|_| TransportError::InvalidValue("stream window does not fit varint"))?,
+    );
+    config.receive_window(
+        quinn::VarInt::from_u64(QUIC_RECEIVE_WINDOW_BYTES)
+            .map_err(|_| TransportError::InvalidValue("receive window does not fit varint"))?,
+    );
+    config.send_window(QUIC_SEND_WINDOW_BYTES);
+    config.crypto_buffer_size(QUIC_CRYPTO_BUFFER_BYTES);
+    // No datagrams anywhere in the protocol: refuse to buffer any.
+    config.datagram_receive_buffer_size(None);
+    config.datagram_send_buffer_size(0);
     Ok(Arc::new(config))
 }
 
@@ -249,6 +291,23 @@ mod tests {
         // actually wired lives in tests/s04_quic_handshake.rs
         // (s04_q14_default_idle_timeout_is_15s); this pins the number.
         assert_eq!(DEFAULT_MAX_IDLE_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn transport_config_bounds_streams_and_windows_c01() {
+        // C-01 regression: the config actually built carries the
+        // four-channel limits (not quinn's ~245 MiB defaults).
+        // TransportConfig fields are crate-private in quinn-proto,
+        // so pin the source constants the builder applies and the
+        // resulting per-connection worst case.
+        assert_eq!(QUIC_MAX_CONCURRENT_BIDI_STREAMS, 4);
+        assert!(QUIC_STREAM_RECEIVE_WINDOW_BYTES >= 1024 * 1024);
+        assert!(
+            QUIC_RECEIVE_WINDOW_BYTES + QUIC_SEND_WINDOW_BYTES <= 8 * 1024 * 1024,
+            "per-connection QUIC buffering must stay single-digit MiB"
+        );
+        assert!(transport_config(None).is_ok());
+        assert!(transport_config(Some(Duration::from_secs(1))).is_ok());
     }
 
     #[test]

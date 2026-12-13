@@ -96,7 +96,7 @@ mod stream;
 mod tls;
 
 pub use connection::QuicConnection;
-pub use endpoint::{QuicEndpoint, ZeroRttOutcome};
+pub use endpoint::{QuicConnecting, QuicEndpoint, ZeroRttOutcome};
 pub use error::TransportError;
 pub use production::{
     CertificateIssuer, CertificatePin, IssuedCertificate, ProductionTls, ProductionTlsConfig,
@@ -106,6 +106,7 @@ pub use stream::{
     QuicRecvStream, QuicSendStream, FRAME_LEN_BYTES, MAX_ENVELOPE_BYTES, MAX_WIRE_FRAME_BYTES,
 };
 pub use tls::{
-    TestTls, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_IDLE_TIMEOUT, TEST_ONLY_ALPN,
-    TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
+    TestTls, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_IDLE_TIMEOUT, QUIC_CRYPTO_BUFFER_BYTES,
+    QUIC_MAX_CONCURRENT_BIDI_STREAMS, QUIC_RECEIVE_WINDOW_BYTES, QUIC_SEND_WINDOW_BYTES,
+    QUIC_STREAM_RECEIVE_WINDOW_BYTES, TEST_ONLY_ALPN, TEST_ONLY_CERT_CN, TEST_ONLY_SERVER_NAME,
 };

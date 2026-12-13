@@ -1160,10 +1160,21 @@ impl DesktopChannel {
     }
 
     fn queue_frame(&mut self, frame: DecodedFrame) {
+        // C-04: count cap (8) x 64 MiB frames was 512 MiB; the
+        // byte cap binds first. Drop oldest until both fit; a
+        // single maximum frame always fits an empty queue.
         const PENDING_FRAME_CAPACITY: usize =
             qfcore_protocol::budget::CONTROLLER_PENDING_FRAME_CAPACITY;
-        if self.pending_frames.len() >= PENDING_FRAME_CAPACITY {
-            self.pending_frames.pop_front();
+        const PENDING_MAX_BYTES: usize =
+            qfcore_protocol::budget::CONTROLLER_PENDING_FRAME_MAX_BYTES;
+        let mut retained: usize = self.pending_frames.iter().map(|f| f.bgra.len()).sum();
+        while !self.pending_frames.is_empty()
+            && (self.pending_frames.len() >= PENDING_FRAME_CAPACITY
+                || retained + frame.bgra.len() > PENDING_MAX_BYTES)
+        {
+            if let Some(old) = self.pending_frames.pop_front() {
+                retained -= old.bgra.len();
+            }
         }
         self.pending_frames.push_back(frame);
     }
