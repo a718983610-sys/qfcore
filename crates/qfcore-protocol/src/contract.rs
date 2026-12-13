@@ -560,6 +560,46 @@ pub fn error_retryable(code: &str) -> Option<bool> {
     }
 }
 
+/// Retryability for every code that may appear on the QFCT wire:
+/// the §8 table above plus the registered QFCT extension codes
+/// (`docs/ERROR-CODE-MAPPING.md`, catalog in
+/// `product::PRODUCT_EXTENSION_ERROR_CODES`). This is the single
+/// source of truth — senders derive the ERROR frame's `retryable`
+/// flag from it and receivers recompute it from the code instead
+/// of trusting the peer's flag, so the three ends cannot disagree
+/// (spider audit B-03). `None` means "not a registered code";
+/// unknown codes are never retryable by default.
+pub fn wire_error_retryable(code: &str) -> Option<bool> {
+    if let Some(retryable) = error_retryable(code) {
+        return Some(retryable);
+    }
+    match code {
+        // Transient matchmaking/transport states: retrying later
+        // (new connection / new session) can succeed.
+        "DEVICE_OFFLINE" | "DEVICE_BUSY" | "TIMEOUT" | "TRANSPORT" | "SESSION_CLOSED" => Some(true),
+        // Registered extensions that a blind retry cannot fix:
+        // identity/policy refusals, unsupported feature/format,
+        // local configuration, and INPUT_UNCONFIRMED (the batch may
+        // already have executed — never auto-retry it).
+        "UNAUTHORIZED"
+        | "AGENT_REJECTED"
+        | "REVOKED"
+        | "REGISTRATION_DENIED"
+        | "CONFIG"
+        | "CLIPBOARD_FORMAT_UNSUPPORTED"
+        | "CLIPBOARD_UNAVAILABLE"
+        | "AUDIO_FORMAT_UNSUPPORTED"
+        | "AUDIO_UNAVAILABLE"
+        | "INPUT_UNCONFIRMED"
+        | "PLATFORM_UNSUPPORTED"
+        | "CONFIG_INVALID"
+        | "ACCOUNT_AUTHORITY_UNPROVISIONED"
+        | "ACCOUNT_SESSION_INVALID"
+        | "ERROR_CODE_UNSPECIFIED" => Some(false),
+        _ => None,
+    }
+}
+
 /// The fourteen mandatory error codes from PROTOCOL-v1 §8
 /// (twelve original + FRAME_TOO_LARGE + MALFORMED_FRAME).
 pub const REQUIRED_ERROR_CODES: [&str; 14] = [

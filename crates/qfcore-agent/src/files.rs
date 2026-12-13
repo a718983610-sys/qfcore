@@ -654,8 +654,13 @@ impl<P: PathPolicy> FileService<P> {
         Ok(data)
     }
 
+    /// Terminal for a download id, success or failure: the id is
+    /// tombstoned (spider audit B-06) so it can never be re-bound
+    /// to a later transfer; a new download mints a fresh id.
     pub fn finish_download(&mut self, transfer_id: [u8; 16]) {
-        self.downloads.remove(&transfer_id);
+        if let Some(state) = self.downloads.remove(&transfer_id) {
+            self.tombstone(transfer_id, state.binding);
+        }
     }
 
     /// Begin or resume an upload. Returns missing chunk indices.
@@ -787,7 +792,14 @@ impl<P: PathPolicy> FileService<P> {
         }
         let mut state = self.uploads.remove(&transfer_id).unwrap();
         match state.receiver.finish() {
-            Ok(digest) => Ok(digest),
+            Ok(digest) => {
+                // Success is terminal too (spider audit B-06):
+                // tombstone the id so a completed transfer can
+                // never be re-presented/resumed under the same id;
+                // re-uploading the same file needs a new id.
+                self.tombstone(transfer_id, state.binding);
+                Ok(digest)
+            }
             Err(e) => {
                 // Terminal failure (object/hash): tombstone the id.
                 self.tombstone(transfer_id, state.binding);
@@ -806,14 +818,13 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     /// Cancel every in-flight transfer (session cleanup): uploads
-    /// have their temp files removed, download sources are dropped.
+    /// have their temp files removed, download sources are dropped,
+    /// and every id is tombstoned (spider audit B-06 — cancel_all
+    /// previously forgot the ids, so they could be re-bound).
     /// Returns how many transfers were cancelled.
     pub fn cancel_all_transfers(&mut self) -> usize {
         let cancelled = self.uploads.len() + self.downloads.len();
-        for (_, mut state) in self.uploads.drain() {
-            state.receiver.cancel();
-        }
-        self.downloads.clear();
+        self.terminate_all();
         cancelled
     }
 

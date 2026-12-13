@@ -915,7 +915,16 @@ where
             .ok_or_else(|| AgentError::State("no input gate".into()))?;
         gate.accept(&input)?;
         let seq = input.input_seq;
-        self.input.inject(&input.event)?;
+        if let Err(e) = self.input.inject(&input.event) {
+            // B-07: an inject failure must not consume the seq —
+            // every pre-gate rejection leaves it retryable, so
+            // roll the gate back and let the same seq retry
+            // instead of desyncing into SEQUENCE_VIOLATION.
+            if let Some(gate) = self.gate.as_mut() {
+                gate.rollback(seq);
+            }
+            return Err(e);
+        }
         if let Some(gate) = self.gate.as_mut() {
             gate.confirm(seq);
         }
@@ -1072,7 +1081,9 @@ async fn send_error(send: &ChannelSender, code: &str, detail: &str) {
     let mut w = Writer::new(msg::ERROR);
     w.str(code);
     w.str(detail);
-    w.bool(false);
+    // B-03: retryable comes from the single registry table, never
+    // a hardcoded flag that can disagree with the receiver.
+    w.bool(qfcore_protocol::contract::wire_error_retryable(code).unwrap_or(false));
     let _ = send_qfct(send, w.finish()).await;
 }
 
@@ -1431,14 +1442,28 @@ where
                 send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
             }
             for message in ready {
-                handle_file_message(
+                if handle_file_message(
                     agent,
                     &mut active,
                     &file_send,
                     &message,
                     started.elapsed().as_millis() as u64,
                 )
-                .await;
+                .await
+                {
+                    // B-04 terminal protocol violation.
+                    end_session_protocol_violation(
+                        agent,
+                        &mut active,
+                        &control_send,
+                        &file_send,
+                        "malformed or unexpected file-channel frame; session terminated",
+                    )
+                    .await;
+                    pending_file.clear();
+                    pending_audio = None;
+                    break;
+                }
             }
         }
 
@@ -1505,15 +1530,43 @@ where
                     }
                     continue;
                 }
+                // B-04: a malformed or unknown control frame is a
+                // terminal protocol violation — end the session
+                // and the agent connection, never silently
+                // continue as if nothing arrived.
                 let Ok((kind, reader)) = Reader::new(&message.payload) else {
-                    continue;
+                    send_error(
+                        &control_send,
+                        "MALFORMED_FRAME",
+                        "malformed control frame; connection terminated",
+                    )
+                    .await;
+                    if active.is_some() {
+                        end_active(agent, &mut active).await;
+                    }
+                    return Err(AgentError::Transport(
+                        "protocol violation: malformed control frame".into(),
+                    ));
                 };
                 match kind {
                     msg::LEASE_RENEW_OK => {
                         let mut reader = reader;
-                        if let (Ok(lease_session), Ok(lease_ms)) =
-                            (reader.fixed::<16>(), reader.u64())
-                        {
+                        let parsed = (reader.fixed::<16>(), reader.u64());
+                        if !matches!(parsed, (Ok(_), Ok(_))) || reader.finish().is_err() {
+                            send_error(
+                                &control_send,
+                                "MALFORMED_FRAME",
+                                "malformed LEASE_RENEW_OK; connection terminated",
+                            )
+                            .await;
+                            if active.is_some() {
+                                end_active(agent, &mut active).await;
+                            }
+                            return Err(AgentError::Transport(
+                                "protocol violation: malformed LEASE_RENEW_OK".into(),
+                            ));
+                        }
+                        if let (Ok(lease_session), Ok(lease_ms)) = parsed {
                             if let Some(session_state) = active.as_mut() {
                                 if session_state.session_id == lease_session {
                                     // Cap at the local maximum: the
@@ -1546,9 +1599,22 @@ where
                         // the session for a recovery offer at
                         // generation+1. Never replay anything.
                         let mut reader = reader;
-                        if let (Ok(lost_id), Ok(lost_gen)) =
-                            (reader.fixed::<16>(), reader.u64())
-                        {
+                        let parsed = (reader.fixed::<16>(), reader.u64());
+                        if !matches!(parsed, (Ok(_), Ok(_))) || reader.finish().is_err() {
+                            send_error(
+                                &control_send,
+                                "MALFORMED_FRAME",
+                                "malformed SESSION_TRANSPORT_LOST; connection terminated",
+                            )
+                            .await;
+                            if active.is_some() {
+                                end_active(agent, &mut active).await;
+                            }
+                            return Err(AgentError::Transport(
+                                "protocol violation: malformed SESSION_TRANSPORT_LOST".into(),
+                            ));
+                        }
+                        if let (Ok(lost_id), Ok(lost_gen)) = parsed {
                             if let Some(session_state) = active.as_mut() {
                                 if session_state.session_id == lost_id
                                     && session_state.generation == lost_gen
@@ -1578,7 +1644,7 @@ where
                         }
                     }
                     msg::SESSION_OFFER => {
-                        handle_offer(
+                        if handle_offer(
                             agent,
                             &identity,
                             &control_send,
@@ -1586,12 +1652,43 @@ where
                             &mut active,
                             started.elapsed().as_millis() as u64,
                         )
-                        .await;
+                        .await
+                        {
+                            send_error(
+                                &control_send,
+                                "MALFORMED_FRAME",
+                                "malformed SESSION_OFFER; connection terminated",
+                            )
+                            .await;
+                            if active.is_some() {
+                                end_active(agent, &mut active).await;
+                            }
+                            return Err(AgentError::Transport(
+                                "protocol violation: malformed SESSION_OFFER".into(),
+                            ));
+                        }
                     }
                     msg::SESSION_CLOSED | msg::SESSION_CLOSE => {
                         end_active(agent, &mut active).await;
                     }
-                    _ => {}
+                    _ => {
+                        // B-04: a known QFCT type that has no
+                        // business on the agent control channel is
+                        // a terminal protocol violation, not a
+                        // silent no-op.
+                        send_error(
+                            &control_send,
+                            "MALFORMED_FRAME",
+                            "unexpected control message type; connection terminated",
+                        )
+                        .await;
+                        if active.is_some() {
+                            end_active(agent, &mut active).await;
+                        }
+                        return Err(AgentError::Transport(format!(
+                            "protocol violation: unexpected control message type {kind}"
+                        )));
+                    }
                 }
             }
             incoming = desktop_recv.recv() => {
@@ -1602,68 +1699,156 @@ where
                         // and stream selection (P1-08, authorized
                         // session only) plus audio start/stop
                         // (P1-07, start queues until authorized).
-                        match message.tag {
-                            t if t == u16::from(msg::KEYFRAME_REQ)
-                                || t == u16::from(msg::SELECT_DISPLAY) =>
-                            {
-                                if active.as_ref().is_some_and(|s| s.authorized) {
-                                    if let Ok((kind, mut reader)) =
-                                        Reader::new(&message.payload)
-                                    {
-                                        match kind {
-                                            msg::KEYFRAME_REQ => {
-                                                if let Ok(display) = reader.u32() {
-                                                    agent.request_keyframe_display(
-                                                        DisplayId(display),
-                                                    );
-                                                }
-                                            }
-                                            msg::SELECT_DISPLAY => {
-                                                if let (Ok(display), Ok(enabled)) =
-                                                    (reader.u32(), reader.bool())
-                                                {
-                                                    let _ = agent.select_display(
-                                                        DisplayId(display),
-                                                        enabled,
-                                                    );
-                                                }
-                                            }
-                                            _ => {}
+                        // B-04: unknown/malformed frames are a
+                        // terminal protocol violation for the
+                        // session, never silently dropped.
+                        let parsed = Reader::new(&message.payload);
+                        match parsed {
+                            Ok((msg::KEYFRAME_REQ, mut reader)) => {
+                                // Two encodings in the wild (D-04):
+                                // {display} and {display,last_good_seq};
+                                // accept exactly those, reject any
+                                // other trailing bytes (B-04).
+                                let parsed = reader.u32().and_then(|d| {
+                                    if reader.finish_ref().is_ok() {
+                                        Ok(d)
+                                    } else {
+                                        reader.u64()?;
+                                        reader.finish().map(|()| d)
+                                    }
+                                });
+                                match parsed {
+                                    Ok(display) => {
+                                        if active
+                                            .as_ref()
+                                            .is_some_and(|s| s.authorized)
+                                        {
+                                            agent.request_keyframe_display(
+                                                DisplayId(display),
+                                            );
                                         }
+                                    }
+                                    Err(_) => {
+                                        end_session_protocol_violation(
+                                            agent,
+                                            &mut active,
+                                            &control_send,
+                                            &desktop_send,
+                                            "malformed KEYFRAME_REQ; session terminated",
+                                        )
+                                        .await;
+                                        pending_file.clear();
+                                        pending_audio = None;
                                     }
                                 }
                             }
-                            t if t == u16::from(msg::AUDIO_START_REQ) => {
+                            Ok((msg::SELECT_DISPLAY, mut reader)) => {
+                                match (reader.u32(), reader.bool(), reader.finish()) {
+                                    (Ok(display), Ok(enabled), Ok(())) => {
+                                        if active
+                                            .as_ref()
+                                            .is_some_and(|s| s.authorized)
+                                        {
+                                            let _ = agent.select_display(
+                                                DisplayId(display),
+                                                enabled,
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        end_session_protocol_violation(
+                                            agent,
+                                            &mut active,
+                                            &control_send,
+                                            &desktop_send,
+                                            "malformed SELECT_DISPLAY; session terminated",
+                                        )
+                                        .await;
+                                        pending_file.clear();
+                                        pending_audio = None;
+                                    }
+                                }
+                            }
+                            Ok((msg::AUDIO_START_REQ, mut reader)) => {
                                 poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
-                                if let Ok((_, mut reader)) = Reader::new(&message.payload) {
-                                    if let Ok(config) = read_audio_config(&mut reader) {
-                                        if reader.finish().is_ok() {
-                                            match active.as_ref() {
-                                                Some(session_state) if session_state.authorized => {
-                                                    let generation = session_state.generation;
-                                                    handle_audio_start(
-                                                        agent,
-                                                        &desktop_send,
-                                                        config,
-                                                        generation,
-                                                        started.elapsed().as_millis() as u64,
-                                                    )
-                                                    .await;
-                                                }
-                                                _ => {
-                                                    pending_audio =
-                                                        Some((config, std::time::Instant::now()));
-                                                }
-                                            }
+                                let config = read_audio_config(&mut reader)
+                                    .ok()
+                                    .filter(|_| reader.finish().is_ok());
+                                match config {
+                                    Some(config) => match active.as_ref() {
+                                        Some(session_state) if session_state.authorized => {
+                                            let generation = session_state.generation;
+                                            handle_audio_start(
+                                                agent,
+                                                &desktop_send,
+                                                config,
+                                                generation,
+                                                started.elapsed().as_millis() as u64,
+                                            )
+                                            .await;
                                         }
+                                        _ => {
+                                            pending_audio =
+                                                Some((config, std::time::Instant::now()));
+                                        }
+                                    },
+                                    None => {
+                                        end_session_protocol_violation(
+                                            agent,
+                                            &mut active,
+                                            &control_send,
+                                            &desktop_send,
+                                            "malformed AUDIO_START_REQ; session terminated",
+                                        )
+                                        .await;
+                                        pending_file.clear();
+                                        pending_audio = None;
                                     }
                                 }
                             }
-                            t if t == u16::from(msg::AUDIO_STOP_REQ) => {
-                                pending_audio = None;
-                                agent.stop_audio();
+                            Ok((msg::AUDIO_STOP_REQ, reader)) => {
+                                if reader.finish().is_ok() {
+                                    pending_audio = None;
+                                    agent.stop_audio();
+                                } else {
+                                    end_session_protocol_violation(
+                                        agent,
+                                        &mut active,
+                                        &control_send,
+                                        &desktop_send,
+                                        "malformed AUDIO_STOP_REQ; session terminated",
+                                    )
+                                    .await;
+                                    pending_file.clear();
+                                    pending_audio = None;
+                                }
                             }
-                            _ => {}
+                            Ok((kind, _)) => {
+                                end_session_protocol_violation(
+                                    agent,
+                                    &mut active,
+                                    &control_send,
+                                    &desktop_send,
+                                    &format!(
+                                        "unexpected desktop message type {kind}; session terminated"
+                                    ),
+                                )
+                                .await;
+                                pending_file.clear();
+                                pending_audio = None;
+                            }
+                            Err(_) => {
+                                end_session_protocol_violation(
+                                    agent,
+                                    &mut active,
+                                    &control_send,
+                                    &desktop_send,
+                                    "malformed desktop frame; session terminated",
+                                )
+                                .await;
+                                pending_file.clear();
+                                pending_audio = None;
+                            }
                         }
                     }
                     _ => {
@@ -1678,7 +1863,19 @@ where
             incoming = input_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        handle_input_message(agent, active.as_ref(), &input_send, &message, started.elapsed().as_millis() as u64).await;
+                        if handle_input_message(agent, active.as_ref(), &input_send, &message, started.elapsed().as_millis() as u64).await {
+                            // B-04 terminal protocol violation.
+                            end_session_protocol_violation(
+                                agent,
+                                &mut active,
+                                &control_send,
+                                &input_send,
+                                "malformed or unexpected input-channel frame; session terminated",
+                            )
+                            .await;
+                            pending_file.clear();
+                            pending_audio = None;
+                        }
                     }
                     _ => {
                         if active.is_some() {
@@ -1694,7 +1891,19 @@ where
                     Ok(Some(message)) => {
                         poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
                         if active.as_ref().is_some_and(|s| s.authorized) {
-                            handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await;
+                            if handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await {
+                                // B-04 terminal protocol violation.
+                                end_session_protocol_violation(
+                                    agent,
+                                    &mut active,
+                                    &control_send,
+                                    &file_send,
+                                    "malformed or unexpected file-channel frame; session terminated",
+                                )
+                                .await;
+                                pending_file.clear();
+                                pending_audio = None;
+                            }
                         } else if pending_file.len() < PENDING_FILE_CAPACITY {
                             // Beat authorization (or even the offer):
                             // queue bounded; drained at the loop top
@@ -2041,6 +2250,8 @@ where
     (inbox_tx, authorized_rx, handshake_done)
 }
 
+/// Returns true on a malformed offer frame (terminal protocol
+/// violation, B-04); false when the offer was handled/refused.
 async fn handle_offer<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     identity: &AgentIdentity,
@@ -2048,7 +2259,8 @@ async fn handle_offer<C, I, E, S, P, B>(
     mut reader: Reader<'_>,
     active: &mut Option<ActiveSession>,
     now_ms: u64,
-) where
+) -> bool
+where
     C: CaptureBackend,
     I: InputBackend,
     E: FrameEncoder + Default,
@@ -2072,7 +2284,7 @@ async fn handle_offer<C, I, E, S, P, B>(
         ))
     })();
     let Ok((session_id, account_id, generation, granted, lock_required)) = parsed else {
-        return;
+        return true;
     };
 
     let reply = |accepted: bool, displays: &[crate::capture::DisplayInfo], detail: &str| {
@@ -2098,11 +2310,11 @@ async fn handle_offer<C, I, E, S, P, B>(
     if is_recovery {
         if !granted.iter().all(|c| c.is_grantable_in_v1()) {
             let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
-            return;
+            return false;
         }
         if let Err(e) = agent.on_recovered(generation, now_ms) {
             let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
-            return;
+            return false;
         }
         let displays = match agent.displays() {
             Ok(displays) if !displays.is_empty() => displays,
@@ -2110,7 +2322,7 @@ async fn handle_offer<C, I, E, S, P, B>(
                 let _ = agent.abandon_session();
                 *active = None;
                 let _ = send_qfct(control_send, reply(false, &[], "no displays")).await;
-                return;
+                return false;
             }
         };
         if send_qfct(control_send, reply(true, &displays, ""))
@@ -2119,7 +2331,7 @@ async fn handle_offer<C, I, E, S, P, B>(
         {
             let _ = agent.abandon_session();
             *active = None;
-            return;
+            return false;
         }
         let (inbox_tx, authorized_rx, handshake_done) = spawn_handshake(
             agent,
@@ -2138,7 +2350,7 @@ async fn handle_offer<C, I, E, S, P, B>(
         session_state.authorized_rx = Some(authorized_rx);
         session_state.upload = None;
         session_state.relay_keys = None;
-        return;
+        return false;
     }
 
     // A previous close with failed cleanup items gets a retry
@@ -2149,24 +2361,24 @@ async fn handle_offer<C, I, E, S, P, B>(
     }
     if active.is_some() || agent.state() != AgentState::Registered {
         let _ = send_qfct(control_send, reply(false, &[], "agent busy")).await;
-        return;
+        return false;
     }
     // automation.execute (and any non-grantable capability) can never
     // be granted; refuse the offer instead of recording it.
     if !granted.iter().all(|c| c.is_grantable_in_v1()) {
         let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
-        return;
+        return false;
     }
     if let Err(e) = agent.accept_session(session_id, generation, lock_required, now_ms) {
         let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
-        return;
+        return false;
     }
     let displays = match agent.displays() {
         Ok(displays) if !displays.is_empty() => displays,
         _ => {
             let _ = agent.end_session();
             let _ = send_qfct(control_send, reply(false, &[], "no displays")).await;
-            return;
+            return false;
         }
     };
     if send_qfct(control_send, reply(true, &displays, ""))
@@ -2174,7 +2386,7 @@ async fn handle_offer<C, I, E, S, P, B>(
         .is_err()
     {
         let _ = agent.end_session();
-        return;
+        return false;
     }
 
     let (inbox_tx, authorized_rx, handshake_done) =
@@ -2194,6 +2406,7 @@ async fn handle_offer<C, I, E, S, P, B>(
         upload: None,
         relay_keys: None,
     });
+    false
 }
 
 /// Accept a pending transparent-relay key offer once the session
@@ -2322,6 +2535,36 @@ async fn handle_relay_key_frame(
     }
 }
 
+/// Terminal protocol violation on a data channel (spider audit
+/// B-04): an unknown or malformed QFCT frame ends the session —
+/// never silently dropped while the session runs on. The peer
+/// gets an explicit MALFORMED_FRAME error on the offending
+/// channel, the server gets SESSION_CLOSE so it tears the
+/// session down, and local session state is ended. The agent
+/// stays registered for a future session.
+async fn end_session_protocol_violation<C, I, E, S, P, B>(
+    agent: &mut Agent<C, I, E, S, P, B>,
+    active: &mut Option<ActiveSession>,
+    control_send: &ChannelSender,
+    channel_send: &ChannelSender,
+    detail: &str,
+) where
+    C: CaptureBackend,
+    I: InputBackend,
+    E: FrameEncoder + Default,
+    S: ScreenPowerBackend,
+    P: PathPolicy,
+    B: ClipboardBackend,
+{
+    send_error(channel_send, "MALFORMED_FRAME", detail).await;
+    if active.is_some() {
+        let mut w = Writer::new(msg::SESSION_CLOSE);
+        w.str("protocol_violation");
+        let _ = send_qfct(control_send, w.finish()).await;
+        end_active(agent, active).await;
+    }
+}
+
 async fn end_active<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
@@ -2350,13 +2593,17 @@ async fn end_active<C, I, E, S, P, B>(
     }
 }
 
+/// Returns true on a terminal protocol violation (B-04: unknown
+/// type or a header too malformed to receipt); malformed bodies
+/// with a parseable generation+seq still get a rejected receipt.
 async fn handle_input_message<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: Option<&ActiveSession>,
     input_send: &ChannelSender,
     message: &Message,
     now_ms: u64,
-) where
+) -> bool
+where
     C: CaptureBackend,
     I: InputBackend,
     E: FrameEncoder + Default,
@@ -2365,16 +2612,16 @@ async fn handle_input_message<C, I, E, S, P, B>(
     B: ClipboardBackend,
 {
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
-        return;
+        return true;
     };
     if !matches!(kind, msg::INPUT_EVENT | msg::RELEASE_ALL) {
-        return;
+        return true;
     }
     // P1-09: every sequenced input gets exactly one effect
     // receipt. Generation+seq parse first so even a malformed
     // body or a missing session is answered, never silence.
     let (Ok(generation), Ok(input_seq)) = (reader.u64(), reader.u64()) else {
-        return;
+        return true;
     };
     let receipt = |executed: bool, code: &str, detail: &str| {
         if executed {
@@ -2390,7 +2637,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
             receipt(false, "SESSION_EXPIRED", "no active session"),
         )
         .await;
-        return;
+        return false;
     }
     // Generation rides the wire (P0-11): stale-generation input
     // is rejected by the gate, never re-stamped as current.
@@ -2402,7 +2649,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                     receipt(false, "MALFORMED_FRAME", "bad input event"),
                 )
                 .await;
-                return;
+                return false;
             };
             let mut display = None;
             let event = match event_kind {
@@ -2413,7 +2660,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
@@ -2422,7 +2669,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     InputEvent::MouseMove { x, y }
                 }
@@ -2433,7 +2680,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
@@ -2442,7 +2689,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     let Ok(button) = reader.u8() else {
                         let _ = send_qfct(
@@ -2450,7 +2697,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     let Ok(down) = reader.bool() else {
                         let _ = send_qfct(
@@ -2458,7 +2705,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     let button = match button {
                         0 => MouseButton::Left,
@@ -2472,7 +2719,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                                 receipt(false, "MALFORMED_FRAME", "bad input event"),
                             )
                             .await;
-                            return;
+                            return false;
                         }
                     };
                     InputEvent::MouseButton { x, y, button, down }
@@ -2484,7 +2731,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
@@ -2493,7 +2740,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     let (Ok(dx), Ok(dy)) = (reader.i32(), reader.i32()) else {
                         let _ = send_qfct(
@@ -2501,7 +2748,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     InputEvent::Wheel { x, y, dx, dy }
                 }
@@ -2512,7 +2759,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     let Ok(down) = reader.bool() else {
                         let _ = send_qfct(
@@ -2520,7 +2767,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     let Ok(code) = u16::try_from(code) else {
                         let _ = send_qfct(
@@ -2528,7 +2775,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     InputEvent::Key {
                         key: KeyCode(code),
@@ -2542,7 +2789,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return;
+                        return false;
                     };
                     InputEvent::Text { text }
                 }
@@ -2552,7 +2799,7 @@ async fn handle_input_message<C, I, E, S, P, B>(
                         receipt(false, "MALFORMED_FRAME", "bad input event"),
                     )
                     .await;
-                    return;
+                    return false;
                 }
             };
             SequencedInput {
@@ -2575,20 +2822,35 @@ async fn handle_input_message<C, I, E, S, P, B>(
     // §8 code (P1-09), so the controller never mistakes silence
     // for success. Receipt send failure = transport loss; the
     // controller's unconfirmed timeout reports it.
+    if reader.finish().is_err() {
+        // Trailing garbage: malformed body, answered with a
+        // rejected receipt and never executed (B-04).
+        let _ = send_qfct(
+            input_send,
+            receipt(false, "MALFORMED_FRAME", "trailing bytes in input frame"),
+        )
+        .await;
+        return false;
+    }
     let bytes = match agent.handle_input(event, now_ms) {
         Ok(()) => receipt(true, "", ""),
         Err(e) => receipt(false, e.protocol_code(), &e.to_string()),
     };
     let _ = send_qfct(input_send, bytes).await;
+    false
 }
 
+/// Returns true on a terminal protocol violation (B-04: unknown
+/// type or truncated/malformed frame fields); semantic refusals
+/// are answered with an ERROR frame and return false.
 async fn handle_file_message<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
     file_send: &ChannelSender,
     message: &Message,
     now_ms: u64,
-) where
+) -> bool
+where
     C: CaptureBackend,
     I: InputBackend,
     E: FrameEncoder + Default,
@@ -2602,15 +2864,18 @@ async fn handle_file_message<C, I, E, S, P, B>(
     // loop that forwards handshake frames, so waiting would
     // deadlock the handshake it waits for.
     let Some(session_state) = active.as_mut() else {
-        return;
+        return false;
     };
     let generation = session_state.generation;
     let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
-        return;
+        return true;
     };
     match kind {
         msg::FILE_LIST_REQ => {
-            let Ok(path) = reader.str() else { return };
+            let Ok(path) = reader.str() else { return true };
+            if reader.finish().is_err() {
+                return true;
+            }
             match agent.handle_file(FileRequest::ListDir { path }, now_ms) {
                 Ok(FileResponse::Listing(entries)) => {
                     let mut w = Writer::new(msg::FILE_LIST_RESP);
@@ -2627,23 +2892,30 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     }
                     let _ = send_qfct(file_send, w.finish()).await;
                 }
-                Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
-                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                Ok(_) => {
+                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await
+                }
+                Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
         msg::FILE_GET_REQ => {
-            let Ok(path) = reader.str() else { return };
-            let resume_manifest = reader.opt_bytes().ok().flatten();
-            let resume_bitmap = reader.opt_bytes().ok().flatten();
+            let Ok(path) = reader.str() else { return true };
+            let (Ok(resume_manifest), Ok(resume_bitmap)) = (reader.opt_bytes(), reader.opt_bytes())
+            else {
+                return true;
+            };
+            if reader.finish().is_err() {
+                return true;
+            }
             let manifest = match agent.handle_file(FileRequest::Download { path }, now_ms) {
                 Ok(FileResponse::DownloadManifest(manifest)) => manifest,
                 Ok(_) => {
-                    send_error(file_send, "FILE", "unexpected response").await;
-                    return;
+                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await;
+                    return false;
                 }
                 Err(e) => {
-                    send_error(file_send, e.reason(), &e.to_string()).await;
-                    return;
+                    send_error(file_send, e.protocol_code(), &e.to_string()).await;
+                    return false;
                 }
             };
             // Resume (P0-17): a presented manifest+bitmap is a
@@ -2657,9 +2929,9 @@ async fn handle_file_message<C, I, E, S, P, B>(
                         match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
                             Ok(presented) => presented,
                             Err(e) => {
-                                send_error(file_send, "FILE", &e.to_string()).await;
+                                send_error(file_send, "MALFORMED_FRAME", &e.to_string()).await;
                                 agent.files_mut().finish_download(manifest.transfer_id);
-                                return;
+                                return false;
                             }
                         };
                     let bitmap = match qfcore_protocol::file_transfer::ConfirmedBitmap::decode(
@@ -2667,17 +2939,17 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     ) {
                         Ok(bitmap) => bitmap,
                         Err(e) => {
-                            send_error(file_send, "FILE", &e.to_string()).await;
+                            send_error(file_send, "MALFORMED_FRAME", &e.to_string()).await;
                             agent.files_mut().finish_download(manifest.transfer_id);
-                            return;
+                            return false;
                         }
                     };
                     match validate_download_resume(&presented, &bitmap, &manifest) {
                         Ok(flags) => confirmed = flags,
                         Err(e) => {
-                            send_error(file_send, e.reason(), &e.to_string()).await;
+                            send_error(file_send, e.protocol_code(), &e.to_string()).await;
                             agent.files_mut().finish_download(manifest.transfer_id);
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -2685,18 +2957,18 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 _ => {
                     send_error(
                         file_send,
-                        "FILE",
+                        "MALFORMED_FRAME",
                         "download resume needs both manifest and bitmap",
                     )
                     .await;
                     agent.files_mut().finish_download(manifest.transfer_id);
-                    return;
+                    return false;
                 }
             }
             let mut w = Writer::new(msg::FILE_MANIFEST);
             w.bytes(&manifest.encode());
             if send_qfct(file_send, w.finish()).await.is_err() {
-                return;
+                return false;
             }
             for index in 0..manifest.chunk_count() {
                 if confirmed[index as usize] {
@@ -2706,9 +2978,9 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 // revocation mid-download stops the stream (P0-04).
                 if let Err(e) = agent.authorize_op(ProtectedOp::FileRead, Some(generation), now_ms)
                 {
-                    send_error(file_send, e.reason(), &e.to_string()).await;
+                    send_error(file_send, e.protocol_code(), &e.to_string()).await;
                     agent.files_mut().finish_download(manifest.transfer_id);
-                    return;
+                    return false;
                 }
                 match agent
                     .files_mut()
@@ -2720,12 +2992,12 @@ async fn handle_file_message<C, I, E, S, P, B>(
                         let mut w = Writer::new(msg::FILE_CHUNK);
                         w.bytes(&frame);
                         if send_qfct(file_send, w.finish()).await.is_err() {
-                            return;
+                            return false;
                         }
                     }
                     Err(e) => {
-                        send_error(file_send, e.reason(), &e.to_string()).await;
-                        return;
+                        send_error(file_send, e.protocol_code(), &e.to_string()).await;
+                        return false;
                     }
                 }
             }
@@ -2733,15 +3005,18 @@ async fn handle_file_message<C, I, E, S, P, B>(
             let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
         }
         msg::FILE_PUT_REQ => {
-            let Ok(path) = reader.str() else { return };
+            let Ok(path) = reader.str() else { return true };
             let Ok(manifest_bytes) = reader.bytes() else {
-                return;
+                return true;
             };
+            if reader.finish().is_err() {
+                return true;
+            }
             let manifest = match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
                 Ok(manifest) => manifest,
                 Err(e) => {
-                    send_error(file_send, "FILE", &e.to_string()).await;
-                    return;
+                    send_error(file_send, "MALFORMED_FRAME", &e.to_string()).await;
+                    return false;
                 }
             };
             let transfer_id = manifest.transfer_id;
@@ -2763,7 +3038,7 @@ async fn handle_file_message<C, I, E, S, P, B>(
                             let mut w = Writer::new(msg::FILE_BITMAP);
                             w.bytes(&bitmap.encode());
                             if send_qfct(file_send, w.finish()).await.is_err() {
-                                return;
+                                return false;
                             }
                             if complete {
                                 // Resume of a fully confirmed upload:
@@ -2772,28 +3047,35 @@ async fn handle_file_message<C, I, E, S, P, B>(
                                 finish_upload(agent, session_state, file_send, now_ms).await;
                             }
                         }
-                        Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                        Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
                     }
                 }
-                Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
-                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                Ok(_) => {
+                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await
+                }
+                Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
         msg::FILE_CHUNK => {
-            let Ok(frame) = reader.bytes() else { return };
+            let Ok(frame) = reader.bytes() else {
+                return true;
+            };
+            if reader.finish().is_err() {
+                return true;
+            }
             let Some((chunk_generation, index, data)) =
                 qfcore_protocol::resume::decode_chunk_frame(&frame)
             else {
-                send_error(file_send, "FILE", "bad chunk frame").await;
-                return;
+                send_error(file_send, "MALFORMED_FRAME", "bad chunk frame").await;
+                return false;
             };
             if chunk_generation != generation {
-                send_error(file_send, "FILE", "chunk generation mismatch").await;
-                return;
+                send_error(file_send, "SEQUENCE_VIOLATION", "chunk generation mismatch").await;
+                return false;
             }
             let Some(upload) = session_state.upload.as_ref() else {
-                send_error(file_send, "FILE", "no upload in progress").await;
-                return;
+                send_error(file_send, "SESSION_EXPIRED", "no upload in progress").await;
+                return false;
             };
             let transfer_id = upload.transfer_id;
             match agent.handle_file(
@@ -2823,14 +3105,16 @@ async fn handle_file_message<C, I, E, S, P, B>(
                                     let _ = send_qfct(file_send, w.finish()).await;
                                 }
                                 Err(e) => {
-                                    send_error(file_send, e.reason(), &e.to_string()).await;
+                                    send_error(file_send, e.protocol_code(), &e.to_string()).await;
                                 }
                             }
                         }
                     }
                 }
-                Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
-                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                Ok(_) => {
+                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await
+                }
+                Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
         // Clipboard (P1-06) rides the file channel. Read/write are
@@ -2839,10 +3123,13 @@ async fn handle_file_message<C, I, E, S, P, B>(
         msg::CLIPBOARD_GET_REQ => {
             if let Err(e) = agent.authorize_op(ProtectedOp::ClipboardRead, Some(generation), now_ms)
             {
-                send_error(file_send, e.reason(), &e.to_string()).await;
-                return;
+                send_error(file_send, e.protocol_code(), &e.to_string()).await;
+                return false;
             }
-            let Ok(format) = reader.u8() else { return };
+            let Ok(format) = reader.u8() else { return true };
+            if reader.finish().is_err() {
+                return true;
+            }
             if format != clipboard_format::TEXT {
                 send_error(
                     file_send,
@@ -2850,7 +3137,7 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     "only clipboard text (format 1) is implemented",
                 )
                 .await;
-                return;
+                return false;
             }
             match agent.clipboard_mut().read_text() {
                 Ok(text) if text.len() > CLIPBOARD_TEXT_MAX_BYTES => {
@@ -2867,18 +3154,23 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     w.bytes(text.as_bytes());
                     let _ = send_qfct(file_send, w.finish()).await;
                 }
-                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
         msg::CLIPBOARD_SET_REQ => {
             if let Err(e) =
                 agent.authorize_op(ProtectedOp::ClipboardWrite, Some(generation), now_ms)
             {
-                send_error(file_send, e.reason(), &e.to_string()).await;
-                return;
+                send_error(file_send, e.protocol_code(), &e.to_string()).await;
+                return false;
             }
-            let Ok(format) = reader.u8() else { return };
-            let Ok(data) = reader.bytes() else { return };
+            let Ok(format) = reader.u8() else { return true };
+            let Ok(data) = reader.bytes() else {
+                return true;
+            };
+            if reader.finish().is_err() {
+                return true;
+            }
             if format != clipboard_format::TEXT {
                 send_error(
                     file_send,
@@ -2886,7 +3178,7 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     "only clipboard text (format 1) is implemented",
                 )
                 .await;
-                return;
+                return false;
             }
             if data.len() > CLIPBOARD_TEXT_MAX_BYTES {
                 send_error(
@@ -2895,21 +3187,22 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     "clipboard text exceeds the size cap; use a file transfer",
                 )
                 .await;
-                return;
+                return false;
             }
             let Ok(text) = String::from_utf8(data) else {
                 send_error(file_send, "MALFORMED_FRAME", "clipboard text is not UTF-8").await;
-                return;
+                return false;
             };
             match agent.clipboard_mut().write_text(&text) {
                 Ok(()) => {
                     let _ = send_qfct(file_send, Writer::new(msg::CLIPBOARD_SET_OK).finish()).await;
                 }
-                Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+                Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
-        _ => {}
+        _ => return true,
     }
+    false
 }
 
 async fn finish_upload<C, I, E, S, P, B>(
@@ -2937,7 +3230,7 @@ async fn finish_upload<C, I, E, S, P, B>(
         Ok(FileResponse::UploadFinished { .. }) => {
             let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
         }
-        Ok(_) => send_error(file_send, "FILE", "unexpected response").await,
-        Err(e) => send_error(file_send, e.reason(), &e.to_string()).await,
+        Ok(_) => send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await,
+        Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
     }
 }

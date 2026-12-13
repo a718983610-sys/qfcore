@@ -1099,10 +1099,8 @@ async fn send_error(send: &ChannelSender, err: &ServerError) {
     let mut w = Writer::new(msg::ERROR);
     w.str(err.code());
     w.str(&err.to_string());
-    w.bool(matches!(
-        err,
-        ServerError::DeviceBusy | ServerError::Timeout
-    ));
+    // B-03: retryable from the single registry table.
+    w.bool(qfcore_protocol::contract::wire_error_retryable(err.code()).unwrap_or(false));
     let _ = send_qfct(send, w.finish()).await;
 }
 
@@ -1197,7 +1195,11 @@ async fn handle_agent(
         };
         match kind {
             msg::HEARTBEAT => {
-                let _ = reader.u64();
+                // B-04: malformed fields are a terminal protocol
+                // violation, not silently tolerated.
+                if reader.u64().is_err() || reader.finish().is_err() {
+                    break;
+                }
                 let mut inner = shared.inner.lock().expect("state mutex");
                 if let Some(device) = inner.devices.get_mut(&device_id) {
                     if device.conn_id == conn_id {
@@ -1210,8 +1212,12 @@ async fn handle_agent(
                     break;
                 };
                 let Ok(accepted) = reader.bool() else { break };
-                let displays = reader.displays().unwrap_or_default();
-                let detail = reader.str().unwrap_or_default();
+                let (Ok(displays), Ok(detail)) = (reader.displays(), reader.str()) else {
+                    break;
+                };
+                if reader.finish().is_err() {
+                    break;
+                }
                 let pending = shared
                     .inner
                     .lock()
@@ -1231,6 +1237,9 @@ async fn handle_agent(
                     break;
                 };
                 let Ok(generation) = reader.u64() else { break };
+                if reader.finish().is_err() {
+                    break;
+                }
                 if !shared.lease_renewal_enabled {
                     // Fault-injection seam (tests): never ack, so
                     // the agent-side deadline is what stops it.
@@ -1582,7 +1591,13 @@ async fn handle_controller(
                             }
                         }
                     }
-                    Err(err) => send_error(&conn.control_send, &err).await,
+                    Err(err) => {
+                        // B-04: a malformed OPEN_REQ is a terminal
+                        // protocol violation; do not keep serving
+                        // the connection.
+                        send_error(&conn.control_send, &err).await;
+                        break;
+                    }
                 }
             }
             msg::RECOVER_REQ => {
@@ -1605,7 +1620,11 @@ async fn handle_controller(
                             send_error(&conn.control_send, &err).await;
                         }
                     }
-                    Err(err) => send_error(&conn.control_send, &err).await,
+                    Err(err) => {
+                        // B-04: malformed RECOVER_REQ, terminal.
+                        send_error(&conn.control_send, &err).await;
+                        break;
+                    }
                 }
             }
             msg::SESSION_CLOSE => {
@@ -2380,6 +2399,46 @@ mod tests {
         );
         config.session_bandwidth_bytes_per_sec = bandwidth;
         Server::start_detached(config).expect("detached server")
+    }
+
+    #[test]
+    fn every_wire_code_is_catalogued_with_retryability() {
+        // B-02/B-03: every ServerError wire code is in the product
+        // catalog and has a registry retryability verdict, so the
+        // controller never collapses TIMEOUT/TRANSPORT/CONFIG.
+        let catalog = qfcore_protocol::product::error_code_catalog();
+        let errors = [
+            ServerError::DeviceOffline,
+            ServerError::Unauthorized,
+            ServerError::DeviceBusy,
+            ServerError::AgentRejected,
+            ServerError::Timeout,
+            ServerError::Revoked,
+            ServerError::RegistrationDenied("x".into()),
+            ServerError::protocol("x"),
+            ServerError::Transport("x".into()),
+            ServerError::Config("x".into()),
+        ];
+        for err in &errors {
+            assert!(
+                catalog.contains(&err.code()),
+                "{} not catalogued",
+                err.code()
+            );
+            assert!(
+                qfcore_protocol::contract::wire_error_retryable(err.code()).is_some(),
+                "{} missing retryability",
+                err.code()
+            );
+        }
+        assert_eq!(
+            qfcore_protocol::contract::wire_error_retryable(ServerError::Timeout.code()),
+            Some(true)
+        );
+        assert_eq!(
+            qfcore_protocol::contract::wire_error_retryable(ServerError::Config("x".into()).code()),
+            Some(false)
+        );
     }
 
     #[tokio::test]

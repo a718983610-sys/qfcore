@@ -831,3 +831,151 @@ fn listing_does_not_disclose_escaping_symlink_metadata() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn finished_and_cancelled_transfer_ids_are_tombstoned() {
+    // B-06: success paths (finish_upload / finish_download) and
+    // cancel_all_transfers must tombstone ids exactly like the
+    // failure/cancel paths — a terminated id can never re-bind.
+    let root = temp_root("tombstone");
+    std::fs::write(root.join("a.txt"), b"hello").unwrap();
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
+    service.set_session_context(test_context(1, 1));
+
+    // finish_upload success -> same id refused on re-begin.
+    let data = b"payload".to_vec();
+    let manifest = Manifest::build([41u8; 16], "up.bin", &data).unwrap();
+    service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest.clone(),
+            dest_dir: ".".into(),
+        })
+        .unwrap();
+    service
+        .handle(FileRequest::UploadChunk {
+            transfer_id: [41u8; 16],
+            index: 0,
+            data: data.clone(),
+        })
+        .unwrap();
+    service
+        .handle(FileRequest::UploadFinish {
+            transfer_id: [41u8; 16],
+        })
+        .unwrap();
+    let err = service
+        .handle(FileRequest::UploadBegin {
+            manifest,
+            dest_dir: ".".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.protocol_code(), "SESSION_EXPIRED", "got {err}");
+
+    // cancel_all_transfers -> upload id refused afterwards.
+    let manifest2 = Manifest::build([42u8; 16], "up2.bin", &data).unwrap();
+    service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest2.clone(),
+            dest_dir: ".".into(),
+        })
+        .unwrap();
+    assert_eq!(service.cancel_all_transfers(), 1);
+    assert_eq!(service.active_transfers(), 0);
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest2,
+            dest_dir: ".".into(),
+        })
+        .is_err());
+
+    // finish_download -> the download id cannot be re-bound as an
+    // upload id either.
+    let dl = match service
+        .handle(FileRequest::Download {
+            path: "a.txt".into(),
+        })
+        .unwrap()
+    {
+        FileResponse::DownloadManifest(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    service.finish_download(dl.transfer_id);
+    let reuse = Manifest::build(dl.transfer_id, "reuse.bin", &data).unwrap();
+    assert!(service
+        .handle(FileRequest::UploadBegin {
+            manifest: reuse,
+            dest_dir: ".".into(),
+        })
+        .is_err());
+}
+
+#[test]
+fn inject_failure_does_not_consume_input_seq() {
+    // B-07: pre-gate rejections leave the seq retryable; an inject
+    // failure after gate acceptance must do the same, or the
+    // retry desyncs into SEQUENCE_VIOLATION.
+    let root = temp_root("inject-retry");
+    let mut agent = make_agent(&root);
+    agent.register().unwrap();
+    accept_authorized(&mut agent, 1, false);
+    let input = |seq: u64| SequencedInput {
+        generation: 1,
+        input_seq: seq,
+        display: None,
+        event: InputEvent::Key {
+            key: KeyCode(0x41),
+            down: true,
+        },
+    };
+    agent.handle_input(input(1), 0).unwrap();
+    agent.input_backend_mut().fail_next_inject = true;
+    let err = agent.handle_input(input(2), 0).unwrap_err();
+    assert_eq!(err.protocol_code(), "INPUT_NOT_READY", "got {err}");
+    // Same seq retries cleanly and executes exactly once.
+    agent.handle_input(input(2), 0).unwrap();
+    agent.handle_input(input(3), 0).unwrap();
+    assert_eq!(agent.input_backend().events.len(), 3);
+}
+
+#[test]
+fn agent_wire_codes_are_catalogued_protocol_codes() {
+    // B-01: every AgentError protocol_code is a registered wire
+    // code; internal reason() names (FILE_POLICY etc.) never are.
+    use qfcore_agent::error::FileFailure;
+    use qfcore_agent::AgentError;
+    let catalog = qfcore_protocol::product::error_code_catalog();
+    let errors = [
+        AgentError::Capture("x".into()),
+        AgentError::Encode("x".into()),
+        AgentError::Input("x".into()),
+        AgentError::InputSequence("x".into()),
+        AgentError::InputClosed("x".into()),
+        AgentError::File(FileFailure::Policy("x".into())),
+        AgentError::File(FileFailure::Integrity("x".into())),
+        AgentError::File(FileFailure::Resource("x".into())),
+        AgentError::File(FileFailure::Io("x".into())),
+        AgentError::File(FileFailure::Protocol("x".into())),
+        AgentError::Clipboard("x".into()),
+        AgentError::Audio("x".into()),
+        AgentError::Privacy("x".into()),
+        AgentError::Transport("x".into()),
+        AgentError::State("x".into()),
+        AgentError::Cleanup("x".into()),
+        AgentError::PlatformUnsupported("x".into()),
+    ];
+    for err in &errors {
+        assert!(
+            catalog.contains(&err.protocol_code()),
+            "{} -> {} not in catalog",
+            err.reason(),
+            err.protocol_code()
+        );
+        assert!(
+            qfcore_protocol::contract::wire_error_retryable(err.protocol_code()).is_some(),
+            "{} missing retryability verdict",
+            err.protocol_code()
+        );
+    }
+}
