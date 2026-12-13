@@ -1040,29 +1040,35 @@ impl Server {
         let accept_endpoint = endpoint.clone();
         let accept_weak: Weak<Shared> = Arc::downgrade(&shared);
         tokio::spawn(async move {
-            while let Some(result) = accept_endpoint.accept().await {
-                match result {
-                    Ok(conn) => {
-                        let Some(shared) = accept_weak.upgrade() else {
-                            break;
-                        };
-                        // At capacity the connection is dropped
-                        // unserved rather than queued without bound.
-                        let Ok(permit) = Arc::clone(&shared.conn_permits).try_acquire_owned()
-                        else {
-                            continue;
-                        };
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Ok(session) =
-                                Session::accept(conn, SessionConfig::default()).await
-                            {
-                                let _ = handle_session(session, shared).await;
-                            }
-                        });
+            // C-02: accept only the connection *attempt* here;
+            // the TLS handshake runs in the spawned per-connection
+            // task below, holding a connection permit from the
+            // start. A half-open connection (Initial, then
+            // silence) occupies one permit/task until the
+            // handshake deadline and can never block acceptance
+            // of later connections.
+            while let Some(connecting) = accept_endpoint.accept_incoming().await {
+                let Some(shared) = accept_weak.upgrade() else {
+                    break;
+                };
+                // At capacity the connection is refused (dropped)
+                // rather than queued without bound.
+                let Ok(permit) = Arc::clone(&shared.conn_permits).try_acquire_owned() else {
+                    connecting.refuse();
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let Ok(conn) = connecting
+                        .establish(qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
+                        .await
+                    else {
+                        return;
+                    };
+                    if let Ok(session) = Session::accept(conn, SessionConfig::default()).await {
+                        let _ = handle_session(session, shared).await;
                     }
-                    Err(_) => continue,
-                }
+                });
             }
         });
         Self::spawn_sweeper(Arc::clone(&shared));
