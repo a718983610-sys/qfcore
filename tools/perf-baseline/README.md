@@ -1,0 +1,4 @@
+# Portable performance baseline
+From the repo root run `python3 tools/perf-baseline/test_benchmark.py -v` and `python3 tools/perf-baseline/benchmark.py --warmup 3 --samples 15 > perf.json`. Stdlib only. Reports actual execution of the repo's golden-vector Python reference encoder/decoder (1024-byte payload, 1030-byte wire message) and release manifest artifact hashing of 4 KiB and 1 MiB temporary fixtures. Checks decoded contents, sizes and full hashes before timing.
+
+Time is ns/op, each raw sample is a batch average. P50/P95 use nearest rank across samples, not per-frame latencies. Warmup, fixture creation and source loading are excluded; artifact open/read/hash/close are included; files are normally page-cache hot. Compare under equivalent CPU, load, Python and source SHA. These are not native Rust, codec, I/O-device, end-to-end or hardware performance results. No hardware SLA or unstable timing assertion is a release gate.
