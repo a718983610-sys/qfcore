@@ -23,6 +23,7 @@ use std::io;
 use std::path::Path;
 
 use p256::ecdsa::SigningKey;
+#[cfg(unix)]
 use qfcore_protocol::nonce::Nonce128;
 
 /// Device identity key storage failure.
@@ -55,8 +56,10 @@ impl From<io::Error> for DeviceKeyError {
 /// in-memory copy of the device-key secret scalar (P0-03 memory
 /// hygiene): the file-read buffer and the freshly generated seed never
 /// survive past the call that used them.
+#[cfg(unix)]
 struct SecretBytes(Vec<u8>);
 
+#[cfg(unix)]
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         self.0.fill(0);
