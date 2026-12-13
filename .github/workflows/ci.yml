@@ -189,6 +189,15 @@ jobs:
         run: rustc --version && cargo --version
       - name: Windows build (workspace, locked; cfg(windows) backends compile)
         run: cargo build --workspace --locked
+      - name: Upload Windows test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: qfcore-windows-binaries
+          path: |
+            target/debug/qfcore-agent.exe
+            target/debug/qfcore-server.exe
+            target/debug/qfcore-controller.exe
+          if-no-files-found: error
       - name: Windows tests (UDP/QUIC tests must really run)
         env:
           QFCORE_REQUIRE_UDP: "1"
