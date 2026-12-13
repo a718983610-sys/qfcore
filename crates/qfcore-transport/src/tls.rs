@@ -30,8 +30,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::{error::TransportError as Error, TransportError};
 
-/// ALPN token for the experiment only. It is deliberately distinct from
-/// any production protocol identifier.
+/// Retired experiment ALPN. Kept only so negative tests can prove it
+/// is negotiated nowhere; every config now uses the frozen
+/// production value [`crate::PRODUCTION_ALPN`] (`qfcore/1`).
 pub const TEST_ONLY_ALPN: &[u8] = b"qfcore-test-v1";
 
 /// Server name the client expects in the server certificate (SNI).
@@ -184,7 +185,7 @@ impl TestTls {
             .with_no_client_auth()
             .with_single_cert(vec![self.cert_der.clone()], self.key_der.clone_key())?;
         config.max_early_data_size = 0; // R-0: server accepts no 0-RTT data.
-        config.alpn_protocols = vec![TEST_ONLY_ALPN.to_vec()];
+        config.alpn_protocols = vec![crate::PRODUCTION_ALPN.to_vec()];
         Ok(config)
     }
 
@@ -203,7 +204,7 @@ impl TestTls {
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.enable_early_data = false; // R-0: client sends no 0-RTT data.
-        config.alpn_protocols = vec![TEST_ONLY_ALPN.to_vec()];
+        config.alpn_protocols = vec![crate::PRODUCTION_ALPN.to_vec()];
         Ok(config)
     }
 
@@ -305,19 +306,20 @@ mod tests {
     }
 
     #[test]
-    fn configs_negotiate_test_only_alpn() {
+    fn configs_negotiate_production_alpn_not_retired_experiment() {
         let tls = TestTls::generate().expect("test cert generation");
         assert_eq!(
             tls.rustls_client_config()
                 .expect("client config")
                 .alpn_protocols,
-            vec![TEST_ONLY_ALPN.to_vec()]
+            vec![crate::PRODUCTION_ALPN.to_vec()]
         );
         assert_eq!(
             tls.rustls_server_config()
                 .expect("server config")
                 .alpn_protocols,
-            vec![TEST_ONLY_ALPN.to_vec()]
+            vec![crate::PRODUCTION_ALPN.to_vec()]
         );
+        assert_ne!(crate::PRODUCTION_ALPN, TEST_ONLY_ALPN);
     }
 }

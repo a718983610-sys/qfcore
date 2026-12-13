@@ -18,6 +18,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # TEST-ONLY self-signed certificate generation for the isolated loopback
 # experiment. Never a production certificate (see src/tls.rs).
 rcgen = "0.14"
+# SHA-256 certificate pins (production TLS pinning, src/production.rs).
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

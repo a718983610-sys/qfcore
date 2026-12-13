@@ -22,9 +22,12 @@
 //!   capture, no file access and no command execution anywhere in this
 //!   crate. The layout gate (`scripts/verify_layout.py`) and this doc
 //!   both forbid those references.
-//! - **Not production TLS.** All certificates are TEST-ONLY self-signed
-//!   identities minted per run (see [`tls::TestTls`]); the client pins
-//!   exactly that one certificate and trusts no system roots.
+//! - **Production TLS is interface + pinning, no CA yet.** The frozen
+//!   ALPN `qfcore/1` is negotiated everywhere; [`production`] carries
+//!   certificate pinning and the replaceable issuer configuration.
+//!   No formal CA exists yet, so issuance fails closed instead of
+//!   faking credentials. TEST-ONLY self-signed identities
+//!   ([`tls::TestTls`]) remain for the loopback experiment only.
 //! - **Not 0-RTT.** The v1 control channel disables 0-RTT (hard line
 //!   R-0, QFCORE-G2-001 §三): the client config sets
 //!   `enable_early_data = false`, the server config sets
@@ -88,12 +91,17 @@
 mod connection;
 mod endpoint;
 mod error;
+pub mod production;
 mod stream;
 mod tls;
 
 pub use connection::QuicConnection;
 pub use endpoint::{QuicEndpoint, ZeroRttOutcome};
 pub use error::TransportError;
+pub use production::{
+    CertificateIssuer, CertificatePin, IssuedCertificate, ProductionTls, ProductionTlsConfig,
+    StaticIssuer, UnprovisionedIssuer, PRODUCTION_ALPN,
+};
 pub use stream::{
     QuicRecvStream, QuicSendStream, FRAME_LEN_BYTES, MAX_ENVELOPE_BYTES, MAX_WIRE_FRAME_BYTES,
 };

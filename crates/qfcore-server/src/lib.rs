@@ -56,13 +56,11 @@
 //!   implementation [`LabAccountAuthority`], unprovisioned default
 //!   refuses all); wiring it into the controller handshake is the
 //!   remaining P0-01 step.
-//! - **TLS material** comes from `qfcore_transport::TestTls`
-//!   (self-signed, pinned, test ALPN) because the transport adapter
-//!   exposes no production certificate path yet. The binary loads DER
-//!   cert/key files into that shape.
-//!   TODO(production-tls): real CA-issued server certificate, frozen
-//!   ALPN `qfcore/1`, PEM loading and client-certificate policy belong
-//!   to the transport adapter; this crate must switch when they land.
+//! - **TLS material**: ALPN is the frozen production `qfcore/1`
+//!   everywhere; pinning + replaceable issuance live in
+//!   `qfcore_transport::production` (see `docs/PRODUCTION-TLS.md`).
+//!   No formal CA exists yet, so issuance fails closed and the
+//!   binary loads operator DER cert/key files (or dev test keys).
 //! - **Registry + revocation persist** to `ServerConfig::state_path`
 //!   when set (P0-02/P0-10): restart restores device/key bindings
 //!   and revoked devices/accounts; a corrupt state file fails
