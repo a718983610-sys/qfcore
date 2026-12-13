@@ -499,6 +499,27 @@ impl Shared {
     /// Terminal close decision: overrides a recoverable parking
     /// decision already taken (clean close racing transport-loss
     /// detection must release, never park until lease expiry).
+    /// Atomically claim relay start (A-01): only if the session
+    /// is still Active and neither device nor account was
+    /// revoked while the offer/channel setup was awaiting.
+    fn claim_relay(&self, session_id: [u8; 16]) -> bool {
+        let mut inner = self.inner.lock().expect("state mutex");
+        let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
+            inner.revoked_devices.contains(&s.device_id)
+                || inner.revoked_accounts.contains(&s.account_id)
+        });
+        if revoked {
+            return false;
+        }
+        match inner.sessions.get_mut(&session_id) {
+            Some(session) if session.phase == SessionPhase::Active => {
+                session.relay_started = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
         self.teardown_session_inner(session_id, reason, true);
     }
@@ -1839,11 +1860,19 @@ async fn open_session(
     };
     // From here the supervisor owns draining and release; teardown
     // only marks Closing until it finishes.
-    {
-        let mut inner = shared.inner.lock().expect("state mutex");
-        if let Some(session) = inner.sessions.get_mut(&session_id) {
-            session.relay_started = true;
+    if !shared.claim_relay(session_id) {
+        // Revoked/closed while offer or channel setup awaited
+        // (A-01): never start the relay or send OPEN_OK.
+        for recv in controller_receivers
+            .iter_mut()
+            .chain(agent_receivers.iter_mut())
+        {
+            recv.drain().await;
         }
+        controller_conn.return_receivers(controller_receivers).await;
+        agent_conn.return_receivers(agent_receivers).await;
+        shared.teardown_session(session_id, "revoked_during_offer");
+        return Err(ServerError::Revoked);
     }
     // Drop anything queued before this (re)connection: stale
     // old-generation frames/input must never enter the new relay
@@ -2122,11 +2151,19 @@ async fn recover_session(
             return Err(ServerError::Timeout);
         }
     };
-    {
-        let mut inner = shared.inner.lock().expect("state mutex");
-        if let Some(session) = inner.sessions.get_mut(&session_id) {
-            session.relay_started = true;
+    if !shared.claim_relay(session_id) {
+        // Revoked/closed while offer or channel setup awaited
+        // (A-01): never start the relay or send OPEN_OK.
+        for recv in controller_receivers
+            .iter_mut()
+            .chain(agent_receivers.iter_mut())
+        {
+            recv.drain().await;
         }
+        controller_conn.return_receivers(controller_receivers).await;
+        agent_conn.return_receivers(agent_receivers).await;
+        shared.teardown_session(session_id, "revoked_during_offer");
+        return Err(ServerError::Revoked);
     }
     // Drop anything queued before this (re)connection: stale
     // old-generation frames/input must never enter the new relay
@@ -2475,6 +2512,24 @@ mod tests {
             agent_server,
             controller_server,
         )
+    }
+
+    #[tokio::test]
+    async fn revoke_during_offer_never_starts_relay() {
+        // A-01: revocation landing after the offer reply but
+        // before relay start must refuse the relay claim.
+        let handle = test_handle(0);
+        let (session_id, ..) = insert_session(&handle, false);
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .revoked_devices
+            .insert("dev-1".into());
+        assert!(!handle.shared.claim_relay(session_id));
+        let inner = handle.shared.inner.lock().expect("state mutex");
+        assert!(!inner.sessions[&session_id].relay_started);
     }
 
     #[tokio::test]
