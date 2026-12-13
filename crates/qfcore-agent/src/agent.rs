@@ -1222,7 +1222,13 @@ where
             session_state.granted = granted.clone();
             // Activate continuous per-operation
             // authorization in the core (P0-04).
-            let _ = agent.mark_authorized(granted, now_ms);
+            if agent.mark_authorized(granted.clone(), now_ms).is_err() {
+                // Activation failed (A-12): never report
+                // authorized while the core gate is unarmed.
+                session_state.authorized = false;
+                session_state.authorized_rx = None;
+                return AuthorizationPoll::Failed;
+            }
             let device_id = agent.config().device_id.clone();
             agent.files_mut().set_session_context(TransferContext {
                 account_id: session_state.account_id.clone(),
@@ -1258,6 +1264,7 @@ struct PendingFileRequest {
     /// accepted when it arrived; `None` when it beat even the
     /// offer on the control channel.
     session_id: Option<[u8; 16]>,
+    epoch: u64,
     message: Message,
     queued_at: std::time::Instant,
 }
@@ -1348,6 +1355,7 @@ where
     // instead of bursting catch-up iterations.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active: Option<ActiveSession> = None;
+    let mut session_epoch: u64 = 0;
     let mut pending_file: std::collections::VecDeque<PendingFileRequest> =
         std::collections::VecDeque::new();
     // Audio start that beat handshake authorization (same race
@@ -1385,6 +1393,13 @@ where
         // Drain queued file/clipboard requests once authorized;
         // expire or fail requests whose session ended, was
         // replaced, or never authorized within the deadline.
+        if active.is_none()
+            && pending_file
+                .iter()
+                .any(|p| p.session_id.is_none() && p.epoch != session_epoch)
+        {
+            // stale unbound handled in retain below
+        }
         if !pending_file.is_empty() {
             let now = std::time::Instant::now();
             let mut ready: Vec<Message> = Vec::new();
@@ -1393,7 +1408,7 @@ where
                 let expired = now.duration_since(pending.queued_at) >= PENDING_FILE_DEADLINE;
                 match active.as_ref() {
                     Some(session_state) if session_state.authorized => {
-                        if pending.session_id.is_none()
+                        if (pending.session_id.is_none() && pending.epoch == session_epoch)
                             || pending.session_id == Some(session_state.session_id)
                         {
                             ready.push(pending.message.clone());
@@ -1590,6 +1605,9 @@ where
                     }
                     msg::SESSION_CLOSED | msg::SESSION_CLOSE => {
                         end_active(agent, &mut active).await;
+                        session_epoch += 1;
+                        pending_file.clear();
+                        pending_audio = None;
                     }
                     _ => {}
                 }
@@ -1622,10 +1640,27 @@ where
                                                 if let (Ok(display), Ok(enabled)) =
                                                     (reader.u32(), reader.bool())
                                                 {
-                                                    let _ = agent.select_display(
+                                                    // A-09: same gate as
+                                                    // other protected ops.
+                                                    let gen = active
+                                                        .as_ref()
+                                                        .map(|s| s.generation);
+                                                    if agent
+                                                        .authorize_op(
+                                                            ProtectedOp::ViewDesktop,
+                                                            gen,
+                                                            started
+                                                                .elapsed()
+                                                                .as_millis()
+                                                                as u64,
+                                                        )
+                                                        .is_ok()
+                                                    {
+                                                        let _ = agent.select_display(
                                                         DisplayId(display),
                                                         enabled,
-                                                    );
+                                                        );
+                                                    }
                                                 }
                                             }
                                             _ => {}
@@ -1704,6 +1739,7 @@ where
                             // frames authorization depends on.
                             pending_file.push_back(PendingFileRequest {
                                 session_id: active.as_ref().map(|s| s.session_id),
+                                epoch: session_epoch,
                                 message,
                                 queued_at: std::time::Instant::now(),
                             });
@@ -2693,6 +2729,7 @@ async fn handle_file_message<C, I, E, S, P, B>(
                     return;
                 }
             }
+            let download_started = std::time::Instant::now();
             let mut w = Writer::new(msg::FILE_MANIFEST);
             w.bytes(&manifest.encode());
             if send_qfct(file_send, w.finish()).await.is_err() {
@@ -2702,9 +2739,17 @@ async fn handle_file_message<C, I, E, S, P, B>(
                 if confirmed[index as usize] {
                     continue;
                 }
-                // Per-chunk continuous authorization: expiry or
-                // revocation mid-download stops the stream (P0-04).
-                if let Err(e) = agent.authorize_op(ProtectedOp::FileRead, Some(generation), now_ms)
+                // Per-chunk continuous authorization with FRESH
+                // time (A-02: frozen now_ms let expiry/revocation
+                // pass unnoticed) and the local lease deadline.
+                let fresh_ms = now_ms.saturating_add(download_started.elapsed().as_millis() as u64);
+                if std::time::Instant::now() >= session_state.lease_deadline {
+                    send_error(file_send, "LEASE_EXPIRED", "lease expired").await;
+                    agent.files_mut().finish_download(manifest.transfer_id);
+                    return;
+                }
+                if let Err(e) =
+                    agent.authorize_op(ProtectedOp::FileRead, Some(generation), fresh_ms)
                 {
                     send_error(file_send, e.reason(), &e.to_string()).await;
                     agent.files_mut().finish_download(manifest.transfer_id);
@@ -2719,9 +2764,22 @@ async fn handle_file_message<C, I, E, S, P, B>(
                             qfcore_protocol::resume::encode_chunk_frame(generation, index, &data);
                         let mut w = Writer::new(msg::FILE_CHUNK);
                         w.bytes(&frame);
-                        if send_qfct(file_send, w.finish()).await.is_err() {
-                            return;
+                        // Bounded send (A-02): a stalled receiver
+                        // must not starve the runner loop forever;
+                        // abort the download fail-closed instead.
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            send_qfct(file_send, w.finish()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => {
+                                agent.files_mut().finish_download(manifest.transfer_id);
+                                return;
+                            }
                         }
+                        tokio::task::yield_now().await;
                     }
                     Err(e) => {
                         send_error(file_send, e.reason(), &e.to_string()).await;
