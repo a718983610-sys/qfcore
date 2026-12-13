@@ -1,7 +1,8 @@
 # Transparent relay — design and staged migration
 
-Status: stage 1 (design) + stage 2 (envelope, endpoint seal/open,
-server gate, switchable mode) landed in `qfcore-server`. The
+Status: stages 1-3 landed. Stage 3 wires endpoint key exchange
+into session setup and seals the data plane; the mode is still
+opt-in on all three ends and the default is unchanged. The
 terminating relay remains the default and is a **development
 candidate only**; nothing here retroactively describes it as
 end-to-end encrypted, and the frozen contract
@@ -50,8 +51,52 @@ forwards ciphertext only.
    (controller/agent crates), seal/open at the endpoints, then
    flip the default to `Transparent` only when the full suite —
    including QUIC e2e and fault injection — passes in that mode.
-   ⏳ not in this change; flipping earlier would break every
-   existing endpoint, which still sends plaintext.
+   ✅ wiring landed (this change), default NOT flipped:
+   - Key exchange rides the control channel under session tag
+     101 (`TAG_RELAY_KEY_FRAME`); the server forwards frames
+     verbatim inside an active session, like handshake frames.
+   - Four steps: controller OFFER (ephemeral X25519 public key)
+     -> agent ACCEPT (its ephemeral key + device-key ECDSA
+     signature over the transcript: session id, generation, both
+     public keys) -> controller CONFIRM (signature verified
+     against the registered device public key, controller side
+     sealed) -> agent ACK (agent side sealed). Data flows only
+     after ACK, so neither side sends plaintext into a sealed
+     channel or ciphertext into an unsealed one. Frames the
+     agent sent before sealing are plaintext, dropped by the
+     transparent gate; the controller requests a fresh keyframe
+     after ACK to restart the desktop stream from a base.
+   - Binding: substituting either ephemeral key breaks the
+     device signature or the transcript echo; the agent accepts
+     a controller key only inside a session whose credential
+     handshake it already verified (account/device/session/
+     generation/capabilities), and only for the exact
+     session+generation. Wrong-session/stale-generation/
+     duplicate/malformed frames are dropped; the controller
+     fails the session closed on timeout or mismatch — no
+     plaintext fallback when the mode was requested.
+   - Seal/open lives in the session layer
+     (`qfcore-session::transparent`, moved from the server crate
+     so all three ends share it): desktop/input/file payloads
+     seal on send and open on receive; control is never sealed.
+     Envelope overhead is reserved inside the channel cap.
+     Unopenable desktop envelopes are dropped like lost frames
+     (keyframe recovery heals); on reliable input/file they are
+     terminal protocol violations. Ciphers are per
+     session+generation and cleared on session end, transport
+     loss and before pooled channels serve another session;
+     recovery re-runs the exchange with fresh keys.
+   - Opt-in switches: `ServerConfig.relay_mode`,
+     `AgentConfig.transparent_relay`,
+     `Controller::set_transparent_relay`. Mismatch fails closed:
+     transparent server + non-sealing endpoints = data dropped
+     at the gate / exchange timeout; sealing endpoints +
+     terminating server = envelopes forwarded unopened (still
+     end-to-end sealed, server just does not enforce it).
+   - Evidence: identical `exercise_flow` e2e assertions green
+     in transparent mode over in-memory transport; QUIC variant
+     added (ignored locally where UDP is blocked, runs in CI).
+     Default flip remains a later stage.
 4. Remove or quarantine the terminating path behind an explicit
    development flag; formal ruling/contract alignment. ⏳
 
@@ -60,12 +105,18 @@ forwards ciphertext only.
 - Metadata (timing, sizes, channel, session existence) remains
   visible to the server; this design protects payload content
   and integrity, not traffic analysis.
-- Public-key exchange via the server is only as trustworthy as
-  the session authorization binding it: stage 3 must bind the
-  ephemeral keys to the verified authorization snapshot / device
-  proof, or a malicious server could substitute keys (MITM).
-  Until that binding exists, transparent mode must not be
-  claimed as production end-to-end security.
+- Binding residual trust: the registered device public key the
+  controller verifies against comes from the server registry
+  (existing trust model). A server that registers its own
+  device, or a compromised device key, is out of scope; account
+  identity on the controller side is still only as strong as
+  the account-auth story (P0-01). Transparent mode must not be
+  claimed as production end-to-end security until the formal
+  identity/authority qualification lands.
+- CLI/product-config switches for the three opt-ins are not
+  wired yet; today they are library/config fields only.
+- Fault-injection and long-run suites have not been re-run in
+  transparent mode; only the shared e2e flow has.
 - Desktop lossy channel: dropped envelopes create sequence gaps;
   the replay window tolerates gaps, and frame-gap/keyframe
   recovery already handles loss above this layer.

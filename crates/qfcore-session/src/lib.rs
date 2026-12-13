@@ -88,6 +88,7 @@ use qfcore_protocol::{frame::MAX_ENVELOPE_BYTES, SessionState, CONTROL_PAYLOAD_M
 use qfcore_transport::{QuicConnection, QuicRecvStream, QuicSendStream, TransportError};
 use tokio::sync::{mpsc, watch, Notify};
 
+pub mod transparent;
 pub mod wire;
 
 /// Bytes of the in-envelope message header (tag u16 + seq u64).
@@ -1103,12 +1104,18 @@ fn emit(events: &EventTx, event: SessionEvent) {
 /// channel (writer drains queued messages, then sends FIN; the peer
 /// receiver sees end-of-stream after the last message, while the
 /// reverse direction stays open).
+/// Shared transparent-relay cipher slot for one channel: the
+/// sender seals, the receiver opens, both see the same state.
+/// `None` = terminating/plaintext mode (the default).
+pub type CipherSlot = Arc<Mutex<Option<transparent::EndpointCipher>>>;
+
 #[derive(Clone)]
 pub struct ChannelSender {
     kind: ChannelKind,
     queue: Arc<BoundedQueue>,
     stats: Arc<ChannelStats>,
     cap: usize,
+    cipher: CipherSlot,
 }
 
 impl fmt::Debug for ChannelSender {
@@ -1165,10 +1172,45 @@ impl ChannelSender {
     /// Desktop never blocks: a full queue drops its oldest frame.
     /// Oversize payloads and the reserved tag 0 are refused before
     /// enqueueing; the channel stays alive either way.
+    /// True while this channel seals payloads into transparent
+    /// relay envelopes (stage 3; control is never sealed).
+    pub fn transparent_enabled(&self) -> bool {
+        self.cipher.lock().expect("cipher lock").is_some()
+    }
+
+    /// Drop the transparent cipher (session end / transport loss:
+    /// keys are per session+generation and must never seal or open
+    /// traffic for a later session on pooled channels).
+    pub fn clear_transparent(&self) {
+        *self.cipher.lock().expect("cipher lock") = None;
+    }
+
     pub async fn send(&self, tag: u16, payload: Vec<u8>) -> Result<u64, SessionError> {
         if tag == TAG_CHANNEL_HELLO {
             return Err(SessionError::ReservedTag);
         }
+        // Transparent mode: seal inside the cap. The envelope
+        // overhead is reserved so the relay (whose own channel cap
+        // is the same) never sees an over-cap payload.
+        let payload = if self.kind == ChannelKind::Control {
+            payload
+        } else {
+            let mut slot = self.cipher.lock().expect("cipher lock");
+            match slot.as_mut() {
+                Some(cipher) => {
+                    if payload.len() + transparent::ENVELOPE_OVERHEAD > self.cap {
+                        self.stats.oversize_rejected.fetch_add(1, Ordering::Relaxed);
+                        return Err(SessionError::Oversize {
+                            kind: self.kind,
+                            size: payload.len(),
+                            cap: self.cap - transparent::ENVELOPE_OVERHEAD,
+                        });
+                    }
+                    cipher.seal(&payload)
+                }
+                None => payload,
+            }
+        };
         if payload.len() > self.cap {
             self.stats.oversize_rejected.fetch_add(1, Ordering::Relaxed);
             return Err(SessionError::Oversize {
@@ -1236,6 +1278,7 @@ pub struct ChannelReceiver {
     stream: Box<dyn FrameReceiver>,
     stats: Arc<ChannelStats>,
     cap: usize,
+    cipher: CipherSlot,
     last_seq: Option<u64>,
     ended: bool,
     events: EventTx,
@@ -1287,6 +1330,44 @@ impl ChannelReceiver {
     /// responsibility: refused, channel alive — see
     /// [`ChannelSender::send`].)
     pub async fn recv(&mut self) -> Result<Option<Message>, SessionError> {
+        loop {
+            let Some(mut message) = self.recv_raw().await? else {
+                return Ok(None);
+            };
+            if self.kind == ChannelKind::Control {
+                return Ok(Some(message));
+            }
+            let opened = {
+                let mut slot = self.cipher.lock().expect("cipher lock");
+                match slot.as_mut() {
+                    // Plaintext mode (default): payload as-is.
+                    None => return Ok(Some(message)),
+                    Some(cipher) => cipher.open(&message.payload),
+                }
+            };
+            match opened {
+                Ok(plain) => {
+                    message.payload = plain;
+                    return Ok(Some(message));
+                }
+                // Lossy desktop: an unopenable envelope (tampered,
+                // replayed, or a plaintext frame that beat key
+                // exchange) is dropped like a lost frame; keyframe
+                // recovery above this layer heals the gap. Never
+                // delivered as plaintext.
+                Err(_) if self.kind.is_lossy() => continue,
+                // Reliable channels: envelope failure is terminal,
+                // same discipline as other illegal frames (P0-08).
+                Err(_) => {
+                    return Err(
+                        self.violate("MALFORMED_FRAME", "transparent envelope failed to open")
+                    )
+                }
+            }
+        }
+    }
+
+    async fn recv_raw(&mut self) -> Result<Option<Message>, SessionError> {
         if self.ended {
             return Ok(None);
         }
@@ -1560,17 +1641,20 @@ impl Session {
             let stats = Arc::new(ChannelStats::default());
             let queue = Arc::new(BoundedQueue::new(config.capacity_for(kind)));
             queues.push(Arc::clone(&queue));
+            let cipher: CipherSlot = Arc::new(Mutex::new(None));
             senders.push(ChannelSender {
                 kind,
                 queue: Arc::clone(&queue),
                 stats: Arc::clone(&stats),
                 cap: config.cap_for(kind),
+                cipher: Arc::clone(&cipher),
             });
             receivers[index] = Some(ChannelReceiver {
                 kind,
                 stream: recv_stream,
                 stats: Arc::clone(&stats),
                 cap: config.cap_for(kind),
+                cipher,
                 last_seq: None,
                 ended: false,
                 events: events_tx.clone(),
@@ -1669,6 +1753,35 @@ impl Session {
             lifecycle,
             graceful_close,
         }
+    }
+
+    /// Enable transparent-relay sealing/opening on desktop, input
+    /// and file (in that order) with ciphers from a completed,
+    /// bound key exchange. Control stays server-terminated.
+    /// Senders/receivers already taken share the slots, so this
+    /// takes effect for the whole session at once.
+    pub fn enable_transparent(&self, ciphers: [transparent::EndpointCipher; 3]) {
+        for (kind, cipher) in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File]
+            .into_iter()
+            .zip(ciphers)
+        {
+            *self.senders[kind.index()]
+                .cipher
+                .lock()
+                .expect("cipher lock") = Some(cipher);
+        }
+    }
+
+    /// Drop all transparent ciphers (session end, transport loss,
+    /// before a pooled channel serves another session).
+    pub fn disable_transparent(&self) {
+        for sender in &self.senders {
+            sender.clear_transparent();
+        }
+    }
+
+    pub fn transparent_enabled(&self) -> bool {
+        self.senders[ChannelKind::Desktop.index()].transparent_enabled()
     }
 
     /// Clone of the sender for `kind` (shares queue/seq/stats).
@@ -1837,6 +1950,80 @@ mod tests {
             4 + MESSAGE_HEADER_BYTES + ChannelKind::File.default_max_payload_bytes(),
             qfcore_protocol::MAX_MESSAGE_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn transparent_seal_open_and_bad_frame_discipline() {
+        use transparent::{Direction, EndpointKeys};
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let session = [5u8; 16];
+        let ka = EndpointKeys::generate().unwrap();
+        let kb = EndpointKeys::generate().unwrap();
+        let (pa, pb) = (ka.public_key.clone(), kb.public_key.clone());
+        a.enable_transparent(
+            ka.into_ciphers(&pb, &session, Direction::ControllerToAgent)
+                .unwrap(),
+        );
+        b.enable_transparent(
+            kb.into_ciphers(&pa, &session, Direction::AgentToController)
+                .unwrap(),
+        );
+        assert!(a.transparent_enabled() && b.transparent_enabled());
+        // Sealed roundtrip on a reliable channel.
+        let mut b_input = b.take_receiver(ChannelKind::Input).unwrap();
+        a.sender(ChannelKind::Input)
+            .send(11, b"key-down".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(b_input.recv().await.unwrap().unwrap().payload, b"key-down");
+        // Control is never sealed.
+        let mut b_control = b.take_receiver(ChannelKind::Control).unwrap();
+        a.sender(ChannelKind::Control)
+            .send(100, b"plain".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(b_control.recv().await.unwrap().unwrap().payload, b"plain");
+        // Desktop: unopenable envelope dropped, next good frame lands.
+        let mut b_desktop = b.take_receiver(ChannelKind::Desktop).unwrap();
+        // Forge via a third party cipher for the same channel.
+        let kc = EndpointKeys::generate().unwrap();
+        let kd = EndpointKeys::generate().unwrap();
+        let pd = kd.public_key.clone();
+        let mut forged = kc
+            .into_ciphers(&pd, &session, Direction::ControllerToAgent)
+            .unwrap();
+        // Inject raw: disable a's sealing, send forged envelope as
+        // payload, re-enable is not possible (keys consumed), so
+        // use a fresh pair for the reliable-terminal half below.
+        a.disable_transparent();
+        assert!(!a.transparent_enabled());
+        a.sender(ChannelKind::Desktop)
+            .send(9, forged[0].seal(b"forged"))
+            .await
+            .unwrap();
+        a.sender(ChannelKind::Desktop)
+            .send(9, b"plaintext-after-disable".to_vec())
+            .await
+            .unwrap();
+        // b still sealed: both payloads unopenable on desktop =>
+        // dropped, recv waits; prove with timeout, not delivery.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), b_desktop.recv())
+                .await
+                .is_err(),
+            "unopenable desktop payloads must be dropped, never delivered"
+        );
+        // Reliable channel: unopenable envelope is terminal.
+        a.sender(ChannelKind::Input)
+            .send(11, forged[1].seal(b"forged-input"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            b_input.recv().await,
+            Err(SessionError::ProtocolViolation { .. })
+        ));
+        a.close();
+        b.close();
     }
 
     #[test]
@@ -2049,6 +2236,7 @@ mod tests {
             stream: Box::new(MemoryFrameReceiver { rx }),
             stats: Arc::new(ChannelStats::default()),
             cap,
+            cipher: Arc::new(Mutex::new(None)),
             last_seq: None,
             ended: false,
             events: events_tx,
@@ -2217,6 +2405,7 @@ mod tests {
             queue: Arc::new(BoundedQueue::new(capacity)),
             stats: Arc::new(ChannelStats::default()),
             cap: kind.default_max_payload_bytes(),
+            cipher: Arc::new(Mutex::new(None)),
         }
     }
 

@@ -151,6 +151,13 @@ pub const VERSION: u8 = 1;
 /// channel. Not a QFCT message: payload is the bare Envelope.
 pub const TAG_HANDSHAKE_FRAME: u16 = 100;
 
+/// Session tag for transparent-relay key-exchange frames on the
+/// control channel (stage 3). Not a QFCT message: payload is a
+/// `transparent::key_exchange` frame. The server forwards it
+/// verbatim to the peer inside an active session, exactly like
+/// handshake frames; it learns only ephemeral public keys.
+pub const TAG_RELAY_KEY_FRAME: u16 = 101;
+
 pub mod msg {
     pub const AUTH_REQ: u8 = 1;
     pub const AUTH_OK: u8 = 2;

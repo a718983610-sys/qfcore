@@ -27,7 +27,7 @@ use qfcore_controller::frame_codec::DecodedFrame;
 use qfcore_controller::{Controller, DownloadState, InputEvent, ServerAuth};
 use qfcore_protocol::credential::TEST_ISSUER_SEED;
 use qfcore_protocol::Capability;
-use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig, ServerHandle};
+use qfcore_server::{AllowlistAuthorizer, RelayMode, Server, ServerConfig, ServerHandle};
 use qfcore_session::{Session, SessionConfig};
 use qfcore_transport::TestTls;
 
@@ -64,6 +64,10 @@ fn temp_root(tag: &str) -> PathBuf {
 }
 
 fn start_server() -> ServerHandle {
+    start_server_mode(RelayMode::TerminatingDevCandidate)
+}
+
+fn start_server_mode(relay_mode: RelayMode) -> ServerHandle {
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
     let mut config = ServerConfig::new(
@@ -73,12 +77,21 @@ fn start_server() -> ServerHandle {
         Arc::new(authorizer),
     );
     config.heartbeat_timeout = Duration::from_secs(10);
+    config.relay_mode = relay_mode;
     Server::start_detached(config).expect("detached server")
 }
 
 async fn start_agent(
     handle: &ServerHandle,
     root: PathBuf,
+) -> (SharedInput, MockClipboard, tokio::task::JoinHandle<()>) {
+    start_agent_mode(handle, root, false).await
+}
+
+async fn start_agent_mode(
+    handle: &ServerHandle,
+    root: PathBuf,
+    transparent_relay: bool,
 ) -> (SharedInput, MockClipboard, tokio::task::JoinHandle<()>) {
     let input = SharedInput::default();
     let input_clone = input.clone();
@@ -90,6 +103,7 @@ async fn start_agent(
         let mut config = AgentConfig::new("127.0.0.1:9".parse().unwrap(), "Desk PC");
         config.device_id = "dev-1".into();
         config.fps = 30;
+        config.transparent_relay = transparent_relay;
         config.heartbeat_interval = Duration::from_millis(200);
         let policy =
             AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root))
@@ -125,9 +139,17 @@ async fn start_agent(
 }
 
 async fn connect_controller(handle: &ServerHandle, account: &str) -> Controller {
+    connect_controller_mode(handle, account, false).await
+}
+
+async fn connect_controller_mode(
+    handle: &ServerHandle,
+    account: &str,
+    transparent_relay: bool,
+) -> Controller {
     let (controller_side, server_side) = Session::pair_memory(SessionConfig::default());
     handle.serve_session(server_side);
-    Controller::from_session(
+    let mut controller = Controller::from_session(
         controller_side,
         ServerAuth {
             account_id: account.into(),
@@ -135,7 +157,9 @@ async fn connect_controller(handle: &ServerHandle, account: &str) -> Controller 
         },
     )
     .await
-    .expect("controller auth")
+    .expect("controller auth");
+    controller.set_transparent_relay(transparent_relay);
+    controller
 }
 
 fn payload() -> Vec<u8> {
@@ -160,6 +184,7 @@ async fn exercise_flow(
     root: &Path,
     mut controller: Controller,
     mut bob: Controller,
+    transparent_relay: bool,
 ) {
     let payload = payload();
     // Device list: alice sees dev-1 online; bob sees nothing.
@@ -422,7 +447,7 @@ async fn exercise_flow(
     // Fresh controller connections: the previous session's
     // SESSION_CLOSED notice is still queued on the old control
     // channel and must not poison the next open.
-    let mut alice2 = connect_controller(handle, "alice").await;
+    let mut alice2 = connect_controller_mode(handle, "alice", transparent_relay).await;
     let mut read_only = tokio::time::timeout(
         Duration::from_secs(10),
         alice2.open_session("dev-1", &[Capability::ClipboardRead]),
@@ -448,7 +473,7 @@ async fn exercise_flow(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let mut alice3 = connect_controller(handle, "alice").await;
+    let mut alice3 = connect_controller_mode(handle, "alice", transparent_relay).await;
     let mut write_only = tokio::time::timeout(
         Duration::from_secs(10),
         alice3.open_session("dev-1", &[Capability::ClipboardWrite]),
@@ -478,7 +503,7 @@ async fn exercise_flow(
     // A session without it is refused UNAUTHORIZED at the agent
     // gate; with it, 20 ms PCM frames stream in seq order;
     // reserved Opus format is refused explicitly.
-    let mut alice4 = connect_controller(handle, "alice").await;
+    let mut alice4 = connect_controller_mode(handle, "alice", transparent_relay).await;
     let mut no_audio = tokio::time::timeout(
         Duration::from_secs(10),
         alice4.open_session("dev-1", &[Capability::ViewDesktop]),
@@ -502,7 +527,7 @@ async fn exercise_flow(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let mut alice5 = connect_controller(handle, "alice").await;
+    let mut alice5 = connect_controller_mode(handle, "alice", transparent_relay).await;
     let mut audio = tokio::time::timeout(
         Duration::from_secs(10),
         alice5.open_session("dev-1", &[Capability::ViewDesktop, Capability::AudioListen]),
@@ -556,7 +581,46 @@ async fn end_to_end_in_process() {
     let (input, clipboard, agent_task) = start_agent(&handle, root.clone()).await;
     let controller = connect_controller(&handle, "alice").await;
     let bob = connect_controller(&handle, "bob").await;
-    exercise_flow(&handle, &input, &clipboard, &root, controller, bob).await;
+    exercise_flow(&handle, &input, &clipboard, &root, controller, bob, false).await;
+    agent_task.abort();
+    handle.shutdown();
+}
+
+/// Stage 3: identical `exercise_flow` with server in
+/// `RelayMode::Transparent` and both endpoints sealing. The relay
+/// forwards only QFTE envelopes (plaintext would be dropped by
+/// the gate and the flow would stall), so a green flow proves
+/// bound key exchange + seal/open on desktop/input/file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_to_end_transparent_relay_in_process() {
+    let root = temp_root("transparent");
+    seed_files(&root);
+    let handle = start_server_mode(RelayMode::Transparent);
+    let (input, clipboard, agent_task) = start_agent_mode(&handle, root.clone(), true).await;
+    let controller = connect_controller_mode(&handle, "alice", true).await;
+    let bob = connect_controller(&handle, "bob").await;
+    exercise_flow(&handle, &input, &clipboard, &root, controller, bob, true).await;
+    agent_task.abort();
+    handle.shutdown();
+}
+
+/// Mismatch fails closed: server transparent + controller sealing
+/// but agent not opted in => key exchange never completes and
+/// session open is refused, never a plaintext fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transparent_mismatch_fails_closed() {
+    let root = temp_root("transparent-mismatch");
+    seed_files(&root);
+    let handle = start_server_mode(RelayMode::Transparent);
+    let (_input, _clipboard, agent_task) = start_agent_mode(&handle, root.clone(), false).await;
+    let mut controller = connect_controller_mode(&handle, "alice", true).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open resolves within timeout");
+    assert!(result.is_err(), "mismatched transparent mode must refuse");
     agent_task.abort();
     handle.shutdown();
 }
@@ -577,6 +641,18 @@ async fn udp_available() -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
 async fn end_to_end_quic_loopback() {
+    quic_flow(false).await;
+}
+
+/// Stage 3 over real QUIC loopback: transparent server + sealing
+/// endpoints, identical assertions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored"]
+async fn end_to_end_quic_transparent_relay() {
+    quic_flow(true).await;
+}
+
+async fn quic_flow(transparent_relay: bool) {
     if !udp_available().await {
         panic!(
             "NOT_RUN: UDP send blocked in this environment; \
@@ -585,7 +661,11 @@ async fn end_to_end_quic_loopback() {
             std::env::var("QFCORE_REQUIRE_UDP").ok()
         );
     }
-    let root = temp_root("quic");
+    let root = temp_root(if transparent_relay {
+        "quic-transparent"
+    } else {
+        "quic"
+    });
     seed_files(&root);
 
     let tls = TestTls::generate().expect("test tls");
@@ -602,6 +682,9 @@ async fn end_to_end_quic_loopback() {
         Arc::new(authorizer),
     );
     config.heartbeat_timeout = Duration::from_secs(10);
+    if transparent_relay {
+        config.relay_mode = RelayMode::Transparent;
+    }
     let handle = Server::start(config).expect("server start");
     let addr = handle.local_addr();
 
@@ -613,6 +696,7 @@ async fn end_to_end_quic_loopback() {
     let agent_task = tokio::spawn(async move {
         let mut config = AgentConfig::new(addr, "Desk PC");
         config.device_id = "dev-1".into();
+        config.transparent_relay = transparent_relay;
         config.heartbeat_interval = Duration::from_millis(200);
         let policy = AllowlistPathPolicy::new(
             std::slice::from_ref(&agent_root),
@@ -647,7 +731,7 @@ async fn end_to_end_quic_loopback() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let controller = Controller::connect(
+    let mut controller = Controller::connect(
         addr,
         &tls,
         ServerAuth {
@@ -657,6 +741,7 @@ async fn end_to_end_quic_loopback() {
     )
     .await
     .expect("controller connect");
+    controller.set_transparent_relay(transparent_relay);
     let bob = Controller::connect(
         addr,
         &tls,
@@ -667,7 +752,16 @@ async fn end_to_end_quic_loopback() {
     )
     .await
     .expect("bob connect");
-    exercise_flow(&handle, &input, &clipboard, &root, controller, bob).await;
+    exercise_flow(
+        &handle,
+        &input,
+        &clipboard,
+        &root,
+        controller,
+        bob,
+        transparent_relay,
+    )
+    .await;
     agent_task.abort();
     handle.shutdown();
 }

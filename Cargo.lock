@@ -1176,6 +1176,7 @@ dependencies = [
  "qfcore-protocol",
  "qfcore-transport",
  "quinn",
+ "ring",
  "tokio",
 ]
 
