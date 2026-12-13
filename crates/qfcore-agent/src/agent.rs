@@ -10,7 +10,8 @@
 //! file traffic flows), then the four channels. TLS identity is the
 //! transport crate's pinned self-signed shape; the server
 //! certificate is pinned via `--server-cert-der` in the binary.
-//! TODO(production-tls): CA-issued cert + frozen ALPN (transport).
+//! ALPN is frozen `qfcore/1`; CA issuance pending product decision
+//! (docs/PRODUCTION-TLS.md), pinning enforced in transport.
 //! Lease (P0-09): the agent renews every `lease_renew_interval`
 //! (10 s) and independently stops media/input/file and releases
 //! keys at its local `lease_deadline` (30 s max) if renewals stop

@@ -48,6 +48,10 @@ pub enum TransportError {
     /// so a future regression surfaces as a distinct error instead of a
     /// generic stream failure.
     ZeroRttRejected,
+    /// No formal CA is provisioned yet, so no production certificate
+    /// can be issued. Fails closed: never substituted with a
+    /// self-signed stand-in (see `crate::production`).
+    CaNotProvisioned,
     /// A QUIC-level value was out of range (for example, an idle timeout
     /// that does not fit in a QUIC varint).
     InvalidValue(&'static str),
@@ -76,6 +80,12 @@ impl fmt::Display for TransportError {
             Self::StreamClosed => write!(f, "stream is closed"),
             Self::ZeroRttRejected => write!(f, "0-RTT data was rejected by the server"),
             Self::InvalidValue(what) => write!(f, "invalid transport value: {what}"),
+            Self::CaNotProvisioned => {
+                write!(
+                    f,
+                    "no formal CA provisioned; production certificate unavailable"
+                )
+            }
         }
     }
 }
@@ -98,7 +108,9 @@ impl TransportError {
             | Self::UnexpectedEndOfStream
             | Self::StreamClosed
             | Self::ZeroRttRejected => "TRANSPORT_LOST",
-            Self::Certificate(_) | Self::InvalidValue(_) => "ERROR_CODE_UNSPECIFIED",
+            Self::Certificate(_) | Self::InvalidValue(_) | Self::CaNotProvisioned => {
+                "ERROR_CODE_UNSPECIFIED"
+            }
         }
     }
 
