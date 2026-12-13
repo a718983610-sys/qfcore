@@ -35,7 +35,7 @@
 //!                      device_public_key, displays[], recovery_token}
 //!  8 CHANNEL_HELLO   reserved (superseded by the session-layer hello)
 //!  9 DESKTOP_FRAME   {seq, width, height, keyframe, base_seq, codec, payload}
-//! 10 KEYFRAME_REQ    {last_good_seq}
+//! 10 KEYFRAME_REQ    {display_id, last_good_seq}
 //! 11 INPUT_EVENT     {generation, input_seq, kind, fields}  kinds: 1 move, 2 button,
 //!                      3 wheel, 4 key, 5 text (see controller/agent code)
 //! 12 RELEASE_ALL     {generation, input_seq, keys[], buttons[]}
@@ -591,7 +591,36 @@ pub struct Reader<'a> {
 /// True for defined QFCT v1 message types (1..=47). Unknown types
 /// are rejected at parse, never ignored or forwarded.
 pub const fn is_known_type(kind: u8) -> bool {
-    kind >= msg::AUTH_REQ && kind <= msg::INPUT_RECEIPT
+    kind >= msg::AUTH_REQ && kind <= msg::INPUT_RECEIPT && kind != msg::CHANNEL_HELLO
+}
+
+/// Validate tag/type consistency (D-01..D-03): QFCT payloads must
+/// ride under tag == type; reserved type 8 and unknown types are
+/// terminal; non-QFCT payloads only under reserved tags 100/101.
+pub fn validate_tag_payload(tag: u16, payload: &[u8]) -> Result<(), &'static str> {
+    let is_qfct = payload.len() >= 6 && &payload[0..4] == MAGIC;
+    if is_qfct {
+        if payload[4] != VERSION {
+            return Err("incompatible QFCT version");
+        }
+        let kind = payload[5];
+        if kind == msg::CHANNEL_HELLO {
+            return Err("reserved CHANNEL_HELLO type");
+        }
+        if !is_known_type(kind) {
+            return Err("unknown QFCT message type");
+        }
+        if tag != u16::from(kind) {
+            return Err("session tag does not equal QFCT type");
+        }
+        return Ok(());
+    }
+    // Reserved tag space (>=100: handshake 100, relay key 101,
+    // server helper 200) carries non-QFCT payloads by design.
+    if tag >= TAG_HANDSHAKE_FRAME {
+        return Ok(());
+    }
+    Err("non-QFCT payload under QFCT type tag")
 }
 
 impl<'a> Reader<'a> {
@@ -924,6 +953,23 @@ mod tests {
         assert!(r.capabilities().is_err());
         assert!(Reader::new(b"XXXX\x01\x01").is_err());
         assert!(Reader::new(b"QFCT\x02\x01").is_err());
+    }
+
+    #[test]
+    fn tag_must_equal_type_and_reserved_type_rejected() {
+        let mut w = Writer::new(msg::HEARTBEAT);
+        w.u64(1);
+        let bytes = w.finish();
+        assert!(validate_tag_payload(u16::from(msg::HEARTBEAT), &bytes).is_ok());
+        assert!(validate_tag_payload(u16::from(msg::ERROR), &bytes).is_err());
+        assert!(validate_tag_payload(TAG_HANDSHAKE_FRAME, &bytes).is_err());
+        assert!(validate_tag_payload(TAG_HANDSHAKE_FRAME, b"envelope").is_ok());
+        assert!(validate_tag_payload(9, b"raw").is_err());
+        assert!(validate_tag_payload(200, b"helper").is_ok());
+        let reserved = Writer::new(msg::CHANNEL_HELLO).finish();
+        assert!(validate_tag_payload(8, &reserved).is_err());
+        assert!(Reader::new(&reserved).is_err());
+        assert!(!is_known_type(msg::CHANNEL_HELLO));
     }
 
     #[test]

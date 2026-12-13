@@ -1630,10 +1630,14 @@ where
                                     {
                                         match kind {
                                             msg::KEYFRAME_REQ => {
-                                                if let Ok(display) = reader.u32() {
-                                                    agent.request_keyframe_display(
-                                                        DisplayId(display),
-                                                    );
+                                                if let (Ok(display), Ok(_last_good)) =
+                                                    (reader.u32(), reader.u64())
+                                                {
+                                                    if reader.finish().is_ok() {
+                                                        agent.request_keyframe_display(
+                                                            DisplayId(display),
+                                                        );
+                                                    }
                                                 }
                                             }
                                             msg::SELECT_DISPLAY => {
@@ -1641,20 +1645,22 @@ where
                                                     (reader.u32(), reader.bool())
                                                 {
                                                     // A-09: same gate as
-                                                    // other protected ops.
+                                                    // other protected ops;
+                                                    // D-04: trailing check.
                                                     let gen = active
                                                         .as_ref()
                                                         .map(|s| s.generation);
-                                                    if agent
-                                                        .authorize_op(
-                                                            ProtectedOp::ViewDesktop,
-                                                            gen,
-                                                            started
-                                                                .elapsed()
-                                                                .as_millis()
-                                                                as u64,
-                                                        )
-                                                        .is_ok()
+                                                    if reader.finish().is_ok()
+                                                        && agent
+                                                            .authorize_op(
+                                                                ProtectedOp::ViewDesktop,
+                                                                gen,
+                                                                started
+                                                                    .elapsed()
+                                                                    .as_millis()
+                                                                    as u64,
+                                                            )
+                                                            .is_ok()
                                                     {
                                                         let _ = agent.select_display(
                                                         DisplayId(display),

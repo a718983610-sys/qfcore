@@ -99,8 +99,7 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
 - **Windows 后端未验证**：DXGI 截屏、SendInput、熄屏原始 FFI，
   `#[cfg(windows)]` 隔离；CI 已加 windows-latest 编译+测试 job，
   但真机截屏/输入/DPI/锁屏行为仍未验证，CI 绿前连编译都不算过。
-- **TLS/ALPN**：现为自签钉扎形状（TestTls）；生产 CA 证书、冻结
-  ALPN、PEM 加载、客户端证书策略待 transport 适配层。
+- **TLS/ALPN**：ALPN 已全仓冻结值 qfcore/1，证书钉扎与发放接口已落地；生产 CA 真证书、PEM 加载、客户端证书策略待产品侧定 CA。
 - **密钥 provisioning 未定**：agent/controller 无 `--test-keys`
   拒绝运行；设备钥匙平台钥匙库 + issuer 钉扎待定。
 - **账号鉴别未绑定真实账号会话**：AUTH_REQ 带凭据则验签，无凭据

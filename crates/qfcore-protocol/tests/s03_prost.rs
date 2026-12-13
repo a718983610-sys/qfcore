@@ -147,7 +147,10 @@ fn proof_prost_plain_decode_keeps_unknown_capability_enum_value() {
     assert_eq!(decoded.capabilities, vec![99]);
     // And the crate-level conversion must refuse it (defense in depth).
     assert!(proto_capability_to_capability(99).is_err());
-    assert!(proto_capability_to_capability(8).is_err());
+    // 8 = automation.execute: representable, semantic layer forbids granting (D-05).
+    assert!(!proto_capability_to_capability(8)
+        .unwrap()
+        .is_grantable_in_v1());
     assert!(proto_capability_to_capability(0).is_err());
 }
 

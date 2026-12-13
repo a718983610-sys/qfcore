@@ -180,6 +180,7 @@ pub async fn relay_direction(
     mode: RelayMode,
     mut cancel: watch::Receiver<bool>,
 ) -> (ChannelReceiver, u64) {
+    recv.set_validate_tags(mode != RelayMode::Transparent);
     let class = QosClass::of(kind);
     let mut forwarded: u64 = 0;
     loop {
@@ -278,14 +279,24 @@ mod tests {
         let file_send = controller.sender(ChannelKind::File);
         tokio::spawn(async move {
             for _ in 0..8 {
-                let _ = file_send.send(7, vec![1u8; 32 * 1024]).await;
+                let _ = file_send
+                    .send_qfct({
+                        let mut w = qfcore_session::wire::Writer::new(17);
+                        w.bytes(&vec![1u8; 32 * 1024 - 10]);
+                        w.finish()
+                    })
+                    .await;
             }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         let start = Instant::now();
         controller
             .sender(ChannelKind::Input)
-            .send(9, vec![2u8; 64])
+            .send_qfct({
+                let mut w = qfcore_session::wire::Writer::new(11);
+                w.bytes(&vec![2u8; 54]);
+                w.finish()
+            })
             .await
             .unwrap();
         let msg = tokio::time::timeout(Duration::from_secs(2), agent_input.recv())
@@ -293,7 +304,7 @@ mod tests {
             .expect("input within 2 s under file flood")
             .unwrap()
             .expect("input message");
-        assert_eq!(msg.tag, 9);
+        assert_eq!(msg.tag, 11);
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "input latency {:?} under file flood",
@@ -332,7 +343,11 @@ mod tests {
         let (cancel, cancel_rx) = watch::channel(false);
         source
             .sender(ChannelKind::File)
-            .send(17, vec![7; 100])
+            .send_qfct({
+                let mut w = qfcore_session::wire::Writer::new(17);
+                w.bytes(&vec![7; 90]);
+                w.finish()
+            })
             .await
             .unwrap();
         let task = tokio::spawn(relay_direction(
@@ -367,7 +382,11 @@ mod tests {
 
         source
             .sender(ChannelKind::File)
-            .send(17, b"next".to_vec())
+            .send_qfct({
+                let mut w = qfcore_session::wire::Writer::new(17);
+                w.bytes(b"next");
+                w.finish()
+            })
             .await
             .unwrap();
         assert_eq!(
@@ -377,7 +396,11 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .payload,
-            b"next"
+            {
+                let mut w = qfcore_session::wire::Writer::new(17);
+                w.bytes(b"next");
+                w.finish()
+            }
         );
         source.close();
         relay_source.close();
@@ -392,6 +415,7 @@ mod tests {
         let bucket = Arc::new(TokenBucket::new(None));
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut agent_desktop = agent.take_receiver(ChannelKind::Desktop).unwrap();
+        agent_desktop.set_validate_tags(false); // ciphertext endpoint; opened payload validated in prod
         tokio::spawn(relay_direction(
             relay_in.take_receiver(ChannelKind::Desktop).unwrap(),
             relay_out.sender(ChannelKind::Desktop),
@@ -422,9 +446,13 @@ mod tests {
             .unwrap();
         let send = controller.sender(ChannelKind::Desktop);
         // Plaintext must be dropped by the transparent gate.
-        send.send(1, b"plaintext-frame".to_vec()).await.unwrap();
-        let envelope = seal.seal(b"secret-frame");
-        send.send(1, envelope.clone()).await.unwrap();
+        send.send(26, b"plaintext-frame".to_vec()).await.unwrap();
+        let envelope = seal.seal(&{
+            let mut w = qfcore_session::wire::Writer::new(26);
+            w.u64(1);
+            w.finish()
+        });
+        send.send(26, envelope.clone()).await.unwrap();
         let msg = tokio::time::timeout(Duration::from_secs(2), agent_desktop.recv())
             .await
             .expect("envelope within 2 s")
@@ -432,6 +460,9 @@ mod tests {
             .expect("envelope message");
         // Byte-identical ciphertext: relay neither read nor rewrote it.
         assert_eq!(msg.payload, envelope);
-        assert_eq!(open.open(&msg.payload).unwrap(), b"secret-frame");
+        assert_eq!(
+            qfcore_session::wire::message_type(&open.open(&msg.payload).unwrap()),
+            Some(26)
+        );
     }
 }

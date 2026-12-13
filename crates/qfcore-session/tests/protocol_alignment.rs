@@ -6,7 +6,8 @@ use qfcore_session::ChannelKind;
 #[test]
 fn type_numbers_1_to_47_all_known_outside_rejected() {
     for kind in 1..=47u8 {
-        assert!(is_known_type(kind), "type {kind} must be known");
+        // 8 CHANNEL_HELLO is reserved: registered but rejected (D-03).
+        assert_eq!(is_known_type(kind), kind != 8, "type {kind}");
     }
     assert!(!is_known_type(0));
     assert!(!is_known_type(48));

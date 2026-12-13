@@ -712,6 +712,7 @@ impl Controller {
         // so the desktop stream restarts from a decodable base.
         let mut w = Writer::new(msg::KEYFRAME_REQ);
         w.u32(0);
+        w.u64(u64::MAX);
         let _ = self
             .session
             .sender(ChannelKind::Desktop)
