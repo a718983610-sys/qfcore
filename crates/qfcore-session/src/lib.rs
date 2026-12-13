@@ -1281,6 +1281,7 @@ pub struct ChannelReceiver {
     cipher: CipherSlot,
     last_seq: Option<u64>,
     ended: bool,
+    validate_tags: bool,
     events: EventTx,
 }
 
@@ -1296,6 +1297,12 @@ impl fmt::Debug for ChannelReceiver {
 impl ChannelReceiver {
     pub fn kind(&self) -> ChannelKind {
         self.kind
+    }
+    /// Transparent-relay server receivers forward ciphertext and
+    /// cannot validate tag/type inside the envelope; endpoints
+    /// validate after opening. Terminating relay keeps validation.
+    pub fn set_validate_tags(&mut self, validate: bool) {
+        self.validate_tags = validate;
     }
 
     /// Discard every already-queued message without blocking
@@ -1335,19 +1342,29 @@ impl ChannelReceiver {
                 return Ok(None);
             };
             if self.kind == ChannelKind::Control {
+                if self.validate_tags {
+                    if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
+                        return Err(self.violate("MALFORMED_FRAME", d));
+                    }
+                }
                 return Ok(Some(message));
             }
             let opened = {
                 let mut slot = self.cipher.lock().expect("cipher lock");
                 match slot.as_mut() {
                     // Plaintext mode (default): payload as-is.
-                    None => return Ok(Some(message)),
+                    None => Ok(message.payload.clone()),
                     Some(cipher) => cipher.open(&message.payload),
                 }
             };
             match opened {
                 Ok(plain) => {
                     message.payload = plain;
+                    if self.validate_tags {
+                        if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
+                            return Err(self.violate("MALFORMED_FRAME", d));
+                        }
+                    }
                     return Ok(Some(message));
                 }
                 // Lossy desktop: an unopenable envelope (tampered,
@@ -1657,6 +1674,7 @@ impl Session {
                 cipher,
                 last_seq: None,
                 ended: false,
+                validate_tags: true,
                 events: events_tx.clone(),
             });
             tokio::spawn(writer_task(
@@ -1972,10 +1990,17 @@ mod tests {
         // Sealed roundtrip on a reliable channel.
         let mut b_input = b.take_receiver(ChannelKind::Input).unwrap();
         a.sender(ChannelKind::Input)
-            .send(11, b"key-down".to_vec())
+            .send_qfct({
+                let mut w = wire::Writer::new(11);
+                w.bytes(b"key-down");
+                w.finish()
+            })
             .await
             .unwrap();
-        assert_eq!(b_input.recv().await.unwrap().unwrap().payload, b"key-down");
+        assert_eq!(
+            wire::message_type(&b_input.recv().await.unwrap().unwrap().payload),
+            Some(11)
+        );
         // Control is never sealed.
         let mut b_control = b.take_receiver(ChannelKind::Control).unwrap();
         a.sender(ChannelKind::Control)
@@ -2072,7 +2097,10 @@ mod tests {
         // Desktop drop-oldest still applies over memory pipes.
         let desktop = a.sender(ChannelKind::Desktop);
         for _ in 0..20 {
-            desktop.send(9, vec![1u8; 8]).await.unwrap();
+            desktop
+                .send_qfct(wire::Writer::new(9).finish())
+                .await
+                .unwrap();
         }
         assert!(desktop.stats().dropped_oldest > 0);
         a.close();
@@ -2239,6 +2267,7 @@ mod tests {
             cipher: Arc::new(Mutex::new(None)),
             last_seq: None,
             ended: false,
+            validate_tags: true,
             events: events_tx,
         };
         (tx, receiver, events_rx)
@@ -2278,8 +2307,14 @@ mod tests {
                 "MALFORMED_FRAME",
             ),
             (vec![0u8; 5], "MALFORMED_FRAME"),
-            (encode_message(2, 0, b"x"), "SEQUENCE_VIOLATION"),
-            (encode_message(2, 7, b"x"), "SEQUENCE_VIOLATION"),
+            (
+                encode_message(2, 0, &wire::Writer::new(2).finish()),
+                "SEQUENCE_VIOLATION",
+            ),
+            (
+                encode_message(2, 7, &wire::Writer::new(2).finish()),
+                "SEQUENCE_VIOLATION",
+            ),
         ] {
             let (tx, mut recv, _events) = raw_receiver(ChannelKind::Control, 1024);
             tx.send(frame).await.unwrap();
@@ -2289,8 +2324,12 @@ mod tests {
         }
         // Duplicate seq on reliable channel; gap on reliable channel.
         let (tx, mut recv, _e) = raw_receiver(ChannelKind::Input, 1024);
-        tx.send(encode_message(2, 1, b"a")).await.unwrap();
-        tx.send(encode_message(2, 1, b"b")).await.unwrap();
+        tx.send(encode_message(2, 1, &wire::Writer::new(2).finish()))
+            .await
+            .unwrap();
+        tx.send(encode_message(2, 1, &wire::Writer::new(2).finish()))
+            .await
+            .unwrap();
         assert!(recv.recv().await.unwrap().is_some());
         assert_eq!(
             recv.recv()
@@ -2300,8 +2339,12 @@ mod tests {
             "SEQUENCE_VIOLATION"
         );
         let (tx, mut recv, _e) = raw_receiver(ChannelKind::Input, 1024);
-        tx.send(encode_message(2, 1, b"a")).await.unwrap();
-        tx.send(encode_message(2, 3, b"b")).await.unwrap();
+        tx.send(encode_message(2, 1, &wire::Writer::new(2).finish()))
+            .await
+            .unwrap();
+        tx.send(encode_message(2, 3, &wire::Writer::new(2).finish()))
+            .await
+            .unwrap();
         assert!(recv.recv().await.unwrap().is_some());
         assert_eq!(
             recv.recv().await.expect_err("reliable gap").protocol_code(),
@@ -2309,8 +2352,10 @@ mod tests {
         );
         // Desktop gap is legal (drop-oldest) and counted.
         let (tx, mut recv, _e) = raw_receiver(ChannelKind::Desktop, 1024);
-        tx.send(encode_message(2, 1, b"a")).await.unwrap();
-        tx.send(encode_message(2, 5, b"b")).await.unwrap();
+        tx.send(encode_message(2, 1, &wire::Writer::new(2).finish()))
+            .await
+            .unwrap();
+        tx.send(encode_message(2, 5, &wire::Writer::new(2).finish())).await.unwrap();
         assert!(recv.recv().await.unwrap().is_some());
         assert!(recv.recv().await.unwrap().is_some());
         assert_eq!(recv.stats().seq_gap_messages, 3);

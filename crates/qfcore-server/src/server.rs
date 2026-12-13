@@ -2523,7 +2523,11 @@ mod tests {
         // Queue a large file message into the relay.
         controller_peer
             .sender(ChannelKind::File)
-            .send(17, vec![7u8; 100_000])
+            .send_qfct({
+                let mut w = qfcore_session::wire::Writer::new(17);
+                w.bytes(&vec![7u8; 99_990]);
+                w.finish()
+            })
             .await
             .expect("queue file message");
         tokio::time::sleep(Duration::from_millis(100)).await;

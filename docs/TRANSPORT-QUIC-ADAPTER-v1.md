@@ -36,7 +36,7 @@ GPT），不得据此声称仓库已冻结该硬线。
   `crates/qfcore-transport/examples/quic_loopback_dual_process.rs`。
 - TLS：实验用自签证书，现签现用，CN 为 `QFCORE-TEST-ONLY`，SAN 为
   `localhost` / `127.0.0.1`；客户端只信任该一张证书（无系统根、无
-  `dangerous()` 绕过）；ALPN 为实验值 `qfcore-test-v1`。
+  `dangerous()` 绕过）；ALPN 现为正式值 `qfcore/1`（实验值 `qfcore-test-v1` 已退役，仅负测保留）。
 - 帧格式：4 字节大端长度前缀＋载荷（裸 Envelope）；空帧拒绝，载荷
   超过 `MAX_ENVELOPE_BYTES`（1,048,572）拒绝，长度前缀先校验再分配
   载荷缓冲。冻结规则是 `4 + L <= 1_048_576`（PROTOCOL-v1 §2.2）：

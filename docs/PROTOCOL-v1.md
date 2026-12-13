@@ -455,7 +455,7 @@ QFCT 扩展码（撮合/剪贴板/音频/平台/产品等，如 `DEVICE_OFFLINE`
 ## 14. 本规范不承诺的事（G1 门禁边界）
 
 - 本文档是**设计规约与模型测试**，不是真实网络实现；契约测试通过不等于安全通信完成。
-- 已实现（2026-12-13 对齐更新）：QFCT 线格式（§15）、QUIC 传输、租约续期与到期自停、撤销落盘、断线恢复代次、故障注入与长稳测试。仍未实现/未验证：真实账号权威绑定、生产 TLS 证书与正式 ALPN 启用、透明中继、Windows 真机与隐私锁物理确认、正式审计。
+- 已实现（2026-12-13 对齐更新）：QFCT 线格式（§15）、QUIC 传输、租约续期与到期自停、撤销落盘、断线恢复代次、故障注入与长稳测试。仍未实现/未验证：真实账号权威绑定、生产 TLS 真证书（ALPN 已全仓 qfcore/1）、透明中继默认切换（阶段3接线已落地、默认终止式）、Windows 真机服务与隐私锁物理确认、正式审计。
 - 版本门禁未在真实网络入口实现：§3／§3.1 的版本策略只在 Rust 契约模型中实现并测试（G-09）；实际 Envelope／Handshake 接收入口的强制检查留 G2（12/03），未实现前不得声称真实网络版本门禁已生效。
 - 未冻结、须 ADR-003～ADR-007 审查：序列化格式、密钥轮换、QUIC/WebRTC 分界、LEA/USH 映射、断开重授权细节。
 - 未交付、属 Sprint 01 Day 8 清单：最小信任模型、密钥生命周期 ADR（ADR-004）、设备授权与撤销测试计划。
@@ -477,7 +477,7 @@ QFCT 扩展码（撮合/剪贴板/音频/平台/产品等，如 `DEVICE_OFFLINE`
 
 ## 15. QFCT 线格式登记（2026-12-13 对齐补登）
 
-实现线格式为 QFCT（`crates/qfcore-session/src/wire.rs`，三端唯一）：载荷 = 魔数 `QFCT` ‖ 版本 u8（=1）‖ 类型 u8 ‖ 字段；整数大端，字符串/字节串 u32 长度前缀，能力表 `u32 count ‖ u8 each`（1 view.desktop、2 input.keyboard、3 input.pointer、4 clipboard.read、5 clipboard.write、6 file.read、7 file.write、8 automation.execute 保留永不可授予、9 audio.listen）。未知类型/版本拒绝不降级（`MALFORMED_FRAME`／`INCOMPATIBLE_VERSION`）。会话层消息头为 tag u16 ‖ seq u64，tag 等于 QFCT 类型号；握手 Envelope 走控制通道保留 tag 100。通道四条：控制（0）、媒体（1，唯一可丢）、输入（2）、文件（3），各占一条 QUIC 双向流，QoS 优先级控制 30＞输入 20＞媒体 10＞文件 0。单帧上限 1 MiB，控制通道载荷子上限 64 KiB。
+实现线格式为 QFCT（`crates/qfcore-session/src/wire.rs`，三端唯一）：载荷 = 魔数 `QFCT` ‖ 版本 u8（=1）‖ 类型 u8 ‖ 字段；整数大端，字符串/字节串 u32 长度前缀，能力表 `u32 count ‖ u8 each`（1 view.desktop、2 input.keyboard、3 input.pointer、4 clipboard.read、5 clipboard.write、6 file.read、7 file.write、8 automation.execute 保留永不可授予、9 audio.listen）。未知类型/版本拒绝不降级（`MALFORMED_FRAME`／`INCOMPATIBLE_VERSION`）。会话层消息头为 tag u16 ‖ seq u64，tag 等于 QFCT 类型号；握手 Envelope 走控制通道保留 tag 100，透明中继密钥交换帧走保留 tag 101（非 QFCT 类型）；接收端校验 tag 与 QFCT 类型号相等，保留类型 8 与未知类型终局拒绝。通道四条：控制（0）、媒体（1，唯一可丢）、输入（2）、文件（3），各占一条 QUIC 双向流，QoS 优先级控制 30＞输入 20＞媒体 10＞文件 0。单帧上限 1 MiB，控制通道载荷子上限 64 KiB。
 
 类型号登记（1..=47，新增顺延并同步已知类型表/本文档/测试/错误码映射）：1 AUTH_REQ、2 AUTH_OK、3 ERROR、4 LIST_REQ、5 LIST_RESP、6 OPEN_REQ、7 OPEN_OK、8 CHANNEL_HELLO（保留）、9 DESKTOP_FRAME、10 KEYFRAME_REQ、11 INPUT_EVENT、12 RELEASE_ALL、13 FILE_LIST_REQ、14 FILE_LIST_RESP、15 FILE_GET_REQ、16 FILE_MANIFEST、17 FILE_CHUNK、18 FILE_DONE、19 FILE_PUT_REQ、20 FILE_BITMAP、21 FILE_ACK、22 REGISTER_REQ、23 REGISTER_CHALLENGE、24 REGISTER_PROOF、25 REGISTER_OK、26 HEARTBEAT、27 SESSION_OFFER、28 OFFER_RESPONSE、29 SESSION_CLOSE、30 SESSION_CLOSED、31 LEASE_RENEW_REQ、32 LEASE_RENEW_OK、33 RECOVER_REQ、34 RECOVER_OK、35 SESSION_TRANSPORT_LOST、36 DESKTOP_FRAME_CHUNK、37 CLIPBOARD_GET_REQ、38 CLIPBOARD_SET_REQ、39 CLIPBOARD_DATA、40 CLIPBOARD_SET_OK、41 AUDIO_START_REQ、42 AUDIO_STOP_REQ、43 AUDIO_FRAME、44 AUDIO_START_OK、45 DISPLAYS_CHANGED、46 SELECT_DISPLAY、47 INPUT_RECEIPT。字段布局以 wire.rs 模块头表为准。
 

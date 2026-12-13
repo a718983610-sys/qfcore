@@ -1612,20 +1612,26 @@ where
                                     {
                                         match kind {
                                             msg::KEYFRAME_REQ => {
-                                                if let Ok(display) = reader.u32() {
-                                                    agent.request_keyframe_display(
-                                                        DisplayId(display),
-                                                    );
+                                                if let (Ok(display), Ok(_last_good)) =
+                                                    (reader.u32(), reader.u64())
+                                                {
+                                                    if reader.finish().is_ok() {
+                                                        agent.request_keyframe_display(
+                                                            DisplayId(display),
+                                                        );
+                                                    }
                                                 }
                                             }
                                             msg::SELECT_DISPLAY => {
                                                 if let (Ok(display), Ok(enabled)) =
                                                     (reader.u32(), reader.bool())
                                                 {
+                                                    if reader.finish().is_ok() {
                                                     let _ = agent.select_display(
                                                         DisplayId(display),
                                                         enabled,
                                                     );
+                                                    }
                                                 }
                                             }
                                             _ => {}
