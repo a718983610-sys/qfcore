@@ -525,7 +525,8 @@ fn send_error(channel: &mut dyn HandshakeChannel, error: &HandshakeError) -> Han
             error_code: code,
             trace_id: Vec::new(),
             session_id: Vec::new(),
-            retryable: false,
+            // B-03: single registry table decides retryability.
+            retryable: crate::contract::wire_error_retryable(error.code).unwrap_or(false),
             detail,
         }
         .encode_to_vec(),
@@ -643,6 +644,20 @@ fn utf8_field(field: &[u8], name: &str) -> Result<String, HandshakeError> {
         .map_err(|_| HandshakeError::new("MALFORMED_FRAME", format!("{name} is not valid UTF-8")))
 }
 
+/// Narrow a wire version field to u16, failing closed
+/// (spider audit B-05): a value above u16::MAX must never truncate
+/// into a registered version (65537 → 1). The frame scanner
+/// already admits only exactly 0.1; this is the second gate so no
+/// decode path can alias even if the scanner changes.
+fn version_u16(value: u32, name: &str) -> Result<u16, HandshakeError> {
+    u16::try_from(value).map_err(|_| {
+        HandshakeError::new(
+            "INCOMPATIBLE_VERSION",
+            format!("{name} {value} exceeds the u16 version range"),
+        )
+    })
+}
+
 /// Read a 32-byte `device_key_id` or fail `MALFORMED_FRAME`.
 fn kid32(field: &[u8]) -> Result<[u8; 32], HandshakeError> {
     field
@@ -735,14 +750,8 @@ fn decode_hello(frame: &TrustedFrame) -> Result<Hello, HandshakeError> {
     }
     // Versions are u16 in this experiment; a value above u16::MAX
     // cannot be a version at all and is incompatible, not truncated.
-    let major = inner.protocol_major.unwrap_or(0);
-    let minor = inner.protocol_minor.unwrap_or(0);
-    if major > u32::from(u16::MAX) || minor > u32::from(u16::MAX) {
-        return Err(HandshakeError::new(
-            "INCOMPATIBLE_VERSION",
-            "wire version exceeds the u16 experiment range",
-        ));
-    }
+    let major = version_u16(inner.protocol_major.unwrap_or(0), "protocol_major")?;
+    let minor = version_u16(inner.protocol_minor.unwrap_or(0), "protocol_minor")?;
     let mut requested_capabilities = Vec::with_capacity(inner.requested_capabilities.len());
     for value in &inner.requested_capabilities {
         requested_capabilities.push(proto_capability_to_capability(*value).map_err(|_| {
@@ -754,9 +763,9 @@ fn decode_hello(frame: &TrustedFrame) -> Result<Hello, HandshakeError> {
     }
     Ok(Hello {
         major_present: inner.protocol_major.is_some(),
-        major: major as u16,
+        major,
         minor_present: inner.protocol_minor.is_some(),
-        minor: minor as u16,
+        minor,
         session_id: bytes16(&frame.envelope.session_id, "session_id")?,
         account_id: utf8_field(&inner.account_id, "account_id")?,
         device_id: utf8_field(&inner.device_id, "device_id")?,
@@ -827,8 +836,8 @@ fn decode_server_hello(frame: &TrustedFrame) -> Result<ServerHello, HandshakeErr
         ));
     };
     Ok(ServerHello {
-        major: major as u16,
-        minor: minor as u16,
+        major: version_u16(major, "protocol_major")?,
+        minor: version_u16(minor, "protocol_minor")?,
         proof: inner.challenge_response.clone(),
         kid: kid32(&inner.device_key_id)?,
         alg: inner.device_signature_alg,
@@ -982,8 +991,8 @@ fn decode_accept(frame: &TrustedFrame) -> Result<Accept, HandshakeError> {
         ));
     };
     Ok(Accept {
-        major: major as u16,
-        minor: minor as u16,
+        major: version_u16(major, "protocol_major")?,
+        minor: version_u16(minor, "protocol_minor")?,
         session_id: bytes16(&frame.envelope.session_id, "session_id")?,
         generation: frame.envelope.generation,
     })
@@ -1042,7 +1051,10 @@ fn decode_version_confirm(frame: &TrustedFrame) -> Result<(u16, u16), HandshakeE
             "version confirm is missing its version fields",
         ));
     };
-    Ok((major as u16, minor as u16))
+    Ok((
+        version_u16(major, "protocol_major")?,
+        version_u16(minor, "protocol_minor")?,
+    ))
 }
 
 /// A decoded post-handshake frame (controller → device).
@@ -2234,6 +2246,86 @@ mod tests {
             let error = negotiate_strict(version).unwrap_err();
             assert_eq!(error.code, "INCOMPATIBLE_VERSION", "{version:?}");
         }
+    }
+
+    #[test]
+    fn version_aliasing_values_fail_closed_never_truncate() {
+        // B-05: 65537 as u16 truncates to 1 — it must be refused
+        // as INCOMPATIBLE_VERSION at every layer, never accepted
+        // as the registered 0.1.
+        assert_eq!(version_u16(1, "protocol_minor"), Ok(1));
+        assert_eq!(
+            version_u16(65_537, "protocol_minor").unwrap_err().code,
+            "INCOMPATIBLE_VERSION"
+        );
+        assert_eq!(
+            version_u16(65_536, "protocol_major").unwrap_err().code,
+            "INCOMPATIBLE_VERSION"
+        );
+
+        let alias_inner = ProtoHandshake {
+            protocol_major: Some(0),
+            protocol_minor: Some(65_537),
+            device_id: b"dev-1".to_vec(),
+            account_id: b"acct-1".to_vec(),
+            accepted: true,
+            device_signature_alg: -7,
+            device_key_id: vec![0u8; 32],
+            ..Default::default()
+        };
+        let envelope = envelope_for(
+            1,
+            vec![0xAA; 16],
+            [7u8; 16],
+            1,
+            0,
+            0,
+            alias_inner.encode_to_vec(),
+        );
+        assert_eq!(
+            decode_trusted_envelope(&envelope.encode_to_vec())
+                .unwrap_err()
+                .error_code(),
+            "INCOMPATIBLE_VERSION",
+            "inner minor 65537 must not alias to 1"
+        );
+
+        // Envelope-layer alias: minor 65537 on the envelope itself.
+        let good_inner = ProtoHandshake {
+            protocol_major: Some(0),
+            protocol_minor: Some(1),
+            device_id: b"dev-1".to_vec(),
+            account_id: b"acct-1".to_vec(),
+            accepted: true,
+            device_signature_alg: -7,
+            device_key_id: vec![0u8; 32],
+            ..Default::default()
+        };
+        let mut envelope = envelope_for(
+            1,
+            vec![0xAA; 16],
+            [7u8; 16],
+            1,
+            0,
+            0,
+            good_inner.encode_to_vec(),
+        );
+        envelope.protocol_minor = Some(65_537);
+        assert_eq!(
+            decode_trusted_envelope(&envelope.encode_to_vec())
+                .unwrap_err()
+                .error_code(),
+            "INCOMPATIBLE_VERSION",
+            "envelope minor 65537 must not alias to 1"
+        );
+        // Unreviewed minor 2 is likewise refused, not negotiated.
+        envelope.protocol_minor = Some(2);
+        assert_eq!(
+            decode_trusted_envelope(&envelope.encode_to_vec())
+                .unwrap_err()
+                .error_code(),
+            "INCOMPATIBLE_VERSION"
+        );
     }
 
     #[test]

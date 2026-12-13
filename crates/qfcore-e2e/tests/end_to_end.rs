@@ -347,17 +347,18 @@ async fn exercise_flow(
     .expect("upload within timeout")
     .expect("upload");
     assert_eq!(std::fs::read(root.join("sub/up.bin")).unwrap(), upload_data);
-    // Re-presenting the same transfer resumes by bitmap (already
-    // complete) and finishes without re-sending chunks.
-    tokio::time::timeout(
+    // B-06: a completed transfer id is tombstoned — re-presenting
+    // it is refused; re-uploading needs a fresh id.
+    let err = tokio::time::timeout(
         Duration::from_secs(10),
         session
             .file
             .upload_with_id("sub", "up.bin", upload_data.clone(), [9u8; 16], &mut |_| {}),
     )
     .await
-    .expect("upload resume within timeout")
-    .expect("upload resume");
+    .expect("upload re-present within timeout")
+    .expect_err("completed transfer id must be refused");
+    assert_eq!(err.code(), "SESSION_EXPIRED", "got {err}");
 
     // Outside-allowlist paths are refused (traversal + absolute).
     let mut state = DownloadState::new();
@@ -370,7 +371,7 @@ async fn exercise_flow(
         Err(e) => e,
     };
     assert!(
-        err.to_string().contains("PATH_") || err.code() == "FILE",
+        err.to_string().contains("PATH_") || err.code() == "POLICY_DENIED",
         "got {err}"
     );
     let err = match session.file.list("/etc").await {
@@ -378,7 +379,7 @@ async fn exercise_flow(
         Err(e) => e,
     };
     assert!(
-        err.to_string().contains("PATH_") || err.code() == "FILE",
+        err.to_string().contains("PATH_") || err.code() == "POLICY_DENIED",
         "got {err}"
     );
 
@@ -770,8 +771,8 @@ async fn quic_flow(transparent_relay: bool) {
 /// selective ACKs) and back down (streaming to disk) over the
 /// in-memory transport, byte-exact both ways. Missing-only resume
 /// counting is proven in the controller window unit tests; a
-/// finished transfer id re-presented here is a fresh transfer
-/// (P0-17) and must still land byte-exact.
+/// finished transfer id is tombstoned (B-06) and re-presenting
+/// it is refused — re-upload uses a fresh id.
 #[tokio::test]
 async fn big_file_streaming_round_trip_and_resume() {
     let root = temp_root("bigfile-agent");
@@ -820,14 +821,24 @@ async fn big_file_streaming_round_trip_and_resume() {
     );
     assert_eq!(reports.last(), Some(&(total_chunks, size as u64)));
 
-    // Re-present the same transfer id after finish: fresh
-    // transfer under P0-17, lands byte-exact again.
+    // B-06: the finished transfer id is tombstoned; re-presenting
+    // it is refused, and a fresh id lands byte-exact again.
+    let err = tokio::time::timeout(
+        Duration::from_secs(60),
+        session
+            .file
+            .upload_file_with_id(&local_src, "sub", [42u8; 16], &mut |_| {}),
+    )
+    .await
+    .expect("re-present within timeout")
+    .expect_err("finished transfer id must be refused");
+    assert_eq!(err.code(), "SESSION_EXPIRED", "got {err}");
     let mut resume_reports = Vec::new();
     tokio::time::timeout(
         Duration::from_secs(60),
         session
             .file
-            .upload_file_with_id(&local_src, "sub", [42u8; 16], &mut |p| {
+            .upload_file_with_id(&local_src, "sub", [43u8; 16], &mut |p| {
                 resume_reports.push((p.confirmed_chunks, p.confirmed_bytes))
             }),
     )

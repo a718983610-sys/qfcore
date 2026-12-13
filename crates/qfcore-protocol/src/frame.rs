@@ -539,16 +539,22 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<ParsedFrame, FrameRejection> {
     let fields = validate_fields(bytes, ENVELOPE_KNOWN_FIELDS, &[], RejectLayer::EnvelopeScan)?;
     // Version presence + value (§2.4 / ADR-010 G-09): both fields
     // must be present; explicit major 0 is legal, a missing field
-    // or a major != 0 is INCOMPATIBLE_VERSION (V-12).
+    // or a major != 0 is INCOMPATIBLE_VERSION (V-12). The minor is
+    // checked exactly too (spider audit B-05): only the registered
+    // 0.1 is admitted, so an unreviewed minor — including aliasing
+    // values like 65537 that would truncate to 1 as u16 — is
+    // INCOMPATIBLE_VERSION, never silently accepted or negotiated.
     let major = varint_field(&fields, 1);
     let minor = varint_field(&fields, 2);
-    let (Some(major), Some(_minor)) = (major, minor) else {
+    let (Some(major), Some(minor)) = (major, minor) else {
         return Err(FrameRejection::new(
             FrameError::IncompatibleVersion,
             RejectLayer::VersionCheck,
         ));
     };
-    if major != 0 {
+    if major != u64::from(crate::contract::WIRE_MAJOR)
+        || minor != u64::from(crate::contract::WIRE_MINOR)
+    {
         return Err(FrameRejection::new(
             FrameError::IncompatibleVersion,
             RejectLayer::VersionCheck,
@@ -612,11 +618,15 @@ fn parse_handshake(bytes: &[u8]) -> Result<(), FrameRejection> {
         &[7],
         RejectLayer::InnerScan,
     )?;
-    // Version fields 5/6: both must be present, major must be 0
-    // (§2.4; same presence rule as the envelope).
+    // Version fields 5/6: both must be present and exactly the
+    // registered 0.1 (§2.4; same presence+value rule as the
+    // envelope — an unchecked minor would let 65537 alias to 1
+    // when truncated to u16 downstream, spider audit B-05).
     let (major, minor) = (varint_field(&fields, 5), varint_field(&fields, 6));
     match (major, minor) {
-        (Some(0), Some(_)) => {}
+        (Some(major), Some(minor))
+            if major == u64::from(crate::contract::WIRE_MAJOR)
+                && minor == u64::from(crate::contract::WIRE_MINOR) => {}
         _ => {
             return Err(FrameRejection::new(
                 FrameError::IncompatibleVersion,

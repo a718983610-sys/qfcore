@@ -500,7 +500,10 @@ async fn file_upload_interrupted_then_resumed_clean() {
         .upload_with_id(".", "big.bin", data.clone(), [7u8; 16], &mut |_| {})
         .await
         .expect_err("terminated transfer resume must be refused");
-    assert_eq!(refused.code(), "POLICY_DENIED", "got {refused}");
+    // B-01: the agent sends the §8 protocol code, not its
+    // internal FILE_RESOURCE reason (previously collapsed by the
+    // controller into POLICY_DENIED).
+    assert_eq!(refused.code(), "SESSION_EXPIRED", "got {refused}");
     assert!(refused.to_string().contains("terminated"), "got {refused}");
     tokio::time::timeout(
         Duration::from_secs(30),

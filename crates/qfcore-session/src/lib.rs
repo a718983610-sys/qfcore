@@ -2064,7 +2064,7 @@ mod tests {
         let mut b_control = b.take_receiver(ChannelKind::Control).unwrap();
         let mut b_events = b.take_event_receiver().unwrap();
         a.sender(ChannelKind::Control)
-            .send_qfct(wire::error_message("X", "y", false))
+            .send_qfct(wire::error_message("X", "y"))
             .await
             .unwrap();
         let msg = b_control.recv().await.unwrap().unwrap();
@@ -2123,7 +2123,7 @@ mod tests {
         let (a, _b) = Session::pair_memory(SessionConfig::default());
         let control = a.sender(ChannelKind::Control);
         let seq = control
-            .send_qfct(wire::error_message("X", "y", false))
+            .send_qfct(wire::error_message("X", "y"))
             .await
             .unwrap();
         control.clear_pending();

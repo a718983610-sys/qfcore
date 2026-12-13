@@ -121,7 +121,11 @@ impl InputEvent {
     }
 }
 
-/// Injection backend contract.
+/// Injection backend contract. `Err` from `inject` means the
+/// event was not confirmed executed: the sequence gate rolls the
+/// seq back (B-07) and the controller may retry the same seq, so
+/// backends must make a retry of the same event safe (e.g. a
+/// pointer move preceding a failed button press is idempotent).
 pub trait InputBackend {
     fn inject(&mut self, event: &InputEvent) -> AgentResult<()>;
     /// Release every logically pressed key/button. Called on session
@@ -141,6 +145,8 @@ pub struct MockInputBackend {
     pub release_all_calls: u64,
     /// Test hook: next `release_all` fails (keys stay pressed).
     pub fail_next_release: bool,
+    /// Test hook: next `inject` fails without recording the event.
+    pub fail_next_inject: bool,
 }
 
 fn button_name(button: MouseButton) -> &'static str {
@@ -155,6 +161,10 @@ fn button_name(button: MouseButton) -> &'static str {
 
 impl InputBackend for MockInputBackend {
     fn inject(&mut self, event: &InputEvent) -> AgentResult<()> {
+        if self.fail_next_inject {
+            self.fail_next_inject = false;
+            return Err(AgentError::Input("mock inject failure".into()));
+        }
         match event {
             InputEvent::MouseMove { x, y } => self.pointer = (*x, *y),
             InputEvent::MouseButton { x, y, button, down } => {
@@ -289,6 +299,23 @@ impl InputGate {
     /// Mark an accepted input confirmed (injected + acknowledged).
     pub fn confirm(&mut self, input_seq: u64) -> bool {
         self.unconfirmed.remove(&input_seq)
+    }
+
+    /// Undo [`InputGate::accept`] for the most recent seq when
+    /// injection failed (spider audit B-07): every other rejection
+    /// path (authz, landing, sequence) leaves the seq unconsumed
+    /// so the controller may retry it; an inject failure must do
+    /// the same or the retry dies as a sequence violation and the
+    /// streams desync. Only the latest accepted seq can roll back.
+    pub fn rollback(&mut self, input_seq: u64) -> bool {
+        if input_seq.checked_add(1) == Some(self.expected_seq)
+            && self.unconfirmed.remove(&input_seq)
+        {
+            self.expected_seq = input_seq;
+            true
+        } else {
+            false
+        }
     }
 
     /// Transport lost: stop accepting, drop every unconfirmed input

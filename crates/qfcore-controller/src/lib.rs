@@ -93,6 +93,17 @@ pub enum ControllerError {
     InvalidInput(String),
 }
 impl ControllerError {
+    /// Remote/local refusal with `retryable` derived from the
+    /// single registry table (B-03) — never a hardcoded flag.
+    pub fn remote(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        let code = code.into();
+        let retryable = qfcore_protocol::contract::wire_error_retryable(&code).unwrap_or(false);
+        Self::Remote {
+            code,
+            detail: detail.into(),
+            retryable,
+        }
+    }
     pub fn decode(detail: impl Into<String>) -> Self {
         Self::Decode {
             code: "MALFORMED_FRAME",
@@ -119,6 +130,14 @@ impl ControllerError {
                             | "AGENT_REJECTED"
                             | "REVOKED"
                             | "REGISTRATION_DENIED"
+                            // Server matchmaking outcomes (B-02:
+                            // previously collapsed to POLICY_DENIED).
+                            | "TIMEOUT"
+                            | "TRANSPORT"
+                            | "CONFIG"
+                            | "SESSION_CLOSED"
+                            | "ERROR_CODE_UNSPECIFIED"
+                            | "PLATFORM_UNSUPPORTED"
                             // QFCT clipboard extensions (P1-06).
                             | "CLIPBOARD_FORMAT_UNSUPPORTED"
                             | "CLIPBOARD_UNAVAILABLE"
@@ -207,11 +226,7 @@ impl From<ResumeError> for ControllerError {
             ResumeError::ChunkHashMismatch | ResumeError::FileHashMismatch => {
                 Self::HashMismatch(format!("resume receiver rejected data ({})", e.code()))
             }
-            other => Self::Remote {
-                code: other.code().to_string(),
-                detail: format!("{other:?}"),
-                retryable: false,
-            },
+            other => Self::remote(other.code(), format!("{other:?}")),
         }
     }
 }
@@ -235,30 +250,23 @@ async fn recv_msg(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
             if message.tag == u16::from(msg::SESSION_CLOSED) {
                 let (_, mut r) = Reader::new(&message.payload)?;
                 let reason = r.str().unwrap_or_else(|_| "session closed".into());
-                return Err(ControllerError::Remote {
-                    code: "SESSION_CLOSED".into(),
-                    detail: reason,
-                    retryable: true,
-                });
+                return Err(ControllerError::remote("SESSION_CLOSED", reason));
             }
             Ok(message.payload)
         }
-        None => Err(ControllerError::Remote {
-            code: "TRANSPORT_LOST".into(),
-            detail: "channel closed by peer".into(),
-            retryable: true,
-        }),
+        None => Err(ControllerError::remote(
+            "TRANSPORT_LOST",
+            "channel closed by peer",
+        )),
     }
 }
 
 fn expect_not_error(kind: u8, r: &mut Reader) -> Result<()> {
     if kind == msg::ERROR {
-        let (code, detail, retryable) = wire::read_error(r)?;
-        Err(ControllerError::Remote {
-            code,
-            detail,
-            retryable,
-        })
+        // B-03: retryable is recomputed from the code via the
+        // registry table; the peer's flag is not trusted.
+        let (code, detail, _peer_retryable) = wire::read_error(r)?;
+        Err(ControllerError::remote(code, detail))
     } else {
         Ok(())
     }
@@ -912,11 +920,10 @@ impl Session {
         })
         .await
         .unwrap_or_else(|_| {
-            Err(ControllerError::Remote {
-                code: "FRAME_TIMEOUT".into(),
-                detail: "session close acknowledgement timed out".into(),
-                retryable: false,
-            })
+            Err(ControllerError::remote(
+                "FRAME_TIMEOUT",
+                "session close acknowledgement timed out",
+            ))
         });
         first_err = first_err.or(close_result.err());
         self.desktop.send.close();
@@ -1204,11 +1211,10 @@ impl DesktopChannel {
     /// the agent's exact ERROR code.
     pub async fn start_audio(&mut self, config: AudioConfig) -> Result<AudioConfig> {
         if let Err(code) = config.validate() {
-            return Err(ControllerError::Remote {
-                code: code.to_string(),
-                detail: "audio shape refused locally before sending".into(),
-                retryable: false,
-            });
+            return Err(ControllerError::remote(
+                code,
+                "audio shape refused locally before sending",
+            ));
         }
         self.start_audio_raw(config).await
     }
@@ -1222,10 +1228,20 @@ impl DesktopChannel {
         write_audio_config(&mut w, config);
         send_msg(&self.send, w.finish()).await?;
         loop {
-            match self.recv_media().await? {
-                MediaEvent::AudioStarted(running) => return Ok(running),
-                MediaEvent::Desktop(frame) => self.queue_frame(frame),
-                MediaEvent::Audio | MediaEvent::Pending => continue,
+            match self.recv_media().await {
+                Ok(MediaEvent::AudioStarted(running)) => return Ok(running),
+                Ok(MediaEvent::Desktop(frame)) => self.queue_frame(frame),
+                Ok(MediaEvent::Audio | MediaEvent::Pending) => continue,
+                // Lossy desktop demux: a frame gap (e.g. plaintext
+                // frames dropped before the transparent relay
+                // sealed) heals via keyframe request, exactly as
+                // in next_frame — it must not fail audio start or
+                // mask the agent's ERROR reply behind it.
+                Err(ControllerError::FrameGap { .. }) => {
+                    let _ = self.request_keyframe().await;
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -1255,10 +1271,16 @@ impl DesktopChannel {
                     return Ok(frame);
                 }
             }
-            match self.recv_media().await? {
-                MediaEvent::Desktop(frame) => self.queue_frame(frame),
-                MediaEvent::Audio | MediaEvent::Pending => continue,
-                MediaEvent::AudioStarted(_) => continue,
+            match self.recv_media().await {
+                Ok(MediaEvent::Desktop(frame)) => self.queue_frame(frame),
+                Ok(MediaEvent::Audio | MediaEvent::Pending) => continue,
+                Ok(MediaEvent::AudioStarted(_)) => continue,
+                // Same lossy-desktop gap healing as next_frame.
+                Err(ControllerError::FrameGap { .. }) => {
+                    let _ = self.request_keyframe().await;
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -1393,14 +1415,13 @@ impl InputChannel {
         match tokio::time::timeout(timeout, self.recv.recv()).await {
             Err(_) => Ok(false),
             Ok(Err(e)) => Err(e.into()),
-            Ok(Ok(None)) => Err(ControllerError::Remote {
-                code: "TRANSPORT_LOST".into(),
-                detail: format!(
+            Ok(Ok(None)) => Err(ControllerError::remote(
+                "TRANSPORT_LOST",
+                format!(
                     "input channel closed with unconfirmed batches {:?}",
                     self.unconfirmed()
                 ),
-                retryable: true,
-            }),
+            )),
             Ok(Ok(Some(message))) => {
                 let (kind, mut r) = Reader::new(&message.payload)?;
                 if kind != msg::INPUT_RECEIPT {
@@ -1442,15 +1463,14 @@ impl InputChannel {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || !self.recv_receipt_buffered(remaining).await? {
-                return Err(ControllerError::Remote {
-                    code: "INPUT_UNCONFIRMED".into(),
-                    detail: format!(
+                return Err(ControllerError::remote(
+                    "INPUT_UNCONFIRMED",
+                    format!(
                         "no receipt for input batch {input_seq} (generation {}) within {timeout:?}; unconfirmed={:?}",
                         self.generation,
                         self.unconfirmed()
                     ),
-                    retryable: false,
-                });
+                ));
             }
         }
     }
@@ -1670,11 +1690,10 @@ impl FileChannel {
     /// bitmap/manifest under the new generation.
     pub async fn reconnect(&mut self) -> Result<()> {
         if self.send.is_closed() {
-            return Err(ControllerError::Remote {
-                code: "TRANSPORT_LOST".into(),
-                detail: "file channel closed; open a new session to resume".into(),
-                retryable: true,
-            });
+            return Err(ControllerError::remote(
+                "TRANSPORT_LOST",
+                "file channel closed; open a new session to resume",
+            ));
         }
         Ok(())
     }
@@ -2320,6 +2339,54 @@ mod upload_window_tests {
         assert_eq!(window.max_in_flight, UPLOAD_WINDOW);
         assert_eq!(window.confirmed_count(), 200);
         assert_eq!(window.confirmed_bytes(), 200 * 32_768);
+    }
+
+    #[test]
+    fn server_matchmaking_codes_pass_through_not_collapsed() {
+        // B-02: TIMEOUT/TRANSPORT/CONFIG (and SESSION_CLOSED /
+        // ERROR_CODE_UNSPECIFIED) are registered extensions; the
+        // controller must surface them as-is, not POLICY_DENIED.
+        for code in [
+            "TIMEOUT",
+            "TRANSPORT",
+            "CONFIG",
+            "SESSION_CLOSED",
+            "ERROR_CODE_UNSPECIFIED",
+            "PLATFORM_UNSUPPORTED",
+        ] {
+            let err = ControllerError::remote(code, "detail");
+            assert_eq!(err.protocol_code(), code, "{code} collapsed");
+        }
+        // Unknown peer codes are still contained.
+        let err = ControllerError::remote("FILE_POLICY", "internal name");
+        assert_eq!(err.protocol_code(), "POLICY_DENIED");
+    }
+
+    #[test]
+    fn retryable_derived_from_registry_not_peer_flag() {
+        // B-03: one table decides; a peer claiming retryable for
+        // POLICY_DENIED (or non-retryable for FRAME_TIMEOUT) is
+        // overridden by the registry verdict.
+        for (code, peer_flag, expected) in [
+            ("POLICY_DENIED", true, false),
+            ("FRAME_TIMEOUT", false, true),
+            ("TIMEOUT", false, true),
+            ("CONFIG", true, false),
+            ("INPUT_UNCONFIRMED", true, false),
+        ] {
+            let mut w = Writer::new(msg::ERROR);
+            w.str(code);
+            w.str("detail");
+            w.bool(peer_flag);
+            let bytes = w.finish();
+            let (kind, mut r) = Reader::new(&bytes).unwrap();
+            match expect_not_error(kind, &mut r).unwrap_err() {
+                ControllerError::Remote { retryable, .. } => {
+                    assert_eq!(retryable, expected, "{code} peer_flag={peer_flag}")
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]

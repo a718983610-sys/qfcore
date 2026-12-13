@@ -6,7 +6,9 @@
 TRANSPORT_LOST、FRAME_TIMEOUT、POLICY_DENIED、INCOMPATIBLE_VERSION、NONCE_REPLAY、
 SEQUENCE_VIOLATION、LEASE_EXPIRED、RECOVERY_DENIED、FRAME_TOO_LARGE、MALFORMED_FRAME
 （登记表 `qfcore_protocol::frame::PROTOCOL_ERROR_CODES`）。
-`ERROR_CODE_UNSPECIFIED` 只标记本地失败、无线路语义，永不作为 §8 码发送。
+`ERROR_CODE_UNSPECIFIED` 只标记本地失败、无 §8 语义；无 §8 含义可映射时
+（文件 IO、采集/编码、服务器配置）作为已登记扩展码发送，接收方原样呈现、
+不塌缩为 POLICY_DENIED（蜘蛛网 B-01/B-02，2026-12-13）。
 身份拒绝、Closed 终态、租约到期、网络故障、序号错误、非法协议、文件失败
 （授权/完整性/资源/IO）互不混用，无通用兜底桶。
 
@@ -124,6 +126,29 @@ ACCOUNT_AUTHORITY_UNPROVISIONED（扩展码，本地拒绝，永不冒充已鉴�
 （扩展码，本地拒绝）。
 产品错误码目录 `error_code_catalog()` = §8 冻结码 + 已登记扩展码，
 对外说明见 `docs/PRODUCT-API.md`。
+
+## retryable 单一来源（蜘蛛网 B-03，2026-12-13）
+
+`qfcore_protocol::contract::wire_error_retryable` 是唯一登记表：§8 十四码
+加全部已登记 QFCT 扩展码。发送方（agent/server/handshake 的 ERROR 帧）
+由此派生 `retryable` 标志；接收方（controller）按码重算、不信任对端标志；
+controller 本地构造的 Remote 错误同样由此派生。未知码一律不可重试。
+可重试：INPUT_NOT_READY、TRANSPORT_LOST（仅 §11 恢复流程）、FRAME_TIMEOUT、
+DEVICE_OFFLINE、DEVICE_BUSY、TIMEOUT、TRANSPORT、SESSION_CLOSED（新会话）。
+INPUT_UNCONFIRMED 不可自动重试（可能已执行）。
+
+## agent 线路码与终局纪律（蜘蛛网 B-01/B-04，2026-12-13）
+
+agent 文件/剪贴板 ERROR 帧一律发 `protocol_code()`，不再发内部
+`reason()`（FILE_POLICY 等内部名永不上线）；字面量 `FILE` 已废除
+（结构错误 MALFORMED_FRAME、代际不符 SEQUENCE_VIOLATION、无上传
+SESSION_EXPIRED、内部意外 ERROR_CODE_UNSPECIFIED）。server 的
+TIMEOUT/TRANSPORT/CONFIG 与 SESSION_CLOSED 已登记进产品目录与
+controller 白名单，不再被塌缩为 POLICY_DENIED。未知/畸形 QFCT 帧：
+agent 控制通道终局断开连接，桌面/输入/文件通道终局结束会话
+（MALFORMED_FRAME 回复 + SESSION_CLOSE），server 对畸形
+OPEN_REQ/RECOVER_REQ/HEARTBEAT/OFFER_RESPONSE 终局断开连接；
+语义拒绝仍以 ERROR 帧回复、会话继续。
 
 ## 未决登记
 
