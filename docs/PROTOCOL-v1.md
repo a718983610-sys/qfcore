@@ -10,6 +10,7 @@
 - **QFCORE-ADR-016 修订（2026-11-22，第三轮针对性再审，基线 19ac28d；裁决全文 SHA-256 前 8 位 38f60919）**：本文件按 GPT 正式裁决 QFCORE-ADR-016 同步状态登记：**02 ADR-003、03 ADR-004 已 APPROVED (DESIGN)**，累计 **10 项 APPROVED／2 项 OPEN**（只剩 04 ADR-005、05 ADR-006）；不需要第四轮审 02／03；G1 11 月 26 日按期，当前结论仍为 PARTIAL DESIGN GO / FULL G1 NO-GO。本次只同步状态登记，不改 01／02／03 的结论本身；真实生成代码、恶意字节测试、ACL 配置与跨语言互通继续列 G2，12 月 3 日检查。
 - **QFCORE-G2-001 修订（2026-11-22，Sprint 03 Q3，读法 B）**：本文件按 G2 正式裁决 QFCORE-G2-001 §四修订 §2.2 与 §8：64 KiB 子上限只约束 `message_type=CONTROL` 对应的内层 Protobuf Control 消息编码后长度（≤ 65,536 字节），不约束整个 Envelope，不约束 Handshake／Authorization／Error，不约束文件和视频数据块；外层仍为总线缆帧 `4 + L ≤ 1,048,576`。本次只改 §2.2／§8 的表述以写清该边界，不改数值、不改 01 的结论本身、不放宽任何已实现限制。
 - **QFCORE-ADR-018 修订（2026-11-22，针对性审查，基线 73f1dac）**：本文件按 GPT 正式裁决 QFCORE-ADR-018 §三 Q3 项 1 同步 ALPN 冻结条目（见 §0.1）：ALPN `qfcore/1` 冻结为端点 QUIC 的 ALPN 设计标识，与实验值 `qfcore-test-v1` 分开。本次只加 ALPN 冻结条目，不改本文件其他结论与 verdict。
+- **协议对齐修订（2026-12-13，feat/k-protoalign-fix）**：与实现逐项对照后修订——输入走独立输入通道（四通道形态，§2.3，取代 ADR-010 §二 D「输入走控制通道」的通道归属，严格有序与 input_seq 语义不变）；能力表补 `audio.listen`（§5.1）；错误码补 QFCT 扩展码登记指针（§8）；新增 §15 QFCT 线格式登记（类型号 1..=47）；§14 未实现清单按现状更新。逐项对照与理由见 `docs/PROTOCOL-ALIGNMENT.md`。QFCT 不因此升格正式协议 1.0，Wire Protocol 仍为实验 0.1。
 - 依据：GPT 裁决 QFCORE-ADR-002（2026-11-20 21:27），`PROTOCOL-v0.md` 为历史草案，本文档为其继任者。
 - 范围：本规范只定义协议语义与契约，不包含任何真实网络实现、密码学实现与传输代码。
 
@@ -107,7 +108,8 @@ LengthPrefix：uint32，大端
 
 ### 2.3 通道划分
 
-- 控制通道：严格有序（§9）、不可丢帧、不可自动重放未确认操作。**v1 全部鼠标／键盘输入统一走可靠、有序控制通道**（QFCORE-ADR-010 §二 D）：鼠标位移、鼠标点击、键盘输入均经控制通道发送，均分配 `input_seq` 并受严格连续校验；不得把鼠标位移分流到不可靠通道。
+- 控制通道：严格有序（§9）、不可丢帧、不可自动重放未确认操作，承载会话信令与握手帧。
+- 输入通道（独立通道，2026-12-13 对齐定版）：**全部鼠标／键盘输入走独立的可靠、有序输入通道**（四通道形态：控制／媒体／输入／文件，不合并控制通道；取代 QFCORE-ADR-010 §二 D 的通道归属，严格有序语义不变）：鼠标位移、鼠标点击、键盘输入均经输入通道发送，均分配 `input_seq` 并受严格连续校验，输入回执（QFCT 47）同通道返回；不得把鼠标位移分流到不可靠通道。
 - 媒体通道：视频帧可丢、可降质，不可阻塞控制通道。鼠标位移不属于媒体通道。
 - 文件通道：独立于控制通道，有完整性校验与恢复语义；文件操作仍须逐项授权（§5）。
 - **预编号合并规则**：允许在分配 `input_seq` 之前合并尚未发送的鼠标位移（将多段位移合并为一段再编号发送）；**一旦已分配 `input_seq`，不得无声丢弃**——已编号的输入事件必须发送、或按 §9 序号违规规则处理（接收方遇跳号拒绝 `SEQUENCE_VIOLATION` 并重建连），发送方不得在编号后以“舍弃过期帧”为名跳号。
@@ -196,6 +198,7 @@ LengthPrefix：uint32，大端
 - `input.pointer`（鼠标输入）
 - `clipboard.read` / `clipboard.write`（剪贴板读/写）
 - `file.read` / `file.write`（文件读/写）
+- `audio.listen`（音频收听，QFCT 能力号 9；2026-12-13 对齐补登）
 
 **`automation.execute`（自动化执行）在 QFCore v1 中一律禁止**（QFCORE-ADR-009 §二 F-05；ADR-006 安全边界最高优先）。它**不属于 v1 有效能力**，不得出现在 v1 可签发能力列表中；本文档仅将其标记为**未来独立自动化授权域保留**，其高级自动化能力以后另立安全 ADR，不借用现阶段的远控权限。即便某个签名凭据错误携带 `automation.execute`，设备端也必须拒绝。第一版远控不继承高权限自动化，LEA/USH 映射见 ADR-006。
 
@@ -302,6 +305,8 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 | `FRAME_TOO_LARGE` | 单帧总长度超过 1 MiB，或 `message_type=CONTROL` 对应的内层 Control 消息编码后长度超过 65,536 字节（64 KiB；只约束内层 Control 消息，不约束整个 Envelope，不自动套用于 Handshake／Authorization／Error） | 否（须修正发送方后重建连） | **立即拒绝并关闭当前会话**，见 §2.2 |
 | `MALFORMED_FRAME` | 长度为零、非法前缀、声明长度与实际消息不一致、帧结构无法解析、必填字段缺失 | 否 | **拒绝并关闭当前会话**，见 §2.2 |
 
+QFCT 扩展码（撮合/剪贴板/音频/平台/产品等，如 `DEVICE_OFFLINE`、`UNAUTHORIZED`、`CLIPBOARD_FORMAT_UNSUPPORTED`、`AUDIO_UNAVAILABLE`、`INPUT_UNCONFIRMED`）不冒充 §8 冻结码，其与 §8 语义的映射登记在 `docs/ERROR-CODE-MAPPING.md`（2026-12-13 对齐补登）。
+
 错误码使用规则：错误帧本身必须携带 `trace_id` 与 `session_id`（若有）；错误不得泄露密钥、凭据明文与内部实现细节；客户端收到不可重试错误后不得静默循环重试。
 
 **模型错误映射（QFCORE-ADR-009 §八 U-14 完整版，文档侧冻结、模型实现由第二阶段完成，`e769bd0` 截止）**：`InputRejection` 枚举完整七项为 `SessionExpired`、`NotInputReady`、`LeaseExpired`、`GenerationMismatch`、`NonceReplay`、`SequenceViolation`、`PolicyDenied`。`accept_input()` 前置检查顺序固定为：**先判 Closed → `SessionExpired`；再判租约过期 → 进入 Closed → `LeaseExpired`；再判非 `InputReady` → `NotInputReady`**。`apply()` 事件入口也要有可明确映射为 `SESSION_EXPIRED` 的错误结果，不能只修 `accept_input()` 而留下另一条通道语义不一致。
@@ -322,7 +327,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
   - 单次凭据（注册挑战 60 秒、建连凭据 120 秒）复用 → 返回 `NONCE_REPLAY`。
 - **危险操作不可在不确认执行状态下自动重放**：`file.write`、剪贴板写、文本提交、鼠标点击等操作，若执行状态未确认（未收到执行回执），断线恢复时**不得自动重放**；须由用户/发送方在新会话中明确重新发起，并重新授权校验。（`automation.execute` 在 v1 中已被禁止，不属于可执行操作，见 §5.1。）
 - **0-RTT 硬线（R-0）：v1 控制通道禁用 0-RTT**——0-RTT early data 可被重放（RFC 9001／RFC 8470 的固有性质），而本规范的反重放依赖 128-bit nonce＋代次校验；握手与授权凭据绝不能出现在 0-RTT early data 里。Sprint 02 集成时必须显式关闭 0-RTT（或至少不把任何业务消息放进 early data，待握手完成后再发）；S-01 真实握手测试须包含“0-RTT 通道上无业务消息”的负向用例。来源：传输库选型评审 §四 4.2（R-0）；按 QFCORE-G1-001 §五文档同步要求落仓。
-- 鼠标位移在 v1 中同样走可靠有序控制通道（§2.3），受 `input_seq` 严格连续校验。**只允许在分配 `input_seq` 之前合并尚未发送的鼠标位移**；已分配 `input_seq` 的位移事件不得无声丢弃——发送方在编号后丢弃位移事件，接收方会把正常丢帧误判为序号攻击（`SEQUENCE_VIOLATION`）。未来独立不可靠位移通道须有单独的序号、丢弃和过期语义，再立传输设计补充裁决（QFCORE-ADR-010 §二 D）。
+- 鼠标位移在 v1 中同样走可靠有序输入通道（§2.3），受 `input_seq` 严格连续校验。**只允许在分配 `input_seq` 之前合并尚未发送的鼠标位移**；已分配 `input_seq` 的位移事件不得无声丢弃——发送方在编号后丢弃位移事件，接收方会把正常丢帧误判为序号攻击（`SEQUENCE_VIOLATION`）。未来独立不可靠位移通道须有单独的序号、丢弃和过期语义，再立传输设计补充裁决（QFCORE-ADR-010 §二 D）。
 
 ## 10. 会话终止
 
@@ -450,7 +455,7 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 ## 14. 本规范不承诺的事（G1 门禁边界）
 
 - 本文档是**设计规约与模型测试**，不是真实网络实现；契约测试通过不等于安全通信完成。
-- 未实现、须 Sprint 02 及以后验证：真实双向鉴别、密码学验签、持久 nonce 去重、QUIC/WebRTC 传输、真实定时器与网络超时、断网/重连/进程重启测试。
+- 已实现（2026-12-13 对齐更新）：QFCT 线格式（§15）、QUIC 传输、租约续期与到期自停、撤销落盘、断线恢复代次、故障注入与长稳测试。仍未实现/未验证：真实账号权威绑定、生产 TLS 证书与正式 ALPN 启用、透明中继、Windows 真机与隐私锁物理确认、正式审计。
 - 版本门禁未在真实网络入口实现：§3／§3.1 的版本策略只在 Rust 契约模型中实现并测试（G-09）；实际 Envelope／Handshake 接收入口的强制检查留 G2（12/03），未实现前不得声称真实网络版本门禁已生效。
 - 未冻结、须 ADR-003～ADR-007 审查：序列化格式、密钥轮换、QUIC/WebRTC 分界、LEA/USH 映射、断开重授权细节。
 - 未交付、属 Sprint 01 Day 8 清单：最小信任模型、密钥生命周期 ADR（ADR-004）、设备授权与撤销测试计划。
@@ -469,3 +474,11 @@ Created → Authorized → Connecting → TransportReady → FirstFrame → Inpu
 | C-06 | 错误码映射 | 12 个必备错误码各自触发条件与可重试性 |
 | C-07 | 恢复后旧代次失效 | 旧代次凭据/帧拒绝；新代次 frame_seq 从 0、input_seq 从 1 重计 |
 | C-08 | 单次凭据有效期 | 注册挑战 60 秒、建连凭据 120 秒过期拒绝 |
+
+## 15. QFCT 线格式登记（2026-12-13 对齐补登）
+
+实现线格式为 QFCT（`crates/qfcore-session/src/wire.rs`，三端唯一）：载荷 = 魔数 `QFCT` ‖ 版本 u8（=1）‖ 类型 u8 ‖ 字段；整数大端，字符串/字节串 u32 长度前缀，能力表 `u32 count ‖ u8 each`（1 view.desktop、2 input.keyboard、3 input.pointer、4 clipboard.read、5 clipboard.write、6 file.read、7 file.write、8 automation.execute 保留永不可授予、9 audio.listen）。未知类型/版本拒绝不降级（`MALFORMED_FRAME`／`INCOMPATIBLE_VERSION`）。会话层消息头为 tag u16 ‖ seq u64，tag 等于 QFCT 类型号；握手 Envelope 走控制通道保留 tag 100。通道四条：控制（0）、媒体（1，唯一可丢）、输入（2）、文件（3），各占一条 QUIC 双向流，QoS 优先级控制 30＞输入 20＞媒体 10＞文件 0。单帧上限 1 MiB，控制通道载荷子上限 64 KiB。
+
+类型号登记（1..=47，新增顺延并同步已知类型表/本文档/测试/错误码映射）：1 AUTH_REQ、2 AUTH_OK、3 ERROR、4 LIST_REQ、5 LIST_RESP、6 OPEN_REQ、7 OPEN_OK、8 CHANNEL_HELLO（保留）、9 DESKTOP_FRAME、10 KEYFRAME_REQ、11 INPUT_EVENT、12 RELEASE_ALL、13 FILE_LIST_REQ、14 FILE_LIST_RESP、15 FILE_GET_REQ、16 FILE_MANIFEST、17 FILE_CHUNK、18 FILE_DONE、19 FILE_PUT_REQ、20 FILE_BITMAP、21 FILE_ACK、22 REGISTER_REQ、23 REGISTER_CHALLENGE、24 REGISTER_PROOF、25 REGISTER_OK、26 HEARTBEAT、27 SESSION_OFFER、28 OFFER_RESPONSE、29 SESSION_CLOSE、30 SESSION_CLOSED、31 LEASE_RENEW_REQ、32 LEASE_RENEW_OK、33 RECOVER_REQ、34 RECOVER_OK、35 SESSION_TRANSPORT_LOST、36 DESKTOP_FRAME_CHUNK、37 CLIPBOARD_GET_REQ、38 CLIPBOARD_SET_REQ、39 CLIPBOARD_DATA、40 CLIPBOARD_SET_OK、41 AUDIO_START_REQ、42 AUDIO_STOP_REQ、43 AUDIO_FRAME、44 AUDIO_START_OK、45 DISPLAYS_CHANGED、46 SELECT_DISPLAY、47 INPUT_RECEIPT。字段布局以 wire.rs 模块头表为准。
+
+QFCT 版本字节 1 是线格式版本，不代表 Wire Protocol 正式 1.0（仍实验 0.1，§0）；QFCT 入冻结协议与否随正式合同决定，本节只登记现状，不追认升格。
