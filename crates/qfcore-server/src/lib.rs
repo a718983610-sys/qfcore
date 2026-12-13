@@ -51,7 +51,11 @@
 //!   TODO(account-auth): bind `account_id` to a real authenticated
 //!   account session (and mTLS / account proof on the controller
 //!   connection) before production; until then the allowlist binary
-//!   mode is a development deployment shape only.
+//!   mode is a development deployment shape only. The account
+//!   authority seam now exists ([`AccountAuthority`], lab
+//!   implementation [`LabAccountAuthority`], unprovisioned default
+//!   refuses all); wiring it into the controller handshake is the
+//!   remaining P0-01 step.
 //! - **TLS material** comes from `qfcore_transport::TestTls`
 //!   (self-signed, pinned, test ALPN) because the transport adapter
 //!   exposes no production certificate path yet. The binary loads DER
@@ -75,12 +79,16 @@
 //!   TODO(wire-schema): fold into `proto/qfcore/v1` when the schema
 //!   line freezes server control messages.
 
+mod account;
 mod client;
 mod registry;
 mod relay;
 mod server;
 mod store;
 
+pub use account::{
+    AccountAuthority, AccountIdentity, LabAccountAuthority, UnprovisionedAccountAuthority,
+};
 pub use client::{
     AgentClient, AgentRegistration, Channel, ControllerClient, IncomingChannel, SessionChannels,
 };

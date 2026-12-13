@@ -116,6 +116,7 @@ mod tests {
             "StateHub::subscribe",
             "run_first_run",
             "AccountAuthority::authorize_account",
+            "AccountAuthority::validate_session",
         ];
         assert_eq!(PRODUCT_API_SURFACE, expected);
         let doc = include_str!("../../../docs/PRODUCT-API.md");
