@@ -119,7 +119,9 @@ Io（本地文件）→ERROR_CODE_UNSPECIFIED；InvalidInput（本地拒绝）�
 
 配置解析/校验/向导落盘失败→CONFIG_INVALID（扩展码，本地）；
 账号权威未供应（P0-01 未关，含登记交接拒绝）→
-ACCOUNT_AUTHORITY_UNPROVISIONED（扩展码，本地拒绝，永不冒充已鉴别）。
+ACCOUNT_AUTHORITY_UNPROVISIONED（扩展码，本地拒绝，永不冒充已鉴别）；
+实验室账号会话未供应/过期/撤销/记录不符→ACCOUNT_SESSION_INVALID
+（扩展码，本地拒绝）。
 产品错误码目录 `error_code_catalog()` = §8 冻结码 + 已登记扩展码，
 对外说明见 `docs/PRODUCT-API.md`。
 

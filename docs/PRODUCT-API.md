@@ -6,8 +6,13 @@ QFRemote 产品代码只对接本页稳定面，不直接依赖线缆类型。�
 本页；改名/删除条目即产品破坏性变更，须同步改快照与本页。
 
 **P0-01 未关**：尚无真实生产账号权威。`AccountAuthority::authorize_account`
-是预留接口，唯一实现 `UnprovisionedAccountAuthority` 一律以
-`ACCOUNT_AUTHORITY_UNPROVISIONED` 拒绝。不得把测试身份当账号鉴别，
+与 `AccountAuthority::validate_session` 是预留接口（会话形态对齐
+QFRemote 账号会话：账号 id + 会话 id + 有效期）；默认实现
+`UnprovisionedAccountAuthority` 一律以
+`ACCOUNT_AUTHORITY_UNPROVISIONED` 拒绝。`LabAccountAuthority` 为内存
+实验室实现（显式供应会话才放行、过期/撤销失败关闭），仅供测试与
+staging，不连生产账号系统、不冒充生产鉴别。服务器侧同名接口见
+`qfcore-server::AccountAuthority`。不得把测试身份当账号鉴别，
 不得为绕过而伪造账号会话。`--test-keys` 仅开发（debug 构建 +
 `QFCORE_DEV_MODE=1` + 显式标志，release 一律拒绝，见 P0-03）。
 
@@ -25,7 +30,8 @@ QFRemote 产品代码只对接本页稳定面，不直接依赖线缆类型。�
 | `error_code_catalog` | 错误码目录纯函数 |
 | `StateHub::subscribe` | 状态总线订阅入口 |
 | `run_first_run` | 首次运行向导（生成身份/登记交接/自检） |
-| `AccountAuthority::authorize_account` | 账号权威预留接口（P0-01 未关，现实现一律拒绝） |
+| `AccountAuthority::authorize_account` | 账号权威预留接口（P0-01 未关，默认实现一律拒绝） |
+| `AccountAuthority::validate_session` | 账号会话校验接口（实验室实现显式供应才放行） |
 
 实现：`qfcore-controller::product::ProductClient`；
 配置/目录/状态/向导：`qfcore-protocol::product`。

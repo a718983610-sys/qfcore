@@ -7,14 +7,17 @@
 //! self-check).
 //!
 //! P0-01 is NOT closed: there is no real production account
-//! authority yet. [`AccountAuthority`] is the reserved interface;
-//! the only implementation shipped is
+//! authority yet. [`AccountAuthority`] is the reserved interface,
+//! shaped like a QFRemote account session (account id, session id
+//! and validity window); the default shipped implementation is
 //! [`UnprovisionedAccountAuthority`], which refuses with
-//! `ACCOUNT_AUTHORITY_UNPROVISIONED`. Nothing here invents an
-//! account session, and `--test-keys` stays development-only
-//! ([`crate::dev_mode`]).
+//! `ACCOUNT_AUTHORITY_UNPROVISIONED`. [`LabAccountAuthority`] is an
+//! explicit in-memory laboratory implementation for tests and
+//! staging only: it never contacts a production account system and
+//! must not be presented as production authentication.
+//! `--test-keys` stays development-only ([`crate::dev_mode`]).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -38,6 +41,7 @@ pub const PRODUCT_API_SURFACE: &[&str] = &[
     "StateHub::subscribe",
     "run_first_run",
     "AccountAuthority::authorize_account",
+    "AccountAuthority::validate_session",
 ];
 
 /// Product-layer failure with a stable machine-readable code.
@@ -383,6 +387,7 @@ pub const PRODUCT_EXTENSION_ERROR_CODES: &[&str] = &[
     "PLATFORM_UNSUPPORTED",
     "CONFIG_INVALID",
     "ACCOUNT_AUTHORITY_UNPROVISIONED",
+    "ACCOUNT_SESSION_INVALID",
 ];
 
 /// Every stable error code product code should handle: frozen §8
@@ -405,8 +410,162 @@ pub fn error_code_catalog() -> Vec<&'static str> {
 /// operation permission; until it exists, product code must treat
 /// [`UnprovisionedAccountAuthority`] refusal as final, not fall
 /// back to test identity.
+/// Account-session shape aligned with QFRemote account sessions:
+/// who, which login session, and its validity window (unix
+/// seconds). Carries no credential material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSession {
+    pub account_id: String,
+    pub session_id: String,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+}
+
+/// Validated account grant returned by
+/// [`AccountAuthority::validate_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountGrant {
+    pub account_id: String,
+    pub session_id: String,
+    pub expires_at_unix: u64,
+}
+
 pub trait AccountAuthority {
     fn authorize_account(&self, account_id: &str) -> ProductResult<()>;
+
+    /// Validate an account session at `now_unix`. The default
+    /// refuses: unprovisioned authority never impersonates a real
+    /// account check.
+    fn validate_session(
+        &self,
+        session: &AccountSession,
+        _now_unix: u64,
+    ) -> ProductResult<AccountGrant> {
+        Err(ProductError::new(
+            "ACCOUNT_AUTHORITY_UNPROVISIONED",
+            format!(
+                "no production account authority is provisioned (P0-01 open); \
+                 refusing session for account {:?}",
+                session.account_id
+            ),
+        ))
+    }
+}
+
+/// Laboratory account authority: explicitly provisioned in-memory
+/// sessions only, deny-by-default, with expiry and revocation.
+/// For tests/staging; never contacts a production account system
+/// and is not production authentication (P0-01 stays open).
+#[derive(Debug, Default)]
+pub struct LabAccountAuthority {
+    sessions: Mutex<HashMap<(String, String), AccountSession>>,
+    revoked_accounts: Mutex<HashSet<String>>,
+}
+
+impl LabAccountAuthority {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Provision one lab session. Empty ids and empty/inverted
+    /// validity windows are refused, never stored.
+    pub fn provision_session(&self, session: AccountSession) -> ProductResult<()> {
+        if session.account_id.is_empty()
+            || session.session_id.is_empty()
+            || session.expires_at_unix <= session.issued_at_unix
+        {
+            return Err(ProductError::new(
+                "ACCOUNT_SESSION_INVALID",
+                "lab session needs non-empty ids and expires_at > issued_at",
+            ));
+        }
+        self.sessions.lock().unwrap().insert(
+            (session.account_id.clone(), session.session_id.clone()),
+            session,
+        );
+        Ok(())
+    }
+
+    pub fn revoke_account(&self, account_id: &str) {
+        self.revoked_accounts
+            .lock()
+            .unwrap()
+            .insert(account_id.to_owned());
+    }
+
+    pub fn revoke_session(&self, account_id: &str, session_id: &str) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .remove(&(account_id.to_owned(), session_id.to_owned()));
+    }
+}
+
+impl AccountAuthority for LabAccountAuthority {
+    fn authorize_account(&self, account_id: &str) -> ProductResult<()> {
+        if self.revoked_accounts.lock().unwrap().contains(account_id) {
+            return Err(ProductError::new(
+                "ACCOUNT_SESSION_INVALID",
+                format!("lab account {account_id:?} is revoked"),
+            ));
+        }
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(account, _)| account == account_id)
+        {
+            Ok(())
+        } else {
+            Err(ProductError::new(
+                "ACCOUNT_SESSION_INVALID",
+                format!("no lab session provisioned for account {account_id:?}"),
+            ))
+        }
+    }
+
+    fn validate_session(
+        &self,
+        session: &AccountSession,
+        now_unix: u64,
+    ) -> ProductResult<AccountGrant> {
+        let invalid = |why: &str| {
+            ProductError::new(
+                "ACCOUNT_SESSION_INVALID",
+                format!("lab session refused: {why}"),
+            )
+        };
+        if self
+            .revoked_accounts
+            .lock()
+            .unwrap()
+            .contains(&session.account_id)
+        {
+            return Err(invalid("account revoked"));
+        }
+        let stored = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&(session.account_id.clone(), session.session_id.clone()))
+            .cloned()
+            .ok_or_else(|| invalid("session not provisioned"))?;
+        if stored != *session {
+            return Err(invalid("session does not match provisioned record"));
+        }
+        if now_unix < session.issued_at_unix {
+            return Err(invalid("session not yet valid"));
+        }
+        if now_unix >= session.expires_at_unix {
+            return Err(invalid("session expired"));
+        }
+        Ok(AccountGrant {
+            account_id: session.account_id.clone(),
+            session_id: session.session_id.clone(),
+            expires_at_unix: session.expires_at_unix,
+        })
+    }
 }
 
 /// The only shipped implementation: refuses everything. This is
@@ -876,5 +1035,63 @@ mod tests {
         assert!(!report.ready_for_development());
         assert_eq!(report.count(CheckStatus::Fail), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab_account_authority_validates_only_provisioned_sessions() {
+        let auth = LabAccountAuthority::new();
+        let session = AccountSession {
+            account_id: "alice".into(),
+            session_id: "s1".into(),
+            issued_at_unix: 10,
+            expires_at_unix: 20,
+        };
+        // Deny by default before provisioning.
+        assert_eq!(
+            auth.validate_session(&session, 15).unwrap_err().code,
+            "ACCOUNT_SESSION_INVALID"
+        );
+        assert!(auth.authorize_account("alice").is_err());
+        auth.provision_session(session.clone()).unwrap();
+        let grant = auth.validate_session(&session, 15).unwrap();
+        assert_eq!(grant.account_id, "alice");
+        assert!(auth.authorize_account("alice").is_ok());
+        // Window edges fail closed.
+        assert!(auth.validate_session(&session, 9).is_err());
+        assert!(auth.validate_session(&session, 20).is_err());
+        // Tampered record does not match the provisioned one.
+        let mut forged = session.clone();
+        forged.expires_at_unix = 999;
+        assert!(auth.validate_session(&forged, 15).is_err());
+        // Revocation is immediate.
+        auth.revoke_session("alice", "s1");
+        assert!(auth.validate_session(&session, 15).is_err());
+        auth.provision_session(session.clone()).unwrap();
+        auth.revoke_account("alice");
+        assert!(auth.validate_session(&session, 15).is_err());
+        assert!(auth.authorize_account("alice").is_err());
+        // Invalid provisioning refused.
+        let bad = AccountSession {
+            account_id: String::new(),
+            ..session
+        };
+        assert!(auth.provision_session(bad).is_err());
+    }
+
+    #[test]
+    fn unprovisioned_authority_refuses_sessions_too() {
+        let session = AccountSession {
+            account_id: "alice".into(),
+            session_id: "s1".into(),
+            issued_at_unix: 10,
+            expires_at_unix: 20,
+        };
+        assert_eq!(
+            UnprovisionedAccountAuthority
+                .validate_session(&session, 15)
+                .unwrap_err()
+                .code,
+            "ACCOUNT_AUTHORITY_UNPROVISIONED"
+        );
     }
 }
