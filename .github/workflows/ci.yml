@@ -193,6 +193,46 @@ jobs:
         env:
           QFCORE_REQUIRE_UDP: "1"
         run: cargo test --workspace --locked -- --include-ignored
+      # Windows 测试包（真机安装/升级/回退/熄屏验收用）：仅在上面
+      # 编译+测试全过后才打包，包名带提交短哈希锁定候选版本。
+      # 这是未签名测试包，不是正式发布包（正式签名见 docs/RELEASE.md）。
+      - name: Package Windows test binaries (release, zip, short-hash name)
+        id: winpkg
+        shell: pwsh
+        env:
+          QFCORE_BUILD_COMMIT: ${{ github.sha }}
+          QFCORE_RELEASE_PLATFORM: windows
+          QFCORE_RELEASE_PROFILE: release
+          # Test counts are not parsed in this job; record honestly.
+          QFCORE_TESTS_NOT_RUN: "1"
+        run: |
+          $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
+          cargo build --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          $stage = "qfcore-windows-$short"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          foreach ($bin in @("qfcore-agent", "qfcore-server", "qfcore-controller")) {
+            & "target/release/$bin.exe" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item "target/release/$bin.exe" "$stage/"
+          }
+          python scripts/artifact_manifest.py `
+            target/release/qfcore-server.exe `
+            target/release/qfcore-agent.exe `
+            target/release/qfcore-controller.exe `
+            | Tee-Object "$stage/artifact-manifest.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+          "zip=$stage.zip" >> $env:GITHUB_OUTPUT
+          "name=$stage" >> $env:GITHUB_OUTPUT
+      - name: Upload Windows test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.winpkg.outputs.name }}
+          path: ${{ steps.winpkg.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
 
   macos-check:
     # P1-12: compile-only gate. macOS has no native desktop backend
