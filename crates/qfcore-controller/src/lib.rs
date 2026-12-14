@@ -240,8 +240,44 @@ pub struct ServerAuth {
 }
 
 async fn send_msg(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
-    send.send_qfct(bytes).await?;
+    // A-16: reliable-channel enqueue awaits queue space; a peer
+    // that stopped reading must not hang the caller forever.
+    // (Lossy desktop sends never block and return at once.)
+    tokio::time::timeout(REQUEST_RESPONSE_TIMEOUT, send.send_qfct(bytes))
+        .await
+        .map_err(|_| ControllerError::remote("FRAME_TIMEOUT", "channel enqueue timed out"))??;
     Ok(())
+}
+
+/// A-16 waiting bounds. Request/response waits are never
+/// unbounded: a peer that goes silent (lease expiry, crash,
+/// partition) must surface FRAME_TIMEOUT, not hang the caller.
+/// Streaming waits (`next_frame`, `next_audio_frame`) stay
+/// unbounded by design — an idle desktop legitimately sends
+/// nothing — but every wait for a *reply* is capped.
+pub const CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(35);
+pub const REQUEST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// File/clipboard reply bound: generous because a bandwidth-
+/// capped relay can legitimately pace 32 KiB chunks far apart,
+/// and the agent may hash a large manifest before replying.
+/// Still bounded — a dead peer surfaces FRAME_TIMEOUT.
+pub const FILE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn recv_msg_timeout(
+    recv: &mut ChannelReceiver,
+    timeout: Duration,
+    what: &str,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(timeout, recv_msg(recv))
+        .await
+        .map_err(|_| {
+            ControllerError::remote(
+                "FRAME_TIMEOUT",
+                format!("{what} timed out after {timeout:?}"),
+            )
+        })?
 }
 
 async fn recv_msg(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
@@ -307,10 +343,17 @@ impl HandshakeChannel for SessionHandshakeChannel {
             ));
         }
         let payload = wire[4..].to_vec();
-        self.handle
-            .block_on(self.send.send(TAG_HANDSHAKE_FRAME, payload))
-            .map(|_| ())
-            .map_err(|e| HandshakeError::new("TRANSPORT_LOST", format!("{e}")))
+        match self.handle.block_on(tokio::time::timeout(
+            HANDSHAKE_WRITE_TIMEOUT,
+            self.send.send(TAG_HANDSHAKE_FRAME, payload),
+        )) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(HandshakeError::new("TRANSPORT_LOST", format!("{e}"))),
+            Err(_) => Err(HandshakeError::new(
+                "FRAME_TIMEOUT",
+                "handshake frame enqueue timed out",
+            )),
+        }
     }
     fn read_wire_frame(
         &mut self,
@@ -385,7 +428,8 @@ impl Controller {
             }
         }
         send_msg(&control_send, w.finish()).await?;
-        let bytes = recv_msg(&mut control_recv).await?;
+        let bytes =
+            recv_msg_timeout(&mut control_recv, CONTROL_RESPONSE_TIMEOUT, "auth response").await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::AUTH_OK {
@@ -416,16 +460,63 @@ impl Controller {
     /// is skipped here. A teardown that fails a pending request
     /// still sends its ERROR after the notice.
     async fn recv_control(&self) -> Result<Vec<u8>> {
+        self.recv_control_with_timeout(CONTROL_RESPONSE_TIMEOUT)
+            .await
+    }
+
+    async fn recv_control_with_timeout(&self, timeout: Duration) -> Result<Vec<u8>> {
+        // Overall deadline, not per-message: a stream of skipped
+        // SESSION_CLOSED notices must not extend the wait
+        // forever (A-16).
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut recv = self.control_recv.lock().await;
-        let result = loop {
-            match recv_msg(&mut recv).await {
-                Err(ControllerError::Remote { ref code, .. }) if code == "SESSION_CLOSED" => {
+        loop {
+            match tokio::time::timeout_at(deadline, recv_msg(&mut recv)).await {
+                Ok(Err(ControllerError::Remote { ref code, .. })) if code == "SESSION_CLOSED" => {
                     continue;
                 }
-                other => break other,
+                Ok(other) => return other,
+                Err(_) => {
+                    return Err(ControllerError::remote(
+                        "FRAME_TIMEOUT",
+                        format!("control response timed out after {timeout:?}"),
+                    ))
+                }
             }
-        };
-        result
+        }
+    }
+
+    /// A-16: a session needs the whole desktop/input/file
+    /// receiver set. Checked inside `finish_open` before taking
+    /// any receiver (a partial take would strand the taken
+    /// ones); failure there is closed by the wrapper. Not
+    /// checked before OPEN/RECOVER_REQ: the server's own
+    /// verdict (e.g. SESSION_EXPIRED for a closed session) must
+    /// reach the caller unmasked.
+    fn ensure_receivers_available(&self) -> Result<()> {
+        for kind in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File] {
+            if !self.session.has_receiver(kind) {
+                return Err(ControllerError::decode(
+                    "channel receiver already taken; open a fresh controller connection",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort SESSION_CLOSE for a server session this
+    /// connection will not use (A-16 leak paths outside
+    /// finish_open: OPEN_OK for the wrong device, RECOVER_OK
+    /// for the wrong session).
+    async fn abort_server_session(&self) {
+        self.session.disable_transparent();
+        let mut w = Writer::new(msg::SESSION_CLOSE);
+        w.str("controller aborting unusable session");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_msg(&self.control_send, w.finish()),
+        )
+        .await;
     }
 
     /// Opt in/out of transparent-relay sealing for sessions opened
@@ -487,6 +578,7 @@ impl Controller {
         }
         let opened = r.str()?;
         if opened != device_id {
+            self.abort_server_session().await;
             return Err(ControllerError::decode("server opened a different device"));
         }
         self.finish_open(device_id, r).await
@@ -521,6 +613,7 @@ impl Controller {
         let device_id = r.str()?;
         let session = self.finish_open(&device_id, r).await?;
         if session.session_id != session_id {
+            let _ = session.close().await;
             return Err(ControllerError::decode(
                 "server recovered a different session",
             ));
@@ -528,10 +621,33 @@ impl Controller {
         Ok(session)
     }
 
-    /// Shared OPEN_OK / RECOVER_OK tail: parse the grant, run the
-    /// protocol handshake against the agent, take fresh channel
-    /// receivers. `r` is positioned after the device_id string.
-    async fn finish_open(&mut self, device_id: &str, mut r: Reader<'_>) -> Result<Session> {
+    /// Shared OPEN_OK / RECOVER_OK tail. A-16: the server has
+    /// already created (or recovered) the session and marked the
+    /// device busy before this runs, so EVERY failure here —
+    /// malformed grant, no displays, bad device key, handshake
+    /// failure, key-exchange failure, missing receiver — must
+    /// tell the server to tear the session down instead of
+    /// leaking it until lease expiry, and must drop any
+    /// transparent ciphers sealed for the failed session so they
+    /// cannot contaminate a later one on this connection.
+    async fn finish_open(&mut self, device_id: &str, r: Reader<'_>) -> Result<Session> {
+        match self.finish_open_inner(device_id, r).await {
+            Ok(session) => Ok(session),
+            Err(err) => {
+                self.session.disable_transparent();
+                let mut w = Writer::new(msg::SESSION_CLOSE);
+                w.str("finish_open failed");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    send_msg(&self.control_send, w.finish()),
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn finish_open_inner(&mut self, device_id: &str, mut r: Reader<'_>) -> Result<Session> {
         let session_id = r.fixed::<16>()?;
         let generation = r.u64()?;
         let credential = wire::read_credential(&mut r)?;
@@ -586,17 +702,12 @@ impl Controller {
         // is handed out. Failure refuses the session; there is no
         // plaintext fallback when the mode was requested.
         if self.transparent_relay {
-            if let Err(err) = self
-                .transparent_key_exchange(session_id, generation, &device_verifying_key)
-                .await
-            {
-                let mut w = Writer::new(msg::SESSION_CLOSE);
-                w.str("transparent key exchange failed");
-                let _ = send_msg(&self.control_send, w.finish()).await;
-                return Err(err);
-            }
+            // Failure is closed by the finish_open wrapper.
+            self.transparent_key_exchange(session_id, generation, &device_verifying_key)
+                .await?;
         }
 
+        self.ensure_receivers_available()?;
         let take = |kind: ChannelKind| -> Result<(ChannelSender, ChannelReceiver)> {
             let recv = self
                 .session
@@ -756,9 +867,11 @@ impl Controller {
     ) -> Result<qfcore_session::transparent::key_exchange::Frame> {
         use qfcore_session::transparent::key_exchange as kx;
         let mut recv = self.control_recv.lock().await;
-        let deadline = Duration::from_secs(10);
+        // Overall exchange deadline: unrelated control traffic
+        // must not reset the wait (A-16).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let message = tokio::time::timeout(deadline, recv.recv())
+            let message = tokio::time::timeout_at(deadline, recv.recv())
                 .await
                 .map_err(|_| ControllerError::decode("transparent key exchange timed out"))?
                 .map_err(|e| ControllerError::decode(format!("control receive failed: {e}")))?
@@ -841,6 +954,86 @@ mod controller_receive_tests {
                 .expect("receiver was preserved"),
             reply
         );
+        controller.close();
+        peer.close();
+    }
+
+    fn test_controller(session: qfcore_session::Session) -> Controller {
+        let control_send = session.sender(ChannelKind::Control);
+        let control_recv = session.take_receiver(ChannelKind::Control).unwrap();
+        Controller {
+            session,
+            control_send,
+            control_recv: Arc::new(Mutex::new(control_recv)),
+            account_id: "alice".into(),
+            transparent_relay: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_open_failure_closes_server_session() {
+        // A-16: OPEN_OK already created the session server-side;
+        // a malformed grant tail must send SESSION_CLOSE instead
+        // of leaking the busy session until lease expiry.
+        let (session, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
+        let mut peer_control = peer.take_receiver(ChannelKind::Control).unwrap();
+        let mut controller = test_controller(session);
+        let mut w = Writer::new(msg::OPEN_OK);
+        w.str("dev-1");
+        let bytes = w.finish(); // truncated: no session_id tail
+        let (kind, mut r) = Reader::new(&bytes).unwrap();
+        assert_eq!(kind, msg::OPEN_OK);
+        let _device = r.str().unwrap();
+        assert!(controller.finish_open("dev-1", r).await.is_err());
+        let notice = tokio::time::timeout(Duration::from_secs(1), peer_control.recv())
+            .await
+            .expect("SESSION_CLOSE must be sent")
+            .expect("recv ok")
+            .expect("message present");
+        assert_eq!(
+            wire::message_type(&notice.payload),
+            Some(msg::SESSION_CLOSE)
+        );
+        controller.close();
+        peer.close();
+    }
+
+    #[tokio::test]
+    async fn receiver_set_precheck_refuses_partial_take() {
+        // A-16: finish_open checks the whole receiver set before
+        // taking any, so a missing receiver cannot strand the
+        // already-taken ones.
+        let (session, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
+        let _taken = session.take_receiver(ChannelKind::Desktop).unwrap();
+        let controller = test_controller(session);
+        assert!(controller.ensure_receivers_available().is_err());
+        controller.close();
+        peer.close();
+    }
+
+    #[tokio::test]
+    async fn recv_control_times_out_overall_despite_closed_notices() {
+        // A-16/A-17: skipped SESSION_CLOSED notices do not
+        // extend the control-response deadline forever.
+        let (session, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
+        let controller = test_controller(session);
+        let peer_send = peer.sender(ChannelKind::Control);
+        let spammer = tokio::spawn(async move {
+            loop {
+                let mut w = Writer::new(msg::SESSION_CLOSED);
+                w.str("stale");
+                if peer_send.send_qfct(w.finish()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let err = controller
+            .recv_control_with_timeout(Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert_eq!(err.protocol_code(), "FRAME_TIMEOUT");
+        spammer.abort();
         controller.close();
         peer.close();
     }
@@ -1269,8 +1462,14 @@ impl DesktopChannel {
         let mut w = Writer::new(msg::AUDIO_START_REQ);
         write_audio_config(&mut w, config);
         send_msg(&self.send, w.finish()).await?;
+        let deadline = tokio::time::Instant::now() + AUDIO_START_TIMEOUT;
         loop {
-            match self.recv_media().await {
+            let event = tokio::time::timeout_at(deadline, self.recv_media())
+                .await
+                .map_err(|_| {
+                    ControllerError::remote("FRAME_TIMEOUT", "audio start response timed out")
+                })?;
+            match event {
                 Ok(MediaEvent::AudioStarted(running)) => return Ok(running),
                 Ok(MediaEvent::Desktop(frame)) => self.queue_frame(frame),
                 Ok(MediaEvent::Audio | MediaEvent::Pending) => continue,
@@ -1743,7 +1942,12 @@ impl FileChannel {
         let mut w = Writer::new(msg::FILE_LIST_REQ);
         w.str(path);
         send_msg(&self.send, w.finish()).await?;
-        let bytes = recv_msg(&mut self.recv).await?;
+        let bytes = recv_msg_timeout(
+            &mut self.recv,
+            FILE_RESPONSE_TIMEOUT,
+            "file/clipboard response",
+        )
+        .await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::FILE_LIST_RESP {
@@ -1787,7 +1991,12 @@ impl FileChannel {
             }
         }
         send_msg(&self.send, w.finish()).await?;
-        let bytes = recv_msg(&mut self.recv).await?;
+        let bytes = recv_msg_timeout(
+            &mut self.recv,
+            FILE_RESPONSE_TIMEOUT,
+            "file/clipboard response",
+        )
+        .await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::FILE_MANIFEST {
@@ -1836,7 +2045,12 @@ impl FileChannel {
                 .sum()
         };
         loop {
-            let bytes = recv_msg(&mut self.recv).await?;
+            let bytes = recv_msg_timeout(
+                &mut self.recv,
+                FILE_RESPONSE_TIMEOUT,
+                "file/clipboard response",
+            )
+            .await?;
             let (kind, mut r) = Reader::new(&bytes)?;
             expect_not_error(kind, &mut r)?;
             match kind {
@@ -1896,7 +2110,12 @@ impl FileChannel {
         w.opt_bytes(None);
         w.opt_bytes(None);
         send_msg(&self.send, w.finish()).await?;
-        let bytes = recv_msg(&mut self.recv).await?;
+        let bytes = recv_msg_timeout(
+            &mut self.recv,
+            FILE_RESPONSE_TIMEOUT,
+            "file/clipboard response",
+        )
+        .await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::FILE_MANIFEST {
@@ -1914,7 +2133,12 @@ impl FileChannel {
             .map_err(|e| ControllerError::Io(std::io::Error::other(e.to_string())))?;
         let mut confirmed_bytes: u64 = 0;
         loop {
-            let bytes = recv_msg(&mut self.recv).await?;
+            let bytes = recv_msg_timeout(
+                &mut self.recv,
+                FILE_RESPONSE_TIMEOUT,
+                "file/clipboard response",
+            )
+            .await?;
             let (kind, mut r) = Reader::new(&bytes)?;
             expect_not_error(kind, &mut r)?;
             match kind {
@@ -2072,7 +2296,12 @@ impl FileChannel {
         w.str(remote_path);
         w.bytes(&manifest.encode());
         send_msg(&self.send, w.finish()).await?;
-        let bytes = recv_msg(&mut self.recv).await?;
+        let bytes = recv_msg_timeout(
+            &mut self.recv,
+            FILE_RESPONSE_TIMEOUT,
+            "file/clipboard response",
+        )
+        .await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::FILE_BITMAP {
@@ -2121,7 +2350,12 @@ impl FileChannel {
                 w.bytes(&encode_chunk_frame(self.generation, index, &payload));
                 send_msg(&self.send, w.finish()).await?;
             }
-            let bytes = recv_msg(&mut self.recv).await?;
+            let bytes = recv_msg_timeout(
+                &mut self.recv,
+                FILE_RESPONSE_TIMEOUT,
+                "file/clipboard response",
+            )
+            .await?;
             let (kind, mut r) = Reader::new(&bytes)?;
             expect_not_error(kind, &mut r)?;
             match kind {
@@ -2192,7 +2426,12 @@ impl FileChannel {
         let mut w = Writer::new(msg::CLIPBOARD_GET_REQ);
         w.u8(format);
         send_msg(&self.send, w.finish()).await?;
-        let bytes = recv_msg(&mut self.recv).await?;
+        let bytes = recv_msg_timeout(
+            &mut self.recv,
+            FILE_RESPONSE_TIMEOUT,
+            "file/clipboard response",
+        )
+        .await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::CLIPBOARD_DATA {
@@ -2218,7 +2457,12 @@ impl FileChannel {
         w.u8(format);
         w.bytes(data);
         send_msg(&self.send, w.finish()).await?;
-        let bytes = recv_msg(&mut self.recv).await?;
+        let bytes = recv_msg_timeout(
+            &mut self.recv,
+            FILE_RESPONSE_TIMEOUT,
+            "file/clipboard response",
+        )
+        .await?;
         let (kind, mut r) = Reader::new(&bytes)?;
         expect_not_error(kind, &mut r)?;
         if kind != msg::CLIPBOARD_SET_OK {

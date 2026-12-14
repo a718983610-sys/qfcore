@@ -604,6 +604,22 @@ where
         }
     }
 
+    /// A-09/A-17: display selection is session-scoped. Every
+    /// session boundary (accept, close, revoke, transport loss)
+    /// returns to the primary display only and drops per-display
+    /// encoder/limiter state, so a later session never streams
+    /// displays the previous controller selected.
+    fn reset_selection(&mut self) {
+        let primary = self
+            .display_set
+            .as_ref()
+            .map(|set| set.primary().id)
+            .unwrap_or(self.config.display);
+        self.selected = BTreeSet::from([primary]);
+        self.encoders.clear();
+        self.limiters.clear();
+    }
+
     /// Heartbeat due? Produces the payload and records the send.
     /// Heartbeats never refresh any idle/lease timer (protocol rule);
     /// they only prove liveness.
@@ -651,6 +667,7 @@ where
         self.cleanup = None;
         self.gate = Some(InputGate::new(generation));
         let _ = self.refresh_displays();
+        self.reset_selection();
         self.reset_streams();
         self.state = AgentState::InSession;
         Ok(())
@@ -695,6 +712,7 @@ where
             authz.revoked = true;
         }
         self.stop_audio();
+        self.reset_selection();
         self.reset_streams();
         self.files.revoke_all();
         let release = self.input.release_all();
@@ -769,6 +787,7 @@ where
             self.gate = None;
             self.authz = None;
             self.stop_audio();
+            self.reset_selection();
             if self.cleanup.is_none() {
                 self.cleanup = Some(CleanupReport::new());
             }
@@ -975,6 +994,7 @@ where
         // transfer ids, never resumes the old contexts (P0-17).
         self.files.clear_session_context();
         self.stop_audio();
+        self.reset_selection();
         let dropped = match self.gate.as_mut() {
             Some(gate) => gate.on_transport_lost(),
             None => 0,
@@ -1085,7 +1105,9 @@ use qfcore_session::wire::{
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
 use qfcore_transport::{QuicEndpoint, TestTls};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 fn transport_err(e: impl std::fmt::Display) -> AgentError {
@@ -1117,7 +1139,18 @@ struct HandshakeInboxChannel {
     send: ChannelSender,
     inbox: std_mpsc::Receiver<Vec<u8>>,
     handle: tokio::runtime::Handle,
+    /// A-11: set when the owning session ends. A detached
+    /// handshake task must never write into a later session on
+    /// the same control channel, and must not sit in a blocking
+    /// write past the end of its session.
+    cancelled: Arc<AtomicBool>,
 }
+
+/// Bound on one handshake-frame enqueue (A-11/A-16): a full
+/// control queue fails the handshake closed instead of parking
+/// the blocking task (and, through it, session teardown)
+/// forever.
+const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl std::fmt::Debug for HandshakeInboxChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1141,13 +1174,36 @@ impl HandshakeChannel for HandshakeInboxChannel {
                 "handshake length prefix mismatch",
             ));
         }
-        self.handle
-            .block_on(self.send.send(TAG_HANDSHAKE_FRAME, wire[4..].to_vec()))
-            .map(|_| ())
-            .map_err(|e| HandshakeError::new("TRANSPORT_LOST", format!("{e}")))
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(HandshakeError::new(
+                "TRANSPORT_LOST",
+                "session ended during handshake",
+            ));
+        }
+        let payload = wire[4..].to_vec();
+        match self.handle.block_on(tokio::time::timeout(
+            HANDSHAKE_WRITE_TIMEOUT,
+            self.send.send(TAG_HANDSHAKE_FRAME, payload),
+        )) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(HandshakeError::new("TRANSPORT_LOST", format!("{e}"))),
+            Err(_) => Err(HandshakeError::new(
+                "FRAME_TIMEOUT",
+                "handshake frame enqueue timed out",
+            )),
+        }
     }
 
     fn read_wire_frame(&mut self, deadline: std::time::Instant) -> Result<Vec<u8>, HandshakeError> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            // Discard any queued frames of the dead session: they
+            // must not keep the task alive (or be answered) after
+            // teardown joined it.
+            return Err(HandshakeError::new(
+                "TRANSPORT_LOST",
+                "session ended during handshake",
+            ));
+        }
         let timeout = deadline.saturating_duration_since(std::time::Instant::now());
         match self.inbox.recv_timeout(timeout) {
             Ok(payload) => Ok(payload),
@@ -1175,6 +1231,7 @@ struct ActiveSession {
     authorized: bool,
     handshake_inbox: Option<std_mpsc::SyncSender<Vec<u8>>>,
     handshake_done: Option<tokio::task::JoinHandle<()>>,
+    handshake_cancel: Option<Arc<AtomicBool>>,
     authorized_rx: Option<tokio::sync::oneshot::Receiver<Vec<Capability>>>,
     upload: Option<UploadInProgress>,
     /// Transparent-relay key exchange state for this
@@ -1262,6 +1319,12 @@ where
                 session_state.authorized_rx = None;
                 return AuthorizationPoll::Failed;
             }
+            // A-17: the runner lease clock starts at
+            // authorization (aligned with the authz deadline
+            // mark_authorized just set), not at offer — handshake
+            // duration must not eat the session lease.
+            session_state.lease_deadline =
+                std::time::Instant::now() + agent.config().lease_duration;
             let device_id = agent.config().device_id.clone();
             agent.files_mut().set_session_context(TransferContext {
                 account_id: session_state.account_id.clone(),
@@ -1419,9 +1482,37 @@ where
             for _ in pending_file.drain(..) {
                 send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
             }
+            pending_audio = None;
+            session_epoch += 1;
             if active.is_some() {
                 end_active(agent, &mut active).await;
             }
+        }
+        // A-17 lease-expiry matrix (agent column), checked at the
+        // loop top — not only on the frame tick — so a flood of
+        // channel messages cannot starve expiry, and queued
+        // pre-authorization work of the dead session can never
+        // execute in the next one: pending file/audio cleared,
+        // epoch advanced (unbound requests from before expiry
+        // are stale), handshake task cancelled+joined via
+        // end_active, subsystems stopped by abandon_session
+        // (audio, selection, input release, privacy restore,
+        // file cancel+context), transparent ciphers dropped at
+        // the loop top once `active` is None.
+        if active
+            .as_ref()
+            .is_some_and(|s| std::time::Instant::now() >= s.lease_deadline)
+        {
+            pending_file.clear();
+            pending_audio = None;
+            session_epoch += 1;
+            end_active(agent, &mut active).await;
+            let mut w = Writer::new(msg::SESSION_CLOSE);
+            w.str("lease_expired");
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), send_qfct(&control_send, w.finish()))
+                    .await;
+            continue;
         }
         // Drain queued file/clipboard requests once authorized;
         // expire or fail requests whose session ended, was
@@ -1643,6 +1734,9 @@ where
                         // the gate at once, then stop; do not wait
                         // for the deadline.
                         agent.revoke_authorization();
+                        pending_file.clear();
+                        pending_audio = None;
+                        session_epoch += 1;
                         if active.is_some() {
                             end_active(agent, &mut active).await;
                         }
@@ -1684,13 +1778,22 @@ where
                                     // recovery, never replay them.
                                     pending_file.clear();
                                     pending_audio = None;
-                                    // End the old handshake task; a
-                                    // fresh one spawns on recovery.
+                                    // End the old handshake task and
+                                    // join it before any recovery
+                                    // offer can spawn a fresh one:
+                                    // a detached task writing late
+                                    // would contaminate the new
+                                    // generation (A-11). The join is
+                                    // bounded by the channel write
+                                    // timeout + cancel flag.
+                                    if let Some(cancel) =
+                                        session_state.handshake_cancel.take()
+                                    {
+                                        cancel.store(true, Ordering::SeqCst);
+                                    }
                                     session_state.handshake_inbox = None;
                                     if let Some(done) = session_state.handshake_done.take() {
-                                        tokio::spawn(async move {
-                                            let _ = done.await;
-                                        });
+                                        let _ = done.await;
                                     }
                                     session_state.authorized_rx = None;
                                 }
@@ -2008,10 +2111,17 @@ where
                 // any frame/input/file work this tick.
                 if let Some(session_state) = active.as_ref() {
                     if std::time::Instant::now() >= session_state.lease_deadline {
+                        pending_file.clear();
+                        pending_audio = None;
+                        session_epoch += 1;
                         end_active(agent, &mut active).await;
                         let mut w = Writer::new(msg::SESSION_CLOSE);
                         w.str("lease_expired");
-                        let _ = send_qfct(&control_send, w.finish()).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            send_qfct(&control_send, w.finish()),
+                        )
+                        .await;
                         continue;
                     }
                 }
@@ -2274,16 +2384,20 @@ async fn recv_control(control_recv: &mut ChannelReceiver) -> AgentResult<Message
 /// stay gated until then. `recovery` announces the one
 /// (session_id, generation) pair admitted above generation 1
 /// (P0-11); `None` admits new sessions only.
+/// (inbox sender, authorized receiver, task handle, cancel flag)
+type HandshakeTask = (
+    std_mpsc::SyncSender<Vec<u8>>,
+    tokio::sync::oneshot::Receiver<Vec<Capability>>,
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicBool>,
+);
+
 fn spawn_handshake<C, I, E, S, P, B>(
     agent: &Agent<C, I, E, S, P, B>,
     identity: &AgentIdentity,
     control_send: &ChannelSender,
     recovery: Option<([u8; 16], u64)>,
-) -> (
-    std_mpsc::SyncSender<Vec<u8>>,
-    tokio::sync::oneshot::Receiver<Vec<Capability>>,
-    tokio::task::JoinHandle<()>,
-)
+) -> HandshakeTask
 where
     C: CaptureBackend,
     I: InputBackend,
@@ -2308,10 +2422,12 @@ where
     if let Some((session_id, generation)) = recovery {
         device_server = device_server.expect_recovery(session_id, generation);
     }
+    let cancelled = Arc::new(AtomicBool::new(false));
     let channel = HandshakeInboxChannel {
         send: control_send.clone(),
         inbox: inbox_rx,
         handle: tokio::runtime::Handle::current(),
+        cancelled: Arc::clone(&cancelled),
     };
     let handshake_done = tokio::task::spawn_blocking(move || {
         let mut authorized_tx = Some(authorized_tx);
@@ -2321,7 +2437,7 @@ where
             }
         });
     });
-    (inbox_tx, authorized_rx, handshake_done)
+    (inbox_tx, authorized_rx, handshake_done, cancelled)
 }
 
 /// Returns true on a malformed offer frame (terminal protocol
@@ -2407,7 +2523,20 @@ where
             *active = None;
             return false;
         }
-        let (inbox_tx, authorized_rx, handshake_done) = spawn_handshake(
+        // A-11: if the transport-lost notice was lost, the old
+        // generation's handshake task may still be attached;
+        // cancel+join it before spawning the fresh one instead
+        // of detaching it by overwrite.
+        if let Some(session_state) = active.as_mut() {
+            if let Some(cancel) = session_state.handshake_cancel.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            session_state.handshake_inbox = None;
+            if let Some(done) = session_state.handshake_done.take() {
+                let _ = done.await;
+            }
+        }
+        let (inbox_tx, authorized_rx, handshake_done, handshake_cancel) = spawn_handshake(
             agent,
             identity,
             control_send,
@@ -2421,6 +2550,7 @@ where
         session_state.next_lease_renew = std::time::Instant::now();
         session_state.handshake_inbox = Some(inbox_tx);
         session_state.handshake_done = Some(handshake_done);
+        session_state.handshake_cancel = Some(handshake_cancel);
         session_state.authorized_rx = Some(authorized_rx);
         session_state.upload = None;
         session_state.relay_keys = None;
@@ -2463,7 +2593,7 @@ where
         return false;
     }
 
-    let (inbox_tx, authorized_rx, handshake_done) =
+    let (inbox_tx, authorized_rx, handshake_done, handshake_cancel) =
         spawn_handshake(agent, identity, control_send, None);
 
     *active = Some(ActiveSession {
@@ -2476,6 +2606,7 @@ where
         authorized: false,
         handshake_inbox: Some(inbox_tx),
         handshake_done: Some(handshake_done),
+        handshake_cancel: Some(handshake_cancel),
         authorized_rx: Some(authorized_rx),
         upload: None,
         relay_keys: None,
@@ -2699,17 +2830,19 @@ async fn end_active<C, I, E, S, P, B>(
     B: ClipboardBackend,
 {
     if let Some(mut session_state) = active.take() {
-        // Closing the inbox ends the handshake task promptly if it
-        // is still waiting; if it is in the post-handshake loop it
-        // ends at lease expiry or controller close. Do not block
-        // the runner on it: a following offer is refused while the
-        // agent is not Registered, and end_session below restores
-        // that state immediately.
+        // A-11: cancel and JOIN the handshake task before the
+        // agent can accept another session. Detaching it let a
+        // task blocked on a full control queue write a stale
+        // handshake frame into the next session on the same
+        // connection. The join is bounded: reads observe the
+        // cancel flag / closed inbox at once, and one in-flight
+        // write is capped by HANDSHAKE_WRITE_TIMEOUT.
+        if let Some(cancel) = session_state.handshake_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
         session_state.handshake_inbox = None;
         if let Some(done) = session_state.handshake_done.take() {
-            tokio::spawn(async move {
-                let _ = done.await;
-            });
+            let _ = done.await;
         }
         let _ = agent.abandon_session();
     }
@@ -3376,5 +3509,51 @@ async fn finish_upload<C, I, E, S, P, B>(
         }
         Ok(_) => send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await,
         Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
+    }
+}
+
+#[cfg(test)]
+mod handshake_cancel_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_handshake_channel_never_writes_or_reads() {
+        // A-11: once the owning session ends, the handshake task
+        // must not enqueue a stale frame into the shared control
+        // channel (it would land in the next session), and
+        // queued frames of the dead session must not keep it
+        // alive answering.
+        let (session, peer) =
+            qfcore_session::Session::pair_memory(qfcore_session::SessionConfig::default());
+        let mut peer_control = peer.take_receiver(ChannelKind::Control).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(4);
+        inbox_tx.send(vec![1, 2, 3]).unwrap();
+        let mut channel = HandshakeInboxChannel {
+            send: session.sender(ChannelKind::Control),
+            inbox: inbox_rx,
+            handle: tokio::runtime::Handle::current(),
+            cancelled,
+        };
+        // write_wire_frame / read_wire_frame block_on: run them
+        // off the async worker like spawn_handshake does.
+        let (write_err, read_err) = tokio::task::spawn_blocking(move || {
+            let wire = [0u8, 0, 0, 3, 9, 9, 9];
+            let write = channel.write_wire_frame(&wire).unwrap_err();
+            let read = channel
+                .read_wire_frame(std::time::Instant::now() + Duration::from_secs(5))
+                .unwrap_err();
+            (write, read)
+        })
+        .await
+        .unwrap();
+        assert_eq!(write_err.code, "TRANSPORT_LOST");
+        assert_eq!(read_err.code, "TRANSPORT_LOST");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), peer_control.recv())
+                .await
+                .is_err(),
+            "cancelled handshake frame must never reach the peer"
+        );
     }
 }

@@ -239,3 +239,31 @@ fn hotplug_rebuilds_baseline_and_falls_back_to_primary() {
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].display, DisplayId(0));
 }
+
+#[test]
+fn selection_is_session_scoped_and_reset_on_close_and_reaccept() {
+    // A-09/A-17: displays selected by one controller must not
+    // keep streaming into the next session (lease expiry, close
+    // and revoke all funnel through the same reset).
+    let mut agent = make_agent();
+    agent.select_display(DisplayId(1), true).unwrap();
+    agent.select_display(DisplayId(2), true).unwrap();
+    assert_eq!(agent.selected_displays().len(), 3);
+    agent.end_session().unwrap();
+    assert_eq!(
+        agent.selected_displays(),
+        vec![DisplayId(0)],
+        "close resets selection to primary only"
+    );
+    agent.accept_session([2; 16], 1, false, 0).unwrap();
+    agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
+    assert_eq!(agent.selected_displays(), vec![DisplayId(0)]);
+    let frames = agent.pump_frames(0).unwrap();
+    assert_eq!(frames.len(), 1, "next session streams primary only");
+    assert_eq!(frames[0].display, DisplayId(0));
+    // Transport loss (recovery window) also resets: the fresh
+    // controller re-selects explicitly after recovery.
+    agent.select_display(DisplayId(1), true).unwrap();
+    agent.on_transport_lost();
+    assert_eq!(agent.selected_displays(), vec![DisplayId(0)]);
+}
