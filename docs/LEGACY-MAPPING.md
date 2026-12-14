@@ -5,6 +5,10 @@
 KC 0/8、S07 0/8、S07 专项 0/56、一起发 0/11。本表只做对应核查，不改计数、
 不改模型文档追认实现；偏离处登记为缺口。
 
+2026-12-14 蜘蛛网 D-10 对齐：G-3/G-5/G-6/G-10 按代码现状更新
+（密钥非导出已落地、输入独立通道已定版、透明中继阶段 3 已接线、
+Windows 真机部分验收），正式计数仍不变，缺口不因文档更新关闭。
+
 标记约定（自动核查测试解析）：impl: 后跟仓库相对路径，必须存在；
 test: 后跟测试函数名，必须在 crates/ 源码中出现。
 
@@ -41,8 +45,8 @@ test: 后跟测试函数名，必须在 crates/ 源码中出现。
 | input_seq/frame_seq 严格连续（U-13） | `impl:crates/qfcore-session/src/lib.rs` | `test:old_sequence_is_rejected` `test:input_sequence_gap_is_rejected` | 无 |
 | 版本不兼容拒绝不降级（M-01） | `impl:crates/qfcore-session/src/wire.rs` | `test:cannot_skip_authorization` | 无 |
 | ALPN 冻结 qfcore/1（ADR-018） | `impl:crates/qfcore-transport/src/tls.rs` | `test:timer_boundaries` | 缺口 G-4：ALPN 已全仓 qfcore/1（实验值退役仅负测），生产真证书未定（P0-05） |
-| 通道划分（PROTOCOL §2.3） | `impl:crates/qfcore-session/src/wire.rs` | `test:end_to_end_quic_loopback` | 缺口 G-5：QFCT v1 与 PROTOCOL §2.3 输入独立通道二选一未定（P0-07） |
-| 中继合同 | `impl:crates/qfcore-server/src/relay.rs` `impl:docs/TRANSPORT-RELAY-CONTRACT-v1.md` | `test:matchmaking_rejections_offline_unauthorized_busy` | 缺口 G-6：现终止式中继，透明中继合同未落地（P0-06） |
+| 通道划分（PROTOCOL §2.3） | `impl:crates/qfcore-session/src/wire.rs` | `test:end_to_end_quic_loopback` | 缺口 G-5：输入独立通道已定版（2026-12-13 协议对齐，见 docs/PROTOCOL-ALIGNMENT.md）；QFCT v1 升格正式协议仍未定（P0-07） |
+| 中继合同 | `impl:crates/qfcore-server/src/relay.rs` `impl:crates/qfcore-session/src/transparent.rs` `impl:docs/TRANSPARENT-RELAY.md` `impl:docs/TRANSPORT-RELAY-CONTRACT-v1.md` | `test:matchmaking_rejections_offline_unauthorized_busy` | 缺口 G-6：透明中继阶段 3 已接线（QFTE 信封+密钥交换+CONFIRM/ACK 认证，opt-in），默认仍终止式、未切换；正式合同决定未下（P0-06） |
 
 ## 文件传输（FILE-TRANSFER-v1，ADR-034）
 
@@ -57,7 +61,7 @@ test: 后跟测试函数名，必须在 crates/ 源码中出现。
 | 模型要求 | 实现位置 | 测试证据 | 缺口 |
 |---|---|---|---|
 | 隐私锁六态对账 | `impl:crates/qfcore-protocol/src/privacy.rs` `impl:crates/qfcore-agent/src/privacy.rs` | `test:closing_twice_is_idempotent` | 缺口 G-9：物理熄屏状态确认未做，未确认不得宣称 LOCKED（P0-15） |
-| Windows 后端 DXGI/SendInput | `impl:crates/qfcore-agent/src/windows.rs` | `test:end_to_end_quic_loopback` | 缺口 G-10：CI 编译+测试过，真机未验（P0-14） |
+| Windows 后端 DXGI/SendInput | `impl:crates/qfcore-agent/src/windows.rs` | `test:end_to_end_quic_loopback` | 缺口 G-10：CI 编译+测试过；真机部分验收（2026-12-13：输入注入、剪贴板往返、隐私锁指令、显示器枚举通过；DXGI 截屏 vtable 修复后未复测、服务安装/卸载未测、回环帧流未测）（P0-14） |
 
 ## 缺口汇总
 

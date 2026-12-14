@@ -1,6 +1,19 @@
 # Production TLS（生产 TLS）
 
-状态：2026-12-13。接口与强制已落地；**暂无正式 CA**，真证书等产品侧定 CA 后接入，不伪造。
+状态：2026-12-14（蜘蛛网 D-09 对齐）。接口与强制已落地于
+`qfcore-transport::production` 库内；**暂无正式 CA**，真证书等产品侧
+定 CA 后接入，不伪造。
+
+## 接线现状（勿高估）
+
+- `ProductionTlsConfig` / `CertificatePin` / `CertificateIssuer` /
+  `UnprovisionedIssuer` / `StaticIssuer` 目前**库外零引用**：三个
+  二进制均未调用生产 TLS 模块，仍走 `TestTls`（实验身份 +
+  `--server-cert-der` 钉扎服务器证书）。「已落地」只指库内实现与
+  单元测试，不指二进制已切换生产 TLS。
+- 因此生产 TLS 的真实状态是：库就绪、未接线、无 CA。接线（二进制
+  改走 `ProductionTlsConfig` + issuer 供应）与定 CA 同属正式资格
+  未关项，完成前不得宣称生产 TLS 已启用。
 
 ## 已落地
 
