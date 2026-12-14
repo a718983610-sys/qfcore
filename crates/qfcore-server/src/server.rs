@@ -255,6 +255,13 @@ struct ConnState {
     senders: [ChannelSender; 3], // desktop, input, file
     receivers: tokio::sync::Mutex<[Option<ChannelReceiver>; 3]>,
     active_session: Mutex<Option<[u8; 16]>>,
+    /// A-15 receiver-pool defect latch: once a data receiver has
+    /// ended (EOF/violation) it can never be pooled again and
+    /// this connection can never host another session. Latching
+    /// it makes open/recover fail fast instead of offering a
+    /// session and burning the whole channel-setup timeout on
+    /// every attempt.
+    pool_broken: std::sync::atomic::AtomicBool,
 }
 
 impl ConnState {
@@ -262,7 +269,14 @@ impl ConnState {
         self.senders[index].clone()
     }
 
+    fn pool_broken(&self) -> bool {
+        self.pool_broken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn take_receivers(&self, timeout: Duration) -> Option<[ChannelReceiver; 3]> {
+        if self.pool_broken() {
+            return None;
+        }
         let deadline = Instant::now() + timeout;
         loop {
             {
@@ -282,10 +296,22 @@ impl ConnState {
         }
     }
 
+    /// Return receivers to the pool (A-15): fill only empty
+    /// slots — overwriting an occupied slot would drop a live
+    /// receiver and permanently short the pool — and never pool
+    /// an ended receiver; an ended one latches `pool_broken`
+    /// while its live siblings still return.
     async fn return_receivers(&self, receivers: [ChannelReceiver; 3]) {
         let mut pool = self.receivers.lock().await;
         for (slot, recv) in pool.iter_mut().zip(receivers) {
-            *slot = Some(recv);
+            if recv.is_ended() {
+                self.pool_broken
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if slot.is_none() {
+                *slot = Some(recv);
+            }
+            // Occupied slot: the returned receiver is a stale
+            // duplicate; dropping it keeps the pooled live one.
         }
     }
 }
@@ -608,10 +634,15 @@ impl Shared {
         if let Some(agent_conn) = notify_agent {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let reason = reason.to_owned();
+                let timeout = self.channel_timeout;
                 handle.spawn(async move {
                     let mut w = Writer::new(msg::SESSION_CLOSED);
                     w.str(&reason);
-                    let _ = send_qfct(&agent_conn.control_send, w.finish()).await;
+                    let _ = tokio::time::timeout(
+                        timeout,
+                        send_qfct(&agent_conn.control_send, w.finish()),
+                    )
+                    .await;
                 });
             }
         }
@@ -677,25 +708,43 @@ impl Shared {
     /// channel closures must still find (and terminally close)
     /// its session instead of leaving it parked (CI fix8).
     fn session_for_conn(&self, conn: &Arc<ConnState>, agent_side: bool) -> Option<[u8; 16]> {
+        let inner = self.inner.lock().expect("state mutex");
+        let side_matches = |s: &SessionRecord| {
+            Arc::ptr_eq(
+                if agent_side {
+                    &s.agent_conn
+                } else {
+                    &s.controller_conn
+                },
+                conn,
+            )
+        };
         if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
-            return Some(session_id);
+            // Validate the marker against the record: a stale
+            // marker must not close a session this connection no
+            // longer owns (A-15).
+            if inner.sessions.get(&session_id).is_some_and(&side_matches) {
+                return Some(session_id);
+            }
+            return None;
         }
-        self.inner
-            .lock()
-            .expect("state mutex")
+        // Fallback (parked/draining session whose marker was
+        // cleared): SESSION_CLOSE carries no session id (A-10,
+        // protocol field pending), so the match must be
+        // unambiguous. One connection can accumulate several
+        // parked sessions; guessing among them via HashMap order
+        // could terminally close the wrong recoverable session.
+        // Ambiguous => None: the intended session stays parked
+        // until lease expiry rather than a wrong one dying now.
+        let mut candidates = inner
             .sessions
             .iter()
-            .find(|(_, s)| {
-                Arc::ptr_eq(
-                    if agent_side {
-                        &s.agent_conn
-                    } else {
-                        &s.controller_conn
-                    },
-                    conn,
-                )
-            })
-            .map(|(id, _)| *id)
+            .filter(|(_, s)| s.phase != SessionPhase::Active && side_matches(s))
+            .map(|(id, _)| *id);
+        match (candidates.next(), candidates.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
     }
 
     fn is_recoverable(&self, session_id: [u8; 16]) -> bool {
@@ -758,6 +807,40 @@ impl Shared {
             }
         });
         Some((agent_conn, generation))
+    }
+
+    /// Park a recoverable session AND deliver the
+    /// SESSION_TRANSPORT_LOST notice (A-15 park-notification
+    /// loss). The notice is what makes the agent drop
+    /// unconfirmed input, release keys and retain state for
+    /// recovery; if it cannot be delivered within the channel
+    /// timeout, parking would leave the agent believing the
+    /// session is live and the device busy until lease expiry —
+    /// so the session is terminally torn down instead
+    /// (SESSION_CLOSED attempted by the teardown path).
+    async fn park_and_notify(self: &Arc<Self>, session_id: [u8; 16]) -> bool {
+        let Some((agent_conn, generation)) = self.park_recoverable(session_id) else {
+            return false;
+        };
+        let mut w = Writer::new(msg::SESSION_TRANSPORT_LOST);
+        w.fixed(&session_id);
+        w.u64(generation);
+        let delivered = tokio::time::timeout(
+            self.channel_timeout,
+            send_qfct(&agent_conn.control_send, w.finish()),
+        )
+        .await;
+        match delivered {
+            Ok(Ok(())) => true,
+            _ => {
+                self.log(
+                    "park_notification_failed",
+                    "SESSION_TRANSPORT_LOST undeliverable; closing parked session",
+                );
+                self.teardown_session(session_id, "park_notification_failed");
+                false
+            }
+        }
     }
 
     fn clear_busy_markers(inner: &mut Inner, session_id: [u8; 16], session: &SessionRecord) {
@@ -1169,6 +1252,7 @@ fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
             ],
             receivers: tokio::sync::Mutex::new(receivers),
             active_session: Mutex::new(None),
+            pool_broken: std::sync::atomic::AtomicBool::new(false),
         }),
         control_recv,
     ))
@@ -1261,12 +1345,21 @@ async fn handle_agent(
                 if reader.finish().is_err() {
                     break;
                 }
-                let pending = shared
-                    .inner
-                    .lock()
-                    .expect("state mutex")
-                    .pending_offers
-                    .remove(&session_id);
+                // A-15: only the agent connection the offer was
+                // sent to may answer it. Another registered agent
+                // that learned/guessed the session id must not
+                // forge acceptance or displays for this device.
+                let pending = {
+                    let mut inner = shared.inner.lock().expect("state mutex");
+                    let bound = inner.sessions.get(&session_id).is_some_and(|session| {
+                        session.device_id == device_id && Arc::ptr_eq(&session.agent_conn, &conn)
+                    });
+                    if bound {
+                        inner.pending_offers.remove(&session_id)
+                    } else {
+                        None
+                    }
+                };
                 if let Some(tx) = pending {
                     let _ = tx.send(OfferReply {
                         accepted,
@@ -1462,6 +1555,34 @@ async fn register_agent(
 
     let conn_id = {
         let mut inner = shared.inner.lock().expect("state mutex");
+        // A-15 registration race: the checks before the
+        // challenge await are stale by now. Two concurrent
+        // registrations of one device, a revocation landing
+        // during the challenge, or a session starting meanwhile
+        // must be re-judged atomically with the insert —
+        // otherwise the second insert overwrites the live
+        // record, resets busy_session, and orphans the first
+        // connection/session.
+        if inner.revoked_devices.contains(&device_id) {
+            return Err(ServerError::Revoked);
+        }
+        if let Some(existing) = inner.devices.get(&device_id) {
+            if existing.kid != kid {
+                return Err(ServerError::RegistrationDenied(
+                    "device id is bound to a different device key".into(),
+                ));
+            }
+            if existing.busy_session.is_some() {
+                return Err(ServerError::RegistrationDenied(
+                    "device has an active or parked session".into(),
+                ));
+            }
+            if existing.conn.is_some() && existing.last_seen.elapsed() < shared.heartbeat_timeout {
+                return Err(ServerError::RegistrationDenied(
+                    "device is already registered and online".into(),
+                ));
+            }
+        }
         inner.next_conn_id += 1;
         let conn_id = inner.next_conn_id;
         // Preserve displays learned from a previous registration.
@@ -1519,18 +1640,35 @@ async fn forward_handshake(
     let Some(session_id) = *from.active_session.lock().expect("conn mutex") else {
         return;
     };
+    // A-11/A-15: forward only inside a live session this
+    // connection actually belongs to. A stale marker, a parked/
+    // closing session, or a connection that is neither side
+    // must not inject handshake/key frames into the peer —
+    // that is exactly how a detached task from a dead session
+    // would contaminate the next one.
     let peer = {
         let inner = shared.inner.lock().expect("state mutex");
-        inner.sessions.get(&session_id).map(|session| {
+        inner.sessions.get(&session_id).and_then(|session| {
+            if session.phase != SessionPhase::Active {
+                return None;
+            }
             if Arc::ptr_eq(&session.agent_conn, from) {
-                Arc::clone(&session.controller_conn)
+                Some(Arc::clone(&session.controller_conn))
+            } else if Arc::ptr_eq(&session.controller_conn, from) {
+                Some(Arc::clone(&session.agent_conn))
             } else {
-                Arc::clone(&session.agent_conn)
+                None
             }
         })
     };
     if let Some(peer) = peer {
-        let _ = peer.control_send.send(tag, payload).await;
+        // Bounded: awaiting a full peer control queue here would
+        // stall this connection's whole control loop (heartbeat,
+        // offer response, SESSION_CLOSE behind it). A dropped
+        // handshake frame fails the handshake closed on its own
+        // deadline instead.
+        let _ = tokio::time::timeout(shared.channel_timeout, peer.control_send.send(tag, payload))
+            .await;
     }
 }
 
@@ -1719,9 +1857,23 @@ async fn open_session(
     if already_active {
         return Err(ServerError::DeviceBusy);
     }
+    if controller_conn.pool_broken() {
+        return Err(ServerError::Transport(
+            "controller channel receiver pool incomplete; reconnect".into(),
+        ));
+    }
 
     let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx, recovery_token) = {
         let mut inner = shared.inner.lock().expect("state mutex");
+        // A-15: marker check above is outside the lock; re-judge
+        // against the session table atomically (parked sessions
+        // on this connection do not block a new session).
+        if inner.sessions.values().any(|session| {
+            session.phase != SessionPhase::TransportLost
+                && Arc::ptr_eq(&session.controller_conn, controller_conn)
+        }) {
+            return Err(ServerError::DeviceBusy);
+        }
         if inner.revoked_accounts.contains(account_id) || inner.revoked_devices.contains(device_id)
         {
             return Err(ServerError::Revoked);
@@ -1747,6 +1899,11 @@ async fn open_session(
             return Err(ServerError::Unauthorized);
         }
         let agent_conn = device.conn.clone().ok_or(ServerError::DeviceOffline)?;
+        if agent_conn.pool_broken() {
+            // Fail fast: offering first would mark the device
+            // busy and burn the channel-setup timeout (A-15).
+            return Err(ServerError::DeviceOffline);
+        }
         let device_public_key = device.public_key.clone();
 
         // Issue the short-term credential and verify it through the
@@ -1999,6 +2156,11 @@ async fn recover_session(
     {
         return Err(ServerError::DeviceBusy);
     }
+    if controller_conn.pool_broken() {
+        return Err(ServerError::Transport(
+            "controller channel receiver pool incomplete; reconnect".into(),
+        ));
+    }
     let expired = || ServerError::Protocol {
         code: "SESSION_EXPIRED",
         detail: "session is closed or unknown; open a new session".into(),
@@ -2037,6 +2199,14 @@ async fn recover_session(
         }
         if session.recovery_token != token {
             return Err(ServerError::Unauthorized);
+        }
+        if session.agent_conn.pool_broken() {
+            // Checked before the token is consumed / generation
+            // advances: recovery can never relay on this agent
+            // connection again (A-15).
+            drop(inner);
+            shared.teardown_session(session_id, "agent_channel_pool_broken");
+            return Err(ServerError::DeviceOffline);
         }
         if inner.revoked_accounts.contains(account_id)
             || inner.revoked_devices.contains(&session.device_id)
@@ -2390,31 +2560,29 @@ fn spawn_relay_supervisor(
             controller_conn.sender(index).clear_pending();
             agent_conn.sender(index).clear_pending();
         }
-        // P0-08: a receiver ended by EOF/violation is never pooled
-        // for the next session; only live receivers return.
-        if controller_back
-            .iter()
-            .all(|r| r.as_ref().is_some_and(|r| !r.is_ended()))
-        {
-            controller_conn
-                .return_receivers([
-                    controller_back[0].take().expect("checked"),
-                    controller_back[1].take().expect("checked"),
-                    controller_back[2].take().expect("checked"),
+        // P0-08/A-15: a receiver ended by EOF/violation is never
+        // pooled for the next session, but its live siblings
+        // still return (return_receivers latches pool_broken for
+        // the ended one and never overwrites an occupied slot).
+        // The old all-or-nothing return discarded live receivers
+        // and left the pool silently short.
+        for (conn, back) in [
+            (&controller_conn, &mut controller_back),
+            (&agent_conn, &mut agent_back),
+        ] {
+            if back.iter().all(|r| r.is_some()) {
+                conn.return_receivers([
+                    back[0].take().expect("checked"),
+                    back[1].take().expect("checked"),
+                    back[2].take().expect("checked"),
                 ])
                 .await;
-        }
-        if agent_back
-            .iter()
-            .all(|r| r.as_ref().is_some_and(|r| !r.is_ended()))
-        {
-            agent_conn
-                .return_receivers([
-                    agent_back[0].take().expect("checked"),
-                    agent_back[1].take().expect("checked"),
-                    agent_back[2].take().expect("checked"),
-                ])
-                .await;
+            } else {
+                // A relay task panicked and its receiver is gone:
+                // the pool can never be whole again on this conn.
+                conn.pool_broken
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
 
         if shared.is_recoverable(session_id) {
@@ -2423,12 +2591,18 @@ fn spawn_relay_supervisor(
             // told SESSION_TRANSPORT_LOST (drop unconfirmed input,
             // release keys, retain state) — never SESSION_CLOSED,
             // and the device stays busy.
-            if let Some((agent_conn, generation)) = shared.park_recoverable(session_id) {
-                let mut w = Writer::new(msg::SESSION_TRANSPORT_LOST);
-                w.fixed(&session_id);
-                w.u64(generation);
-                let _ = send_qfct(&agent_conn.control_send, w.finish()).await;
-            } else {
+            if !shared.park_and_notify(session_id).await
+                && shared
+                    .inner
+                    .lock()
+                    .expect("state mutex")
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|s| s.phase != SessionPhase::TransportLost)
+            {
+                // Parking itself was refused (decision changed
+                // during drain): release. A park whose notice
+                // failed was already torn down by park_and_notify.
                 shared.release_session(session_id);
             }
             return;
@@ -2440,7 +2614,13 @@ fn spawn_relay_supervisor(
         for conn in [&controller_conn, &agent_conn] {
             let mut w = Writer::new(msg::SESSION_CLOSED);
             w.str(&reason);
-            let _ = send_qfct(&conn.control_send, w.finish()).await;
+            // Bounded: a full control queue must not park the
+            // supervisor (and the busy markers it releases).
+            let _ = tokio::time::timeout(
+                shared.channel_timeout,
+                send_qfct(&conn.control_send, w.finish()),
+            )
+            .await;
         }
 
         // Released: only now may the device be reported available
@@ -2772,6 +2952,283 @@ mod tests {
             .teardown_session(session_id, "controller_closed");
         assert_eq!(handle.active_sessions(), 0, "released at once");
         assert!(!handle.list_devices()[0].busy);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_for_conn_never_guesses_among_parked_sessions() {
+        // A-15: one controller connection can accumulate several
+        // parked sessions; SESSION_CLOSE has no session id
+        // (A-10), so an ambiguous fallback must refuse to guess
+        // instead of killing an arbitrary recoverable session.
+        let handle = test_handle(0);
+        let (session_id, agent_conn, controller_conn, ..) = insert_session(&handle, true);
+        handle.shared.transport_lost_session(session_id);
+        assert!(handle.shared.park_recoverable(session_id).is_some());
+        // Second parked session on the same controller conn.
+        let second_id = [10u8; 16];
+        {
+            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let (cancel_tx, _cancel_rx) = watch::channel(None);
+            inner.sessions.insert(
+                second_id,
+                SessionRecord {
+                    device_id: "dev-2".into(),
+                    account_id: "alice".into(),
+                    snapshot: AuthorizationSnapshot::synthetic(
+                        "alice",
+                        "dev-2",
+                        second_id,
+                        1,
+                        &[Capability::ViewDesktop],
+                        [2u8; 16],
+                        0,
+                        u64::MAX,
+                    )
+                    .expect("snapshot"),
+                    cancel: cancel_tx,
+                    started: Instant::now(),
+                    generation: 1,
+                    lease_deadline: Instant::now() + Duration::from_secs(30),
+                    agent_conn: Arc::clone(&agent_conn),
+                    controller_conn: Arc::clone(&controller_conn),
+                    phase: SessionPhase::TransportLost,
+                    granted: vec![Capability::ViewDesktop],
+                    recovery_token: [4u8; 16],
+                    consumed_token: None,
+                    recoverable: false,
+                    relay_started: true,
+                },
+            );
+        }
+        assert_eq!(
+            handle.shared.session_for_conn(&controller_conn, false),
+            None,
+            "ambiguous parked match must not guess"
+        );
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .remove(&second_id);
+        assert_eq!(
+            handle.shared.session_for_conn(&controller_conn, false),
+            Some(session_id),
+            "single parked candidate still resolves"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn receiver_pool_never_overwrites_and_latches_ended() {
+        // A-15 pool defect: returning a duplicate set must not
+        // drop the pooled live receivers; an ended receiver
+        // latches pool_broken while live siblings still return.
+        let (peer, server_side) = Session::pair_memory(SessionConfig::default());
+        let (conn, _control) = conn_state(&server_side).expect("conn");
+        let receivers = conn
+            .take_receivers(Duration::from_secs(1))
+            .await
+            .expect("receivers");
+        conn.return_receivers(receivers).await;
+        // Duplicate return from a different connection's set.
+        let (_peer2, server2) = Session::pair_memory(SessionConfig::default());
+        let (conn2, _control2) = conn_state(&server2).expect("conn2");
+        let dup = conn2
+            .take_receivers(Duration::from_secs(1))
+            .await
+            .expect("dup receivers");
+        conn.return_receivers(dup).await;
+        assert!(!conn.pool_broken());
+        let mut receivers = conn
+            .take_receivers(Duration::from_secs(1))
+            .await
+            .expect("pool intact after duplicate return");
+        // Pooled desktop receiver is the original: peer traffic
+        // still lands on it.
+        peer.sender(ChannelKind::Desktop)
+            .send_qfct({
+                let mut w = Writer::new(msg::KEYFRAME_REQ);
+                w.u32(0);
+                w.finish()
+            })
+            .await
+            .expect("send desktop");
+        let got = tokio::time::timeout(Duration::from_secs(1), receivers[0].recv())
+            .await
+            .expect("pooled receiver live")
+            .expect("recv ok")
+            .expect("message");
+        assert_eq!(wire::message_type(&got.payload), Some(msg::KEYFRAME_REQ));
+        // End the desktop receiver, then return the set: pool
+        // latches broken, input/file slots still fill.
+        peer.sender(ChannelKind::Desktop).close();
+        let ended = tokio::time::timeout(Duration::from_secs(1), receivers[0].recv())
+            .await
+            .expect("eof")
+            .expect("recv ok");
+        assert!(ended.is_none() && receivers[0].is_ended());
+        conn.return_receivers(receivers).await;
+        assert!(conn.pool_broken(), "ended receiver latches pool");
+        assert!(
+            conn.take_receivers(Duration::from_secs(5)).await.is_none(),
+            "broken pool fails fast, no timeout burn"
+        );
+        let pool = conn.receivers.lock().await;
+        assert!(
+            pool[1].is_some() && pool[2].is_some(),
+            "live siblings pooled"
+        );
+    }
+
+    #[tokio::test]
+    async fn park_notification_failure_closes_session() {
+        // A-15: if SESSION_TRANSPORT_LOST cannot be delivered,
+        // the parked session is torn down at once instead of
+        // leaving the agent believing it is live until lease
+        // expiry.
+        let handle = test_handle(0);
+        let (session_id, agent_conn, _controller_conn, ..) = insert_session(&handle, true);
+        handle.shared.transport_lost_session(session_id);
+        assert!(handle.shared.is_recoverable(session_id));
+        agent_conn.control_send.close();
+        assert!(!handle.shared.park_and_notify(session_id).await);
+        assert_eq!(handle.active_sessions(), 0, "parked session closed");
+        assert!(!handle.list_devices()[0].busy);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn forward_handshake_only_inside_live_session() {
+        // A-11: handshake/key frames forward only while the
+        // session is Active and the sender is one of its sides.
+        let handle = test_handle(0);
+        let (session_id, _agent_conn, controller_conn, agent_peer, _cp, _as, _cs) =
+            insert_session(&handle, true);
+        let mut agent_control = agent_peer
+            .take_receiver(ChannelKind::Control)
+            .expect("agent control");
+        forward_handshake(
+            &handle.shared,
+            &controller_conn,
+            vec![1, 2, 3],
+            TAG_HANDSHAKE_FRAME,
+        )
+        .await;
+        let got = tokio::time::timeout(Duration::from_secs(1), agent_control.recv())
+            .await
+            .expect("active forward")
+            .expect("recv ok")
+            .expect("message");
+        assert_eq!(got.tag, TAG_HANDSHAKE_FRAME);
+        assert_eq!(got.payload, vec![1, 2, 3]);
+        // Parked: the same frame must not be forwarded.
+        handle.shared.transport_lost_session(session_id);
+        assert!(handle.shared.park_recoverable(session_id).is_some());
+        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        forward_handshake(
+            &handle.shared,
+            &controller_conn,
+            vec![4, 5, 6],
+            TAG_HANDSHAKE_FRAME,
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), agent_control.recv())
+                .await
+                .is_err(),
+            "parked session must not forward handshake frames"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn concurrent_registration_of_one_device_admits_exactly_one() {
+        // A-15 registration race: both registrations pass the
+        // pre-challenge check, then both prove. The insert-time
+        // revalidation must admit exactly one and refuse the
+        // overwrite that used to orphan the first connection.
+        use qfcore_protocol::signature::sign_device_proof;
+        let handle = test_handle(0);
+        let device_key =
+            p256::ecdsa::SigningKey::from_bytes(&[9u8; 32].into()).expect("device key");
+        let public_key = device_key
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec();
+        let kid = device_kid_from_uncompressed_point(&public_key).expect("kid");
+
+        let mut tasks = Vec::new();
+        let mut peers = Vec::new();
+        let mut server_sides = Vec::new();
+        for _ in 0..2 {
+            let (peer, server_side) = Session::pair_memory(SessionConfig::default());
+            let (conn, control_recv) = conn_state(&server_side).expect("conn");
+            let mut w = Writer::new(msg::REGISTER_REQ);
+            w.str("dev-race");
+            w.str("Desk");
+            w.str("test");
+            w.capabilities(&[Capability::ViewDesktop]);
+            w.bytes(&public_key);
+            let bytes = w.finish();
+            let shared = Arc::clone(&handle.shared);
+            tasks.push(tokio::spawn(async move {
+                let (_kind, reader) = Reader::new(&bytes).expect("reader");
+                let mut control_recv = control_recv;
+                register_agent(&conn, &mut control_recv, reader, &shared).await
+            }));
+            peers.push(peer);
+            server_sides.push(server_side);
+        }
+        // Both challenges arrive first (both passed the early
+        // check and are parked awaiting proof), then both prove.
+        let mut peer_controls = Vec::new();
+        for peer in &peers {
+            let mut control = peer.take_receiver(ChannelKind::Control).expect("control");
+            let challenge = tokio::time::timeout(Duration::from_secs(2), control.recv())
+                .await
+                .expect("challenge")
+                .expect("recv ok")
+                .expect("message");
+            let (kind, mut r) = Reader::new(&challenge.payload).expect("challenge reader");
+            assert_eq!(kind, msg::REGISTER_CHALLENGE);
+            let nonce: [u8; 16] = r.bytes().expect("nonce").try_into().expect("16 bytes");
+            peer_controls.push((control, nonce));
+        }
+        for (peer, (_control, nonce)) in peers.iter().zip(peer_controls.iter()) {
+            let proof = sign_device_proof(
+                &DeviceProofPayloadV1 {
+                    purpose: DeviceProofPurpose::Registration,
+                    nonce: *nonce,
+                    device_id: "dev-race".into(),
+                    generation: 0,
+                    kid,
+                },
+                &device_key,
+            )
+            .expect("proof");
+            let mut w = Writer::new(msg::REGISTER_PROOF);
+            w.bytes(&proof);
+            peer.sender(ChannelKind::Control)
+                .send_qfct(w.finish())
+                .await
+                .expect("send proof");
+        }
+        let mut ok = 0;
+        let mut denied = 0;
+        for task in tasks {
+            match task.await.expect("task") {
+                Ok(_) => ok += 1,
+                Err(err) => {
+                    assert_eq!(err.code(), "REGISTRATION_DENIED");
+                    denied += 1;
+                }
+            }
+        }
+        assert_eq!((ok, denied), (1, 1), "exactly one registration wins");
         handle.shutdown();
     }
 }

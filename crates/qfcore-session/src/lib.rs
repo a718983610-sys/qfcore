@@ -1856,6 +1856,14 @@ impl Session {
         self.senders[kind.index()].clone()
     }
 
+    /// Whether the receiver for `kind` is still available to take
+    /// (A-16: callers that need a whole receiver set pre-check
+    /// every kind before taking any, so a partial take can never
+    /// strand the already-taken receivers).
+    pub fn has_receiver(&self, kind: ChannelKind) -> bool {
+        self.receivers.lock().expect("receivers lock")[kind.index()].is_some()
+    }
+
     /// Take the receiver for `kind`. Each receiver can be taken once;
     /// later calls return `None`.
     pub fn take_receiver(&self, kind: ChannelKind) -> Option<ChannelReceiver> {
