@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use qfcore_protocol::Capability;
-use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig};
+use qfcore_server::{AllowlistAuthorizer, RelayMode, Server, ServerConfig};
 use qfcore_transport::TestTls;
 
 struct Args {
@@ -41,6 +41,7 @@ struct Args {
     state_file: Option<PathBuf>,
     allow: Vec<String>,
     bandwidth: Option<u64>,
+    transparent_relay: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -52,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
     let mut bandwidth = None;
     let mut cert_out = PathBuf::from("qfcore-server-cert.der");
     let mut test_keys = false;
+    let mut transparent_relay = false;
     let mut state_file = None;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -75,6 +77,8 @@ fn parse_args() -> Result<Args, String> {
             "--allow" => allow.push(value("--allow")?),
             "--cert-out" => cert_out = PathBuf::from(value("--cert-out")?),
             "--test-keys" => test_keys = true,
+            // Explicit opt-in only; default stays terminating relay.
+            "--transparent-relay" => transparent_relay = true,
             "--state-file" => state_file = Some(PathBuf::from(value("--state-file")?)),
             "--bandwidth-bytes-per-sec" => {
                 bandwidth = Some(
@@ -87,7 +91,7 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                     "usage: qfcore-server --listen <addr> --cert-der <path> --key-der <path> \
                      --issuer-seed-file <path> [--allow account=device:view,input,file] \
-                     [--bandwidth-bytes-per-sec <n>]"
+                     [--bandwidth-bytes-per-sec <n>] [--transparent-relay]"
                 );
                 std::process::exit(0);
             }
@@ -109,6 +113,7 @@ fn parse_args() -> Result<Args, String> {
         state_file,
         allow,
         bandwidth,
+        transparent_relay,
     })
 }
 
@@ -218,6 +223,12 @@ fn run() -> Result<(), String> {
             Arc::new(authorizer),
         );
         config.verbose_logs = true;
+        if args.transparent_relay {
+            config.relay_mode = RelayMode::Transparent;
+            eprintln!(
+                "{{\"event\":\"transparent_relay\",\"detail\":\"opt-in enabled; endpoints must seal or plaintext is dropped\"}}"
+            );
+        }
         // Durable registry + revocations (P0-02/P0-10). Without a
         // state file the registry is ephemeral; warn loudly.
         match &args.state_file {

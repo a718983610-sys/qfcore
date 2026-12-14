@@ -4,7 +4,7 @@
 //!        [--device-id <id>] [--fps <1-240>]
 //!        [--allow-read <dir>]... [--allow-write <dir>]...
 //!        [--root <dir>] [--server-cert-der <file>] [--test-keys]
-//!        [--mock]
+//!         [--mock] [--transparent-relay]
 //!
 //! File access is default-deny: only `--allow-read` / `--allow-write`
 //! roots (or `--root`, shorthand for both) are reachable by
@@ -48,6 +48,7 @@ struct Args {
     server_cert_der: Option<PathBuf>,
     test_keys: bool,
     mock: bool,
+    transparent_relay: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -86,6 +87,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--test-keys" => overrides.test_keys = Some(true),
             "--mock" => overrides.mock = Some(true),
+            // Explicit opt-in only; default stays terminating relay.
+            "--transparent-relay" => overrides.transparent_relay = Some(true),
             // Launch marker set by the service manager; service mode
             // runs the identical core as foreground mode (P1-10).
             "--service" => {}
@@ -94,7 +97,7 @@ fn parse_args() -> Result<Args, String> {
                     "usage: qfcore-agent --server <ip:port> --device-name <name> \
                      [--device-id <id>] [--fps <1-240>] [--allow-read <dir>]... \
                      [--allow-write <dir>]... [--root <dir>] \
-                     [--server-cert-der <file>] [--test-keys] [--mock]"
+                     [--server-cert-der <file>] [--test-keys] [--mock] [--transparent-relay]"
                         .into(),
                 );
             }
@@ -120,6 +123,7 @@ fn parse_args() -> Result<Args, String> {
         server_cert_der: config.server_cert_der,
         test_keys: config.test_keys,
         mock: config.mock,
+        transparent_relay: config.transparent_relay,
     })
 }
 
@@ -315,6 +319,12 @@ fn main() -> ExitCode {
         config.device_id = device_id;
     }
     config.fps = args.fps;
+    config.transparent_relay = args.transparent_relay;
+    if args.transparent_relay {
+        eprintln!(
+            "qfcore-agent: transparent relay opt-in enabled; server and controller must also enable it or the session fails closed"
+        );
+    }
     if args.allow_read.is_empty() && args.allow_write.is_empty() {
         eprintln!(
             "qfcore-agent: no --allow-read/--allow-write roots; \

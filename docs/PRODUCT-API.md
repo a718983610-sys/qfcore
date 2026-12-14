@@ -58,6 +58,7 @@ staging，不连生产账号系统、不冒充生产鉴别。服务器侧同名�
 | `server_cert_der` | `QFCORE_SERVER_CERT_DER` | `--server-cert-der` | 无 |
 | `test_keys` | `QFCORE_TEST_KEYS` | `--test-keys` | false（仅开发） |
 | `mock` | `QFCORE_MOCK` | `--mock` | false（仅开发） |
+| `transparent_relay` | `QFCORE_TRANSPARENT_RELAY` | `--transparent-relay` | false（终止式中继默认；三端都开才透明，模式不一致失败关闭） |
 
 路径类多值在文件/环境中逗号分隔。布尔只认 `1/true/0/false`。
 

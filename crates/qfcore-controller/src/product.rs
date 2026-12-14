@@ -29,12 +29,22 @@ pub struct ProductClient {
 }
 
 impl ProductClient {
-    pub fn new(controller: Controller, config: ProductConfig) -> Self {
+    pub fn new(mut controller: Controller, config: ProductConfig) -> Self {
+        // Product-config opt-in (default off = terminating relay).
+        // Applied before any session opens; a server/agent mode
+        // mismatch fails closed in the key exchange.
+        controller.set_transparent_relay(config.transparent_relay);
         Self {
             controller,
             config,
             state: StateHub::new(),
         }
+    }
+
+    /// Whether transparent-relay sealing is opted in via product
+    /// configuration for sessions opened through this client.
+    pub fn transparent_relay(&self) -> bool {
+        self.config.transparent_relay
     }
 
     pub fn config(&self) -> &ProductConfig {
