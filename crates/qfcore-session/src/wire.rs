@@ -56,12 +56,22 @@
 //! 25 REGISTER_OK     {device_id}
 //! 26 HEARTBEAT       {counter}
 //! 27 SESSION_OFFER   {session_id, account_id, generation,
-//!                      capabilities[], lock_required}
+//!                      capabilities[], lock_required, lease_ms}
+//!                      lease_ms = server's remaining lease for
+//!                      the session at offer time (A-06: the
+//!                      agent seeds its single lease deadline
+//!                      from it, capped at the local 30 s max)
 //! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
 //! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
 //! 30 SESSION_CLOSED  {reason}   (server -> both ends: session is over)
-//! 31 LEASE_RENEW_REQ {session_id, generation}  (agent -> server)
-//! 32 LEASE_RENEW_OK  {session_id, lease_ms}    (server -> agent)
+//! 31 LEASE_RENEW_REQ {session_id, generation, seq}
+//!                      (agent -> server; seq is a per-runner
+//!                      monotonic renewal sequence, A-06)
+//! 32 LEASE_RENEW_OK  {session_id, generation, seq, lease_ms}
+//!                      (server -> agent; echoes the request's
+//!                      generation+seq so the agent accepts only
+//!                      the confirmation bound to its outstanding
+//!                      request — stale/replayed OKs never extend)
 //! 33 RECOVER_REQ     {session_id, recovery_token} (controller -> server:
 //!                      re-authenticated recovery of a transport-lost
 //!                      session; token is single-use, rotated per
@@ -191,10 +201,13 @@ pub mod msg {
     pub const SESSION_CLOSE: u8 = 29;
     pub const SESSION_CLOSED: u8 = 30;
     /// Agent -> server: renew the active session lease
-    /// {session_id, generation} (P0-09; every 10 s).
+    /// {session_id, generation, seq} (P0-09; every 10 s). `seq`
+    /// binds the confirmation to this request (A-06).
     pub const LEASE_RENEW_REQ: u8 = 31;
-    /// Server -> agent: lease renewed {session_id, lease_ms}.
-    /// The agent caps lease_ms at its local 30 s maximum.
+    /// Server -> agent: lease renewed
+    /// {session_id, generation, seq, lease_ms}, echoing the
+    /// request binding. The agent caps lease_ms at its local
+    /// 30 s maximum and ignores unbound/stale confirmations.
     pub const LEASE_RENEW_OK: u8 = 32;
     /// Controller -> server: recover a transport-lost session
     /// {session_id, recovery_token} (P0-11). The token proves this

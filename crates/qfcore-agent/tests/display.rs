@@ -78,7 +78,7 @@ fn make_agent() -> TestAgent {
     )
     .unwrap();
     agent.register().unwrap();
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     agent
 }

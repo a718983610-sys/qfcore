@@ -21,6 +21,9 @@ pub struct MockScreenPower {
     pub on_calls: u64,
     /// Test hook: next operation fails.
     pub fail_next: bool,
+    /// Test hook: next N operations fail (engage + rollback
+    /// failure paths, A-04).
+    pub failures_remaining: u32,
 }
 
 impl Default for MockScreenPower {
@@ -30,6 +33,7 @@ impl Default for MockScreenPower {
             off_calls: 0,
             on_calls: 0,
             fail_next: false,
+            failures_remaining: 0,
         }
     }
 }
@@ -38,6 +42,10 @@ impl MockScreenPower {
     fn gate(&mut self) -> Result<(), PrivacyError> {
         if self.fail_next {
             self.fail_next = false;
+            return Err(PrivacyError::new("mock screen power failure"));
+        }
+        if self.failures_remaining > 0 {
+            self.failures_remaining -= 1;
             return Err(PrivacyError::new("mock screen power failure"));
         }
         Ok(())
