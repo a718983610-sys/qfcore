@@ -125,97 +125,109 @@ impl<S: ScreenPowerBackend> PrivacyLock<S> {
     /// Session started (authorized). If the session requires the
     /// privacy lock, engage it before input is accepted; failure
     /// faults the lock and errors (fail-closed).
+    ///
+    /// Engage failure must not brick the agent (spider audit
+    /// A-04): the failed start rolls back to "no session" —
+    /// `session_active` is cleared and the desired state returns
+    /// to unlocked with a best-effort screen restore — so the
+    /// next offer retries from a clean slate instead of dying on
+    /// "session already active" / "cannot lock from FAULTED"
+    /// forever. A start that does not require the lock still
+    /// reconciles a leftover faulted/off panel back to unlocked
+    /// before the session is admitted.
     pub fn on_session_start(&mut self, lock_required: bool) -> Result<PrivacyState> {
         if self.session_active {
             return Err(PrivacyError::new("session already active"));
         }
         self.session_active = true;
-        if lock_required {
-            self.lock()
-        } else {
-            Ok(self.state)
+        match self.apply_desired(lock_required) {
+            Ok(state) => Ok(state),
+            Err(e) => {
+                // Roll back: no session was admitted. Restore the
+                // unlocked desired state best-effort (the panel
+                // may have partially powered off before the
+                // failure); if even that fails the lock stays
+                // Faulted with desired=unlocked and the next
+                // start retries the drive (apply_desired accepts
+                // Faulted), so recovery needs no restart.
+                self.desired_locked = false;
+                let _ = self.drive_to_desired();
+                self.session_active = false;
+                Err(e)
+            }
         }
     }
 
     /// Session ended (any reason): always restore the physical
-    /// screen. A restore failure faults but still ends the session.
+    /// screen. A restore failure faults but still ends the
+    /// session; the faulted lock keeps desired=unlocked so a
+    /// later [`PrivacyLock::reconcile`] (cleanup retry) or the
+    /// next session start can finish the restore.
     pub fn on_session_end(&mut self) -> Result<PrivacyState> {
         self.session_active = false;
         self.desired_locked = false;
-        if matches!(
-            self.state,
-            PrivacyState::Locked | PrivacyState::Locking | PrivacyState::Reconciling
-        ) {
-            self.state = PrivacyState::Unlocking;
-            match self.screen.screen_on() {
-                Ok(()) => self.state = PrivacyState::Unlocked,
-                Err(e) => {
-                    self.state = PrivacyState::Faulted;
-                    return Err(e);
-                }
-            }
-        }
-        Ok(self.state)
+        // Always drive + verify, from every state: Faulted
+        // previously returned Ok without touching the panel
+        // (screen could stay off forever), and even Unlocked
+        // can hide physical drift (panel off behind our back).
+        self.state = PrivacyState::Unlocking;
+        self.drive_to_desired()
     }
 
-    /// Engage the lock. Only inside an active session.
-    pub fn lock(&mut self) -> Result<PrivacyState> {
+    /// Drive the panel to `locked` (the session's
+    /// `lock_required`) and verify the reported physical state.
+    /// Used at session start and on recovery, where the required
+    /// state may differ from the previous generation's (A-05:
+    /// recovery used to ignore `lock_required` entirely).
+    /// Accepts every current state including `Faulted`, so a
+    /// transient backend failure is retryable in place.
+    pub fn apply_desired(&mut self, locked: bool) -> Result<PrivacyState> {
         if !self.session_active {
             return Err(PrivacyError::new(
                 "lock may only be operated inside an authorized session",
             ));
         }
-        match self.state {
-            PrivacyState::Locked => Ok(self.state),
-            PrivacyState::Unlocked | PrivacyState::Unlocking => {
-                self.desired_locked = true;
-                self.state = PrivacyState::Locking;
-                match self.screen.screen_off() {
-                    Ok(()) => {
-                        self.state = PrivacyState::Locked;
-                        Ok(self.state)
-                    }
-                    Err(e) => {
-                        self.state = PrivacyState::Faulted;
-                        Err(e)
-                    }
-                }
-            }
-            other => Err(PrivacyError::new(format!(
-                "cannot lock from {}",
-                other.as_str()
-            ))),
-        }
+        self.desired_locked = locked;
+        self.state = if locked {
+            PrivacyState::Locking
+        } else {
+            PrivacyState::Unlocking
+        };
+        self.drive_to_desired()
+    }
+
+    /// Engage the lock. Only inside an active session. Retrying
+    /// from `Faulted` re-drives the panel instead of refusing
+    /// (A-04); success is verified against the reported state.
+    pub fn lock(&mut self) -> Result<PrivacyState> {
+        self.apply_desired(true)
     }
 
     /// Release the lock. Only inside an active session (session end
     /// uses [`PrivacyLock::on_session_end`], which always restores).
     pub fn unlock(&mut self) -> Result<PrivacyState> {
-        if !self.session_active {
-            return Err(PrivacyError::new(
-                "lock may only be operated inside an authorized session",
-            ));
-        }
-        match self.state {
-            PrivacyState::Unlocked => Ok(self.state),
-            PrivacyState::Locked | PrivacyState::Locking => {
-                self.desired_locked = false;
-                self.state = PrivacyState::Unlocking;
-                match self.screen.screen_on() {
-                    Ok(()) => {
-                        self.state = PrivacyState::Unlocked;
-                        Ok(self.state)
-                    }
-                    Err(e) => {
-                        self.state = PrivacyState::Faulted;
-                        Err(e)
-                    }
-                }
+        self.apply_desired(false)
+    }
+
+    /// Drift check + repair (A-05): re-assert the desired panel
+    /// state. When locked this always re-issues the power-off
+    /// command and verifies, because some backends (Windows
+    /// `SC_MONITORPOWER`) cannot observe an external wake — the
+    /// reported state would keep claiming "off" while the panel
+    /// is physically on. When unlocked it reconciles reported
+    /// vs desired. Failure faults (fail-closed: callers must
+    /// stop claiming privacy and deny protected operations).
+    pub fn check_and_repair(&mut self) -> Result<PrivacyState> {
+        if self.desired_locked {
+            if !self.session_active {
+                return Err(PrivacyError::new(
+                    "lock may only be operated inside an authorized session",
+                ));
             }
-            other => Err(PrivacyError::new(format!(
-                "cannot unlock from {}",
-                other.as_str()
-            ))),
+            self.state = PrivacyState::Reconciling;
+            self.drive_to_desired()
+        } else {
+            self.reconcile()
         }
     }
 

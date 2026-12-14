@@ -18,7 +18,13 @@
 //! being acknowledged — network partition, server failure or a
 //! missing revocation notice cannot keep the session alive past
 //! the deadline. The server's max-duration cap is separate and
-//! never substitutes for this device-side lease.
+//! never substitutes for this device-side lease. There is one
+//! agent-side deadline (A-06): `SessionAuthorization::
+//! lease_deadline_ms`, seeded from the server-granted remaining
+//! lease in the offer and extended only by a LEASE_RENEW_OK bound
+//! to the outstanding renewal request (session + generation +
+//! sequence); handshake completion does not restart it and the
+//! runner keeps no parallel Instant deadline.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -38,7 +44,7 @@ use crate::files::{
     validate_download_resume, FileRequest, FileResponse, FileService, PathPolicy, TransferContext,
 };
 use crate::input::{InputBackend, InputEvent, InputGate, KeyCode, MouseButton, SequencedInput};
-use crate::privacy::{PrivacyLock, PrivacyState, ScreenPowerBackend};
+use crate::privacy::{PrivacyLock, ScreenPowerBackend};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -183,6 +189,14 @@ impl CleanupReport {
             .all(|(_, status)| *status == CleanupStatus::Done)
     }
 
+    /// Any item failed and still owed (A-08: a retained failure
+    /// must never be reported as success or silently dropped).
+    pub fn has_failed(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, status)| matches!(status, CleanupStatus::Failed { .. }))
+    }
+
     fn set(&mut self, item: CleanupItem, status: CleanupStatus) {
         if let Some(entry) = self.entries.iter_mut().find(|(i, _)| *i == item) {
             entry.1 = status;
@@ -252,6 +266,9 @@ where
     authz: Option<SessionAuthorization>,
     state: AgentState,
     cleanup: Option<CleanupReport>,
+    /// Last privacy drift check (A-05), on the caller's monotonic
+    /// ms clock; `None` forces a check on the next protected op.
+    last_privacy_check_ms: Option<u64>,
     heartbeats_sent: u64,
     frames_sent: u64,
     metrics: Metrics,
@@ -298,6 +315,7 @@ where
             authz: None,
             state: AgentState::Idle,
             cleanup: None,
+            last_privacy_check_ms: None,
             heartbeats_sent: 0,
             frames_sent: 0,
             metrics: Metrics::new(),
@@ -396,7 +414,7 @@ where
         generation: u64,
         now_ms: u64,
     ) -> Result<qfcore_session::wire::AudioConfig, &'static str> {
-        self.authorize_op(ProtectedOp::AudioListen, Some(generation), now_ms)
+        self.authorize_and_check_privacy(ProtectedOp::AudioListen, Some(generation), now_ms)
             .map_err(|e| e.protocol_code())?;
         let config = config.validate()?;
         let running = self.audio.start(config).map_err(|e| e.protocol_code())?;
@@ -424,7 +442,7 @@ where
         let Some(config) = self.audio_config else {
             return Ok(None);
         };
-        if let Err(e) = self.authorize_op(ProtectedOp::AudioListen, None, now_ms) {
+        if let Err(e) = self.authorize_and_check_privacy(ProtectedOp::AudioListen, None, now_ms) {
             self.stop_audio();
             return Err(e);
         }
@@ -626,12 +644,19 @@ where
 
     /// Accept a session offered by the server. Privacy lock engages
     /// first when required; if it faults, the session is refused
-    /// (fail-closed) and no input gate is created.
+    /// (fail-closed), no input gate is created, and the privacy
+    /// lock rolls back so the next offer can retry (A-04).
+    /// `granted_lease_ms` is the server's remaining lease for this
+    /// session at offer time (A-06 single clock): the deadline is
+    /// fixed here, capped at the local maximum, and a zero grant
+    /// (already expired at the server) refuses the offer before
+    /// anything engages.
     pub fn accept_session(
         &mut self,
         session_id: [u8; 16],
         generation: u64,
         lock_required: bool,
+        granted_lease_ms: u64,
         now_ms: u64,
     ) -> AgentResult<()> {
         if self.state != AgentState::Registered {
@@ -640,15 +665,28 @@ where
                 self.state
             )));
         }
+        if granted_lease_ms == 0 {
+            return Err(AgentError::State("offer carries no remaining lease".into()));
+        }
+        if self.cleanup.as_ref().is_some_and(|r| r.has_failed()) {
+            // A retained cleanup failure is still owed (A-08);
+            // never discard the ledger by starting over it.
+            return Err(AgentError::Cleanup(
+                self.cleanup.as_ref().expect("checked").summary(),
+            ));
+        }
         self.privacy.on_session_start(lock_required)?;
         // Pending authorization: no protected operation may execute
         // until the credential handshake verifies (P0-04).
+        let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
         self.authz = Some(SessionAuthorization::pending(
             session_id,
             generation,
-            now_ms.saturating_add(self.config.lease_duration.as_millis() as u64),
+            now_ms.saturating_add(capped),
+            lock_required,
         ));
         self.cleanup = None;
+        self.last_privacy_check_ms = None;
         self.gate = Some(InputGate::new(generation));
         let _ = self.refresh_displays();
         self.reset_streams();
@@ -657,29 +695,58 @@ where
     }
 
     /// Handshake verified: activate continuous authorization with
-    /// the credential's granted capabilities and start the lease.
+    /// the credential's granted capabilities. The lease deadline
+    /// fixed at offer acceptance stands (A-06); a handshake that
+    /// completes at/after it does not resurrect the session.
     pub fn mark_authorized(
         &mut self,
         granted: Vec<qfcore_protocol::Capability>,
         now_ms: u64,
     ) -> AgentResult<()> {
-        let deadline = now_ms.saturating_add(self.config.lease_duration.as_millis() as u64);
+        if self.state != AgentState::InSession {
+            return Err(AgentError::State("no pending session to authorize".into()));
+        }
         match self.authz.as_mut() {
-            Some(authz) => {
-                authz.activate(granted, deadline);
+            Some(authz) if !authz.authorized && !authz.revoked => {
+                if now_ms >= authz.lease_deadline_ms {
+                    return Err(crate::authz::AuthzDeny::LeaseExpired.into());
+                }
+                authz.activate(granted);
                 Ok(())
             }
+            Some(_) => Err(AgentError::State(
+                "session already authorized or revoked".into(),
+            )),
             None => Err(AgentError::State("no pending session to authorize".into())),
         }
     }
 
-    /// Lease renewal acknowledged: extend the authorization lease
-    /// (capped at the local maximum, never beyond).
-    pub fn renew_lease(&mut self, now_ms: u64, granted_lease_ms: u64) {
-        if let Some(authz) = self.authz.as_mut() {
-            let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
-            authz.lease_deadline_ms = now_ms.saturating_add(capped);
+    /// Lease renewal acknowledged: extend the single authorization
+    /// deadline (capped at the local maximum, never beyond).
+    /// Returns false and changes nothing when the renewal cannot
+    /// legitimately extend: no session, not yet authorized,
+    /// revoked, already expired (a late/replayed OK never
+    /// resurrects a dead lease, A-06), or a zero grant. The
+    /// runner additionally binds the OK to the outstanding
+    /// renewal request before calling this.
+    pub fn renew_lease(&mut self, now_ms: u64, granted_lease_ms: u64) -> bool {
+        if self.state != AgentState::InSession || granted_lease_ms == 0 {
+            return false;
         }
+        let Some(authz) = self.authz.as_mut() else {
+            return false;
+        };
+        if !authz.authorized || authz.revoked || now_ms >= authz.lease_deadline_ms {
+            return false;
+        }
+        let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
+        authz.lease_deadline_ms = now_ms.saturating_add(capped);
+        true
+    }
+
+    /// The single lease deadline (A-06), if a session exists.
+    pub fn lease_deadline_ms(&self) -> Option<u64> {
+        self.authz.as_ref().map(|a| a.lease_deadline_ms)
     }
 
     /// Revocation received: every subsequent protected operation
@@ -697,19 +764,16 @@ where
         self.stop_audio();
         self.reset_streams();
         self.files.revoke_all();
-        let release = self.input.release_all();
+        // Ledger accuracy (A-08): file cancellation already ran
+        // above, so mark it Done instead of leaving it Pending
+        // for a redundant close-time repeat; input release is
+        // recorded (and skipped if a prior release succeeded).
+        // PrivacyRestore stays Pending: it is owed at close, and
+        // unlocking mid-teardown would expose the panel early.
         let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
-        report.set(
-            CleanupItem::InputRelease,
-            match release {
-                Ok(()) => CleanupStatus::Done,
-                Err(error) => CleanupStatus::Failed {
-                    error,
-                    recovery: CleanupItem::InputRelease.recovery(),
-                },
-            },
-        );
+        report.set(CleanupItem::FileCancel, CleanupStatus::Done);
         self.cleanup = Some(report);
+        self.record_input_release();
     }
 
     pub fn authorization(&self) -> Option<&SessionAuthorization> {
@@ -718,13 +782,134 @@ where
 
     /// The single per-operation gate (P0-04). Every execution
     /// entry point calls this immediately before executing.
+    /// Privacy linkage (A-05): when the session requires the
+    /// lock (or the lock is engaged), a lock that is not
+    /// actually `Locked` — faulted, transitional, or never
+    /// engaged — denies the operation instead of letting media/
+    /// input/file flow under a privacy claim that is false.
+    /// Recovery is exempt: it re-applies the offer's
+    /// `lock_required` itself.
     pub fn authorize_op(
         &self,
         op: ProtectedOp,
         generation: Option<u64>,
         now_ms: u64,
     ) -> AgentResult<()> {
-        authorize_op(self.state, self.authz.as_ref(), op, generation, now_ms)
+        authorize_op(self.state, self.authz.as_ref(), op, generation, now_ms)?;
+        if op != ProtectedOp::Recover {
+            let lock_required = self.authz.as_ref().is_some_and(|a| a.lock_required);
+            if (lock_required || self.privacy.desired_locked()) && !self.privacy.is_locked() {
+                return Err(AgentError::Privacy(format!(
+                    "privacy lock required but state is {}",
+                    self.privacy.state().as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Privacy drift monitoring (A-05): at most once per second
+    /// on the caller's clock, re-assert the desired panel state
+    /// (external wake, backend drift) before a protected
+    /// operation executes. Repair failure faults the lock and
+    /// stops the subsystems that would leak (audio, desktop
+    /// streams, pressed keys — recorded in the cleanup ledger);
+    /// the caller denies the operation. Between checks the
+    /// `authorize_op` state check still denies a faulted lock,
+    /// so the exposure window is one check interval of physical
+    /// drift, never an unbounded false-privacy session.
+    pub fn check_privacy_drift(&mut self, now_ms: u64) -> AgentResult<()> {
+        const PRIVACY_CHECK_INTERVAL_MS: u64 = 1_000;
+        if self.state != AgentState::InSession {
+            return Ok(());
+        }
+        let lock_required = self.authz.as_ref().is_some_and(|a| a.lock_required);
+        if !lock_required && !self.privacy.desired_locked() {
+            return Ok(());
+        }
+        let due = match self.last_privacy_check_ms {
+            None => true,
+            Some(last) => now_ms.saturating_sub(last) >= PRIVACY_CHECK_INTERVAL_MS,
+        };
+        if !due {
+            return if self.privacy.is_locked() {
+                Ok(())
+            } else {
+                Err(AgentError::Privacy(format!(
+                    "privacy lock required but state is {}",
+                    self.privacy.state().as_str()
+                )))
+            };
+        }
+        self.last_privacy_check_ms = Some(now_ms);
+        let result = if lock_required && !self.privacy.desired_locked() {
+            self.privacy.apply_desired(true)
+        } else {
+            self.privacy.check_and_repair()
+        };
+        match result {
+            Ok(_) if self.privacy.is_locked() => Ok(()),
+            Ok(_) => Err(AgentError::Privacy(format!(
+                "privacy lock required but state is {}",
+                self.privacy.state().as_str()
+            ))),
+            Err(e) => {
+                // Linkage: stop everything that could leak or
+                // act while privacy is unproven. Authorization
+                // itself is not revoked — a later successful
+                // drift check (backend recovered) resumes the
+                // session; teardown still restores the panel.
+                self.stop_audio();
+                self.reset_streams();
+                self.record_input_release();
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Authorization gate plus privacy drift repair (A-05), the
+    /// combination every protected execution entry point uses:
+    /// gate first; on a privacy-state denial, attempt one
+    /// (throttled) drift repair and re-check, so a recovered
+    /// backend resumes the session instead of bricking it; on
+    /// gate success, run the drift check before executing so
+    /// physical drift is repaired before anything leaks.
+    pub fn authorize_and_check_privacy(
+        &mut self,
+        op: ProtectedOp,
+        generation: Option<u64>,
+        now_ms: u64,
+    ) -> AgentResult<()> {
+        match self.authorize_op(op, generation, now_ms) {
+            Ok(()) => self.check_privacy_drift(now_ms),
+            Err(AgentError::Privacy(_)) => {
+                self.check_privacy_drift(now_ms)?;
+                self.authorize_op(op, generation, now_ms)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Release pressed keys and record the outcome in the
+    /// cleanup ledger (A-08): success is `Done` and never
+    /// repeated by a later close; failure stays owed. Skips the
+    /// backend call when a previous release already succeeded.
+    fn record_input_release(&mut self) {
+        let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
+        if report.status(CleanupItem::InputRelease) != Some(&CleanupStatus::Done) {
+            let release = self.input.release_all();
+            report.set(
+                CleanupItem::InputRelease,
+                match release {
+                    Ok(()) => CleanupStatus::Done,
+                    Err(error) => CleanupStatus::Failed {
+                        error,
+                        recovery: CleanupItem::InputRelease.recovery(),
+                    },
+                },
+            );
+        }
+        self.cleanup = Some(report);
     }
 
     /// End the session cleanly: the close decision is unique and
@@ -751,9 +936,31 @@ where
     /// Retry only the pending/failed cleanup items. Completed
     /// items are not repeated. On full success the agent returns
     /// to `Registered`.
+    ///
+    /// Outside `Closing` (A-08): a retained failed input release
+    /// (revocation / transport loss / privacy fault) is retried
+    /// in place — unsticking keys is always safe — and any
+    /// remaining failure is returned as an error, never reported
+    /// as a successful empty report. Privacy restore is not
+    /// attempted mid-session; it stays owed until close.
     pub fn retry_cleanup(&mut self) -> AgentResult<CleanupReport> {
         if self.state != AgentState::Closing {
-            return Ok(self.cleanup.clone().unwrap_or_else(CleanupReport::new));
+            let input_failed = matches!(
+                self.cleanup
+                    .as_ref()
+                    .and_then(|r| r.status(CleanupItem::InputRelease)),
+                Some(CleanupStatus::Failed { .. })
+            );
+            if input_failed {
+                // record_input_release retries Failed items and
+                // skips only Done ones.
+                self.record_input_release();
+            }
+            let report = self.cleanup.clone().unwrap_or_else(CleanupReport::new);
+            if report.has_failed() {
+                return Err(AgentError::Cleanup(report.summary()));
+            }
+            return Ok(report);
         }
         self.run_cleanup()?;
         Ok(self.cleanup.clone().expect("ledger exists while closing"))
@@ -769,6 +976,8 @@ where
             self.gate = None;
             self.authz = None;
             self.stop_audio();
+            self.reset_streams();
+            self.last_privacy_check_ms = None;
             if self.cleanup.is_none() {
                 self.cleanup = Some(CleanupReport::new());
             }
@@ -820,19 +1029,10 @@ where
 
     fn restore_privacy(&mut self) -> AgentResult<()> {
         // One attempt per cleanup run; a failure is recorded and
-        // retried by retry_cleanup. A lock already Faulted at entry
-        // (fault predates the close, or a previous restore attempt
-        // failed) is recovered by reconciling to the unlocked
-        // desired state — on_session_end alone would not drive the
-        // screen from Faulted.
-        if self.privacy.state() == PrivacyState::Faulted {
-            if self.privacy.desired_locked() {
-                self.privacy.on_session_end()?;
-            }
-            self.privacy.reconcile()?;
-        } else {
-            self.privacy.on_session_end()?;
-        }
+        // retried by retry_cleanup. on_session_end drives the
+        // panel on from every state including Faulted (A-04/A-08)
+        // and verifies the reported state.
+        self.privacy.on_session_end()?;
         Ok(())
     }
 
@@ -848,7 +1048,7 @@ where
     /// no frame for that display only and does not advance its
     /// seq; other displays still flow.
     pub fn pump_frames(&mut self, now_ms: u64) -> AgentResult<Vec<EncodedFrame>> {
-        self.authorize_op(ProtectedOp::ViewDesktop, None, now_ms)?;
+        self.authorize_and_check_privacy(ProtectedOp::ViewDesktop, None, now_ms)?;
         let _ = self.refresh_displays()?;
         let mut out = Vec::new();
         for display in self.selected.iter().copied().collect::<Vec<_>>() {
@@ -898,19 +1098,42 @@ where
         } else {
             ProtectedOp::Keyboard
         };
+        let release_all = matches!(input.event, InputEvent::ReleaseAll);
         match self.authorize_op(op, Some(input.generation), now_ms) {
             Ok(()) => {}
             Err(AgentError::Unauthorized(crate::authz::AuthzDeny::CapabilityMissing))
-                if matches!(input.event, InputEvent::ReleaseAll) =>
+                if release_all =>
             {
                 let other = if op == ProtectedOp::Keyboard {
                     ProtectedOp::Pointer
                 } else {
                     ProtectedOp::Keyboard
                 };
-                self.authorize_op(other, Some(input.generation), now_ms)?;
+                match self.authorize_op(other, Some(input.generation), now_ms) {
+                    Ok(()) => {}
+                    // ReleaseAll is a safety operation: a privacy
+                    // fault must not keep keys pressed.
+                    Err(AgentError::Privacy(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // Same safety exemption on the primary capability.
+            Err(AgentError::Privacy(_)) if release_all => {}
+            Err(AgentError::Privacy(_)) => {
+                // Faulted lock: one throttled repair attempt,
+                // then the gate decides again (A-05).
+                self.check_privacy_drift(now_ms)?;
+                self.authorize_op(op, Some(input.generation), now_ms)?;
             }
             Err(e) => return Err(e),
+        }
+        // Privacy drift (A-05) before injection; a repair failure
+        // denies the input (seq unconsumed, retryable) — except
+        // ReleaseAll, which proceeds to unstick keys.
+        if release_all {
+            let _ = self.check_privacy_drift(now_ms);
+        } else {
+            self.check_privacy_drift(now_ms)?;
         }
         // P1-08 landing validation: a pointer event claiming a
         // display must land inside that display's *current*
@@ -961,7 +1184,7 @@ where
             | FileRequest::UploadFinish { .. }
             | FileRequest::UploadCancel { .. } => ProtectedOp::FileWrite,
         };
-        self.authorize_op(op, None, now_ms)?;
+        self.authorize_and_check_privacy(op, None, now_ms)?;
         self.files.handle(request)
     }
 
@@ -979,23 +1202,17 @@ where
             Some(gate) => gate.on_transport_lost(),
             None => 0,
         };
-        // A failed release is a retained responsibility, not a
-        // discarded error: it lands in the cleanup ledger and the
-        // eventual close retries it (a success is recorded Done
-        // and never repeated).
-        let release = self.input.release_all();
+        // Ledger (A-08): file contexts were terminated above, so
+        // FileCancel is Done, not Pending; a failed input release
+        // is a retained responsibility the eventual close (or a
+        // retry_cleanup while transport-lost) retries, and a
+        // success is Done and never repeated. PrivacyRestore
+        // stays Pending — owed only if the session ends instead
+        // of recovering.
         let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
-        report.set(
-            CleanupItem::InputRelease,
-            match release {
-                Ok(()) => CleanupStatus::Done,
-                Err(error) => CleanupStatus::Failed {
-                    error,
-                    recovery: CleanupItem::InputRelease.recovery(),
-                },
-            },
-        );
+        report.set(CleanupItem::FileCancel, CleanupStatus::Done);
         self.cleanup = Some(report);
+        self.record_input_release();
         if self.state == AgentState::InSession {
             self.state = AgentState::TransportLost;
         }
@@ -1005,14 +1222,49 @@ where
     /// Recovery after re-authentication (protocol recovery semantics:
     /// generation +1 or more, fresh sequence space, keyframe first,
     /// unconfirmed inputs from the old generation stay dropped).
-    pub fn on_recovered(&mut self, new_generation: u64, now_ms: u64) -> AgentResult<()> {
+    ///
+    /// Atomic (spider audit A-07): every fallible step — retained
+    /// input release, gate generation pre-check, applying the new
+    /// offer's `lock_required` to the physical panel (A-05) —
+    /// runs before any commit. On failure the agent is exactly
+    /// as before the attempt (old generation, old lease, ledger
+    /// retained, still `TransportLost`), so the same generation
+    /// can be retried once the backend recovers instead of dying
+    /// as `StaleGeneration` against a half-advanced authz.
+    /// `granted_lease_ms` is the server's remaining lease for the
+    /// recovered session (A-06 single clock), capped locally.
+    pub fn on_recovered(
+        &mut self,
+        new_generation: u64,
+        lock_required: bool,
+        granted_lease_ms: u64,
+        now_ms: u64,
+    ) -> AgentResult<()> {
         // Recovery is itself a protected operation: live, unrevoked,
         // lease-valid authorization and a strictly advancing
         // generation, checked before anything resumes (P0-04).
         self.authorize_op(ProtectedOp::Recover, Some(new_generation), now_ms)?;
+        if granted_lease_ms == 0 {
+            return Err(AgentError::State(
+                "recovery offer carries no remaining lease".into(),
+            ));
+        }
+        // Gate pre-check without mutating: a desynced gate must
+        // fail the recovery before anything else moves.
+        let gate = self
+            .gate
+            .as_ref()
+            .ok_or_else(|| AgentError::State("no input gate".into()))?;
+        if new_generation <= gate.generation() {
+            return Err(AgentError::InputSequence(format!(
+                "recovery generation {new_generation} must exceed {}",
+                gate.generation()
+            )));
+        }
         // A retained failed input release must complete before new
-        // input is accepted (fail-closed); a completed one belongs
-        // to the old generation and the ledger resets for the new.
+        // input is accepted (fail-closed). Success updates the
+        // ledger in place; the ledger itself is only discarded
+        // at commit, so a later failure keeps every record.
         let release_failed = matches!(
             self.cleanup
                 .as_ref()
@@ -1020,18 +1272,33 @@ where
             Some(CleanupStatus::Failed { .. })
         );
         if release_failed {
-            self.input.release_all()?;
+            self.record_input_release();
+            if matches!(
+                self.cleanup
+                    .as_ref()
+                    .and_then(|r| r.status(CleanupItem::InputRelease)),
+                Some(CleanupStatus::Failed { .. })
+            ) {
+                let summary = self.cleanup.as_ref().expect("ledger retained").summary();
+                return Err(AgentError::Cleanup(summary));
+            }
         }
+        // Apply the recovery offer's privacy requirement before
+        // committing (A-05): engage if now required, release if
+        // no longer required, verify either way. Failure leaves
+        // authz/gate/state untouched for a same-generation retry.
+        self.privacy.apply_desired(lock_required)?;
+        // ---- commit point: nothing below can fail ----
         self.cleanup = None;
-        let gate = self
-            .gate
-            .as_mut()
-            .ok_or_else(|| AgentError::State("no input gate".into()))?;
-        gate.on_recovered(new_generation)?;
+        self.last_privacy_check_ms = None;
+        let gate = self.gate.as_mut().expect("gate pre-checked");
+        gate.on_recovered(new_generation)
+            .expect("gate generation pre-checked");
         if let Some(authz) = self.authz.as_mut() {
             authz.generation = new_generation;
-            authz.lease_deadline_ms =
-                now_ms.saturating_add(self.config.lease_duration.as_millis() as u64);
+            let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
+            authz.lease_deadline_ms = now_ms.saturating_add(capped);
+            authz.lock_required = lock_required;
             // The old generation's handshake does not authorize
             // the new one: back to pending until the fresh
             // credential handshake verifies (`mark_authorized`).
@@ -1043,9 +1310,6 @@ where
             authz.granted.clear();
         }
         self.reset_streams();
-        // Reconcile the physical screen with the lock's desired
-        // state before resuming; drift faults fail-closed.
-        self.privacy.reconcile()?;
         self.state = AgentState::InSession;
         Ok(())
     }
@@ -1167,10 +1431,16 @@ struct ActiveSession {
     session_id: [u8; 16],
     account_id: String,
     generation: u64,
-    /// Independent device-side lease deadline (monotonic). Set at
-    /// offer acceptance, extended only by LEASE_RENEW_OK.
-    lease_deadline: std::time::Instant,
+    /// No lease deadline here (A-06): the single deadline lives
+    /// in `SessionAuthorization::lease_deadline_ms`. This struct
+    /// only tracks the renewal rhythm and the outstanding
+    /// renewal request a LEASE_RENEW_OK must be bound to
+    /// (generation + sequence); a stale, replayed, or
+    /// previous-generation OK matches nothing and extends
+    /// nothing.
     next_lease_renew: std::time::Instant,
+    renew_seq: u64,
+    outstanding_renew: Option<(u64, u64)>,
     granted: Vec<Capability>,
     authorized: bool,
     handshake_inbox: Option<std_mpsc::SyncSender<Vec<u8>>>,
@@ -1397,8 +1667,24 @@ where
     // otherwise. Never block waiting — see PendingFileRequest.
     let mut pending_audio: Option<(AudioConfig, std::time::Instant)> = None;
     let mut next_audio_due = std::time::Instant::now();
+    // Cleanup-ledger retry rhythm (A-08) and active-session
+    // transition tracking for pending-request disposal.
+    let mut next_cleanup_retry = std::time::Instant::now();
+    let mut had_active = false;
 
     loop {
+        // Session ended since the last iteration (any path:
+        // close, error, lease expiry, protocol violation —
+        // A-08): queued pre-authorization requests belong to the
+        // dead session and must never execute in the next one.
+        // Requests that beat the very first offer are unaffected
+        // (no transition has happened yet).
+        if had_active && active.is_none() {
+            session_epoch += 1;
+            pending_file.clear();
+            pending_audio = None;
+        }
+        had_active = active.is_some();
         // No active session => no transparent ciphers may survive
         // on the pooled channels (keys are per session+generation).
         if active.is_none() && session.transparent_enabled() {
@@ -1605,8 +1891,15 @@ where
                 match kind {
                     msg::LEASE_RENEW_OK => {
                         let mut reader = reader;
-                        let parsed = (reader.fixed::<16>(), reader.u64());
-                        if !matches!(parsed, (Ok(_), Ok(_))) || reader.finish().is_err() {
+                        let parsed = (
+                            reader.fixed::<16>(),
+                            reader.u64(),
+                            reader.u64(),
+                            reader.u64(),
+                        );
+                        if !matches!(parsed, (Ok(_), Ok(_), Ok(_), Ok(_)))
+                            || reader.finish().is_err()
+                        {
                             send_error(
                                 &control_send,
                                 "MALFORMED_FRAME",
@@ -1620,20 +1913,43 @@ where
                                 "protocol violation: malformed LEASE_RENEW_OK".into(),
                             ));
                         }
-                        if let (Ok(lease_session), Ok(lease_ms)) = parsed {
+                        if let (Ok(lease_session), Ok(lease_gen), Ok(lease_seq), Ok(lease_ms)) =
+                            parsed
+                        {
                             if let Some(session_state) = active.as_mut() {
-                                if session_state.session_id == lease_session {
-                                    // Cap at the local maximum: the
-                                    // server cannot extend the device
-                                    // lease beyond 30 s (design max).
-                                    let granted = Duration::from_millis(lease_ms)
-                                        .min(agent.config().lease_duration);
-                                    session_state.lease_deadline =
-                                        std::time::Instant::now() + granted;
-                                    agent.renew_lease(
+                                // Binding (A-06): only the OK echoing
+                                // the outstanding request's
+                                // session+generation+seq, inside an
+                                // authorized live session, extends
+                                // the single deadline (capped in
+                                // renew_lease, which also refuses
+                                // expired/revoked/zero grants).
+                                // Anything else is ignored — the
+                                // deadline simply stands.
+                                let bound = session_state.session_id == lease_session
+                                    && session_state.generation == lease_gen
+                                    && session_state.authorized
+                                    && session_state.outstanding_renew
+                                        == Some((lease_gen, lease_seq));
+                                if bound {
+                                    session_state.outstanding_renew = None;
+                                    if agent.renew_lease(
                                         started.elapsed().as_millis() as u64,
                                         lease_ms,
-                                    );
+                                    ) {
+                                        // Renew well inside the
+                                        // granted lease even when it
+                                        // is shorter than the default
+                                        // rhythm (A-06).
+                                        let rhythm = agent
+                                            .config()
+                                            .lease_renew_interval
+                                            .min(Duration::from_millis(
+                                                (lease_ms / 3).max(100),
+                                            ));
+                                        session_state.next_lease_renew =
+                                            std::time::Instant::now() + rhythm;
+                                    }
                                 }
                             }
                         }
@@ -1675,6 +1991,7 @@ where
                                 {
                                     agent.on_transport_lost();
                                     session_state.authorized = false;
+                                    session_state.outstanding_renew = None;
                                     session_state.upload = None;
                                     session_state.relay_keys = None;
                                     session.disable_transparent();
@@ -1812,7 +2129,7 @@ where
                                             .map(|s| s.generation);
                                         if gen.is_some()
                                             && agent
-                                                .authorize_op(
+                                                .authorize_and_check_privacy(
                                                     ProtectedOp::ViewDesktop,
                                                     gen,
                                                     started
@@ -2004,10 +2321,17 @@ where
                 }
             }
             _ = tick.tick() => {
-                // Independent lease expiry (P0-09): checked before
-                // any frame/input/file work this tick.
-                if let Some(session_state) = active.as_ref() {
-                    if std::time::Instant::now() >= session_state.lease_deadline {
+                // Independent lease expiry (P0-09) on the single
+                // deadline (A-06): checked before any
+                // frame/input/file work this tick. Covers the
+                // transport-lost recovery window too (authz is
+                // retained until the deadline).
+                if active.is_some() {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    let expired = agent
+                        .lease_deadline_ms()
+                        .is_none_or(|deadline| now_ms >= deadline);
+                    if expired {
                         end_active(agent, &mut active).await;
                         let mut w = Writer::new(msg::SESSION_CLOSE);
                         w.str("lease_expired");
@@ -2015,21 +2339,44 @@ where
                         continue;
                     }
                 }
+                // Cleanup retry (A-08): a close that left failed
+                // items (keys pressed, panel off) is retried on
+                // the tick instead of waiting for a next offer
+                // that may never come; a failed input release
+                // while transport-lost is retried the same way.
+                // retry_cleanup is a no-op when nothing is owed.
+                if matches!(
+                    agent.state(),
+                    AgentState::Closing | AgentState::TransportLost
+                ) && std::time::Instant::now() >= next_cleanup_retry
+                {
+                    next_cleanup_retry =
+                        std::time::Instant::now() + Duration::from_secs(1);
+                    let _ = agent.retry_cleanup();
+                }
                 if let Some(session_state) = active.as_mut() {
-                    // No renewal while transport-lost: the lease
-                    // deadline bounds the recovery window (P0-11).
+                    // No renewal while transport-lost or before
+                    // handshake authorization: the lease deadline
+                    // bounds both windows (P0-11, A-06).
                     if agent.state() == AgentState::InSession
+                        && session_state.authorized
                         && std::time::Instant::now() >= session_state.next_lease_renew
                     {
                         session_state.next_lease_renew = std::time::Instant::now()
                             + agent.config().lease_renew_interval;
+                        session_state.renew_seq = session_state.renew_seq.wrapping_add(1);
+                        let seq = session_state.renew_seq;
+                        session_state.outstanding_renew =
+                            Some((session_state.generation, seq));
                         let mut w = Writer::new(msg::LEASE_RENEW_REQ);
                         w.fixed(&session_state.session_id);
                         w.u64(session_state.generation);
+                        w.u64(seq);
                         if send_qfct(&control_send, w.finish()).await.is_err() {
                             // Renewal path gone: do not extend the
                             // deadline; expiry above stops the
                             // session, transport loss ends the loop.
+                            session_state.outstanding_renew = None;
                             session_state.next_lease_renew =
                                 std::time::Instant::now() + agent.config().lease_renew_interval;
                         }
@@ -2348,6 +2695,7 @@ where
         let generation = reader.u64()?;
         let granted = reader.capabilities()?;
         let lock_required = reader.bool()?;
+        let lease_ms = reader.u64()?;
         reader.finish()?;
         Ok::<_, qfcore_session::wire::WireError>((
             session_id,
@@ -2355,9 +2703,10 @@ where
             generation,
             granted,
             lock_required,
+            lease_ms,
         ))
     })();
-    let Ok((session_id, account_id, generation, granted, lock_required)) = parsed else {
+    let Ok((session_id, account_id, generation, granted, lock_required, lease_ms)) = parsed else {
         return true;
     };
 
@@ -2386,7 +2735,7 @@ where
             let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
             return false;
         }
-        if let Err(e) = agent.on_recovered(generation, now_ms) {
+        if let Err(e) = agent.on_recovered(generation, lock_required, lease_ms, now_ms) {
             let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
             return false;
         }
@@ -2417,7 +2766,7 @@ where
         session_state.generation = generation;
         session_state.granted = granted;
         session_state.authorized = false;
-        session_state.lease_deadline = std::time::Instant::now() + agent.config().lease_duration;
+        session_state.outstanding_renew = None;
         session_state.next_lease_renew = std::time::Instant::now();
         session_state.handshake_inbox = Some(inbox_tx);
         session_state.handshake_done = Some(handshake_done);
@@ -2443,7 +2792,7 @@ where
         let _ = send_qfct(control_send, reply(false, &[], "capability not grantable")).await;
         return false;
     }
-    if let Err(e) = agent.accept_session(session_id, generation, lock_required, now_ms) {
+    if let Err(e) = agent.accept_session(session_id, generation, lock_required, lease_ms, now_ms) {
         let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
         return false;
     }
@@ -2470,8 +2819,9 @@ where
         session_id,
         account_id,
         generation,
-        lease_deadline: std::time::Instant::now() + agent.config().lease_duration,
         next_lease_renew: std::time::Instant::now(),
+        renew_seq: 0,
+        outstanding_renew: None,
         granted,
         authorized: false,
         handshake_inbox: Some(inbox_tx),
@@ -3099,16 +3449,14 @@ where
                 }
                 // Per-chunk continuous authorization with FRESH
                 // time (A-02: frozen now_ms let expiry/revocation
-                // pass unnoticed) and the local lease deadline.
+                // pass unnoticed) against the single lease
+                // deadline, plus privacy drift repair (A-05/A-06).
                 let fresh_ms = now_ms.saturating_add(download_started.elapsed().as_millis() as u64);
-                if std::time::Instant::now() >= session_state.lease_deadline {
-                    send_error(file_send, "LEASE_EXPIRED", "lease expired").await;
-                    agent.files_mut().finish_download(manifest.transfer_id);
-                    return false;
-                }
-                if let Err(e) =
-                    agent.authorize_op(ProtectedOp::FileRead, Some(generation), fresh_ms)
-                {
+                if let Err(e) = agent.authorize_and_check_privacy(
+                    ProtectedOp::FileRead,
+                    Some(generation),
+                    fresh_ms,
+                ) {
                     send_error(file_send, e.protocol_code(), &e.to_string()).await;
                     agent.files_mut().finish_download(manifest.transfer_id);
                     return false;
@@ -3265,8 +3613,11 @@ where
         // independent capabilities; only text is implemented —
         // reserved formats and oversize are explicit refusals.
         msg::CLIPBOARD_GET_REQ => {
-            if let Err(e) = agent.authorize_op(ProtectedOp::ClipboardRead, Some(generation), now_ms)
-            {
+            if let Err(e) = agent.authorize_and_check_privacy(
+                ProtectedOp::ClipboardRead,
+                Some(generation),
+                now_ms,
+            ) {
                 send_error(file_send, e.protocol_code(), &e.to_string()).await;
                 return false;
             }
@@ -3302,9 +3653,11 @@ where
             }
         }
         msg::CLIPBOARD_SET_REQ => {
-            if let Err(e) =
-                agent.authorize_op(ProtectedOp::ClipboardWrite, Some(generation), now_ms)
-            {
+            if let Err(e) = agent.authorize_and_check_privacy(
+                ProtectedOp::ClipboardWrite,
+                Some(generation),
+                now_ms,
+            ) {
                 send_error(file_send, e.protocol_code(), &e.to_string()).await;
                 return false;
             }

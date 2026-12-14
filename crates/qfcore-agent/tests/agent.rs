@@ -39,7 +39,7 @@ fn accept_authorized(
     lock_required: bool,
 ) {
     agent
-        .accept_session([1; 16], generation, lock_required, 0)
+        .accept_session([1; 16], generation, lock_required, 30_000, 0)
         .unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
 }
@@ -289,7 +289,8 @@ fn disconnect_drops_unconfirmed_and_recovery_never_replays() {
         )
         .is_err());
 
-    agent.on_recovered(2, 0).unwrap();
+    // Recovery offer carries the same lock_required=true (A-05).
+    agent.on_recovered(2, true, 30_000, 0).unwrap();
     assert_eq!(agent.state(), AgentState::InSession);
     // Fresh handshake verifies before anything executes again.
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
@@ -378,12 +379,18 @@ fn privacy_lock_transitions_and_fail_closed() {
     assert_eq!(lock.state(), PrivacyState::Unlocked);
     assert!(lock.screen().on);
 
-    // Hardware failure while locking: Faulted, error surfaces.
+    // Hardware failure while locking: error surfaces, the start
+    // rolls back (A-04: no session, panel restored, never
+    // claimed locked) and a retry succeeds instead of bricking.
     let mut lock = PrivacyLock::new(MockScreenPower::default());
     lock.screen_mut().fail_next = true;
     assert!(lock.on_session_start(true).is_err());
-    assert_eq!(lock.state(), PrivacyState::Faulted);
-    assert!(!lock.is_locked(), "faulted is never claimed locked");
+    assert!(!lock.is_locked(), "failed engage is never claimed locked");
+    assert!(!lock.session_active());
+    assert!(lock.screen().on);
+    lock.on_session_start(true).unwrap();
+    assert_eq!(lock.state(), PrivacyState::Locked);
+    lock.on_session_end().unwrap();
 }
 
 #[test]
@@ -633,7 +640,7 @@ fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
 
     // New operations and new sessions stop immediately while Closing.
     assert!(agent.pump_frame(0).is_err());
-    assert!(agent.accept_session([2; 16], 2, false, 0).is_err());
+    assert!(agent.accept_session([2; 16], 2, false, 30_000, 0).is_err());
 
     // Retry completes only the failed items; file cancel (Done)
     // does not repeat, input release is re-attempted exactly once.

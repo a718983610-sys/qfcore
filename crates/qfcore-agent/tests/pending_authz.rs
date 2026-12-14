@@ -196,6 +196,7 @@ impl Peer {
         w.u64(1);
         w.capabilities(CAPS);
         w.bool(false);
+        w.u64(30_000);
         self.control_send
             .send_qfct(w.finish())
             .await

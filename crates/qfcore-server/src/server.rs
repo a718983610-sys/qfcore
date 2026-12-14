@@ -496,6 +496,22 @@ impl Shared {
         }
     }
 
+    /// Remaining lease for a session in ms (A-06): the offer
+    /// carries this so the agent seeds its single deadline from
+    /// the server's clock instead of minting a fresh full lease
+    /// at acceptance/handshake/recovery. `None` when the session
+    /// is gone or its lease already expired — the caller must
+    /// not offer/renew it back to life.
+    fn lease_remaining_ms(&self, session_id: [u8; 16]) -> Option<u64> {
+        let inner = self.inner.lock().expect("state mutex");
+        let session = inner.sessions.get(&session_id)?;
+        let remaining = session
+            .lease_deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        (remaining > 0).then_some(remaining)
+    }
+
     /// Terminal close decision: overrides a recoverable parking
     /// decision already taken (clean close racing transport-loss
     /// detection must release, never park until lease expiry).
@@ -1264,6 +1280,10 @@ async fn handle_agent(
                     break;
                 };
                 let Ok(generation) = reader.u64() else { break };
+                // Renewal sequence (A-06): echoed in the OK so
+                // the agent can bind the confirmation to its
+                // outstanding request.
+                let Ok(seq) = reader.u64() else { break };
                 if reader.finish().is_err() {
                     break;
                 }
@@ -1284,6 +1304,10 @@ async fn handle_agent(
                         if session.device_id == device_id
                             && session.generation == generation
                             && session.phase == SessionPhase::Active
+                            // An expired lease is never renewed
+                            // back to life (A-06); the agent's
+                            // own deadline stops it too.
+                            && Instant::now() < session.lease_deadline
                         {
                             session.lease_deadline = Instant::now() + shared.lease_duration;
                             Some(shared.lease_duration)
@@ -1298,6 +1322,8 @@ async fn handle_agent(
                     Some(lease) => {
                         let mut w = Writer::new(msg::LEASE_RENEW_OK);
                         w.fixed(&session_id);
+                        w.u64(generation);
+                        w.u64(seq);
                         w.u64(lease.as_millis() as u64);
                         if send_qfct(&conn.control_send, w.finish()).await.is_err() {
                             break;
@@ -1818,6 +1844,9 @@ async fn open_session(
     w.u64(1);
     w.capabilities(&granted);
     w.bool(shared.require_privacy_lock);
+    // Remaining server lease (A-06); 0 = already expired, the
+    // agent refuses the offer instead of minting a fresh lease.
+    w.u64(shared.lease_remaining_ms(session_id).unwrap_or(0));
     if send_qfct(&agent_conn.control_send, w.finish())
         .await
         .is_err()
@@ -2119,6 +2148,7 @@ async fn recover_session(
     w.u64(generation);
     w.capabilities(&granted);
     w.bool(shared.require_privacy_lock);
+    w.u64(shared.lease_remaining_ms(session_id).unwrap_or(0));
     if send_qfct(&agent_conn.control_send, w.finish())
         .await
         .is_err()
