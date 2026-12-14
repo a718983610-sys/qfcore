@@ -150,6 +150,15 @@ agent 控制通道终局断开连接，桌面/输入/文件通道终局结束会
 OPEN_REQ/RECOVER_REQ/HEARTBEAT/OFFER_RESPONSE 终局断开连接；
 语义拒绝仍以 ERROR 帧回复、会话继续。
 
+## 握手层 `INTERNAL_ERROR`（蜘蛛网 D-06，2026-12-14）
+
+握手本地内部失败以 `INTERNAL_ERROR` 表示：上线形态为 proto
+`error_code=UNSPECIFIED` + detail 前缀 `INTERNAL_ERROR: `，接收方
+还原为该码。此前它已上线却未进产品目录与 retryable 登记表，现已
+补登：目录 `PRODUCT_EXTENSION_ERROR_CODES` 含之，
+`wire_error_retryable("INTERNAL_ERROR") = Some(false)`（内部失败
+盲重试无意义）。裸 UNSPECIFIED 无此前缀仍收容为 `POLICY_DENIED`。
+
 ## 未决登记
 
 - 中继架构维持开发候选（P0-06），本表不追认终止式中继合同。

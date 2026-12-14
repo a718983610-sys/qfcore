@@ -401,6 +401,11 @@ pub const PRODUCT_EXTENSION_ERROR_CODES: &[&str] = &[
     "CONFIG_INVALID",
     "ACCOUNT_AUTHORITY_UNPROVISIONED",
     "ACCOUNT_SESSION_INVALID",
+    // Handshake carrier for local internal failures: sent as proto
+    // UNSPECIFIED + "INTERNAL_ERROR: <detail>" and reconstructed by
+    // the receiver (spider audit D-06: it was on the wire but
+    // missing from the catalog and retryability registry).
+    "INTERNAL_ERROR",
 ];
 
 /// Every stable error code product code should handle: frozen §8
@@ -967,7 +972,13 @@ mod tests {
         assert!(codes.contains(&"ACCOUNT_AUTHORITY_UNPROVISIONED"));
         // B-02: server matchmaking codes are registered, not
         // collapsed into POLICY_DENIED by receivers.
-        for code in ["TIMEOUT", "TRANSPORT", "CONFIG", "SESSION_CLOSED"] {
+        for code in [
+            "TIMEOUT",
+            "TRANSPORT",
+            "CONFIG",
+            "SESSION_CLOSED",
+            "INTERNAL_ERROR",
+        ] {
             assert!(codes.contains(&code), "{code} must be catalogued");
         }
         // B-03: every catalogued code has exactly one retryability

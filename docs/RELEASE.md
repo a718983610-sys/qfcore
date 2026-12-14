@@ -1,6 +1,19 @@
 # QFCore 发布工程登记（P1-05 / P1-16 / 复审第十章 10.5）
 
-状态：开发候选发布工程已接线；正式发布资格未通过。生产替换与同步发布仍为 NO-GO。
+状态：开发候选发布工程库内实现完成；正式发布资格未通过。生产替换与
+同步发布仍为 NO-GO。
+
+## 接线现状（勿高估，蜘蛛网 D-09，2026-12-14）
+
+- `BuildManifest` / `ReleaseVerifier` / `verify_release_bundle` /
+  `ReleaseManager` / `migrate_config_*` / `cleanup_manifest` 目前
+  **库外零引用**：三个二进制与 CI 均未调用它们，安装/升级/回退/
+  配置迁移/卸载清理只有库内实现与单元测试，未接进任何实际发布或
+  安装路径。
+- CI 实际在用的只有 `scripts/artifact_manifest.py`（Linux Release
+  与 Windows job 生成 `artifact-manifest.txt`），且测试计数未注入、
+  为显式 not_run（见 §6）。「发布工程已接线」只指这条清单生成，
+  不指签名验证、事务安装或回退已在真实发布中运行。
 
 ## 1. 正式产物身份链
 

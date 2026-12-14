@@ -595,7 +595,8 @@ pub fn wire_error_retryable(code: &str) -> Option<bool> {
         | "CONFIG_INVALID"
         | "ACCOUNT_AUTHORITY_UNPROVISIONED"
         | "ACCOUNT_SESSION_INVALID"
-        | "ERROR_CODE_UNSPECIFIED" => Some(false),
+        | "ERROR_CODE_UNSPECIFIED"
+        | "INTERNAL_ERROR" => Some(false),
         _ => None,
     }
 }
