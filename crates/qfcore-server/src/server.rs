@@ -12,13 +12,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use p256::ecdsa::VerifyingKey as P256VerifyingKey;
+use qfcore_protocol::budget::{BudgetCounters, OverBudget};
 use qfcore_protocol::credential::{
     verify_issued_authorization, IssuedAuthorization, SingleUseCredential, SingleUseRegistry,
     CONNECT_CREDENTIAL_MAX_MS,
@@ -28,6 +29,7 @@ use qfcore_protocol::diag::{
 };
 use qfcore_protocol::display_compat::DisplayInfo;
 use qfcore_protocol::handshake::{now_unix_ms, random_challenge};
+use qfcore_protocol::ratelimit::{RateLimitDecision, RateLimitStore};
 use qfcore_protocol::signature::{
     device_kid_from_uncompressed_point, verify_device_proof, AuthorizationPayloadV1,
     DeviceProofPayloadV1, DeviceProofPurpose,
@@ -193,6 +195,10 @@ pub struct ServerConfig {
     pub session_max_duration: Duration,
     /// Aggregate per-session relay cap, bytes/sec; 0 = unlimited.
     pub session_bandwidth_bytes_per_sec: u64,
+    /// Aggregate relay cap across ALL sessions, bytes/sec
+    /// (C-13); 0 = unlimited (operator opt-out only). Default
+    /// `budget::DEFAULT_GLOBAL_BANDWIDTH_BYTES_PER_SEC`.
+    pub global_bandwidth_bytes_per_sec: u64,
     pub quic_idle_timeout: Duration,
     /// Require the agent to engage its privacy lock for sessions.
     pub require_privacy_lock: bool,
@@ -235,6 +241,8 @@ impl ServerConfig {
             channel_timeout: Duration::from_secs(15),
             session_max_duration: Duration::from_secs(8 * 60 * 60),
             session_bandwidth_bytes_per_sec: 25_000_000,
+            global_bandwidth_bytes_per_sec:
+                qfcore_protocol::budget::DEFAULT_GLOBAL_BANDWIDTH_BYTES_PER_SEC,
             quic_idle_timeout: qfcore_transport::DEFAULT_MAX_IDLE_TIMEOUT,
             require_privacy_lock: false,
             state_path: None,
@@ -377,6 +385,11 @@ struct Inner {
     revoked_devices: HashSet<String>,
     revoked_accounts: HashSet<String>,
     next_conn_id: u64,
+    /// Monotonic snapshot sequence for persist coalescing
+    /// (C-12): assigned under the inner lock, so sequence order
+    /// is state order and a later snapshot includes every
+    /// earlier change.
+    persist_seq: u64,
 }
 
 struct Shared {
@@ -400,6 +413,21 @@ struct Shared {
     /// accepted connection spawns a task, so an unbounded accept
     /// loop is a task/memory exhaustion vector.
     conn_permits: Arc<Semaphore>,
+    /// Live connections per source IP (C-06 per-IP share).
+    /// Entries are removed at zero (RAII guard), so the map
+    /// cannot grow with historical IPs (C-14).
+    ip_connections: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    /// Registration failure rate limits (C-06: the Q-1 store was
+    /// previously model-only with zero production references).
+    rate_limits: Mutex<RateLimitStore>,
+    /// Budget-pressure counters (C-09: previously unwired).
+    budget_counters: BudgetCounters,
+    /// Global aggregate relay bucket (C-13).
+    global_bucket: Arc<TokenBucket>,
+    /// Serializes state-file writes and records the newest
+    /// persisted snapshot sequence (C-12). Held only across
+    /// file IO, never together with the inner lock.
+    persist_gate: Mutex<u64>,
     metrics: Metrics,
     started: Instant,
 }
@@ -409,7 +437,7 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = qfcore_protocol::budget::MAX_CONCU
 
 /// Max registered devices held (P1-11); re-registration of a
 /// known device id is always allowed.
-pub const MAX_REGISTERED_DEVICES: usize = 100_000;
+pub const MAX_REGISTERED_DEVICES: usize = qfcore_protocol::budget::MAX_REGISTERED_DEVICES;
 
 impl Shared {
     fn log(&self, event: &str, detail: &str) {
@@ -444,13 +472,13 @@ impl Shared {
         out
     }
 
-    /// Snapshot durable state from `inner` and persist it if a
-    /// state path is configured. Callers hold no lock across IO
-    /// beyond this snapshot.
-    fn persist(&self, inner: &Inner) -> Result<()> {
-        let Some(path) = &self.state_path else {
-            return Ok(());
-        };
+    /// Snapshot durable state from `inner` (caller holds the
+    /// inner lock; this only clones). Returns the snapshot and
+    /// its sequence, or `None` when no state path is configured.
+    fn snapshot_state(&self, inner: &mut Inner) -> Option<(u64, StoredState)> {
+        self.state_path.as_ref()?;
+        inner.persist_seq += 1;
+        let seq = inner.persist_seq;
         let state = StoredState {
             devices: inner
                 .devices
@@ -472,7 +500,30 @@ impl Shared {
             revoked_devices: inner.revoked_devices.clone(),
             revoked_accounts: inner.revoked_accounts.clone(),
         };
-        store::save(path, &state)
+        Some((seq, state))
+    }
+
+    /// Persist a snapshot WITHOUT holding the inner lock (C-12:
+    /// previously the full-state clone + write + fsync ran under
+    /// the global state mutex, stalling every session operation
+    /// for the duration of disk IO, and concurrent saves shared
+    /// one pid-named temp file). Writes are serialized by
+    /// `persist_gate`; a snapshot older than the newest already
+    /// persisted is skipped, because sequence order is state
+    /// order (assigned under the inner lock), so the newer
+    /// snapshot already includes this change — bursts coalesce
+    /// into the latest write instead of queueing full rewrites.
+    fn persist_snapshot(&self, snapshot: Option<(u64, StoredState)>) -> Result<()> {
+        let (Some(path), Some((seq, state))) = (&self.state_path, snapshot) else {
+            return Ok(());
+        };
+        let mut last = self.persist_gate.lock().expect("persist gate");
+        if seq <= *last {
+            return Ok(());
+        }
+        store::save(path, &state)?;
+        *last = seq;
+        Ok(())
     }
 
     /// Logically close a session (if present). Idempotent: the first
@@ -487,7 +538,7 @@ impl Shared {
     /// immediately.
     /// Record a session id as Closed forever (bounded FIFO).
     fn tombstone(inner: &mut Inner, session_id: [u8; 16]) {
-        const MAX_TOMBSTONES: usize = 4096;
+        const MAX_TOMBSTONES: usize = qfcore_protocol::budget::MAX_CLOSED_SESSION_TOMBSTONES;
         if !inner.closed_sessions.contains(&session_id) {
             inner.closed_sessions.push_back(session_id);
             while inner.closed_sessions.len() > MAX_TOMBSTONES {
@@ -783,6 +834,44 @@ impl Shared {
     }
 }
 
+/// RAII per-IP connection share (C-06): increments the live
+/// count for one source IP on creation, decrements on drop and
+/// removes the entry at zero so the map holds only live IPs
+/// (C-14: no historical-IP growth).
+struct IpConnectionGuard {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl IpConnectionGuard {
+    /// Claim one share; `None` when this IP already holds
+    /// `budget::MAX_CONNECTIONS_PER_IP` live connections.
+    fn claim(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
+        let mut map = counts.lock().expect("ip counts mutex");
+        let entry = map.entry(ip).or_insert(0);
+        if *entry >= qfcore_protocol::budget::MAX_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *entry += 1;
+        Some(Self {
+            counts: Arc::clone(counts),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().expect("ip counts mutex");
+        if let Some(entry) = map.get_mut(&self.ip) {
+            *entry -= 1;
+            if *entry == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// A running server. Dropping the handle does not stop the server;
 /// call [`ServerHandle::shutdown`].
 #[derive(Clone)]
@@ -800,6 +889,23 @@ impl ServerHandle {
     /// All registered devices (operator view, unfiltered).
     pub fn list_devices(&self) -> Vec<DeviceInfo> {
         self.shared.list_devices(None)
+    }
+
+    /// Budget-pressure counters (C-09): refused-new /
+    /// dropped-oldest / dropped-incoming / throttled.
+    pub fn budget_counters(&self) -> [u64; 4] {
+        self.shared.budget_counters.snapshot()
+    }
+
+    /// Live connections currently charged to source IPs (C-06
+    /// gauge; returns to zero when all connections close).
+    pub fn ip_connection_count(&self) -> usize {
+        self.shared
+            .ip_connections
+            .lock()
+            .expect("ip counts mutex")
+            .values()
+            .sum()
     }
 
     /// P1-13: metric counters snapshot.
@@ -846,23 +952,26 @@ impl ServerHandle {
     /// Revoke a device: refuse future registrations/sessions and tear
     /// down any live session immediately.
     pub fn revoke_device(&self, device_id: &str) {
-        let sessions: Vec<[u8; 16]> = {
+        let (sessions, snapshot): (Vec<[u8; 16]>, _) = {
             let mut inner = self.shared.inner.lock().expect("state mutex");
             inner.revoked_devices.insert(device_id.to_owned());
-            // Persist before teardown: the revocation must survive
-            // restart (P0-10). On IO failure the in-memory
-            // revocation still applies (fail-closed locally) and
-            // the failure is logged, never silently dropped.
-            if let Err(e) = self.shared.persist(&inner) {
-                self.shared.log("revoke_persist_failed", &e.to_string());
-            }
-            inner
+            let snapshot = self.shared.snapshot_state(&mut inner);
+            let sessions = inner
                 .sessions
                 .iter()
                 .filter(|(_, s)| s.device_id == device_id)
                 .map(|(id, _)| *id)
-                .collect()
+                .collect();
+            (sessions, snapshot)
         };
+        // Persist before teardown, without the inner lock (C-12):
+        // the revocation must survive restart (P0-10). On IO
+        // failure the in-memory revocation still applies
+        // (fail-closed locally) and the failure is logged, never
+        // silently dropped.
+        if let Err(e) = self.shared.persist_snapshot(snapshot) {
+            self.shared.log("revoke_persist_failed", &e.to_string());
+        }
         for id in sessions {
             self.shared.teardown_session(id, "device_revoked");
         }
@@ -872,19 +981,21 @@ impl ServerHandle {
     /// Revoke an account: refuse future sessions and tear down its
     /// live sessions immediately.
     pub fn revoke_account(&self, account_id: &str) {
-        let sessions: Vec<[u8; 16]> = {
+        let (sessions, snapshot): (Vec<[u8; 16]>, _) = {
             let mut inner = self.shared.inner.lock().expect("state mutex");
             inner.revoked_accounts.insert(account_id.to_owned());
-            if let Err(e) = self.shared.persist(&inner) {
-                self.shared.log("revoke_persist_failed", &e.to_string());
-            }
-            inner
+            let snapshot = self.shared.snapshot_state(&mut inner);
+            let sessions = inner
                 .sessions
                 .iter()
                 .filter(|(_, s)| s.account_id == account_id)
                 .map(|(id, _)| *id)
-                .collect()
+                .collect();
+            (sessions, snapshot)
         };
+        if let Err(e) = self.shared.persist_snapshot(snapshot) {
+            self.shared.log("revoke_persist_failed", &e.to_string());
+        }
         for id in sessions {
             self.shared.teardown_session(id, "account_revoked");
         }
@@ -911,11 +1022,12 @@ impl ServerHandle {
         let shared = Arc::clone(&self.shared);
         let Ok(permit) = Arc::clone(&shared.conn_permits).try_acquire_owned() else {
             // At capacity: drop unserved (P1-11 bound).
+            shared.budget_counters.record(OverBudget::RefuseNew);
             return;
         };
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_session(session, shared).await;
+            let _ = handle_session(session, shared, None).await;
         });
     }
 
@@ -1007,6 +1119,14 @@ impl Server {
             lease_renewal_enabled: config.lease_renewal_enabled,
             verbose_logs: config.verbose_logs,
             conn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            ip_connections: Arc::new(Mutex::new(HashMap::new())),
+            rate_limits: Mutex::new(RateLimitStore::new()),
+            budget_counters: BudgetCounters::default(),
+            global_bucket: Arc::new(TokenBucket::new_global(
+                (config.global_bandwidth_bytes_per_sec > 0)
+                    .then_some(config.global_bandwidth_bytes_per_sec),
+            )),
+            persist_gate: Mutex::new(0),
             metrics: Metrics::new(),
             started: Instant::now(),
         }))
@@ -1075,11 +1195,23 @@ impl Server {
                 // At capacity the connection is refused (dropped)
                 // rather than queued without bound.
                 let Ok(permit) = Arc::clone(&shared.conn_permits).try_acquire_owned() else {
+                    shared.budget_counters.record(OverBudget::RefuseNew);
+                    connecting.refuse();
+                    continue;
+                };
+                // C-06: per-IP share, claimed before the handshake
+                // so half-open floods from one source are bounded
+                // too. The guard lives for the connection task.
+                let source_ip = connecting.remote_address().ip();
+                let Some(ip_guard) = IpConnectionGuard::claim(&shared.ip_connections, source_ip)
+                else {
+                    shared.budget_counters.record(OverBudget::RefuseNew);
                     connecting.refuse();
                     continue;
                 };
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _ip_guard = ip_guard;
                     let Ok(conn) = connecting
                         .establish(qfcore_transport::DEFAULT_HANDSHAKE_TIMEOUT)
                         .await
@@ -1087,7 +1219,7 @@ impl Server {
                         return;
                     };
                     if let Ok(session) = Session::accept(conn, SessionConfig::default()).await {
-                        let _ = handle_session(session, shared).await;
+                        let _ = handle_session(session, shared, Some(source_ip)).await;
                     }
                 });
             }
@@ -1158,7 +1290,11 @@ fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
     ))
 }
 
-async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
+async fn handle_session(
+    session: Session,
+    shared: Arc<Shared>,
+    source_ip: Option<IpAddr>,
+) -> Result<()> {
     shared.metrics.inc_connections();
     let (conn, mut control_recv) = conn_state(&session)
         .ok_or_else(|| ServerError::protocol("channel receivers already taken"))?;
@@ -1170,7 +1306,9 @@ async fn handle_session(session: Session, shared: Arc<Shared>) -> Result<()> {
     };
     let (kind, reader) = Reader::new(&first.payload)?;
     match kind {
-        msg::REGISTER_REQ => handle_agent(session, conn, control_recv, reader, shared).await,
+        msg::REGISTER_REQ => {
+            handle_agent(session, conn, control_recv, reader, shared, source_ip).await
+        }
         msg::AUTH_REQ => handle_controller(session, conn, control_recv, reader, shared).await,
         _ => {
             let err =
@@ -1196,8 +1334,9 @@ async fn handle_agent(
     mut control_recv: ChannelReceiver,
     reader: Reader<'_>,
     shared: Arc<Shared>,
+    source_ip: Option<IpAddr>,
 ) -> Result<()> {
-    let registered = register_agent(&conn, &mut control_recv, reader, &shared).await;
+    let registered = register_agent(&conn, &mut control_recv, reader, &shared, source_ip).await;
     let (device_id, conn_id) = match registered {
         Ok(pair) => pair,
         Err(err) => {
@@ -1346,7 +1485,15 @@ async fn register_agent(
     control_recv: &mut ChannelReceiver,
     mut reader: Reader<'_>,
     shared: &Arc<Shared>,
+    source_ip: Option<IpAddr>,
 ) -> Result<(String, u64)> {
+    // Rate-limit source key (C-06): the real peer IP from the
+    // transport, never client-supplied. In-process sessions
+    // share one synthetic source (per-device buckets still
+    // apply; the per-IP bucket then bounds the embedding host).
+    let source = source_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "in-process".to_owned());
     let device_id = reader.str()?;
     let name = reader.str()?;
     let platform = reader.str()?;
@@ -1354,6 +1501,21 @@ async fn register_agent(
     let public_key = reader.bytes()?;
     reader.finish()?;
     validate_label(&device_id, "device_id")?;
+    // C-06: Q-1 registration failure limits, wired in. Cooling
+    // (per-device+source or per-IP) refuses before any challenge
+    // is issued; the refusal shape is uniform whether or not
+    // the device id exists.
+    if let RateLimitDecision::Cooling { retry_after_ms } = shared
+        .rate_limits
+        .lock()
+        .expect("rate limit mutex")
+        .check_device_registration(&device_id, &source, now_unix_ms())
+    {
+        shared.budget_counters.record(OverBudget::RefuseNew);
+        return Err(ServerError::RegistrationDenied(format!(
+            "registration rate limited; retry after {retry_after_ms} ms"
+        )));
+    }
     validate_label(&name, "name")?;
     validate_label(&platform, "platform")?;
     if capabilities.is_empty()
@@ -1379,6 +1541,12 @@ async fn register_agent(
         }
         if let Some(existing) = inner.devices.get(&device_id) {
             if existing.kid != kid {
+                drop(inner);
+                shared
+                    .rate_limits
+                    .lock()
+                    .expect("rate limit mutex")
+                    .record_device_registration_failure(&device_id, &source, now_unix_ms());
                 return Err(ServerError::RegistrationDenied(
                     "device id is bound to a different device key".into(),
                 ));
@@ -1394,7 +1562,7 @@ async fn register_agent(
     // Single-use registration challenge (60 s), existing device-proof
     // path: purpose=registration, generation=0.
     let nonce = random_challenge().map_err(|e| ServerError::Protocol {
-        code: "ERROR_CODE_UNSPECIFIED",
+        code: "INTERNAL_ERROR",
         detail: format!("secure random unavailable: {e}"),
     })?;
     let issued_at = now_unix_ms();
@@ -1431,10 +1599,16 @@ async fn register_agent(
         generation: 0,
         kid,
     };
-    verify_device_proof(&proof, &payload, &verifying_key)
-        .map_err(|e| ServerError::RegistrationDenied(e.reason().into()))?;
+    if let Err(e) = verify_device_proof(&proof, &payload, &verifying_key) {
+        shared
+            .rate_limits
+            .lock()
+            .expect("rate limit mutex")
+            .record_device_registration_failure(&device_id, &source, now_unix_ms());
+        return Err(ServerError::RegistrationDenied(e.reason().into()));
+    }
 
-    let conn_id = {
+    let (conn_id, previous, snapshot) = {
         let mut inner = shared.inner.lock().expect("state mutex");
         inner.next_conn_id += 1;
         let conn_id = inner.next_conn_id;
@@ -1450,7 +1624,7 @@ async fn register_agent(
                 "device registry at capacity".into(),
             ));
         }
-        let previous = inner.devices.remove(&device_id);
+        let mut previous = inner.devices.remove(&device_id);
         inner.devices.insert(
             device_id.clone(),
             DeviceRecord {
@@ -1466,18 +1640,33 @@ async fn register_agent(
                 busy_session: None,
             },
         );
-        // Persist the device/key binding before acknowledging:
-        // a restart must not forget which key owns this device id
-        // (P0-02). Failure rolls the registration back.
-        if let Err(e) = shared.persist(&inner) {
+        let snapshot = shared.snapshot_state(&mut inner);
+        (conn_id, previous.take(), snapshot)
+    };
+    // Persist the device/key binding before acknowledging, but
+    // without holding the inner lock across disk IO (C-12): a
+    // restart must not forget which key owns this device id
+    // (P0-02). Failure rolls the registration back, unless a
+    // newer registration already replaced this record.
+    if let Err(e) = shared.persist_snapshot(snapshot) {
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if inner
+            .devices
+            .get(&device_id)
+            .is_some_and(|d| d.conn_id == conn_id)
+        {
             inner.devices.remove(&device_id);
             if let Some(previous) = previous {
                 inner.devices.insert(device_id.clone(), previous);
             }
-            return Err(e);
         }
-        conn_id
-    };
+        return Err(e);
+    }
+    shared
+        .rate_limits
+        .lock()
+        .expect("rate limit mutex")
+        .record_device_registration_success(&device_id, &source);
     let mut w = Writer::new(msg::REGISTER_OK);
     w.str(&device_id);
     send_qfct(&conn.control_send, w.finish()).await?;
@@ -2243,9 +2432,10 @@ fn spawn_relay_supervisor(
     cancel_rx: watch::Receiver<Option<String>>,
 ) {
     tokio::spawn(async move {
-        let bucket = Arc::new(TokenBucket::new(
-            (shared.bandwidth > 0).then_some(shared.bandwidth),
-        ));
+        let bucket = Arc::new(
+            TokenBucket::new((shared.bandwidth > 0).then_some(shared.bandwidth))
+                .with_parent(Arc::clone(&shared.global_bucket)),
+        );
         let relay_mode = shared.relay_mode;
         let mut tasks = tokio::task::JoinSet::new();
         // Relay tasks report (side, index, receiver) back for return.
@@ -2743,5 +2933,121 @@ mod tests {
         assert_eq!(handle.active_sessions(), 0, "released at once");
         assert!(!handle.list_devices()[0].busy);
         handle.shutdown();
+    }
+
+    #[test]
+    fn per_ip_connection_share_caps_and_cleans_up_c06_c14() {
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        // Churn: 10k claim/drop cycles leave no residue.
+        for _ in 0..10_000 {
+            let guard = IpConnectionGuard::claim(&counts, ip).expect("claim");
+            drop(guard);
+        }
+        assert!(counts.lock().unwrap().is_empty(), "historical IPs retained");
+        // Cap: MAX shares held, next refused; another IP unaffected.
+        let held: Vec<_> = (0..qfcore_protocol::budget::MAX_CONNECTIONS_PER_IP)
+            .map(|_| IpConnectionGuard::claim(&counts, ip).expect("within cap"))
+            .collect();
+        assert!(IpConnectionGuard::claim(&counts, ip).is_none(), "over cap");
+        assert!(IpConnectionGuard::claim(&counts, other).is_some());
+        drop(held);
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registration_failures_cool_down_and_refuse_c06() {
+        // Behavioural: 5 bad-proof registrations (Q-1 rule) from
+        // one source, then the 6th is refused before a challenge
+        // is issued, and the refusal is counted (C-09).
+        let handle = test_handle(0);
+        let public_key = qfcore_protocol::signature::test_device_public_key_bytes();
+        async fn attempt(handle: &ServerHandle, public_key: &[u8]) -> (u8, String) {
+            let (client, server_side) = Session::pair_memory(SessionConfig::default());
+            handle.serve_session(server_side);
+            let mut w = Writer::new(msg::REGISTER_REQ);
+            w.str("dev-rl");
+            w.str("name");
+            w.str("linux");
+            w.capabilities(&[Capability::ViewDesktop]);
+            w.bytes(public_key);
+            client
+                .sender(ChannelKind::Control)
+                .send_qfct(w.finish())
+                .await
+                .unwrap();
+            let mut recv = client.take_receiver(ChannelKind::Control).unwrap();
+            let message = tokio::time::timeout(Duration::from_secs(5), recv.recv())
+                .await
+                .expect("reply in time")
+                .unwrap()
+                .expect("reply message");
+            let (kind, mut reader) = Reader::new(&message.payload).unwrap();
+            if kind == msg::REGISTER_CHALLENGE {
+                // Answer with a garbage proof: a counted failure.
+                let mut w = Writer::new(msg::REGISTER_PROOF);
+                w.bytes(&[0u8; 64]);
+                client
+                    .sender(ChannelKind::Control)
+                    .send_qfct(w.finish())
+                    .await
+                    .unwrap();
+                let message = tokio::time::timeout(Duration::from_secs(5), recv.recv())
+                    .await
+                    .expect("error reply in time")
+                    .unwrap()
+                    .expect("error message");
+                let (kind, mut reader) = Reader::new(&message.payload).unwrap();
+                let (code, detail, _) = wire::read_error(&mut reader).unwrap();
+                return (kind, format!("{code}: {detail}"));
+            }
+            let (code, detail, _) = wire::read_error(&mut reader).unwrap();
+            (kind, format!("{code}: {detail}"))
+        }
+        for i in 0..5 {
+            let (kind, detail) = attempt(&handle, &public_key).await;
+            assert_eq!(kind, msg::ERROR, "attempt {i}: {detail}");
+            assert!(!detail.contains("rate limited"), "attempt {i}: {detail}");
+        }
+        let (kind, detail) = attempt(&handle, &public_key).await;
+        assert_eq!(kind, msg::ERROR);
+        assert!(detail.contains("rate limited"), "6th not cooled: {detail}");
+        assert!(handle.budget_counters()[0] >= 1, "refusal not counted");
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn persist_snapshots_coalesce_and_never_regress_c12() {
+        let dir = std::env::temp_dir().join(format!("qfcore-persist-c12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.txt");
+        let mut authorizer = AllowlistAuthorizer::new();
+        authorizer.allow("alice", "dev-1", &[Capability::ViewDesktop]);
+        let mut config = ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            TestTls::generate().expect("test tls"),
+            SigningKey::from_bytes(&[7u8; 32]),
+            Arc::new(authorizer),
+        );
+        config.state_path = Some(path.clone());
+        let handle = Server::start_detached(config).expect("detached server");
+        handle.revoke_device("dev-gone");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("revoked-device dev-gone"), "{text}");
+        // A stale (older-sequence) snapshot must not overwrite
+        // the newer persisted state.
+        handle
+            .shared
+            .persist_snapshot(Some((0, StoredState::default())))
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("revoked-device dev-gone"),
+            "regressed: {text}"
+        );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

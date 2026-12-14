@@ -268,6 +268,9 @@ struct UploadState {
     binding: TransferBinding,
     bitmap: ConfirmedBitmap,
     receiver: FileReceiver,
+    /// Declared file length, charged to the aggregate in-flight
+    /// budget (C-10) for the transfer's whole lifetime.
+    declared_len: u64,
 }
 
 /// Tombstones are bounded; eviction only forgets very old
@@ -384,6 +387,31 @@ impl<P: PathPolicy> FileService<P> {
         self.terminate_uploads();
     }
 
+    /// Aggregate declared bytes of live transfers (C-10).
+    fn inflight_declared_bytes(&self) -> u64 {
+        self.downloads
+            .values()
+            .map(|d| d.manifest.file_len)
+            .chain(self.uploads.values().map(|u| u.declared_len))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Refuse a new transfer whose declared length would push
+    /// aggregate in-flight declared bytes over budget (C-10:
+    /// 64 concurrent x 32 GiB declared state / sparse temp files
+    /// was the amplification). Resume of an existing upload is
+    /// not charged twice (callers check only for new transfers).
+    fn check_inflight_budget(&self, declared_len: u64) -> AgentResult<()> {
+        if self.inflight_declared_bytes().saturating_add(declared_len)
+            > qfcore_protocol::budget::MAX_INFLIGHT_TRANSFER_BYTES
+        {
+            return Err(AgentError::File(FileFailure::Resource(
+                "aggregate in-flight transfer bytes over budget".into(),
+            )));
+        }
+        Ok(())
+    }
+
     fn require_context(&self, access: PathAccess) -> AgentResult<TransferContext> {
         let context = self.context.clone().ok_or_else(|| {
             AgentError::File(FileFailure::Policy(
@@ -471,8 +499,22 @@ impl<P: PathPolicy> FileService<P> {
             )));
         }
         let mut entries = Vec::new();
+        let mut name_bytes: usize = 0;
         for entry in std::fs::read_dir(&list_path)? {
             let entry = entry?;
+            // C-11: listing was unbounded — a directory with
+            // millions of entries built an unbounded Vec and an
+            // over-envelope response. Refuse explicitly (never
+            // silently truncate: the caller must not mistake a
+            // partial listing for the whole directory).
+            name_bytes += entry.file_name().len();
+            if entries.len() >= qfcore_protocol::budget::LIST_DIR_MAX_ENTRIES
+                || name_bytes > qfcore_protocol::budget::LIST_DIR_MAX_NAME_BYTES
+            {
+                return Err(AgentError::File(FileFailure::Resource(
+                    "directory listing exceeds entry/name budget".into(),
+                )));
+            }
             // Never follow symlinks for metadata: an escaping link
             // reports name only, no outside is_dir/len disclosure.
             let link_meta = std::fs::symlink_metadata(entry.path()).ok();
@@ -569,6 +611,7 @@ impl<P: PathPolicy> FileService<P> {
                 "generated transfer id collides with a terminated transfer".into(),
             )));
         }
+        self.check_inflight_budget(manifest.file_len)?;
         let binding = self.binding_for(
             &context,
             PathAccess::Read,
@@ -712,6 +755,8 @@ impl<P: PathPolicy> FileService<P> {
             existing.bitmap = existing.receiver.confirmed().clone();
             return Ok(existing.bitmap.missing());
         }
+        self.check_inflight_budget(manifest.file_len)?;
+        let declared_len = manifest.file_len;
         let receiver = match self.policy.allowlist() {
             Some(allowlist) => FileReceiver::new_authorized(manifest.clone(), &dir, allowlist)?,
             None => FileReceiver::new(manifest.clone(), &dir)?,
@@ -736,6 +781,7 @@ impl<P: PathPolicy> FileService<P> {
                 binding,
                 bitmap,
                 receiver,
+                declared_len,
             },
         );
         Ok(missing)
@@ -765,7 +811,7 @@ impl<P: PathPolicy> FileService<P> {
         let state = self.upload_state_mut(transfer_id)?;
         state.receiver.write_chunk(index, data)?;
         state.bitmap = state.receiver.confirmed().clone();
-        Ok(state.bitmap.missing().len() as u32)
+        Ok(state.bitmap.missing_count())
     }
 
     /// Confirmed-chunk bitmap for resume negotiation.
@@ -867,4 +913,64 @@ pub fn validate_download_resume(
     Ok((0..current.chunk_count())
         .map(|index| bitmap.is_confirmed(index))
         .collect())
+}
+
+#[cfg(test)]
+mod spider_c_tests {
+    use super::*;
+
+    fn service_with_root(root: &PathBuf) -> FileService<AllowlistPathPolicy> {
+        let mut service = FileService::new(
+            AllowlistPathPolicy::new(std::slice::from_ref(root), std::slice::from_ref(root))
+                .unwrap(),
+        );
+        service.set_session_context(TransferContext {
+            account_id: "alice".into(),
+            device_id: "dev-1".into(),
+            session_id: [1u8; 16],
+            generation: 1,
+            can_read: true,
+            can_write: true,
+        });
+        service
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qfcore-files-c-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn list_dir_over_entry_budget_refuses_explicitly_c11() {
+        let root = temp_root("listdir");
+        for i in 0..=qfcore_protocol::budget::LIST_DIR_MAX_ENTRIES {
+            std::fs::write(root.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let service = service_with_root(&root);
+        let err = service.list_dir(".").unwrap_err();
+        assert!(
+            err.to_string().contains("budget"),
+            "expected budget refusal, got {err}"
+        );
+        // A directory inside the budget still lists fully.
+        let small = temp_root("listdir-small");
+        std::fs::write(small.join("a.txt"), b"x").unwrap();
+        let service = service_with_root(&small);
+        assert_eq!(service.list_dir(".").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&small);
+    }
+
+    #[test]
+    fn inflight_declared_bytes_budget_c10() {
+        let root = temp_root("inflight");
+        let service = service_with_root(&root);
+        let cap = qfcore_protocol::budget::MAX_INFLIGHT_TRANSFER_BYTES;
+        assert!(service.check_inflight_budget(cap).is_ok());
+        assert!(service.check_inflight_budget(cap + 1).is_err());
+        assert!(service.check_inflight_budget(u64::MAX).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

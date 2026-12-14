@@ -1005,6 +1005,19 @@ pub struct DesktopChannel {
     displays_changed: Vec<DisplaySet>,
 }
 
+/// Queue one display-set generation for the consumer, bounded
+/// (C-07): a flooding agent sending DISPLAYS_CHANGED in a loop
+/// previously grew this Vec without bound until the consumer
+/// drained it. Only the newest generations matter (the live set
+/// is already applied), so over-capacity drops the oldest.
+fn push_displays_changed(queue: &mut Vec<DisplaySet>, set: DisplaySet) {
+    const CAP: usize = qfcore_protocol::budget::DISPLAYS_CHANGED_CAPACITY;
+    if queue.len() >= CAP {
+        queue.drain(..queue.len() + 1 - CAP);
+    }
+    queue.push(set);
+}
+
 /// One demuxed media-channel message.
 enum MediaEvent {
     Desktop(DecodedFrame),
@@ -1099,7 +1112,7 @@ impl DesktopChannel {
                 }
                 *guard = new_set.clone();
                 drop(guard);
-                self.displays_changed.push(new_set);
+                push_displays_changed(&mut self.displays_changed, new_set);
                 return Ok(MediaEvent::Pending);
             }
             msg::AUDIO_FRAME => {
@@ -1421,7 +1434,7 @@ impl InputChannel {
         // Bounded receipt buffer (P1-11): a peer flooding receipts
         // (or a caller never awaiting them) must not grow memory;
         // oldest unconsumed receipts drop first.
-        const RECEIPTS_MAX: usize = 4_096;
+        const RECEIPTS_MAX: usize = qfcore_protocol::budget::CONTROLLER_RECEIPTS_CAPACITY;
         while self.receipts.len() >= RECEIPTS_MAX {
             self.receipts.pop_front();
         }
@@ -1544,7 +1557,7 @@ impl InputChannel {
         // Backpressure (P1-11): unconfirmed batches are never
         // silently dropped (P1-09), so a full pending map refuses
         // new input until receipts arrive or the channel rebuilds.
-        const PENDING_INPUT_MAX: usize = 4_096;
+        const PENDING_INPUT_MAX: usize = qfcore_protocol::budget::CONTROLLER_PENDING_INPUT_CAPACITY;
         if self.pending.len() >= PENDING_INPUT_MAX {
             return Err(ControllerError::InvalidInput(
                 "too many unconfirmed input batches; await receipts".into(),
@@ -2449,5 +2462,29 @@ mod upload_window_tests {
         let expected: Vec<u32> = (0..100).filter(|i| i % 3 == 0).collect();
         assert_eq!(queued, expected);
         assert_eq!(window.confirmed_count(), 100);
+    }
+
+    #[test]
+    fn displays_changed_flood_is_bounded_c07() {
+        // 10k generations from a flooding agent: queue never
+        // exceeds the budget cap and keeps the newest sets.
+        let set = DisplaySet::new(vec![crate::display_compat::DisplayInfo {
+            id: DisplayId(0),
+            origin_x: 0,
+            origin_y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            scale: crate::display_compat::Scale::unity(),
+        }])
+        .unwrap();
+        let mut queue: Vec<DisplaySet> = Vec::new();
+        for _ in 0..10_000 {
+            push_displays_changed(&mut queue, set.clone());
+            assert!(queue.len() <= qfcore_protocol::budget::DISPLAYS_CHANGED_CAPACITY);
+        }
+        assert_eq!(
+            queue.len(),
+            qfcore_protocol::budget::DISPLAYS_CHANGED_CAPACITY
+        );
     }
 }

@@ -793,6 +793,13 @@ impl ConfirmedBitmap {
         self.confirmed_count() == self.total
     }
 
+    /// Number of chunks not yet confirmed, without allocating
+    /// the index list (C-10: `missing().len()` allocated up to
+    /// 4 MiB per received chunk at MAX_CHUNKS).
+    pub fn missing_count(&self) -> u32 {
+        self.total - self.confirmed_count()
+    }
+
     /// Indices of chunks not yet confirmed, in order.
     pub fn missing(&self) -> Vec<u32> {
         (0..self.total).filter(|i| !self.is_confirmed(*i)).collect()
