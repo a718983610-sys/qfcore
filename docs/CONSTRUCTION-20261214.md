@@ -3,14 +3,14 @@
 基线：`feat/k-integration` @ `95be378`。本线：`feat/k-construction-fix`。
 `main`（`f429bf9`）未动。未部署、未碰现役 MeshCentral。
 
-本地工具链与 CI 对齐：Rust 1.100.0。范围：
+本地工具链与 CI 对齐：Rust 1.100.0。第二批改完后的范围：
 
-- 默认：`cargo test --workspace --locked` → **679 passed / 0 failed / 63 ignored**
-- CI：`QFCORE_REQUIRE_UDP=1 cargo test --workspace --locked -- --include-ignored` → **742 passed / 0 failed / 0 ignored**
-- `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 在该树上通过
+- 默认：`cargo test --workspace --locked` → **689 passed / 0 failed / 63 ignored**
+- CI：`QFCORE_REQUIRE_UDP=1 cargo test --workspace --locked -- --include-ignored` → **752 passed / 0 failed / 0 ignored**
+- `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过
 
-63 个 ignored 全部在 CI 范围真跑，计入 742，不把 NOT_RUN 写成 passed。
-679 + 63 = 742。
+63 个 ignored 在 CI 范围全部真跑，计入 752。689 + 63 = 752。
+第一批提交 `bc82159` 的口径是 679 / 742；Linux 测试 job 随后失败，原因和修复写在下面。
 
 ## 本线改了什么
 
@@ -40,33 +40,38 @@
 
 `docs/TRANSPARENT-RELAY.md`、`docs/KERNEL-FINISHED-PRODUCT.md` 的测试口径与租约/注册表/中继现状、`README.md` 状态行、`crates/qfcore-agent/README.md` 里已经不实的「租约未实现 / Windows 从未编译 / 剪贴板音频不在本轮」已改成代码现状。没有把生产资格写成通过。
 
-## 任务书逐项
+## 第二批（同一分支，接在 bc82159 之后）
+
+`bc82159` 的 Linux 测试 job 失败：`quic_transport_loss_recovery` 得到 `SESSION_EXPIRED`。原因是中继把「写向控制端失败」当成被控端挂断，监督任务直接拆会话。`relay_end_is_controller_loss` 把控制端读结束、以及写向控制端失败，都算可恢复的传输丢失。
 
 | 项 | 状态 | 证据 / 原因 |
 |---|---|---|
-| CI 七项 | 本地 fmt+clippy+两套测试已过；远端以 PR CI 为准 | 见上。推送后才有 run 链接 |
-| A-04 隐私锁 engage 失败不砖 | 未做 | 失败可恢复的状态机改动还没在本线验证；不在已改代码里 |
-| A-05 隐私漂移与 lock_required | 未做 | 同上 |
-| A-06 三套租约时钟 | 未做 | 续租仍是 agent `Instant` + authz 毫秒截止 + server `Instant`，没有收成单一时钟源 |
-| A-07 恢复原子性 | 未做 | 没有新的失败不砖证明 |
-| A-08 清理重试台账 | 部分 | 撤销路径会把输入释放写入既有账本；没有新的「失败项可重试」用例覆盖全部清理项 |
-| A-10 SESSION_CLOSED 会话绑定 | 需决定 | 要在冻结帧上加字段才能不误杀新会话。按任务书只登记、不改冻结协议 |
-| A-11 握手任务游离 | 未做 | 握手任务仍由 inbox 关闭来结束，没有新的跨会话隔离测试 |
-| A-13 撤销停子系统 | 已做 | `revoke_authorization` + `authz.rs` |
-| A-14 CONFIRM/ACK 与模式拒绝 | 已做 | `transparent.rs`、controller、agent、`relay.rs` |
-| A-15 server 注册竞态 | 未做 | 未改注册/park 路径 |
-| A-16 controller 泄漏与等待超时 | 未做 | `finish_open` 失败路径未加新的泄漏测试 |
-| A-17 租约到期停止矩阵 | 未做 | 到期仍走 `end_active`；没有逐子系统的新矩阵测试 |
-| A-18~A-26 | 未做 | P2，本线未展开 |
-| B-08~B-18 | 未做 | 错误码家族、恢复幂等、登记表补登未在本线改 |
-| C-06~C-15 | 未做 | 限流接线、预算、list_dir、长稳证据未在本线改 |
-| D-06 错误码目录 | 未做 | 没有逐码对账 |
-| D-09 PRODUCTION-TLS / RELEASE | 未做 | 那两份文档未改，避免没核对就改口径 |
-| D-10 KERNEL / README / agent README | 部分 | 测试数、租约、注册表、中继、agent README 的过时句已改。`LEGACY-MAPPING.md` 未重写 |
-| D-11 PRODUCT-API | 未做 | 未对账 |
-| E-01~E-06 | 需决定 | 真实账号权威、生产 CA、透明默认切换、QFCT 升格、正式签名、AUD-04。不推进生产 |
-| F-01~F-08 | 未做 | 要站长真机。模拟器和 CI 编译不是真机通过 |
-| G | 未做 | 不阻断，本线不做 |
+| CI 七项 | bc82159：Layout、模拟器、gitleaks、Linux Release 已绿；Linux 测试失败（见上）；Windows 测试当时已过，打包进行中。修复后的提交以新的 CI 为准 | run 304 / 305 |
+| A-04 隐私锁 engage 失败不砖 | 已做 | `on_session_start` 失败回滚 `session_active`，面板能开则回到 Unlocked，可重试。`privacy.rs` 三则测试 |
+| A-05 漂移与 lock_required | 已做 | `physical_drift`、`enforce_required_lock`；恢复在改代次之前强制锁。`drift_is_visible_and_required_lock_heals_it`、`recovery_privacy_fault_does_not_commit_generation` |
+| A-06 租约时钟 | 部分 | 同一笔 `project_lease` 同时写授权截止和单调截止；`LEASE_RENEW_OK` 只接受「当前代次上发出的请求」（`lease_ok_binds`）。服务端时钟仍是另一台机器上的 Instant，没有改成跨主机同一时钟（那要协议带时间，未做） |
+| A-07 恢复原子性 | 已做 | 隐私失败发生在 `gate.on_recovered` 之前，代次不提交，同一代次可再试 |
+| A-08 清理台账 | 已做 | 既有 `cleanup_partial_failure_retains_responsibilities_and_retries_only_failed` 覆盖三项：失败保留、重试只补失败项、文件取消不因前面失败而跳过 |
+| A-10 SESSION_CLOSED 绑定 | 需决定 | 冻结帧加字段才能区分新旧会话。未改协议 |
+| A-11 握手任务 | 已做 | `cancel_handshake_task` 在会话结束、传输丢失、恢复替换时 abort，不再 detach 到下一次控制发送端 |
+| A-13 | 已做 | 第一批 |
+| A-14 | 已做 | 第一批 |
+| A-15 注册竞态 | 部分 | 证明往返之后、写入注册表之前再查一次「已在线则拒绝」。接收池和 park 通知没有另改；park 仍走既有 `park_recoverable` |
+| A-16 finish_open 泄漏 | 已做 | 取接收端失败时 `return_receiver` 把已取走的还回去。握手与密钥交换本来就有超时 |
+| A-17 租约到期停子系统 | 已做 | `on_lease_expired` 停音频、文件授权、按键；`lease_expiry_stops_audio_files_and_input` |
+| A-18~A-26 | 未做 | P2。没有在本批逐项改 core API 守卫、墓碑 id、输入序号等 |
+| B-08~B-18 | 未做 | 没有新的错误码家族或恢复幂等改动。不把没对过的码写成已补 |
+| C-06 每 IP 限流 | 未做 | 现有的是全局连接信号量和会话令牌桶，不是按来源 IP 分额 |
+| C-07 displays_changed 有界 | 已做 | `push_bounded` 保留最新 32 份，`display_change_queue_drops_oldest` |
+| C-08~C-10、C-12~C-15 | 未做 | 预算登记、文件放大、persist 锁、带宽、长稳证据未在本批改 |
+| C-11 list_dir 有界 | 已做 | `MAX_LIST_DIR_ENTRIES` = 4096，超出失败关闭。`list_dir_fails_closed_past_the_entry_cap` |
+| D-06 错误码目录 | 未做 | 没有逐码对 `ERROR-CODE-MAPPING.md` |
+| D-09 PRODUCTION-TLS / RELEASE | 已核对、未改写 | 两份文档已经写明无正式 CA、发布 NO-GO、测试未跑不记 passed。没有发现把实验室写成生产资格的句子，所以没有为了“对齐”去改口径 |
+| D-10 | 部分 | KERNEL / README / agent README 已改。`LEGACY-MAPPING.md` 只加了「正式计数不变」的说明，表内对照没有重写 |
+| D-11 PRODUCT-API | 已核对、未改写 | 页首仍写 P0-01 未关、实验室账号权威不冒充生产。没有发现需要改的漂移 |
+| E-01~E-06 | 需决定 | 不推进生产 |
+| F-01~F-08 | 未做 | 要站长真机 |
+| G | 未做 | 不阻断 |
 
 ## 蜘蛛网复查（本线范围内）
 
@@ -78,8 +83,17 @@
 - 透明端到端（内存和 QUIC）在 742 里通过，说明 300 帧桌面明文预算盖住了密钥交换窗口，可靠通道没有被启动期明文误杀。
 - 模式不匹配测试 `transparent_mismatch_fails_closed` 通过：被控端拒绝后控制端失败，没有明文回退。
 
-留下、需决定或未改的：
+第二批又对过：
+
+- 恢复先处理隐私再提交代次。隐私失败时代次仍是旧值，`authorization().generation` 测试锁住这一点。
+- 续租 OK 在代次已经前进、或没有在途请求时不延长租约。
+- 握手任务 abort 与会话结束绑在一起。恢复替换旧任务时先 abort 再装新的。
+- 控制端连接断开时，写向控制端失败不再拆掉可恢复会话。这是 run 304 Linux 测试失败的直接原因。
+- 注册证明的空窗里第二路注册会被拒绝，而不是后写覆盖先写。
+
+留下：
 
 - A-10 冻结帧加会话字段：未改。
-- 文件中断续传测试 `file_upload_interrupted_then_resumed_clean` 用 30 ms 切断，有时上传还没开始（同一 id 变成新传输），有时旧 `FILE_BITMAP` 漏进恢复后的通道。全量 CI 范围那一次它是通过的。试图改成「等确认块再切断」后，稳定复现成 `SEQUENCE_VIOLATION`（旧代次块），不是墓碑上的 `SESSION_EXPIRED`。该改动已撤回，不把失败藏掉。这是恢复代次和文件通道的旧竞态，不是本线新引入的行为；要修需要单独把「断线后的在途文件帧」从新代次里排掉，并加不靠墙钟的回归。
+- 文件中断续传测试 `file_upload_interrupted_then_resumed_clean` 仍用 30 ms 切断。全量那一次它通过了。改成「等确认块再切断」会稳定变成旧代次块的 `SEQUENCE_VIOLATION`，该改动已撤回。断线后的在途文件帧还可能进新代次，没有在本批修掉。
+- B 组错误码和 C 组其余预算没有逐项重做。
 - 正式资格与真机项没有用这次测试结果顶上去。

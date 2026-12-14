@@ -164,11 +164,24 @@ impl TokenBucket {
     }
 }
 
+/// Which relay task ending means the controller connection is
+/// gone (recoverable) rather than the agent hanging up.
+pub fn relay_end_is_controller_loss(side: usize, outcome: RelayOutcome) -> bool {
+    matches!(
+        (side, outcome),
+        (0, RelayOutcome::Closed) | (1, RelayOutcome::SendFailed)
+    )
+}
+
 /// Why [`relay_direction`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayOutcome {
-    /// Channel closed, send failed, or the session cancelled.
+    /// The receive side ended, or the session cancelled. This is
+    /// the peer that was being read from going away.
     Closed,
+    /// `send` failed. The peer being written to is gone; that is
+    /// not the same as the peer being read from hanging up.
+    SendFailed,
     /// Transparent mode saw plaintext it must not forward. The
     /// caller closes the session with an explicit reason; the
     /// bytes are not silently discarded while the session stays up.
@@ -247,7 +260,7 @@ pub async fn relay_direction(
             result = send.send(message.tag, message.payload) => result,
         };
         if send_result.is_err() {
-            break;
+            return (recv, forwarded, RelayOutcome::SendFailed);
         }
         forwarded += bytes;
     }
@@ -354,6 +367,18 @@ mod tests {
         let stats = bucket.stats();
         assert!(stats.bytes[QosClass::File.index()] >= 32 * 1024);
         assert_eq!(stats.waits[QosClass::Priority.index()], 0);
+    }
+
+    #[test]
+    fn controller_loss_is_not_an_agent_hangup() {
+        // Reading the controller ended, or the write toward the
+        // controller failed: recoverable. The agent stopping, or a
+        // write toward the agent failing, is not.
+        assert!(relay_end_is_controller_loss(0, RelayOutcome::Closed));
+        assert!(relay_end_is_controller_loss(1, RelayOutcome::SendFailed));
+        assert!(!relay_end_is_controller_loss(1, RelayOutcome::Closed));
+        assert!(!relay_end_is_controller_loss(0, RelayOutcome::SendFailed));
+        assert!(!relay_end_is_controller_loss(1, RelayOutcome::ModeMismatch));
     }
 
     #[test]

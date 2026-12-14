@@ -11,7 +11,7 @@ use qfcore_agent::capture::MockCaptureBackend;
 use qfcore_agent::codec::DiffRleEncoder;
 use qfcore_agent::files::{AllowlistPathPolicy, FileRequest, FileService, TransferContext};
 use qfcore_agent::input::{InputEvent, KeyCode, MockInputBackend, MouseButton, SequencedInput};
-use qfcore_agent::privacy::{MockScreenPower, PrivacyLock};
+use qfcore_agent::privacy::{MockScreenPower, PrivacyLock, PrivacyState};
 use qfcore_agent::{Agent, AgentConfig, AgentError};
 use qfcore_protocol::Capability;
 
@@ -319,4 +319,74 @@ fn stale_generation_denied_and_recovery_gated() {
         deny_of(agent.on_recovered(2, 30_000)),
         AuthzDeny::LeaseExpired
     );
+}
+
+#[test]
+fn lease_ok_binds_only_the_requesting_generation() {
+    assert!(TestAgent::lease_ok_binds(2, Some(2)));
+    assert!(!TestAgent::lease_ok_binds(2, Some(1)));
+    assert!(!TestAgent::lease_ok_binds(2, None));
+}
+
+#[test]
+fn recovery_privacy_fault_does_not_commit_generation() {
+    let root = temp_root("recover-atomic");
+    let mut agent = make_agent(&root);
+    agent.accept_session([1; 16], 1, true, 0).unwrap();
+    agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
+    assert_eq!(agent.privacy().state(), PrivacyState::Locked);
+    agent.on_transport_lost();
+    agent.privacy_mut().screen_mut().fail_next = true;
+    assert!(agent.on_recovered(2, 0).is_err());
+    assert_eq!(agent.state(), qfcore_agent::AgentState::TransportLost);
+    assert_eq!(agent.authorization().unwrap().generation, 1);
+    // Same recovery retries once the panel can be read again.
+    agent.on_recovered(2, 0).unwrap();
+    assert_eq!(agent.authorization().unwrap().generation, 2);
+    assert_eq!(agent.privacy().state(), PrivacyState::Locked);
+    assert!(!agent.privacy().screen().on);
+}
+
+#[test]
+fn lease_expiry_stops_audio_files_and_input() {
+    let root = temp_root("lease-stop");
+    let mut agent = make_agent(&root);
+    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    let mut caps = ALL_CAPS.to_vec();
+    caps.push(Capability::AudioListen);
+    agent.mark_authorized(caps, 0).unwrap();
+    agent.handle_input(key_input(1, 1), 0).unwrap();
+    agent
+        .files_mut()
+        .handle(FileRequest::Download {
+            path: "a.txt".into(),
+        })
+        .unwrap();
+    agent
+        .start_audio(
+            qfcore_session::wire::AudioConfig {
+                format: qfcore_session::wire::audio_format::PCM_S16LE,
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+    assert!(agent.audio_active());
+    agent.on_lease_expired();
+    assert!(!agent.audio_active());
+    assert_eq!(agent.files_mut().active_transfers(), 0);
+    assert!(agent.input_backend().pressed_keys.is_empty());
+    assert!(agent
+        .files_mut()
+        .handle(FileRequest::Download {
+            path: "a.txt".into(),
+        })
+        .is_err());
+    assert_eq!(
+        deny_of(agent.handle_input(key_input(1, 2), 30_000)),
+        AuthzDeny::LeaseExpired
+    );
+    assert_eq!(deny_of(agent.pump_frame(30_000)), AuthzDeny::LeaseExpired);
 }

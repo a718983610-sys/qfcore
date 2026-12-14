@@ -1862,6 +1862,27 @@ impl Session {
         self.receivers.lock().expect("receivers lock")[kind.index()].take()
     }
 
+    /// Put a receiver back after a failed open that took it and then
+    /// could not take the rest (A-16). An ended receiver is not
+    /// pooled. If the slot is already occupied the receiver is
+    /// returned to the caller.
+    pub fn return_receiver(
+        &self,
+        kind: ChannelKind,
+        receiver: ChannelReceiver,
+    ) -> Result<(), ChannelReceiver> {
+        if receiver.is_ended() {
+            return Err(receiver);
+        }
+        let mut slots = self.receivers.lock().expect("receivers lock");
+        let slot = &mut slots[kind.index()];
+        if slot.is_some() {
+            return Err(receiver);
+        }
+        *slot = Some(receiver);
+        Ok(())
+    }
+
     /// Take the lifecycle event receiver (once). The queue behind it
     /// is bounded; see [`SessionEvent`] for the full-queue policy.
     pub fn take_event_receiver(&self) -> Option<EventReceiver> {
@@ -1994,6 +2015,15 @@ async fn writer_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn returned_receiver_can_be_taken_again() {
+        let (session, _peer) = Session::pair_memory(SessionConfig::default());
+        let recv = session.take_receiver(ChannelKind::Input).unwrap();
+        assert!(session.take_receiver(ChannelKind::Input).is_none());
+        session.return_receiver(ChannelKind::Input, recv).unwrap();
+        assert!(session.take_receiver(ChannelKind::Input).is_some());
+    }
 
     #[test]
     fn codec_roundtrip_and_caps() {

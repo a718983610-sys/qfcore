@@ -280,6 +280,9 @@ const MAX_TOMBSTONES: usize = qfcore_protocol::budget::MAX_TRANSFER_TOMBSTONES;
 /// able to open transfers without bound. Resume of an existing
 /// upload does not count as new.
 pub const MAX_CONCURRENT_TRANSFERS: usize = qfcore_protocol::budget::MAX_CONCURRENT_TRANSFERS;
+/// C-11: one directory listing. Past this the call fails closed
+/// instead of allocating without a bound.
+pub const MAX_LIST_DIR_ENTRIES: usize = 4_096;
 
 pub struct FileService<P: PathPolicy> {
     policy: P,
@@ -472,6 +475,13 @@ impl<P: PathPolicy> FileService<P> {
         }
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(&list_path)? {
+            // C-11: a huge directory must not grow the listing
+            // without bound. Fail closed past the cap.
+            if entries.len() >= MAX_LIST_DIR_ENTRIES {
+                return Err(AgentError::File(FileFailure::Resource(
+                    "directory listing exceeds the entry cap".into(),
+                )));
+            }
             let entry = entry?;
             // Never follow symlinks for metadata: an escaping link
             // reports name only, no outside is_dir/len disclosure.

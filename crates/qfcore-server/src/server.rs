@@ -1450,6 +1450,16 @@ async fn register_agent(
                 "device registry at capacity".into(),
             ));
         }
+        // Re-check under the lock (A-15). The pre-challenge check
+        // released the mutex for the proof round-trip, so a second
+        // registration of the same device can have landed.
+        if let Some(existing) = inner.devices.get(&device_id) {
+            if existing.conn.is_some() && existing.last_seen.elapsed() < shared.heartbeat_timeout {
+                return Err(ServerError::RegistrationDenied(
+                    "device is already registered and online".into(),
+                ));
+            }
+        }
         let previous = inner.devices.remove(&device_id);
         inner.devices.insert(
             device_id.clone(),
@@ -2300,17 +2310,24 @@ fn spawn_relay_supervisor(
                 // mode mismatch is never recoverable: the session is
                 // closed with that reason so both ends see it,
                 // instead of the relay swallowing the bytes.
-                let mut controller_side = false;
+                let mut controller_gone = false;
                 let mut mode_mismatch = false;
                 if let Some(Ok((side, index, recv, outcome))) = joined {
-                    controller_side = side == 0;
+                    // side 0 reads the controller and writes to the
+                    // agent; side 1 is the reverse. A failed send
+                    // toward the controller means the controller
+                    // connection died (recoverable transport loss).
+                    // Treating that as "the agent hung up" tombstones
+                    // the session and recovery returns SESSION_EXPIRED
+                    // (CI quic_transport_loss_recovery).
+                    controller_gone = crate::relay::relay_end_is_controller_loss(side, outcome);
                     mode_mismatch = outcome == RelayOutcome::ModeMismatch;
                     tasks.spawn(async move { (side, index, recv, outcome) });
                 }
                 if mode_mismatch {
                     shared.teardown_session(session_id, "relay_mode_mismatch");
                     "relay_mode_mismatch".to_owned()
-                } else if controller_side {
+                } else if controller_gone {
                     shared.transport_lost_session(session_id);
                     "controller_transport_lost".to_owned()
                 } else {
