@@ -131,11 +131,13 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
 - **控制面 wire schema**：QFCT v1 未入 proto，待 schema 线冻结。
 - **剪贴板（P1-06 已整改）**：QFCT 37–40 走文件通道（集成顺延：33–35 恢复、36 媒体分块），读写独立
   能力（`clipboard.read`/`clipboard.write` 分别授予、分别拒绝）；
-  文本格式已实现，上限 256 KiB 双向强制（超限 `FRAME_TOO_LARGE`，
-  大内容走文件传输）；图片/文件列表格式位预留、明确拒绝
-  `CLIPBOARD_FORMAT_UNSUPPORTED`；后端不可用
+  文本（256 KiB）、PNG 图片（768 KiB）、文件列表（编码 256 KiB /
+  256 条 / 路径 4 KiB）三格式跨端传输已实现，同能力门、同校验
+  （超限 `FRAME_TOO_LARGE`、畸形 `MALFORMED_FRAME`、未知格式
+  `CLIPBOARD_FORMAT_UNSUPPORTED`，大内容走文件传输）；后端不可用
   `CLIPBOARD_UNAVAILABLE`。agent trait＋Mock 已测，Windows
-  CF_UNICODETEXT FFI 已实现、未验证（CI 仅编译）。
+  CF_UNICODETEXT / 注册 PNG 格式 / CF_HDROP FFI 已实现、未验证
+  （CI 仅编译）。
 
 ## 资源预算（P1-01 登记，2026-12-12 整改）
 

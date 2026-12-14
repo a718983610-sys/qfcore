@@ -721,6 +721,7 @@ extern "system" {
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -1008,7 +1009,9 @@ impl ScreenPowerBackend for WindowsScreenPower {
 }
 
 // ---------------------------------------------------------------------------
-// Clipboard (P1-06): CF_UNICODETEXT via the Win32 clipboard API.
+// Clipboard (P1-06 + image/file-list): CF_UNICODETEXT, the
+// registered "PNG" format, and CF_HDROP via the Win32 clipboard
+// API. Caps/validation already ran in the agent core.
 // UNVERIFIED like the rest of this module (cfg(windows) only,
 // never compiled/run on Windows in this line; CI compiles it).
 // ---------------------------------------------------------------------------
@@ -1016,6 +1019,7 @@ impl ScreenPowerBackend for WindowsScreenPower {
 use crate::clipboard::ClipboardBackend;
 
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 0x0002;
 
 pub struct WindowsClipboard;
@@ -1108,6 +1112,133 @@ impl ClipboardBackend for WindowsClipboard {
             }
             Ok(())
         }
+    }
+
+    fn read_image(&mut self) -> AgentResult<Vec<u8>> {
+        let format = png_clipboard_format()?;
+        read_clipboard_bytes(format, "clipboard holds no image")
+    }
+
+    fn write_image(&mut self, png: &[u8]) -> AgentResult<()> {
+        let format = png_clipboard_format()?;
+        write_clipboard_bytes(format, png)
+    }
+
+    fn read_file_list(&mut self) -> AgentResult<Vec<String>> {
+        // CF_HDROP payload: DROPFILES header (20 bytes: pFiles
+        // offset, pt, fNC, fWide) then a double-NUL-terminated
+        // path list, UTF-16 when fWide, ANSI otherwise.
+        let raw = read_clipboard_bytes(CF_HDROP, "clipboard holds no file list")?;
+        if raw.len() < 20 {
+            return Err(clipboard_err("CF_HDROP header truncated"));
+        }
+        let offset = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let wide = u32::from_le_bytes(raw[16..20].try_into().unwrap()) != 0;
+        if offset < 20 || offset >= raw.len() {
+            return Err(clipboard_err("CF_HDROP offset invalid"));
+        }
+        let body = &raw[offset..];
+        let mut paths = Vec::new();
+        if wide {
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            for part in units.split(|u| *u == 0) {
+                if part.is_empty() {
+                    break;
+                }
+                paths.push(
+                    String::from_utf16(part)
+                        .map_err(|_| clipboard_err("CF_HDROP path not valid UTF-16"))?,
+                );
+            }
+        } else {
+            for part in body.split(|b| *b == 0) {
+                if part.is_empty() {
+                    break;
+                }
+                paths.push(
+                    std::str::from_utf8(part)
+                        .map_err(|_| clipboard_err("CF_HDROP path not valid UTF-8"))?
+                        .to_string(),
+                );
+            }
+        }
+        if paths.is_empty() {
+            return Err(clipboard_err("clipboard holds no file list"));
+        }
+        Ok(paths)
+    }
+
+    fn write_file_list(&mut self, paths: &[String]) -> AgentResult<()> {
+        let mut payload = Vec::with_capacity(20);
+        payload.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        payload.extend_from_slice(&[0u8; 8]); // pt
+        payload.extend_from_slice(&0u32.to_le_bytes()); // fNC
+        payload.extend_from_slice(&1u32.to_le_bytes()); // fWide
+        for path in paths {
+            for unit in path.encode_utf16().chain(std::iter::once(0)) {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        payload.extend_from_slice(&[0u8; 2]); // final empty string
+        write_clipboard_bytes(CF_HDROP, &payload)
+    }
+}
+
+fn png_clipboard_format() -> AgentResult<u32> {
+    let name: Vec<u16> = "PNG".encode_utf16().chain(std::iter::once(0)).collect();
+    let format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+    if format == 0 {
+        return Err(clipboard_err("RegisterClipboardFormatW(PNG)"));
+    }
+    Ok(format)
+}
+
+fn read_clipboard_bytes(format: u32, absent: &str) -> AgentResult<Vec<u8>> {
+    let _guard = open_clipboard()?;
+    unsafe {
+        if IsClipboardFormatAvailable(format) == 0 {
+            return Err(AgentError::Clipboard(absent.into()));
+        }
+        let mem = GetClipboardData(format);
+        if mem.is_null() {
+            return Err(clipboard_err("GetClipboardData"));
+        }
+        let size = GlobalSize(mem);
+        let ptr = GlobalLock(mem) as *const u8;
+        if ptr.is_null() {
+            return Err(clipboard_err("GlobalLock"));
+        }
+        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+        GlobalUnlock(mem);
+        Ok(bytes)
+    }
+}
+
+fn write_clipboard_bytes(format: u32, data: &[u8]) -> AgentResult<()> {
+    let _guard = open_clipboard()?;
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return Err(clipboard_err("EmptyClipboard"));
+        }
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if mem.is_null() {
+            return Err(clipboard_err("GlobalAlloc"));
+        }
+        let ptr = GlobalLock(mem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(mem);
+            return Err(clipboard_err("GlobalLock"));
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        GlobalUnlock(mem);
+        if SetClipboardData(format, mem).is_null() {
+            GlobalFree(mem);
+            return Err(clipboard_err("SetClipboardData"));
+        }
+        Ok(())
     }
 }
 

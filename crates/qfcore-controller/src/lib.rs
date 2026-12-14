@@ -49,9 +49,10 @@ use qfcore_protocol::resume::{
 };
 use qfcore_protocol::signature::device_kid_from_uncompressed_point;
 use qfcore_session::wire::{
-    audio_format, clipboard_format, msg, read_audio_config, write_audio_config, AudioConfig,
-    AudioFrame, Reader, WireError, Writer, AUDIO_FRAME_MAX_BYTES, CLIPBOARD_TEXT_MAX_BYTES,
-    TAG_HANDSHAKE_FRAME, TAG_RELAY_KEY_FRAME,
+    audio_format, clipboard_format, decode_clipboard_file_list, encode_clipboard_file_list, msg,
+    read_audio_config, validate_clipboard_payload, write_audio_config, AudioConfig, AudioFrame,
+    Reader, WireError, Writer, AUDIO_FRAME_MAX_BYTES, CLIPBOARD_IMAGE_MAX_BYTES,
+    CLIPBOARD_TEXT_MAX_BYTES, TAG_HANDSHAKE_FRAME, TAG_RELAY_KEY_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, SessionConfig, SessionError};
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError, DEFAULT_HANDSHAKE_TIMEOUT};
@@ -1074,6 +1075,29 @@ impl Session {
     /// Write text to the agent clipboard (needs `clipboard.write`).
     pub async fn clipboard_set_text(&mut self, text: &str) -> Result<()> {
         self.file.clipboard_set_text(text).await
+    }
+
+    /// Read the agent clipboard PNG image (needs `clipboard.read`).
+    pub async fn clipboard_get_image(&mut self) -> Result<Vec<u8>> {
+        self.file.clipboard_get_image().await
+    }
+
+    /// Write a PNG image to the agent clipboard
+    /// (needs `clipboard.write`).
+    pub async fn clipboard_set_image(&mut self, png: &[u8]) -> Result<()> {
+        self.file.clipboard_set_image(png).await
+    }
+
+    /// Read the agent clipboard file list, paths only
+    /// (needs `clipboard.read`).
+    pub async fn clipboard_get_file_list(&mut self) -> Result<Vec<String>> {
+        self.file.clipboard_get_file_list().await
+    }
+
+    /// Write a file list (paths only, no file contents) to the
+    /// agent clipboard (needs `clipboard.write`).
+    pub async fn clipboard_set_file_list(&mut self, paths: &[String]) -> Result<()> {
+        self.file.clipboard_set_file_list(paths).await
     }
 
     /// Start the device audio stream (needs `audio.listen`;
@@ -2479,9 +2503,57 @@ impl FileChannel {
             .await
     }
 
-    /// Raw-format clipboard read. Reserved formats (image, file
-    /// list) are explicitly refused by the agent with
-    /// `CLIPBOARD_FORMAT_UNSUPPORTED` until implemented.
+    /// Read the agent clipboard PNG image (needs `clipboard.read`).
+    pub async fn clipboard_get_image(&mut self) -> Result<Vec<u8>> {
+        let data = self.clipboard_get_format(clipboard_format::IMAGE).await?;
+        validate_clipboard_payload(clipboard_format::IMAGE, &data).map_err(|code| {
+            ControllerError::decode(format!("agent clipboard image refused: {code}"))
+        })?;
+        Ok(data)
+    }
+
+    /// Write a PNG image to the agent clipboard
+    /// (needs `clipboard.write`); validated locally first, the
+    /// agent enforces the same cap/signature independently.
+    pub async fn clipboard_set_image(&mut self, png: &[u8]) -> Result<()> {
+        if png.len() > CLIPBOARD_IMAGE_MAX_BYTES {
+            return Err(ControllerError::InvalidInput(format!(
+                "clipboard image {} bytes exceeds the {CLIPBOARD_IMAGE_MAX_BYTES} byte cap; \
+                 use a file transfer",
+                png.len()
+            )));
+        }
+        validate_clipboard_payload(clipboard_format::IMAGE, png).map_err(|code| {
+            ControllerError::InvalidInput(format!("clipboard image refused: {code}"))
+        })?;
+        self.clipboard_set_format(clipboard_format::IMAGE, png)
+            .await
+    }
+
+    /// Read the agent clipboard file list (needs `clipboard.read`).
+    pub async fn clipboard_get_file_list(&mut self) -> Result<Vec<String>> {
+        let data = self
+            .clipboard_get_format(clipboard_format::FILE_LIST)
+            .await?;
+        decode_clipboard_file_list(&data).map_err(|code| {
+            ControllerError::decode(format!("agent clipboard file list refused: {code}"))
+        })
+    }
+
+    /// Write a file list to the agent clipboard
+    /// (needs `clipboard.write`); paths only, never contents.
+    pub async fn clipboard_set_file_list(&mut self, paths: &[String]) -> Result<()> {
+        let data = encode_clipboard_file_list(paths).map_err(|code| {
+            ControllerError::InvalidInput(format!("clipboard file list refused: {code}"))
+        })?;
+        self.clipboard_set_format(clipboard_format::FILE_LIST, &data)
+            .await
+    }
+
+    /// Raw-format clipboard read (1 text / 2 PNG image / 3 file
+    /// list). Unknown formats are explicitly refused by the agent
+    /// with `CLIPBOARD_FORMAT_UNSUPPORTED`; an over-cap or
+    /// malformed response is rejected here, never truncated.
     pub async fn clipboard_get_format(&mut self, format: u8) -> Result<Vec<u8>> {
         let mut w = Writer::new(msg::CLIPBOARD_GET_REQ);
         w.u8(format);
@@ -2507,11 +2579,17 @@ impl FileChannel {
                 "agent returned a different clipboard format than requested",
             ));
         }
+        validate_clipboard_payload(format, &data).map_err(|code| {
+            ControllerError::decode(format!("agent clipboard payload refused: {code}"))
+        })?;
         Ok(data)
     }
 
-    /// Raw-format clipboard write (no local size pre-check: the
-    /// agent's cap refusal is the authoritative one).
+    /// Raw-format clipboard write. Known formats are validated
+    /// locally (cap + shape) before sending; the agent enforces
+    /// the same rules independently and its refusal is final.
+    /// Unknown formats go to the agent for its explicit
+    /// `CLIPBOARD_FORMAT_UNSUPPORTED` refusal.
     pub async fn clipboard_set_format(&mut self, format: u8, data: &[u8]) -> Result<()> {
         let mut w = Writer::new(msg::CLIPBOARD_SET_REQ);
         w.u8(format);

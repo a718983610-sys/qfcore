@@ -1293,25 +1293,80 @@ where
     }
 
     /// Clipboard read through the core gate (A-18/A-21): the
-    /// runner no longer reaches the backend directly. Size cap
-    /// is enforced here so an oversize local clipboard is an
-    /// explicit refusal, never a truncated transfer.
-    pub fn clipboard_read(&mut self, generation: u64, now_ms: u64) -> AgentResult<String> {
+    /// runner no longer reaches the backend directly. Every
+    /// format passes the same `clipboard.read` gate and its own
+    /// size cap; oversize/malformed local content is an explicit
+    /// refusal, never a truncated transfer.
+    pub fn clipboard_read_format(
+        &mut self,
+        format: u8,
+        generation: u64,
+        now_ms: u64,
+    ) -> AgentResult<Vec<u8>> {
         self.authorize_and_check_privacy(ProtectedOp::ClipboardRead, Some(generation), now_ms)?;
-        let text = self.clipboard.read_text()?;
-        if text.len() > CLIPBOARD_TEXT_MAX_BYTES {
-            return Err(AgentError::Clipboard("FRAME_TOO_LARGE".into()));
-        }
-        Ok(text)
+        let data = match format {
+            qfcore_session::wire::clipboard_format::TEXT => {
+                self.clipboard.read_text()?.into_bytes()
+            }
+            qfcore_session::wire::clipboard_format::IMAGE => self.clipboard.read_image()?,
+            qfcore_session::wire::clipboard_format::FILE_LIST => {
+                let paths = self.clipboard.read_file_list()?;
+                qfcore_session::wire::encode_clipboard_file_list(&paths)
+                    .map_err(|code| AgentError::Clipboard(code.into()))?
+            }
+            _ => return Err(AgentError::Clipboard("CLIPBOARD_FORMAT_UNSUPPORTED".into())),
+        };
+        qfcore_session::wire::validate_clipboard_payload(format, &data)
+            .map_err(|code| AgentError::Clipboard(code.into()))?;
+        Ok(data)
     }
 
-    /// Clipboard write through the core gate (A-18/A-21).
-    pub fn clipboard_write(&mut self, text: &str, generation: u64, now_ms: u64) -> AgentResult<()> {
+    pub fn clipboard_read(&mut self, generation: u64, now_ms: u64) -> AgentResult<String> {
+        let data = self.clipboard_read_format(
+            qfcore_session::wire::clipboard_format::TEXT,
+            generation,
+            now_ms,
+        )?;
+        String::from_utf8(data).map_err(|_| AgentError::Clipboard("MALFORMED_FRAME".into()))
+    }
+
+    /// Clipboard write through the core gate (A-18/A-21), same
+    /// `clipboard.write` gate for every format. Validation runs
+    /// before the backend is touched, so a refused write leaves
+    /// the local clipboard unchanged.
+    pub fn clipboard_write_format(
+        &mut self,
+        format: u8,
+        data: &[u8],
+        generation: u64,
+        now_ms: u64,
+    ) -> AgentResult<()> {
         self.authorize_and_check_privacy(ProtectedOp::ClipboardWrite, Some(generation), now_ms)?;
-        if text.len() > CLIPBOARD_TEXT_MAX_BYTES {
-            return Err(AgentError::Clipboard("FRAME_TOO_LARGE".into()));
+        qfcore_session::wire::validate_clipboard_payload(format, data)
+            .map_err(|code| AgentError::Clipboard(code.into()))?;
+        match format {
+            qfcore_session::wire::clipboard_format::TEXT => {
+                let text = std::str::from_utf8(data)
+                    .map_err(|_| AgentError::Clipboard("MALFORMED_FRAME".into()))?;
+                self.clipboard.write_text(text)
+            }
+            qfcore_session::wire::clipboard_format::IMAGE => self.clipboard.write_image(data),
+            qfcore_session::wire::clipboard_format::FILE_LIST => {
+                let paths = qfcore_session::wire::decode_clipboard_file_list(data)
+                    .map_err(|code| AgentError::Clipboard(code.into()))?;
+                self.clipboard.write_file_list(&paths)
+            }
+            _ => Err(AgentError::Clipboard("CLIPBOARD_FORMAT_UNSUPPORTED".into())),
         }
-        self.clipboard.write_text(text)
+    }
+
+    pub fn clipboard_write(&mut self, text: &str, generation: u64, now_ms: u64) -> AgentResult<()> {
+        self.clipboard_write_format(
+            qfcore_session::wire::clipboard_format::TEXT,
+            text.as_bytes(),
+            generation,
+            now_ms,
+        )
     }
 
     /// Transport lost mid-session: stop input at once, drop
@@ -1470,9 +1525,9 @@ use qfcore_protocol::signature::{
 };
 use qfcore_protocol::Capability;
 use qfcore_session::wire::{
-    clipboard_format, msg, read_audio_config, write_audio_config, AudioConfig, InputReceipt,
-    Reader, Writer, AUDIO_FRAME_MS, CLIPBOARD_TEXT_MAX_BYTES, DESKTOP_CHUNK_DATA_MAX_BYTES,
-    MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME, TAG_RELAY_KEY_FRAME,
+    msg, read_audio_config, write_audio_config, AudioConfig, InputReceipt, Reader, Writer,
+    AUDIO_FRAME_MS, DESKTOP_CHUNK_DATA_MAX_BYTES, MAX_DESKTOP_ENCODED_BYTES, TAG_HANDSHAKE_FRAME,
+    TAG_RELAY_KEY_FRAME,
 };
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Message, Session};
 use qfcore_transport::{QuicEndpoint, TestTls};
@@ -3902,9 +3957,11 @@ where
                 Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
-        // Clipboard (P1-06) rides the file channel. Read/write are
-        // independent capabilities; only text is implemented —
-        // reserved formats and oversize are explicit refusals.
+        // Clipboard rides the file channel. Read/write are
+        // independent capabilities; text/PNG-image/file-list all
+        // pass the same gate, per-format caps and validation in
+        // the agent core — unknown formats and oversize are
+        // explicit refusals, never truncation.
         msg::CLIPBOARD_GET_REQ => {
             // Parse before authorization (A-21): a malformed frame
             // is a terminal protocol violation on every channel,
@@ -3913,36 +3970,11 @@ where
             if reader.finish().is_err() {
                 return true;
             }
-            if let Err(e) = agent.authorize_and_check_privacy(
-                ProtectedOp::ClipboardRead,
-                Some(generation),
-                now_ms,
-            ) {
-                send_error(file_send, e.protocol_code(), &e.to_string()).await;
-                return false;
-            }
-            if format != clipboard_format::TEXT {
-                send_error(
-                    file_send,
-                    "CLIPBOARD_FORMAT_UNSUPPORTED",
-                    "only clipboard text (format 1) is implemented",
-                )
-                .await;
-                return false;
-            }
-            match agent.clipboard_read(generation, now_ms) {
-                Ok(text) if text.len() > CLIPBOARD_TEXT_MAX_BYTES => {
-                    send_error(
-                        file_send,
-                        "FRAME_TOO_LARGE",
-                        "clipboard text exceeds the size cap; use a file transfer",
-                    )
-                    .await;
-                }
-                Ok(text) => {
+            match agent.clipboard_read_format(format, generation, now_ms) {
+                Ok(data) => {
                     let mut w = Writer::new(msg::CLIPBOARD_DATA);
-                    w.u8(clipboard_format::TEXT);
-                    w.bytes(text.as_bytes());
+                    w.u8(format);
+                    w.bytes(&data);
                     let _ = send_qfct(file_send, w.finish()).await;
                 }
                 Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
@@ -3956,37 +3988,7 @@ where
             if reader.finish().is_err() {
                 return true;
             }
-            if let Err(e) = agent.authorize_and_check_privacy(
-                ProtectedOp::ClipboardWrite,
-                Some(generation),
-                now_ms,
-            ) {
-                send_error(file_send, e.protocol_code(), &e.to_string()).await;
-                return false;
-            }
-            if format != clipboard_format::TEXT {
-                send_error(
-                    file_send,
-                    "CLIPBOARD_FORMAT_UNSUPPORTED",
-                    "only clipboard text (format 1) is implemented",
-                )
-                .await;
-                return false;
-            }
-            if data.len() > CLIPBOARD_TEXT_MAX_BYTES {
-                send_error(
-                    file_send,
-                    "FRAME_TOO_LARGE",
-                    "clipboard text exceeds the size cap; use a file transfer",
-                )
-                .await;
-                return false;
-            }
-            let Ok(text) = String::from_utf8(data) else {
-                send_error(file_send, "MALFORMED_FRAME", "clipboard text is not UTF-8").await;
-                return false;
-            };
-            match agent.clipboard_write(&text, generation, now_ms) {
+            match agent.clipboard_write_format(format, &data, generation, now_ms) {
                 Ok(()) => {
                     let _ = send_qfct(file_send, Writer::new(msg::CLIPBOARD_SET_OK).finish()).await;
                 }

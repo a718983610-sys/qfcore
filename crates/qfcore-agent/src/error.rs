@@ -204,7 +204,21 @@ impl AgentError {
             AgentError::InputClosed(_) | AgentError::State(_) => "SESSION_EXPIRED",
             AgentError::Cleanup(_) => "CLEANUP_FAILED",
             AgentError::File(f) => f.protocol_code(),
-            AgentError::Clipboard(_) => "CLIPBOARD_UNAVAILABLE",
+            // Explicit refusal codes decided before the backend
+            // (format/size/malformed) keep their wire code; only
+            // backend failures are CLIPBOARD_UNAVAILABLE.
+            AgentError::Clipboard(detail) => {
+                for code in [
+                    "CLIPBOARD_FORMAT_UNSUPPORTED",
+                    "FRAME_TOO_LARGE",
+                    "MALFORMED_FRAME",
+                ] {
+                    if detail.starts_with(code) {
+                        return code;
+                    }
+                }
+                "CLIPBOARD_UNAVAILABLE"
+            }
             AgentError::Audio(_) => "AUDIO_UNAVAILABLE",
             AgentError::Privacy(_) => "POLICY_DENIED",
             AgentError::Unauthorized(deny) => deny.protocol_code(),

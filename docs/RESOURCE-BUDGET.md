@@ -28,6 +28,8 @@ this table together (consistency tests pin the values).
 | Media | Desktop chunk payload | 512 KiB | Reject chunk |
 | Media | Session media worst case | queue×chunk + encoded (≈76 MiB) | as above |
 | Clipboard | Text, each direction | 256 KiB | Refuse (FRAME_TOO_LARGE) |
+| Clipboard | PNG image, each direction | 768 KiB | Refuse (FRAME_TOO_LARGE) |
+| Clipboard | File list encoded / entries / path | 256 KiB / 256 / 4 KiB | Refuse (FRAME_TOO_LARGE) |
 | Audio | One frame / jitter buffer | 64 KiB / 25 frames | Drop oldest |
 | Files | Concurrent transfers / agent | 64 | Refuse new transfer |
 | Files | Transfer-id tombstones | 1,024 | Drop oldest tombstone |
