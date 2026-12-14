@@ -96,7 +96,12 @@ forwards ciphertext only.
      recovery re-runs the exchange with fresh keys.
    - Opt-in switches: `ServerConfig.relay_mode`,
      `AgentConfig.transparent_relay`,
-     `Controller::set_transparent_relay`. Mismatch fails closed:
+     `Controller::set_transparent_relay`, wired to CLI and
+     product config: `--transparent-relay` on all three binaries
+     (server/agent/controller), plus `transparent_relay` product
+     config key / `QFCORE_TRANSPARENT_RELAY` env for agent and
+     controller (`ProductClient` applies it before opening
+     sessions). Default remains terminating everywhere. Mismatch fails closed:
      a non-sealing agent answers the key offer with REJECT, and
      plaintext that is not a bounded pre-seal desktop burst stops
      the relay (`relay_mode_mismatch` on SESSION_CLOSED). Sealing
@@ -122,8 +127,6 @@ forwards ciphertext only.
   the account-auth story (P0-01). Transparent mode must not be
   claimed as production end-to-end security until the formal
   identity/authority qualification lands.
-- CLI/product-config switches for the three opt-ins are not
-  wired yet; today they are library/config fields only.
 - Fault-injection and long-run suites have not been re-run in
   transparent mode; only the shared e2e flow has.
 - Desktop lossy channel: dropped envelopes create sequence gaps;

@@ -1396,11 +1396,25 @@ async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
         .map_err(|e| ServerError::Transport(e.to_string()))
 }
 
-async fn send_error(send: &ChannelSender, err: &ServerError) {
+async fn send_error(send: &ChannelSender, session_id: Option<[u8; 16]>, err: &ServerError) {
     // B-03/B-11/B-13/B-16: registry retryable, contained code,
-    // sanitized detail, fresh trace_id on every ERROR frame.
-    let bytes = wire::error_message(err.code(), &err.to_string());
+    // sanitized detail, fresh trace_id on every ERROR frame, and
+    // the real session id whenever the caller knows it (None
+    // only before any session exists on this connection).
+    let bytes = wire::error_message_with_correlation(
+        err.code(),
+        &err.to_string(),
+        Some(&wire::next_error_trace_id()),
+        session_id,
+    );
     let _ = send_qfct(send, bytes).await;
+}
+
+/// ERROR on a connection, correlated to its active session when
+/// one is bound (B-16 session_id threading).
+async fn send_conn_error(conn: &ConnState, err: &ServerError) {
+    let session_id = *conn.active_session.lock().expect("active session mutex");
+    send_error(&conn.control_send, session_id, err).await;
 }
 
 fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
@@ -1454,7 +1468,7 @@ async fn handle_session(
         _ => {
             let err =
                 ServerError::protocol("first control message must be REGISTER_REQ or AUTH_REQ");
-            send_error(&conn.control_send, &err).await;
+            send_conn_error(&conn, &err).await;
             Err(err)
         }
     }
@@ -1481,7 +1495,7 @@ async fn handle_agent(
     let (device_id, conn_id) = match registered {
         Ok(pair) => pair,
         Err(err) => {
-            send_error(&conn.control_send, &err).await;
+            send_conn_error(&conn, &err).await;
             shared.log("registration_denied", &err.to_string());
             return Err(err);
         }
@@ -1606,7 +1620,8 @@ async fn handle_agent(
                         // Unknown / revoked / mismatched lease:
                         // refuse and tear the session down; the
                         // agent also stops at its own deadline.
-                        send_error(&conn.control_send, &ServerError::Revoked).await;
+                        send_error(&conn.control_send, Some(session_id), &ServerError::Revoked)
+                            .await;
                         shared.teardown_session(session_id, "lease_renewal_refused");
                     }
                 }
@@ -1965,7 +1980,7 @@ async fn handle_controller(
         // before production.
         let credential = wire::credential_from_bytes(&blob)?;
         if credential.payload().account_id != account_id {
-            send_error(&conn.control_send, &ServerError::Unauthorized).await;
+            send_conn_error(&conn, &ServerError::Unauthorized).await;
             return Err(ServerError::Unauthorized);
         }
         let verified = {
@@ -1978,7 +1993,7 @@ async fn handle_controller(
             )
         };
         if verified.is_err() {
-            send_error(&conn.control_send, &ServerError::Unauthorized).await;
+            send_conn_error(&conn, &ServerError::Unauthorized).await;
             return Err(ServerError::Unauthorized);
         }
     }
@@ -1989,7 +2004,7 @@ async fn handle_controller(
         .revoked_accounts
         .contains(&account_id);
     if revoked {
-        send_error(&conn.control_send, &ServerError::Revoked).await;
+        send_conn_error(&conn, &ServerError::Revoked).await;
         return Err(ServerError::Revoked);
     }
     let mut w = Writer::new(msg::AUTH_OK);
@@ -2052,7 +2067,7 @@ async fn handle_controller(
                                         err.code()
                                     ),
                                 );
-                                send_error(&conn.control_send, &err).await;
+                                send_conn_error(&conn, &err).await;
                             }
                         }
                     }
@@ -2060,7 +2075,7 @@ async fn handle_controller(
                         // B-04: a malformed OPEN_REQ is a terminal
                         // protocol violation; do not keep serving
                         // the connection.
-                        send_error(&conn.control_send, &err).await;
+                        send_conn_error(&conn, &err).await;
                         break;
                     }
                 }
@@ -2082,12 +2097,12 @@ async fn handle_controller(
                                 "session_recovery_rejected",
                                 &format!("account={account_id} code={}", err.code()),
                             );
-                            send_error(&conn.control_send, &err).await;
+                            send_conn_error(&conn, &err).await;
                         }
                     }
                     Err(err) => {
                         // B-04: malformed RECOVER_REQ, terminal.
-                        send_error(&conn.control_send, &err).await;
+                        send_conn_error(&conn, &err).await;
                         break;
                     }
                 }

@@ -93,6 +93,11 @@ pub struct ProductConfig {
     /// Development only; gated by [`crate::dev_mode`] at use time.
     pub test_keys: bool,
     pub mock: bool,
+    /// Transparent-relay opt-in (stage 3). Default false: the
+    /// terminating relay stays the default everywhere; enabling
+    /// requires the server and both endpoints to opt in, and a
+    /// mode mismatch fails closed (never plaintext fallback).
+    pub transparent_relay: bool,
 }
 
 impl Default for ProductConfig {
@@ -108,6 +113,7 @@ impl Default for ProductConfig {
             server_cert_der: None,
             test_keys: false,
             mock: false,
+            transparent_relay: false,
         }
     }
 }
@@ -125,6 +131,7 @@ pub struct ConfigOverrides {
     pub server_cert_der: Option<PathBuf>,
     pub test_keys: Option<bool>,
     pub mock: Option<bool>,
+    pub transparent_relay: Option<bool>,
 }
 
 fn parse_bool(key: &str, value: &str) -> ProductResult<bool> {
@@ -172,6 +179,7 @@ impl ProductConfig {
             "server_cert_der" => self.server_cert_der = Some(PathBuf::from(value)),
             "test_keys" => self.test_keys = parse_bool(key, value)?,
             "mock" => self.mock = parse_bool(key, value)?,
+            "transparent_relay" => self.transparent_relay = parse_bool(key, value)?,
             other => return Err(config_error(format!("unknown config key {other:?}"))),
         }
         Ok(())
@@ -211,6 +219,7 @@ impl ProductConfig {
                 "QFCORE_SERVER_CERT_DER" => "server_cert_der",
                 "QFCORE_TEST_KEYS" => "test_keys",
                 "QFCORE_MOCK" => "mock",
+                "QFCORE_TRANSPARENT_RELAY" => "transparent_relay",
                 _ => continue,
             };
             self.apply_pair(key, value)?;
@@ -248,6 +257,9 @@ impl ProductConfig {
         }
         if let Some(v) = cli.mock {
             self.mock = v;
+        }
+        if let Some(v) = cli.transparent_relay {
+            self.transparent_relay = v;
         }
     }
 
@@ -334,6 +346,9 @@ impl ProductConfig {
         }
         if self.mock {
             out += "# DEVELOPMENT ONLY: synthetic backends\nmock = true\n";
+        }
+        if self.transparent_relay {
+            out += "# Transparent relay opt-in: server and both endpoints must enable it;\n# mismatch fails closed, terminating relay is the default\ntransparent_relay = true\n";
         }
         out
     }
@@ -897,7 +912,42 @@ mod tests {
         let bare = ProductConfig::resolve(None, &[], &ConfigOverrides::default()).unwrap();
         assert_eq!(bare.fps, 30);
         assert!(!bare.test_keys && !bare.mock);
+        // Transparent relay defaults off (terminating relay).
+        assert!(!bare.transparent_relay);
         assert!(bare.server.is_none());
+    }
+
+    #[test]
+    fn transparent_relay_opt_in_layers_and_round_trip() {
+        // File layer.
+        let from_file =
+            ProductConfig::resolve(Some("transparent_relay = true\n"), &[], &Default::default())
+                .unwrap();
+        assert!(from_file.transparent_relay);
+        // Env beats file, CLI beats env (explicit opt-in/out).
+        let env_off = ProductConfig::resolve(
+            Some("transparent_relay = true\n"),
+            &env(&[("QFCORE_TRANSPARENT_RELAY", "0")]),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(!env_off.transparent_relay);
+        let cli_on = ProductConfig::resolve(
+            None,
+            &env(&[("QFCORE_TRANSPARENT_RELAY", "false")]),
+            &ConfigOverrides {
+                transparent_relay: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cli_on.transparent_relay);
+        // Bad values refuse, never silently default.
+        assert!(ProductConfig::parse_file("transparent_relay = yes\n").is_err());
+        // Render round-trips the opt-in.
+        let rendered = cli_on.render_file();
+        assert!(rendered.contains("transparent_relay = true"));
+        assert_eq!(ProductConfig::parse_file(&rendered).unwrap(), cli_on);
     }
 
     #[test]
