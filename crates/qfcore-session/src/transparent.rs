@@ -49,8 +49,13 @@ pub enum RelayMode {
     #[default]
     TerminatingDevCandidate,
     /// Server forwards `QFTE` envelopes verbatim, validating only
-    /// the header shape. Payloads are ciphertext; non-envelope
-    /// payloads are dropped, never forwarded as plaintext.
+    /// the header shape. Payloads are ciphertext. A non-envelope
+    /// on a reliable channel, plaintext after a forwarded envelope,
+    /// or a desktop plaintext flood past the startup budget stops
+    /// that relay direction (`RelayOutcome::ModeMismatch`); the
+    /// session is closed with reason `relay_mode_mismatch`. A few
+    /// pre-seal desktop frames may still be dropped and are never
+    /// forwarded as plaintext.
     Transparent,
 }
 
@@ -89,9 +94,17 @@ impl KeyType for Key32 {
     }
 }
 
-fn derive_key(shared: &[u8], session_id: &[u8; 16], kind: ChannelKind, dir: Direction) -> [u8; 32] {
+fn derive_labeled(shared: &[u8], session_id: &[u8; 16], info: &str) -> [u8; 32] {
     let salt = Salt::new(HKDF_SHA256, session_id);
     let prk = salt.extract(shared);
+    let info_parts: [&[u8]; 1] = [info.as_bytes()];
+    let okm = prk.expand(&info_parts, Key32).expect("hkdf expand");
+    let mut key = [0u8; 32];
+    okm.fill(&mut key).expect("hkdf fill");
+    key
+}
+
+fn derive_key(shared: &[u8], session_id: &[u8; 16], kind: ChannelKind, dir: Direction) -> [u8; 32] {
     let info = format!(
         "qfcore-transparent-relay/v1/{}/{}",
         channel_byte(kind),
@@ -100,11 +113,72 @@ fn derive_key(shared: &[u8], session_id: &[u8; 16], kind: ChannelKind, dir: Dire
             Direction::AgentToController => "a2c",
         }
     );
-    let info_parts: [&[u8]; 1] = [info.as_bytes()];
-    let okm = prk.expand(&info_parts, Key32).expect("hkdf expand");
-    let mut key = [0u8; 32];
-    okm.fill(&mut key).expect("hkdf fill");
-    key
+    derive_labeled(shared, session_id, &info)
+}
+
+/// HKDF info for the key-exchange MAC key. Distinct from the
+/// per-channel AEAD keys, so a CONFIRM/ACK tag cannot be used as
+/// a data-plane key or the reverse.
+const KX_MAC_INFO: &str = "qfcore-transparent-relay/v1/kx-mac";
+
+fn kx_mac(key: &[u8; 32], label: &[u8], transcript: &[u8]) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&key);
+    // A 0 byte separates the label from the transcript so one
+    // cannot be shifted into the other.
+    ctx.update(label);
+    ctx.update(&[0]);
+    ctx.update(transcript);
+    let tag = ctx.sign();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn kx_verify(key: &[u8; 32], label: &[u8], transcript: &[u8], presented: &[u8]) -> bool {
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut msg = Vec::with_capacity(label.len() + 1 + transcript.len());
+    msg.extend_from_slice(label);
+    msg.push(0);
+    msg.extend_from_slice(transcript);
+    ring::hmac::verify(&hmac_key, &msg, presented).is_ok()
+}
+
+/// Result of one ephemeral agreement: the three data-plane ciphers
+/// plus the MAC key that authenticates CONFIRM and ACK. The relay
+/// never sees this key; only the two endpoints can produce a tag.
+pub struct KeyAgreement {
+    pub ciphers: [EndpointCipher; 3],
+    mac_key: [u8; 32],
+}
+
+impl KeyAgreement {
+    /// HMAC-SHA256 over `label || 0 || transcript`.
+    pub fn mac(&self, label: &[u8], transcript: &[u8]) -> [u8; 32] {
+        kx_mac(&self.mac_key, label, transcript)
+    }
+
+    /// Constant-time check of a peer-presented MAC.
+    pub fn verify(&self, label: &[u8], transcript: &[u8], presented: &[u8]) -> bool {
+        kx_verify(&self.mac_key, label, transcript, presented)
+    }
+
+    /// Copy of the MAC key. Callers install `ciphers` (which moves
+    /// this value) and still need the key to verify the peer ACK.
+    pub fn mac_key(&self) -> [u8; 32] {
+        self.mac_key
+    }
+}
+
+/// Constant-time check using a key previously copied from
+/// [`KeyAgreement::mac_key`].
+pub fn verify_exchange_mac(
+    key: &[u8; 32],
+    label: &[u8],
+    transcript: &[u8],
+    presented: &[u8],
+) -> bool {
+    kx_verify(key, label, transcript, presented)
 }
 
 /// One endpoint's ephemeral keypair for a session. The public key
@@ -388,11 +462,64 @@ mod tests {
         let mut bad = offer;
         bad.signature = vec![1u8; 64];
         assert_eq!(kx::decode(&kx::encode(&bad)), None);
+        // CONFIRM/ACK without the HMAC, or with the ECDSA length, are refused.
+        let bare_confirm = kx::Frame {
+            kind: kx::CONFIRM,
+            session_id: [1u8; 16],
+            generation: 2,
+            public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        assert_eq!(kx::decode(&kx::encode(&bare_confirm)), None);
+        let mut ecdsa_len = bare_confirm.clone();
+        ecdsa_len.signature = vec![0u8; kx::SIGNATURE_LEN];
+        assert_eq!(kx::decode(&kx::encode(&ecdsa_len)), None);
+        let mut mac_len = bare_confirm;
+        mac_len.signature = vec![7u8; kx::MAC_LEN];
+        assert_eq!(kx::decode(&kx::encode(&mac_len)), Some(mac_len));
+        let reject = kx::Frame {
+            kind: kx::REJECT,
+            session_id: [1u8; 16],
+            generation: 2,
+            public_key: vec![kx::REJECT_MODE_MISMATCH],
+            signature: Vec::new(),
+        };
+        assert_eq!(kx::decode(&kx::encode(&reject)), Some(reject));
         // Transcript binds both keys + session + generation.
         let t = kx::transcript(&[1u8; 16], 2, &[9u8; 32], &[8u8; 32]);
         assert_ne!(t, kx::transcript(&[1u8; 16], 3, &[9u8; 32], &[8u8; 32]));
         assert_ne!(t, kx::transcript(&[1u8; 16], 2, &[7u8; 32], &[8u8; 32]));
         assert_ne!(t, kx::transcript(&[2u8; 16], 2, &[9u8; 32], &[8u8; 32]));
+    }
+
+    #[test]
+    fn confirm_and_ack_macs_require_the_shared_secret() {
+        use key_exchange as kx;
+        let session = [4u8; 16];
+        let a = EndpointKeys::generate().unwrap();
+        let b = EndpointKeys::generate().unwrap();
+        let (a_pub, b_pub) = (a.public_key.clone(), b.public_key.clone());
+        let transcript = kx::transcript(&session, 1, &a_pub, &b_pub);
+        let agree_a = a
+            .agree(&b_pub, &session, Direction::ControllerToAgent)
+            .unwrap();
+        let agree_b = b
+            .agree(&a_pub, &session, Direction::AgentToController)
+            .unwrap();
+        let confirm = agree_a.mac(kx::CONFIRM_LABEL, &transcript);
+        let ack = agree_b.mac(kx::ACK_LABEL, &transcript);
+        assert!(agree_b.verify(kx::CONFIRM_LABEL, &transcript, &confirm));
+        assert!(agree_a.verify(kx::ACK_LABEL, &transcript, &ack));
+        // Labels are not interchangeable, and a third party who
+        // only saw the public keys cannot produce either tag.
+        assert!(!agree_b.verify(kx::ACK_LABEL, &transcript, &confirm));
+        assert!(!agree_a.verify(kx::CONFIRM_LABEL, &transcript, &ack));
+        let stranger = EndpointKeys::generate().unwrap();
+        let forged = stranger
+            .agree(&b_pub, &session, Direction::ControllerToAgent)
+            .unwrap();
+        let bogus = forged.mac(kx::CONFIRM_LABEL, &transcript);
+        assert!(!agree_b.verify(kx::CONFIRM_LABEL, &transcript, &bogus));
     }
 
     #[test]
@@ -419,23 +546,38 @@ impl EndpointKeys {
         session_id: &[u8; 16],
         send_dir: Direction,
     ) -> Result<[EndpointCipher; 3], EnvelopeError> {
+        Ok(self.agree(peer_public_key, session_id, send_dir)?.ciphers)
+    }
+
+    /// Agree once and derive the cipher triple plus the CONFIRM/ACK
+    /// MAC key. Same agreement as [`Self::into_ciphers`]; the MAC
+    /// key stays with the caller so it can authenticate the
+    /// exchange after the ciphers are installed.
+    pub fn agree(
+        self,
+        peer_public_key: &[u8],
+        session_id: &[u8; 16],
+        send_dir: Direction,
+    ) -> Result<KeyAgreement, EnvelopeError> {
         let peer = UnparsedPublicKey::new(&X25519, peer_public_key);
         let recv_dir = match send_dir {
             Direction::ControllerToAgent => Direction::AgentToController,
             Direction::AgentToController => Direction::ControllerToAgent,
         };
         let kinds = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File];
-        let keys = agree_ephemeral(self.private, &peer, |shared| {
-            kinds.map(|kind| {
+        let (mac_key, channel_keys) = agree_ephemeral(self.private, &peer, |shared| {
+            let mac_key = derive_labeled(shared, session_id, KX_MAC_INFO);
+            let channel_keys = kinds.map(|kind| {
                 (
                     derive_key(shared, session_id, kind, send_dir),
                     derive_key(shared, session_id, kind, recv_dir),
                 )
-            })
+            });
+            (mac_key, channel_keys)
         })
         .map_err(|_| EnvelopeError::KeyAgreement)?;
         let mut out = Vec::with_capacity(3);
-        for (kind, (send_key, recv_key)) in kinds.into_iter().zip(keys) {
+        for (kind, (send_key, recv_key)) in kinds.into_iter().zip(channel_keys) {
             out.push(EndpointCipher {
                 kind,
                 send_key: LessSafeKey::new(
@@ -451,9 +593,12 @@ impl EndpointKeys {
                 seen_window: 0,
             });
         }
-        Ok(out
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("three ciphers")))
+        Ok(KeyAgreement {
+            ciphers: out
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("three ciphers")),
+            mac_key,
+        })
     }
 }
 
@@ -485,13 +630,29 @@ pub mod key_exchange {
     /// signature over the transcript.
     pub const ACCEPT: u8 = 2;
     /// Controller -> agent: signature verified, controller side
-    /// sealed; agent may seal now.
+    /// sealed; agent may seal now. Authenticated by an HMAC over
+    /// the transcript under the agreed MAC key (the relay, which
+    /// sees only public keys, cannot forge it).
     pub const CONFIRM: u8 = 3;
     /// Agent -> controller: agent side sealed; data may flow.
+    /// Authenticated the same way as CONFIRM, under a distinct label.
     pub const ACK: u8 = 4;
+    /// Either side -> peer: the exchange is refused. Reason byte
+    /// is the public-key field. Unauthenticated (the relay can
+    /// already drop frames); it exists so a mismatch fails closed
+    /// immediately instead of waiting out the exchange timeout.
+    pub const REJECT: u8 = 5;
+    /// Peer is not in transparent mode.
+    pub const REJECT_MODE_MISMATCH: u8 = 1;
+    /// CONFIRM HMAC did not verify.
+    pub const REJECT_CONFIRM_AUTH: u8 = 2;
+    pub const CONFIRM_LABEL: &[u8] = b"CONFIRM";
+    pub const ACK_LABEL: &[u8] = b"ACK";
     pub const PUBLIC_KEY_LEN: usize = 32;
     /// ECDSA P-256 signature, fixed r||s.
     pub const SIGNATURE_LEN: usize = 64;
+    /// HMAC-SHA256 tag on CONFIRM and ACK.
+    pub const MAC_LEN: usize = 32;
 
     #[derive(Debug, Clone, Eq, PartialEq)]
     pub struct Frame {
@@ -542,7 +703,7 @@ pub mod key_exchange {
             return None;
         }
         let kind = bytes[5];
-        if !(OFFER..=ACK).contains(&kind) {
+        if !(OFFER..=REJECT).contains(&kind) {
             return None;
         }
         let session_id: [u8; 16] = bytes[6..22].try_into().ok()?;
@@ -560,12 +721,22 @@ pub mod key_exchange {
         let signature = bytes[key_end + 1..].to_vec();
         let shape_ok = match kind {
             OFFER | ACCEPT => key_len == PUBLIC_KEY_LEN,
+            REJECT => key_len == 1,
             _ => key_len == 0,
         } && match kind {
             ACCEPT => sig_len == SIGNATURE_LEN,
+            CONFIRM | ACK => sig_len == MAC_LEN,
             _ => sig_len == 0,
         };
         if !shape_ok {
+            return None;
+        }
+        if kind == REJECT
+            && !matches!(
+                public_key.first().copied(),
+                Some(REJECT_MODE_MISMATCH | REJECT_CONFIRM_AUTH)
+            )
+        {
             return None;
         }
         Some(Frame {

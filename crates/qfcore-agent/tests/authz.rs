@@ -195,6 +195,53 @@ fn lease_expiry_and_revocation_deny_next_operation() {
         AuthzDeny::LeaseExpired
     );
 
+    // Revocation stops files, input and audio immediately, not
+    // only the next authorize_op check (A-13).
+    let root = temp_root("revoke-stop");
+    let mut agent = make_agent(&root);
+    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    let mut caps = ALL_CAPS.to_vec();
+    caps.push(Capability::AudioListen);
+    agent.mark_authorized(caps, 0).unwrap();
+    agent.handle_input(key_input(1, 1), 0).unwrap();
+    assert!(agent.input_backend().pressed_keys.contains(&KeyCode(0x41)));
+    agent
+        .files_mut()
+        .handle(FileRequest::Download {
+            path: "a.txt".into(),
+        })
+        .unwrap();
+    assert!(agent.files_mut().active_transfers() > 0);
+    agent
+        .start_audio(
+            qfcore_session::wire::AudioConfig {
+                format: qfcore_session::wire::audio_format::PCM_S16LE,
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+    assert!(agent.audio_active());
+    let releases_before = agent.input_backend().release_all_calls;
+    agent.revoke_authorization();
+    assert!(agent.input_backend().pressed_keys.is_empty());
+    assert!(agent.input_backend().release_all_calls > releases_before);
+    assert_eq!(agent.files_mut().active_transfers(), 0);
+    assert!(agent
+        .files_mut()
+        .handle(FileRequest::Download {
+            path: "a.txt".into(),
+        })
+        .is_err());
+    assert!(!agent.audio_active());
+    assert_eq!(
+        deny_of(agent.handle_input(key_input(1, 2), 0)),
+        AuthzDeny::Revoked
+    );
+    assert_eq!(deny_of(agent.pump_frame(0)), AuthzDeny::Revoked);
+
     // Revocation denies immediately, well inside the lease.
     let root = temp_root("revoked");
     let mut agent = make_agent(&root);

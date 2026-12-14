@@ -1,6 +1,6 @@
 # QFCore Lab — 独立内核研发起点
 
-项目状态：**0.1.0-alpha / 内核成品已接通（server/agent/controller/session/allowlist），待总裁决**  
+项目状态：**0.1.0-alpha / 开发成品（server/agent/controller/session/allowlist 已接通）。生产替换 NO-GO。`main` 冻结，集成线是 `feat/k-integration`。**  
 成品说明：[docs/KERNEL-FINISHED-PRODUCT.md](docs/KERNEL-FINISHED-PRODUCT.md)  
 目标产品：QFRemote 4.0 的候选内核（是否集成由质量门禁决定）  
 运行环境：**本地离线实验室优先**，不触及 QFRemote 正式安装包、服务端与生产数据库。

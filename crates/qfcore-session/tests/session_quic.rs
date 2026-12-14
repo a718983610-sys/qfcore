@@ -39,6 +39,12 @@ fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("addr")
 }
 
+/// Raw channel probes are not QFCT messages. Tags 1..=47 are QFCT
+/// type numbers; a non-QFCT payload under one of them is a terminal
+/// `MALFORMED_FRAME` (D-01). Reserved tags (>= 100) are the
+/// contract's non-QFCT space (handshake 100, relay key 101, helper 200).
+const PROBE_TAG: u16 = 200;
+
 /// Establish a session pair over real QUIC loopback.
 /// Returns (client session, server session); endpoints are leaked into
 /// the returned guard so sockets stay alive for the test.
@@ -117,7 +123,7 @@ async fn four_channels_concurrent_roundtrip() {
             let mut rx = client.take_receiver(kind).expect("client receiver");
             for i in 1..=N {
                 let payload = format!("{kind}-{i}").into_bytes();
-                tx.send(9, payload).await.expect("send");
+                tx.send(PROBE_TAG, payload).await.expect("send");
             }
             let mut last_seq = 0;
             for i in 1..=N {
@@ -126,7 +132,7 @@ async fn four_channels_concurrent_roundtrip() {
                     .expect("echo within timeout")
                     .expect("recv ok")
                     .expect("echo present");
-                assert_eq!(msg.tag, 9);
+                assert_eq!(msg.tag, PROBE_TAG);
                 assert_eq!(msg.payload, format!("{kind}-{i}").into_bytes());
                 assert!(msg.seq > last_seq, "echo seq must increase");
                 last_seq = msg.seq;
@@ -164,7 +170,7 @@ async fn desktop_drop_oldest_keeps_newest() {
     for i in 1..=N {
         let mut payload = vec![0u8; 64 * 1024];
         payload[..8].copy_from_slice(&i.to_be_bytes());
-        tx.send(3, payload)
+        tx.send(PROBE_TAG, payload)
             .await
             .expect("desktop send never blocks");
     }
@@ -211,7 +217,9 @@ async fn reliable_channel_backpressures_without_loss() {
     const N: u64 = 100;
     let send_task = tokio::spawn(async move {
         for _ in 1..=N {
-            tx.send(4, vec![7u8; 256 * 1024]).await.expect("input send");
+            tx.send(PROBE_TAG, vec![7u8; 256 * 1024])
+                .await
+                .expect("input send");
         }
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -253,14 +261,14 @@ async fn local_oversize_refused_received_oversize_terminal() {
     // Send-side refusal: control cap is 64 KiB by protocol alignment.
     let control = client.sender(ChannelKind::Control);
     let err = control
-        .send(1, vec![0u8; 65_537])
+        .send(PROBE_TAG, vec![0u8; 65_537])
         .await
         .expect_err("oversize control must be refused");
     assert!(matches!(err, SessionError::Oversize { .. }));
 
     // Channel still alive after the refusal.
     control
-        .send(1, b"ping".to_vec())
+        .send(PROBE_TAG, b"ping".to_vec())
         .await
         .expect("control send");
     let mut server_control = server
@@ -273,8 +281,12 @@ async fn local_oversize_refused_received_oversize_terminal() {
     // (within client cap), server cap is 16 B -> terminal protocol
     // violation, channel ended, nothing further delivered.
     let file = client.sender(ChannelKind::File);
-    file.send(2, vec![1u8; 100]).await.expect("file send");
-    file.send(2, b"ok".to_vec()).await.expect("file send 2");
+    file.send(PROBE_TAG, vec![1u8; 100])
+        .await
+        .expect("file send");
+    file.send(PROBE_TAG, b"ok".to_vec())
+        .await
+        .expect("file send 2");
     let mut server_file = server
         .take_receiver(ChannelKind::File)
         .expect("server file receiver");
@@ -318,7 +330,7 @@ async fn transport_lost_discards_input_and_releases_keys() {
     let send_task = tokio::spawn(async move {
         let mut sent = 0u64;
         for _ in 0..100 {
-            if tx.send(5, vec![9u8; 256 * 1024]).await.is_err() {
+            if tx.send(PROBE_TAG, vec![9u8; 256 * 1024]).await.is_err() {
                 break;
             }
             sent += 1;
@@ -382,12 +394,15 @@ async fn half_close_keeps_reverse_direction() {
         session_pair(SessionConfig::default(), SessionConfig::default()).await;
 
     let file_tx = client.sender(ChannelKind::File);
-    file_tx.send(6, b"chunk".to_vec()).await.expect("file send");
+    file_tx
+        .send(PROBE_TAG, b"chunk".to_vec())
+        .await
+        .expect("file send");
     file_tx.close();
     // Sends after half-close fail; the channel object stays usable
     // for stats, and other channels are unaffected.
     assert!(matches!(
-        file_tx.send(6, b"late".to_vec()).await,
+        file_tx.send(PROBE_TAG, b"late".to_vec()).await,
         Err(SessionError::ChannelClosed { .. })
     ));
 
@@ -408,7 +423,7 @@ async fn half_close_keeps_reverse_direction() {
     // Reverse direction of the same stream still works.
     server
         .sender(ChannelKind::File)
-        .send(6, b"ack".to_vec())
+        .send(PROBE_TAG, b"ack".to_vec())
         .await
         .expect("reverse file send");
     let mut client_file = client
@@ -424,7 +439,7 @@ async fn half_close_keeps_reverse_direction() {
     // Other channels unaffected by the file half-close.
     client
         .sender(ChannelKind::Control)
-        .send(1, b"still-alive".to_vec())
+        .send(PROBE_TAG, b"still-alive".to_vec())
         .await
         .expect("control send");
     let mut server_control = server

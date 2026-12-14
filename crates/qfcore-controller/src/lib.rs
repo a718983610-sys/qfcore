@@ -684,21 +684,26 @@ impl Controller {
                 )
             })?;
 
-        let ciphers = keys
-            .into_ciphers(
+        let agreement = keys
+            .agree(
                 &accept.public_key,
                 &session_id,
                 Direction::ControllerToAgent,
             )
             .map_err(|_| ControllerError::decode("key agreement failed"))?;
-        self.session.enable_transparent(ciphers);
+        // HMAC under the agreed key: the relay saw both public keys
+        // and cannot forge this tag. The agent refuses an
+        // unauthenticated CONFIRM.
+        let confirm_mac = agreement.mac(kx::CONFIRM_LABEL, &transcript);
+        let mac_key = agreement.mac_key();
+        self.session.enable_transparent(agreement.ciphers);
 
         let confirm = kx::Frame {
             kind: kx::CONFIRM,
             session_id,
             generation,
             public_key: Vec::new(),
-            signature: Vec::new(),
+            signature: confirm_mac.to_vec(),
         };
         if let Err(e) = self
             .control_send
@@ -710,9 +715,23 @@ impl Controller {
                 "key confirm send failed: {e}"
             )));
         }
-        if let Err(err) = self.recv_key_frame(kx::ACK, session_id, generation).await {
+        let ack = match self.recv_key_frame(kx::ACK, session_id, generation).await {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.session.disable_transparent();
+                return Err(err);
+            }
+        };
+        if !qfcore_session::transparent::verify_exchange_mac(
+            &mac_key,
+            kx::ACK_LABEL,
+            &transcript,
+            &ack.signature,
+        ) {
             self.session.disable_transparent();
-            return Err(err);
+            return Err(ControllerError::decode(
+                "agent key-exchange ACK authentication failed",
+            ));
         }
         // Frames the agent sent before sealing were plaintext and
         // the transparent relay dropped them, including possibly
@@ -757,10 +776,21 @@ impl Controller {
             }
             let frame = kx::decode(&message.payload)
                 .ok_or_else(|| ControllerError::decode("malformed key exchange frame"))?;
-            if frame.kind != want_kind
-                || frame.session_id != session_id
-                || frame.generation != generation
-            {
+            if frame.session_id != session_id || frame.generation != generation {
+                return Err(ControllerError::decode(
+                    "key exchange frame does not bind this session/generation",
+                ));
+            }
+            // Explicit refusal from the peer (mode mismatch or a
+            // CONFIRM the agent could not authenticate). Fail now;
+            // do not sit in the exchange timeout.
+            if frame.kind == kx::REJECT {
+                let reason = frame.public_key.first().copied().unwrap_or(0);
+                return Err(ControllerError::decode(format!(
+                    "transparent key exchange rejected ({reason})"
+                )));
+            }
+            if frame.kind != want_kind {
                 return Err(ControllerError::decode(
                     "key exchange frame does not bind this session/generation",
                 ));

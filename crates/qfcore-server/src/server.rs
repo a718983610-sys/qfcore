@@ -39,7 +39,7 @@ use qfcore_transport::{QuicEndpoint, TestTls, TransportError};
 use tokio::sync::{oneshot, watch, Semaphore};
 
 use crate::registry::{DeviceInfo, SessionAuthorizer};
-use crate::relay::{relay_direction, TokenBucket};
+use crate::relay::{relay_direction, RelayOutcome, TokenBucket};
 use crate::store::{self, StoredDevice, StoredState};
 use crate::transparent::RelayMode;
 
@@ -2258,10 +2258,10 @@ fn spawn_relay_supervisor(
             let send = agent_conn.sender(index);
             let kind = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File][index];
             tasks.spawn(async move {
-                let (recv, _) =
+                let (recv, _, outcome) =
                     relay_direction(recv, send, bucket_up, kind, relay_mode, cancel_bool(cancel))
                         .await;
-                (0usize, index, recv)
+                (0usize, index, recv, outcome)
             });
             let cancel = cancel_rx.clone();
             let bucket_down = Arc::clone(&bucket);
@@ -2269,7 +2269,7 @@ fn spawn_relay_supervisor(
             let send = controller_conn.sender(index);
             let kind = [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File][index];
             tasks.spawn(async move {
-                let (recv, _) = relay_direction(
+                let (recv, _, outcome) = relay_direction(
                     recv,
                     send,
                     bucket_down,
@@ -2278,7 +2278,7 @@ fn spawn_relay_supervisor(
                     cancel_bool(cancel),
                 )
                 .await;
-                (1usize, index, recv)
+                (1usize, index, recv, outcome)
             });
         }
 
@@ -2292,17 +2292,25 @@ fn spawn_relay_supervisor(
                 "max_duration".to_owned()
             }
             joined = tasks.join_next() => {
-                // One direction ended on its own (channel closed).
-                // Put its receiver back into the collection below
-                // via a marker task. A controller-side end is
-                // transport loss (recoverable, P0-11); an
-                // agent-side end closes the session.
+                // One direction ended on its own (channel closed or
+                // an explicit mode mismatch). Put its receiver back
+                // into the collection below via a marker task. A
+                // controller-side end is transport loss (recoverable,
+                // P0-11); an agent-side end closes the session. A
+                // mode mismatch is never recoverable: the session is
+                // closed with that reason so both ends see it,
+                // instead of the relay swallowing the bytes.
                 let mut controller_side = false;
-                if let Some(Ok((side, index, recv))) = joined {
+                let mut mode_mismatch = false;
+                if let Some(Ok((side, index, recv, outcome))) = joined {
                     controller_side = side == 0;
-                    tasks.spawn(async move { (side, index, recv) });
+                    mode_mismatch = outcome == RelayOutcome::ModeMismatch;
+                    tasks.spawn(async move { (side, index, recv, outcome) });
                 }
-                if controller_side {
+                if mode_mismatch {
+                    shared.teardown_session(session_id, "relay_mode_mismatch");
+                    "relay_mode_mismatch".to_owned()
+                } else if controller_side {
                     shared.transport_lost_session(session_id);
                     "controller_transport_lost".to_owned()
                 } else {
@@ -2330,7 +2338,7 @@ fn spawn_relay_supervisor(
         let mut controller_back: [Option<ChannelReceiver>; 3] = [None, None, None];
         let mut agent_back: [Option<ChannelReceiver>; 3] = [None, None, None];
         while let Some(joined) = tasks.join_next().await {
-            if let Ok((side, index, recv)) = joined {
+            if let Ok((side, index, recv, _outcome)) = joined {
                 if side == 0 {
                     controller_back[index] = Some(recv);
                 } else {
@@ -2645,7 +2653,8 @@ mod tests {
             .sender(ChannelKind::File)
             .send_qfct({
                 let mut w = qfcore_session::wire::Writer::new(17);
-                w.bytes(&vec![7u8; 99_990]);
+                let payload = vec![7u8; 99_990];
+                w.bytes(&payload);
                 w.finish()
             })
             .await
