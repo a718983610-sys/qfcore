@@ -684,10 +684,32 @@ where
 
     /// Revocation received: every subsequent protected operation
     /// is denied at the gate, even before teardown completes.
+    /// Revocation: deny every later protected operation at the
+    /// gate, and stop media, input and files immediately. The gate
+    /// flag alone left in-flight transfers, pressed keys and audio
+    /// running until a later teardown (A-13). `files.revoke_all`
+    /// withdraws both file grants and tombstones transfers; it is
+    /// the production revocation path, not only a test helper.
     pub fn revoke_authorization(&mut self) {
         if let Some(authz) = self.authz.as_mut() {
             authz.revoked = true;
         }
+        self.stop_audio();
+        self.reset_streams();
+        self.files.revoke_all();
+        let release = self.input.release_all();
+        let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
+        report.set(
+            CleanupItem::InputRelease,
+            match release {
+                Ok(()) => CleanupStatus::Done,
+                Err(error) => CleanupStatus::Failed {
+                    error,
+                    recovery: CleanupItem::InputRelease.recovery(),
+                },
+            },
+        );
+        self.cleanup = Some(report);
     }
 
     pub fn authorization(&self) -> Option<&SessionAuthorization> {
@@ -1527,10 +1549,27 @@ where
                             &message.payload,
                         )
                         .await;
+                    } else if let Some(session_state) = active.as_ref() {
+                        // Mode off is an explicit reject, not a
+                        // silent ignore that leaves the controller
+                        // in the exchange timeout (A-14). No
+                        // plaintext fallback is negotiated.
+                        if let Some(frame) = qfcore_session::transparent::key_exchange::decode(
+                            &message.payload,
+                        ) {
+                            if frame.session_id == session_state.session_id
+                                && frame.generation == session_state.generation
+                            {
+                                send_kx_reject(
+                                    &control_send,
+                                    session_state.session_id,
+                                    session_state.generation,
+                                    qfcore_session::transparent::key_exchange::REJECT_MODE_MISMATCH,
+                                )
+                                .await;
+                            }
+                        }
                     }
-                    // Mode off: ignore. The controller fails closed
-                    // on its exchange timeout; no plaintext fallback
-                    // is negotiated here.
                     continue;
                 }
                 if message.tag == TAG_HANDSHAKE_FRAME {
@@ -2505,6 +2544,28 @@ async fn maybe_accept_relay_keys(
     }
 }
 
+/// Tell the controller the exchange is refused. The frame is
+/// unauthenticated on purpose: a mismatch must fail closed now,
+/// and a relay that can inject this can already drop the exchange.
+async fn send_kx_reject(
+    control_send: &ChannelSender,
+    session_id: [u8; 16],
+    generation: u64,
+    reason: u8,
+) {
+    use qfcore_session::transparent::key_exchange as kx;
+    let frame = kx::Frame {
+        kind: kx::REJECT,
+        session_id,
+        generation,
+        public_key: vec![reason],
+        signature: Vec::new(),
+    };
+    let _ = control_send
+        .send(TAG_RELAY_KEY_FRAME, kx::encode(&frame))
+        .await;
+}
+
 /// One transparent-relay key-exchange frame from the controller.
 /// Strictly bound to the active session+generation; anything else
 /// (wrong session, stale generation, duplicate offer, confirm
@@ -2546,21 +2607,47 @@ async fn handle_relay_key_frame(
             else {
                 return;
             };
-            let Ok(ciphers) = keys.into_ciphers(
+            let transcript = kx::transcript(
+                &session_state.session_id,
+                session_state.generation,
+                &controller_public_key,
+                &keys.public_key,
+            );
+            let Ok(agreement) = keys.agree(
                 &controller_public_key,
                 &session_state.session_id,
                 Direction::AgentToController,
             ) else {
+                send_kx_reject(
+                    control_send,
+                    session_state.session_id,
+                    session_state.generation,
+                    kx::REJECT_CONFIRM_AUTH,
+                )
+                .await;
                 return;
             };
-            session.enable_transparent(ciphers);
+            // The relay can inject a CONFIRM; only the controller
+            // that holds the ephemeral private key can MAC it.
+            if !agreement.verify(kx::CONFIRM_LABEL, &transcript, &frame.signature) {
+                send_kx_reject(
+                    control_send,
+                    session_state.session_id,
+                    session_state.generation,
+                    kx::REJECT_CONFIRM_AUTH,
+                )
+                .await;
+                return;
+            }
+            let ack_mac = agreement.mac(kx::ACK_LABEL, &transcript);
+            session.enable_transparent(agreement.ciphers);
             session_state.relay_keys = Some(RelayKeyState::Sealed);
             let ack = kx::Frame {
                 kind: kx::ACK,
                 session_id: session_state.session_id,
                 generation: session_state.generation,
                 public_key: Vec::new(),
-                signature: Vec::new(),
+                signature: ack_mac.to_vec(),
             };
             let _ = control_send
                 .send(TAG_RELAY_KEY_FRAME, kx::encode(&ack))

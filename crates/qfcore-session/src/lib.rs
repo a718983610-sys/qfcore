@@ -2133,6 +2133,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_qfct_under_type_tag_is_terminal_reserved_tag_is_not() {
+        // D-01: the QUIC channel probes used to send raw bytes under
+        // tags 1..=9. Those tags are QFCT type numbers, so the
+        // receiver must end the channel instead of delivering them.
+        // Reserved tag 200 is the non-QFCT space and still delivers.
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let mut b_desktop = b.take_receiver(ChannelKind::Desktop).unwrap();
+        a.sender(ChannelKind::Desktop)
+            .send(9, b"raw".to_vec())
+            .await
+            .unwrap();
+        let err = b_desktop
+            .recv()
+            .await
+            .expect_err("raw payload under a QFCT type tag");
+        assert_eq!(err.protocol_code(), "MALFORMED_FRAME");
+        assert!(err.is_terminal_violation());
+        assert!(b_desktop.is_ended());
+        assert!(b_desktop.recv().await.unwrap().is_none());
+
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let mut b_file = b.take_receiver(ChannelKind::File).unwrap();
+        a.sender(ChannelKind::File)
+            .send(200, b"probe".to_vec())
+            .await
+            .unwrap();
+        let msg = b_file.recv().await.unwrap().unwrap();
+        assert_eq!(msg.tag, 200);
+        assert_eq!(msg.payload, b"probe");
+    }
+
+    #[tokio::test]
     async fn memory_pair_channels_and_close_events() {
         let (a, b) = Session::pair_memory(SessionConfig::default());
         let mut b_control = b.take_receiver(ChannelKind::Control).unwrap();
@@ -2275,7 +2307,8 @@ mod tests {
         assert_eq!(decoder.buffered_len(), 1024);
         // Feed 4 MiB more: first completes the frame, the rest is
         // parsed as following frames (illegal) — never buffered whole.
-        let out = decoder.feed(&vec![0xFFu8; 4 * 1024 * 1024]);
+        let chunk = vec![0xFFu8; 4 * 1024 * 1024];
+        let out = decoder.feed(&chunk);
         assert!(decoder.buffered_len() <= DECODER_MAX_BUFFERED_BYTES);
         assert!(out
             .iter()

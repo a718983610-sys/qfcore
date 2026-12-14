@@ -22,12 +22,12 @@
 
 ## 未验证项（重要）
 
-- **Windows 后端全部未验证**：本机 Linux，无 windows target，`src/windows.rs` 从未编译/运行。COM vtable 布局、GUID、结构体打包、DXGI access-lost 恢复、SendInput 绝对坐标归一化、熄屏/唤醒行为都须真机核对后才算数。
-- **TLS 仍是自签钉扎形状**：线格式已统一 QFCT v1 并走 protocol 握手/授权；生产 CA 证书、冻结 ALPN、设备密钥 provisioning 待落地（无 `--test-keys` 拒绝运行）。租约续期未实现，会话受 30 秒租约约束。
-- **隐私锁六态模型**已移入 protocol 并导出，agent 改用之（集成轮完成）。
-- **文件白名单已接**：`AllowlistPathPolicy` 默认拒绝，`--allow-read/--allow-write` 配置根；TOCTOU 窗口为已知限制。
-- 熄屏后外部唤醒（本地键鼠）检测未做（`windows.rs` TODO）；对账只能发现命令失败，不能发现外部唤醒。
-- 剪贴板、音频、多会话并发、UAC 安全桌面处理均不在本轮。
+- **Windows 后端未在真机验收**：`src/windows.rs` 由 CI 的 windows-latest job 编译并跑测试；DXGI 截屏、SendInput、物理熄屏仍须站长真机核对，CI 编译通过不等于真机通过。
+- **TLS**：ALPN 已是冻结值 `qfcore/1`，证书钉扎与发放接口在 transport。生产 CA 未定版，无 `--test-keys` 时拒绝用测试钥匙冒充生产。租约已实现：每 10 秒续租，单次不超过 30 秒，到期即停。
+- **隐私锁六态模型**在 protocol，agent 使用它。engage 失败砖化与漂移监测（A-04/A-05）本次未改。物理熄屏未验收。
+- **文件白名单已接**：`AllowlistPathPolicy` 默认拒绝，`--allow-read/--allow-write` 配置根。撤销走 `files.revoke_all`（停传输并收回读写授权），不是只在测试里调用。
+- 熄屏后外部唤醒（本地键鼠）检测未做；对账只能发现命令失败，不能发现外部唤醒。
+- 剪贴板文本与音频（PCM）已有 agent 路径和 mock 测试。图片/文件剪贴板、WASAPI 真采集、多会话并发、UAC 安全桌面不在已验收范围。
 
 ## 验收（本轮）
 

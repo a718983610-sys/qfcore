@@ -77,14 +77,16 @@ cargo run -p qfcore-controller -- connect \
 
 ## 测试执行真实性（P0-18）
 
-UDP/QUIC 测试共 **59 个**默认 `#[ignore]`，本地 `cargo test`
-报告为 ignored / NOT_RUN，**不计入 passed**：transport s03 13、
-s04 握手 15、s04 弱网 17、session 6、server 6、e2e QUIC 1、
-protocol 真 UDP 黑洞 1。本地全量口径：503 passed / 59 ignored /
-0 failed（合计 562，与总裁决前「562 passed」为同一批测试，区别
-只在 59 个 UDP 测试不再冒充 passed）。CI（Linux 与 Windows）
-设 `QFCORE_REQUIRE_UDP=1` 并 `--include-ignored` 真跑这 59 个；
-UDP 不可用时探针直接 panic 失败，不许跳过算过。
+UDP/QUIC 测试默认 `#[ignore]`，本地 `cargo test --workspace`
+报告为 ignored / NOT_RUN，**不计入 passed**。2026-12-14 在
+`feat/k-construction-fix`（Rust 1.100.0）实测：
+
+- 默认范围：679 passed / 0 failed / 63 ignored
+- CI 范围（`QFCORE_REQUIRE_UDP=1 cargo test --workspace --locked -- --include-ignored`）：742 passed / 0 failed / 0 ignored
+
+63 个 ignored 在 CI 范围里全部真跑并计入上面的 742，不是跳过算过。
+UDP 不可用时探针直接 panic 失败。更早的「503 passed / 59 ignored」
+是总裁决前的历史口径，不再描述当前工作树。
 
 ## CI（P0-19）
 
@@ -104,13 +106,17 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
   拒绝运行；设备钥匙平台钥匙库 + issuer 钉扎待定。
 - **账号鉴别未绑定真实账号会话**：AUTH_REQ 带凭据则验签，无凭据
   时 account_id 为自报、靠 authorizer 把关；生产须绑定。
-- **注册表不持久化**：重启丢注册，agent 重注册；所有权绑定与跨
-  节点撤销状态待持久化。
-- **租约续期未实现**：会话受协议租约 30 秒约束（generation 恒为
-  1，恢复/续期 generation 管理未端到端实现）；server max-duration
-  与撤销为临时上界。
-- **终止式中继待总裁决**：与透明中继契约偏离，server 可读中继
-  内容，不宣称端到端加密。
+- **注册表**：未设 `ServerConfig::state_path` 时只在内存，重启丢
+  注册；设了路径则注册与撤销落盘（坏文件启动失败关闭）。跨节点
+  共享撤销仍未做（正式资格，未推进生产）。
+- **租约**：agent 每 10 秒 `LEASE_RENEW_REQ`，服务端单次授予不超过
+  30 秒；到期 agent 自行停会话。真网断租、真机恢复不在本次
+  开发测试里，不算通过。
+- **中继**：默认仍是终止式开发候选，server 可读中继内容，不宣称
+  端到端加密。透明模式（`RelayMode::Transparent`）可选：端点
+  X25519，CONFIRM/ACK 用共享密钥 HMAC，模式不一致明确拒绝
+  （`relay_mode_mismatch` / QFKX REJECT）。默认未切换，阶段 4
+  与正式契约对齐未做。
 - **白名单对象授权（P0-16 已整改）**：打开后按句柄最终路径＋
   文件身份复核（Linux `/proc/self/fd` 已测；Windows
   `GetFinalPathNameByHandleW` FFI 已实现、未验证），校验后替换/

@@ -79,7 +79,8 @@ fn filler_len_for(target: usize, fixed: usize) -> usize {
 fn build_control(target_len: usize) -> Vec<u8> {
     let params_len = filler_len_for(target_len, 24);
     let mut inner = vec![0x08, 0x01, 0x10, 0x01];
-    inner.extend_from_slice(&len_field(0x1a, &vec![0u8; params_len]));
+    let filler = vec![0u8; params_len];
+    inner.extend_from_slice(&len_field(0x1a, &filler));
     inner.extend_from_slice(&len_field(0x22, &[0x41u8; 16]));
     inner.extend_from_slice(&[0x28, 0x01]);
     assert_eq!(
@@ -99,7 +100,8 @@ fn build_handshake(target_len: usize) -> Vec<u8> {
     inner.extend_from_slice(&[
         0x60, 0xf9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
     ]);
-    inner.extend_from_slice(&len_field(0x6a, &vec![0xa0u8; kid_len]));
+    let filler = vec![0xa0u8; kid_len];
+    inner.extend_from_slice(&len_field(0x6a, &filler));
     assert_eq!(
         inner.len(),
         target_len,
@@ -125,7 +127,8 @@ fn build_authorization(target_len: usize) -> Vec<u8> {
     inner.extend_from_slice(&[0x48, 0xe8, 0x07]); // not_before 1000
     inner.extend_from_slice(&[0x50, 0xd0, 0x0f]); // expires_at 2000
     inner.extend_from_slice(&len_field(0x5a, &[0x31u8; 16]));
-    inner.extend_from_slice(&len_field(0x62, &vec![0x55u8; sig_len]));
+    let filler = vec![0x55u8; sig_len];
+    inner.extend_from_slice(&len_field(0x62, &filler));
     assert_eq!(
         inner.len(),
         target_len,
@@ -139,7 +142,8 @@ fn build_authorization(target_len: usize) -> Vec<u8> {
 fn build_error(target_len: usize) -> Vec<u8> {
     let trace_len = filler_len_for(target_len, 2);
     let mut inner = vec![0x08, 0x00];
-    inner.extend_from_slice(&len_field(0x12, &vec![0u8; trace_len]));
+    let filler = vec![0u8; trace_len];
+    inner.extend_from_slice(&len_field(0x12, &filler));
     assert_eq!(
         inner.len(),
         target_len,
@@ -155,8 +159,10 @@ fn build_error(target_len: usize) -> Vec<u8> {
 /// tests prove the limit is on the inner message, not the envelope.
 fn build_envelope(message_type: u64, inner: &[u8], req_len: usize, sess_len: usize) -> Vec<u8> {
     let mut env = vec![0x08, 0x00, 0x10, 0x01, 0x18, message_type as u8];
-    env.extend_from_slice(&len_field(0x22, &vec![0x01u8; req_len]));
-    env.extend_from_slice(&len_field(0x2a, &vec![0x11u8; sess_len]));
+    let request_id = vec![0x01u8; req_len];
+    let session_id = vec![0x11u8; sess_len];
+    env.extend_from_slice(&len_field(0x22, &request_id));
+    env.extend_from_slice(&len_field(0x2a, &session_id));
     env.extend_from_slice(&[0x30, 0x01, 0x38, 0x00, 0x40, 0x00]);
     env.extend_from_slice(&len_field(0x4a, inner));
     env

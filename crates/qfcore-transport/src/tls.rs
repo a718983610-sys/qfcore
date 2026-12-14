@@ -300,12 +300,17 @@ mod tests {
         // TransportConfig fields are crate-private in quinn-proto,
         // so pin the source constants the builder applies and the
         // resulting per-connection worst case.
-        assert_eq!(QUIC_MAX_CONCURRENT_BIDI_STREAMS, 4);
-        assert!(QUIC_STREAM_RECEIVE_WINDOW_BYTES >= 1024 * 1024);
-        assert!(
-            QUIC_RECEIVE_WINDOW_BYTES + QUIC_SEND_WINDOW_BYTES <= 8 * 1024 * 1024,
-            "per-connection QUIC buffering must stay single-digit MiB"
-        );
+        // Compile-time pins: a runtime assert on these constants is
+        // clippy::assertions_on_constants, and a const block still
+        // fails the build if a limit drifts (C-01).
+        const { assert!(QUIC_MAX_CONCURRENT_BIDI_STREAMS == 4) };
+        const { assert!(QUIC_STREAM_RECEIVE_WINDOW_BYTES >= 1024 * 1024) };
+        const {
+            assert!(
+                QUIC_RECEIVE_WINDOW_BYTES + QUIC_SEND_WINDOW_BYTES <= 8 * 1024 * 1024,
+                "per-connection QUIC buffering must stay single-digit MiB"
+            )
+        };
         assert!(transport_config(None).is_ok());
         assert!(transport_config(Some(Duration::from_secs(1))).is_ok());
     }
