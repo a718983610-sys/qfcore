@@ -400,11 +400,43 @@ async fn exercise_flow(
             .expect("clipboard re-get"),
         "from-controller"
     );
+    // Image (PNG) and file-list cross-end round trips, same
+    // clipboard.read/write capabilities as text.
+    let mut png = qfcore_session::wire::PNG_SIGNATURE.to_vec();
+    png.extend_from_slice(&[1, 2, 3, 4]);
+    session
+        .clipboard_set_image(&png)
+        .await
+        .expect("clipboard image set");
+    assert_eq!(clipboard.image().as_deref(), Some(png.as_slice()));
+    assert_eq!(session.clipboard_get_image().await.expect("image get"), png);
+    let paths = vec!["C:\\Users\\a\\x.txt".to_string(), "/tmp/y".to_string()];
+    session
+        .clipboard_set_file_list(&paths)
+        .await
+        .expect("clipboard file list set");
+    assert_eq!(clipboard.files().as_deref(), Some(paths.as_slice()));
+    assert_eq!(
+        session
+            .clipboard_get_file_list()
+            .await
+            .expect("file list get"),
+        paths
+    );
+    // Non-PNG image payload refused by the agent, clipboard kept.
     let err = session
         .file
-        .clipboard_get_format(2) // image: reserved, not implemented
+        .clipboard_set_format(2, b"not a png at all")
         .await
-        .expect_err("image format must be refused");
+        .expect_err("non-PNG image must be refused");
+    assert_eq!(err.code(), "MALFORMED_FRAME", "got {err}");
+    assert_eq!(clipboard.files().as_deref(), Some(paths.as_slice()));
+    // Unknown format explicitly refused.
+    let err = session
+        .file
+        .clipboard_get_format(9)
+        .await
+        .expect_err("unknown format must be refused");
     assert_eq!(err.code(), "CLIPBOARD_FORMAT_UNSUPPORTED", "got {err}");
     let oversize = vec![b'a'; qfcore_session::wire::CLIPBOARD_TEXT_MAX_BYTES + 1];
     let err = session

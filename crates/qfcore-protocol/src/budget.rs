@@ -83,6 +83,17 @@ pub const MAX_DESKTOP_ENCODED_BYTES: usize = 72 * 1024 * 1024;
 pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize = 512 * 1024;
 /// Clipboard text ceiling, both directions. Over: RefuseNew.
 pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 256 * 1024;
+/// Clipboard image (PNG) ceiling, both directions; fits one
+/// 1 MiB envelope with headers. Over: RefuseNew.
+pub const CLIPBOARD_IMAGE_MAX_BYTES: usize = 768 * 1024;
+/// Encoded clipboard file-list ceiling, both directions.
+/// Over: RefuseNew.
+pub const CLIPBOARD_FILE_LIST_MAX_BYTES: usize = 256 * 1024;
+/// Clipboard file-list entry ceiling. Over: RefuseNew.
+pub const CLIPBOARD_FILE_LIST_MAX_ENTRIES: usize = 256;
+/// One clipboard file-list path ceiling (UTF-8 bytes).
+/// Over: RefuseNew.
+pub const CLIPBOARD_FILE_PATH_MAX_BYTES: usize = 4 * 1024;
 /// One audio frame ceiling. Over: DropOldest.
 pub const AUDIO_FRAME_MAX_BYTES: usize = 64 * 1024;
 /// Controller audio jitter buffer, frames. Over: DropOldest.

@@ -137,9 +137,13 @@
 //! 1 MiB cap; the control channel terminates at the server).
 //! Read and write are independent capabilities
 //! (`clipboard.read` / `clipboard.write`); format 1 = UTF-8 text
-//! (implemented, capped at [`CLIPBOARD_TEXT_MAX_BYTES`]), formats
-//! 2 (image) and 3 (file list) are reserved and explicitly refused
-//! with `CLIPBOARD_FORMAT_UNSUPPORTED` until implemented.
+//! (capped at [`CLIPBOARD_TEXT_MAX_BYTES`]), format 2 = PNG image
+//! (capped at [`CLIPBOARD_IMAGE_MAX_BYTES`]), format 3 = file
+//! list (see [`encode_clipboard_file_list`], capped at
+//! [`CLIPBOARD_FILE_LIST_MAX_BYTES`]). Unknown formats are
+//! explicitly refused with `CLIPBOARD_FORMAT_UNSUPPORTED`; every
+//! format passes the same capability gate and size refusal
+//! (`FRAME_TOO_LARGE`), never truncation.
 //! Audio (P1-07) rides the desktop (media) channel under the
 //! independent `audio.listen` capability: format 1 = PCM s16le
 //! (implemented, 20 ms frames), format 2 (Opus) is reserved and
@@ -373,9 +377,9 @@ pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize =
 pub const MAX_DESKTOP_CHUNKS: usize =
     MAX_DESKTOP_ENCODED_BYTES.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
 
-/// Clipboard content formats. Only text is implemented; image and
-/// file-list values are reserved so peers can probe them and get an
-/// explicit `CLIPBOARD_FORMAT_UNSUPPORTED`, never a silent ignore.
+/// Clipboard content formats: 1 UTF-8 text, 2 PNG image,
+/// 3 file list. Unknown values get an explicit
+/// `CLIPBOARD_FORMAT_UNSUPPORTED`, never a silent ignore.
 pub mod clipboard_format {
     pub const TEXT: u8 = 1;
     pub const IMAGE: u8 = 2;
@@ -388,6 +392,129 @@ pub mod clipboard_format {
 /// pre-checked by the controller on write; refusal code is
 /// `FRAME_TOO_LARGE`.
 pub const CLIPBOARD_TEXT_MAX_BYTES: usize = qfcore_protocol::budget::CLIPBOARD_TEXT_MAX_BYTES;
+
+/// Hard cap on clipboard PNG image bytes, both directions.
+pub const CLIPBOARD_IMAGE_MAX_BYTES: usize = qfcore_protocol::budget::CLIPBOARD_IMAGE_MAX_BYTES;
+/// Hard cap on the encoded clipboard file list, both directions.
+pub const CLIPBOARD_FILE_LIST_MAX_BYTES: usize =
+    qfcore_protocol::budget::CLIPBOARD_FILE_LIST_MAX_BYTES;
+pub const CLIPBOARD_FILE_LIST_MAX_ENTRIES: usize =
+    qfcore_protocol::budget::CLIPBOARD_FILE_LIST_MAX_ENTRIES;
+pub const CLIPBOARD_FILE_PATH_MAX_BYTES: usize =
+    qfcore_protocol::budget::CLIPBOARD_FILE_PATH_MAX_BYTES;
+
+/// PNG signature; format 2 carries PNG only, so a peer cannot
+/// smuggle an arbitrary blob past the image gate.
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// Per-format size ceiling; `None` for an unknown format.
+pub fn clipboard_format_max_bytes(format: u8) -> Option<usize> {
+    match format {
+        clipboard_format::TEXT => Some(CLIPBOARD_TEXT_MAX_BYTES),
+        clipboard_format::IMAGE => Some(CLIPBOARD_IMAGE_MAX_BYTES),
+        clipboard_format::FILE_LIST => Some(CLIPBOARD_FILE_LIST_MAX_BYTES),
+        _ => None,
+    }
+}
+
+/// Validate one clipboard payload (either direction) before it
+/// reaches a backend or a caller. `Err(code)` is the wire refusal
+/// code: unknown format, oversize, or malformed content — all
+/// fail closed, nothing is truncated or partially applied.
+pub fn validate_clipboard_payload(format: u8, data: &[u8]) -> Result<(), &'static str> {
+    let Some(max) = clipboard_format_max_bytes(format) else {
+        return Err("CLIPBOARD_FORMAT_UNSUPPORTED");
+    };
+    if data.len() > max {
+        return Err("FRAME_TOO_LARGE");
+    }
+    match format {
+        clipboard_format::TEXT => {
+            std::str::from_utf8(data).map_err(|_| "MALFORMED_FRAME")?;
+        }
+        clipboard_format::IMAGE => {
+            if data.len() < PNG_SIGNATURE.len() || data[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+                return Err("MALFORMED_FRAME");
+            }
+        }
+        clipboard_format::FILE_LIST => {
+            decode_clipboard_file_list(data)?;
+        }
+        _ => unreachable!("max checked above"),
+    }
+    Ok(())
+}
+
+/// File-list encoding: `count:u32` then per entry
+/// `len:u32 || utf8 path`. Paths are clipboard entries only —
+/// setting the list never reads, creates or deletes the files.
+pub fn encode_clipboard_file_list(paths: &[String]) -> Result<Vec<u8>, &'static str> {
+    if paths.len() > CLIPBOARD_FILE_LIST_MAX_ENTRIES {
+        return Err("FRAME_TOO_LARGE");
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&(paths.len() as u32).to_be_bytes());
+    for path in paths {
+        validate_clipboard_path(path)?;
+        out.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        out.extend_from_slice(path.as_bytes());
+        if out.len() > CLIPBOARD_FILE_LIST_MAX_BYTES {
+            return Err("FRAME_TOO_LARGE");
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_clipboard_file_list(data: &[u8]) -> Result<Vec<String>, &'static str> {
+    if data.len() > CLIPBOARD_FILE_LIST_MAX_BYTES || data.len() < 4 {
+        return Err(if data.len() > CLIPBOARD_FILE_LIST_MAX_BYTES {
+            "FRAME_TOO_LARGE"
+        } else {
+            "MALFORMED_FRAME"
+        });
+    }
+    let count = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+    if count > CLIPBOARD_FILE_LIST_MAX_ENTRIES {
+        return Err("FRAME_TOO_LARGE");
+    }
+    let mut paths = Vec::with_capacity(count);
+    let mut at = 4usize;
+    for _ in 0..count {
+        if data.len() - at < 4 {
+            return Err("MALFORMED_FRAME");
+        }
+        let len = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        if len > CLIPBOARD_FILE_PATH_MAX_BYTES {
+            return Err("FRAME_TOO_LARGE");
+        }
+        if data.len() - at < len {
+            return Err("MALFORMED_FRAME");
+        }
+        let path = std::str::from_utf8(&data[at..at + len]).map_err(|_| "MALFORMED_FRAME")?;
+        validate_clipboard_path(path)?;
+        paths.push(path.to_string());
+        at += len;
+    }
+    if at != data.len() {
+        return Err("MALFORMED_FRAME");
+    }
+    Ok(paths)
+}
+
+fn validate_clipboard_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() || path.len() > CLIPBOARD_FILE_PATH_MAX_BYTES {
+        return Err(if path.len() > CLIPBOARD_FILE_PATH_MAX_BYTES {
+            "FRAME_TOO_LARGE"
+        } else {
+            "MALFORMED_FRAME"
+        });
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err("MALFORMED_FRAME");
+    }
+    Ok(())
+}
 
 /// Audio formats. Only PCM s16le is implemented; Opus is reserved
 /// so peers can probe it and get an explicit

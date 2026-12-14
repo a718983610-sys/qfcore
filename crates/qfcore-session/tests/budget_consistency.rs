@@ -22,6 +22,14 @@ fn session_capacities_alias_central_budget() {
         wire::CLIPBOARD_TEXT_MAX_BYTES,
         budget::CLIPBOARD_TEXT_MAX_BYTES
     );
+    assert_eq!(
+        wire::CLIPBOARD_IMAGE_MAX_BYTES,
+        budget::CLIPBOARD_IMAGE_MAX_BYTES
+    );
+    assert_eq!(
+        wire::CLIPBOARD_FILE_LIST_MAX_BYTES,
+        budget::CLIPBOARD_FILE_LIST_MAX_BYTES
+    );
 }
 
 #[test]
