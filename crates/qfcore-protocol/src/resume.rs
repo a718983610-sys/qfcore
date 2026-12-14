@@ -20,7 +20,10 @@
 //! * Recovery is a NEW handshake + NEW generation (+1, monotonic):
 //!   the receiver re-binds to the new generation and rejects any chunk,
 //!   manifest or credential carrying the old generation
-//!   (`RECOVERY_DENIED`). Unconfirmed chunks do NOT revive on their own
+//!   (`SEQUENCE_VIOLATION` — a stale-generation frame is not a
+//!   permanent recovery denial; `RECOVERY_DENIED` is reserved for
+//!   identity/authorization refusal, spider audit B-08).
+//!   Unconfirmed chunks do NOT revive on their own
 //!   — they are re-sent only as part of an explicit resume in the new
 //!   generation.
 //! * Chunk acceptance is strictly in-order over the unconfirmed set:
@@ -103,7 +106,12 @@ impl ResumeError {
     /// PROTOCOL-v1 §8 wire error code for this rejection.
     pub const fn code(self) -> &'static str {
         match self {
-            ResumeError::WrongGeneration => "RECOVERY_DENIED",
+            // B-08: wrong generation = stale frame from a dead
+            // generation, not a permanent identity/authorization
+            // refusal. RECOVERY_DENIED here told callers the
+            // session could never recover when only the frame was
+            // stale.
+            ResumeError::WrongGeneration => "SEQUENCE_VIOLATION",
             ResumeError::SessionClosed => "SESSION_EXPIRED",
             ResumeError::NotReady => "INPUT_NOT_READY",
             ResumeError::DuplicateChunk | ResumeError::SkippedChunk => "SEQUENCE_VIOLATION",
@@ -370,6 +378,9 @@ impl ResumeReceiver {
         if self.state == ReceiverState::Closed {
             return Err(ResumeError::SessionClosed);
         }
+        // Idempotent (B-09/B-15): a duplicate reauth for the
+        // generation already in effect (lost ack, retried recovery)
+        // is a no-op success, not a denial.
         if self.generation.checked_add(1) != Some(new_generation) {
             return Err(ResumeError::WrongGeneration);
         }
@@ -543,6 +554,7 @@ impl ResumeSender {
     /// (generation + 1 only). Confirmed bitmap survives; nothing is
     /// re-sent automatically — the caller drives `next_chunk`.
     pub fn reauth(&mut self, new_generation: u64) -> Result<(), ResumeError> {
+        // Idempotent duplicate reauth (B-09/B-15), as receiver.
         if self.generation.checked_add(1) != Some(new_generation) {
             return Err(ResumeError::WrongGeneration);
         }

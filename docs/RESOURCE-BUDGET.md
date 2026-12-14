@@ -32,6 +32,16 @@ this table together (consistency tests pin the values).
 | Files | Concurrent transfers / agent | 64 | Refuse new transfer |
 | Files | Transfer-id tombstones | 1,024 | Drop oldest tombstone |
 | Files | Upload window | 32 chunks | Throttle |
+| Connections | Per-IP concurrent connections (C-06) | 8 of 64 permits | Refuse new connection |
+| Connections | Registration failure limits (C-06, Q-1) | device+source 5/10 min → cool 15 min; per-IP 20/10 min → cool 10 min | Refuse before challenge |
+| Queues | Controller displays-changed generations (C-07) | 8 | Drop oldest |
+| Registry | Registered devices (C-08) | 100,000, never evicted (key binding) | Refuse new device |
+| Registry | Closed-session tombstones (C-08) | 4,096 FIFO | Drop oldest |
+| Queues | Controller receipts / pending input (C-08) | 4,096 each | Drop oldest / refuse new input |
+| Files | Directory listing (C-11) | 2,048 entries + 512 KiB name bytes | Refuse (explicit error) |
+| Files | Aggregate in-flight declared transfer bytes (C-10) | 64 GiB across all concurrent transfers | Refuse new transfer |
+| Bandwidth | Global relay aggregate (C-13) | 100 MB/s default across all sessions (0 = operator opt-out) | Throttle |
+| Bandwidth | QoS accounting (C-13) | payload + 16 B wire overhead per message | Throttle |
 
 Message-size ceilings (1 MiB envelope, 64 KiB control payload) live
 in `qfcore_protocol::contract`/`frame` and bound every queue item
@@ -55,3 +65,30 @@ must add a budget line here first.
 dropped-incoming / throttled events per component; channel stats
 (`dropped_oldest`, event evictions) feed the same categories.
 Budget pressure must be visible in diagnostics, never silent.
+Wired (C-09): the server records refused-new for connection
+permits, per-IP share and registration cooling, exposed via
+`ServerHandle::budget_counters()`; per-IP live charge via
+`ServerHandle::ip_connection_count()`.
+
+## Persistence and long-run notes (C-12/C-14/C-15)
+
+State persistence snapshots under the state lock but writes +
+fsyncs outside it, serialized by a persist gate with sequence
+coalescing (a stale snapshot never overwrites a newer one;
+bursts collapse to the latest write). Full-state rewrite per
+registration/revocation remains by design at this scale
+(≤100k device records); incremental journaling is future work
+if registry size or churn grows.
+
+Long-run collections audit (C-14): per-IP counts are RAII and
+removed at zero; rate-limit buckets prune idle and cap;
+tombstones/receipts/pending-input/displays-changed are FIFO
+capped above; revoked device/account sets grow only by
+operator action and are never evicted (eviction would silently
+un-revoke) — that growth is intentional and operator-bounded.
+Device records are capped and never evicted (key binding).
+Soak evidence (C-15): `qfcore-e2e/tests/soak.rs` session cycles
++ abandoned-connection cycles assert baseline return
+(sessions, devices, per-IP charge); unit floods cover
+displays-changed (10k) and per-IP guard churn (10k). No
+multi-hour wall-clock soak exists yet; that remains open.

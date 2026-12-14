@@ -347,9 +347,10 @@ async fn exercise_flow(
     .expect("upload within timeout")
     .expect("upload");
     assert_eq!(std::fs::read(root.join("sub/up.bin")).unwrap(), upload_data);
-    // B-06: a completed transfer id is tombstoned — re-presenting
-    // it is refused; re-uploading needs a fresh id.
-    let err = tokio::time::timeout(
+    // B-15: re-presenting the identical completed transfer is
+    // idempotent (lost-ack safe); the id still cannot re-bind to
+    // different data (agent tombstone test covers that).
+    tokio::time::timeout(
         Duration::from_secs(10),
         session
             .file
@@ -357,8 +358,7 @@ async fn exercise_flow(
     )
     .await
     .expect("upload re-present within timeout")
-    .expect_err("completed transfer id must be refused");
-    assert_eq!(err.code(), "SESSION_EXPIRED", "got {err}");
+    .expect("identical completed transfer re-present is idempotent");
 
     // Outside-allowlist paths are refused (traversal + absolute).
     let mut state = DownloadState::new();
@@ -423,7 +423,7 @@ async fn exercise_flow(
         .clipboard_set_text(&"a".repeat(qfcore_session::wire::CLIPBOARD_TEXT_MAX_BYTES + 1))
         .await
         .expect_err("local oversize pre-check");
-    assert_eq!(err.code(), "POLICY_DENIED", "got {err}");
+    assert_eq!(err.code(), "INVALID_INPUT", "got {err}"); // B-12 local input family
 
     // Clean close frees the device.
     tokio::time::timeout(Duration::from_secs(10), session.close())
@@ -444,7 +444,8 @@ async fn exercise_flow(
 
     // Clipboard directions are independent capabilities: a
     // read-only session cannot write, a write-only session
-    // cannot read; both refusals are UNAUTHORIZED.
+    // cannot read; both refusals are POLICY_DENIED (B-14:
+    // capability missing is §8 policy, not identity).
     // Fresh controller connections: the previous session's
     // SESSION_CLOSED notice is still queued on the old control
     // channel and must not poison the next open.
@@ -464,7 +465,7 @@ async fn exercise_flow(
         .clipboard_set_text("must-not-land")
         .await
         .expect_err("read-only session must not write clipboard");
-    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+    assert_eq!(err.code(), "POLICY_DENIED", "got {err}");
     assert_eq!(clipboard.text(), "from-controller");
     read_only.close().await.expect("read-only close");
     for _ in 0..100 {
@@ -486,7 +487,7 @@ async fn exercise_flow(
         .clipboard_get_text()
         .await
         .expect_err("write-only session must not read clipboard");
-    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+    assert_eq!(err.code(), "POLICY_DENIED", "got {err}");
     write_only
         .clipboard_set_text("write-only-ok")
         .await
@@ -501,7 +502,7 @@ async fn exercise_flow(
     }
 
     // Audio (P1-07): independent `audio.listen` capability.
-    // A session without it is refused UNAUTHORIZED at the agent
+    // A session without it is refused POLICY_DENIED at the agent
     // gate; with it, 20 ms PCM frames stream in seq order;
     // reserved Opus format is refused explicitly.
     let mut alice4 = connect_controller_mode(handle, "alice", transparent_relay).await;
@@ -519,7 +520,7 @@ async fn exercise_flow(
     .await
     .expect("no-audio start within timeout")
     .expect_err("session without audio.listen must not start audio");
-    assert_eq!(err.code(), "UNAUTHORIZED", "got {err}");
+    assert_eq!(err.code(), "POLICY_DENIED", "got {err}");
     no_audio.close().await.expect("no-audio close");
     for _ in 0..100 {
         if handle.active_sessions() == 0 && !handle.list_devices()[0].busy {
@@ -821,9 +822,9 @@ async fn big_file_streaming_round_trip_and_resume() {
     );
     assert_eq!(reports.last(), Some(&(total_chunks, size as u64)));
 
-    // B-06: the finished transfer id is tombstoned; re-presenting
-    // it is refused, and a fresh id lands byte-exact again.
-    let err = tokio::time::timeout(
+    // B-15: re-presenting the identical finished transfer is
+    // idempotent, and a fresh id lands byte-exact again.
+    tokio::time::timeout(
         Duration::from_secs(60),
         session
             .file
@@ -831,8 +832,7 @@ async fn big_file_streaming_round_trip_and_resume() {
     )
     .await
     .expect("re-present within timeout")
-    .expect_err("finished transfer id must be refused");
-    assert_eq!(err.code(), "SESSION_EXPIRED", "got {err}");
+    .expect("identical finished transfer re-present is idempotent");
     let mut resume_reports = Vec::new();
     tokio::time::timeout(
         Duration::from_secs(60),

@@ -268,6 +268,9 @@ struct UploadState {
     binding: TransferBinding,
     bitmap: ConfirmedBitmap,
     receiver: FileReceiver,
+    /// Declared file length, charged to the aggregate in-flight
+    /// budget (C-10) for the transfer's whole lifetime.
+    declared_len: u64,
 }
 
 /// Tombstones are bounded; eviction only forgets very old
@@ -281,14 +284,26 @@ const MAX_TOMBSTONES: usize = qfcore_protocol::budget::MAX_TRANSFER_TOMBSTONES;
 /// upload does not count as new.
 pub const MAX_CONCURRENT_TRANSFERS: usize = qfcore_protocol::budget::MAX_CONCURRENT_TRANSFERS;
 
+/// Terminated transfer id. `finished` is set only for a
+/// successfully finished upload so a duplicate finish/begin under
+/// the identical binding is idempotent (B-15: lost FILE_DONE ack
+/// must not turn success into a terminal error), while the id
+/// still can never be re-bound to different data.
+struct Tombstone {
+    /// `None` only for cancel-before-begin (id burned, no binding
+    /// ever existed); such an id can never be re-bound or resumed.
+    binding: Option<TransferBinding>,
+    finished: Option<([u8; 32], ConfirmedBitmap)>,
+}
+
 pub struct FileService<P: PathPolicy> {
     policy: P,
     context: Option<TransferContext>,
     downloads: HashMap<[u8; 16], DownloadState>,
     uploads: HashMap<[u8; 16], UploadState>,
-    /// Terminated ids. `None` binding = cancelled before it was
-    /// ever begun (cancel-before-begin still burns the id).
-    tombstones: HashMap<[u8; 16], Option<TransferBinding>>,
+    /// Terminated ids. `binding: None` = cancelled before it
+    /// was ever begun (cancel-before-begin still burns the id).
+    tombstones: HashMap<[u8; 16], Tombstone>,
     tombstone_order: VecDeque<[u8; 16]>,
 }
 
@@ -356,11 +371,21 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     fn tombstone(&mut self, transfer_id: [u8; 16], binding: TransferBinding) {
-        self.tombstone_entry(transfer_id, Some(binding));
+        self.tombstone_with_outcome(transfer_id, Some(binding), None);
     }
 
     fn tombstone_entry(&mut self, transfer_id: [u8; 16], binding: Option<TransferBinding>) {
-        if self.tombstones.insert(transfer_id, binding).is_none() {
+        self.tombstone_with_outcome(transfer_id, binding, None);
+    }
+
+    fn tombstone_with_outcome(
+        &mut self,
+        transfer_id: [u8; 16],
+        binding: Option<TransferBinding>,
+        finished: Option<([u8; 32], ConfirmedBitmap)>,
+    ) {
+        let entry = Tombstone { binding, finished };
+        if self.tombstones.insert(transfer_id, entry).is_none() {
             self.tombstone_order.push_back(transfer_id);
             while self.tombstone_order.len() > MAX_TOMBSTONES {
                 if let Some(old) = self.tombstone_order.pop_front() {
@@ -388,6 +413,31 @@ impl<P: PathPolicy> FileService<P> {
     fn terminate_all(&mut self) {
         self.terminate_downloads();
         self.terminate_uploads();
+    }
+
+    /// Aggregate declared bytes of live transfers (C-10).
+    fn inflight_declared_bytes(&self) -> u64 {
+        self.downloads
+            .values()
+            .map(|d| d.manifest.file_len)
+            .chain(self.uploads.values().map(|u| u.declared_len))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Refuse a new transfer whose declared length would push
+    /// aggregate in-flight declared bytes over budget (C-10:
+    /// 64 concurrent x 32 GiB declared state / sparse temp files
+    /// was the amplification). Resume of an existing upload is
+    /// not charged twice (callers check only for new transfers).
+    fn check_inflight_budget(&self, declared_len: u64) -> AgentResult<()> {
+        if self.inflight_declared_bytes().saturating_add(declared_len)
+            > qfcore_protocol::budget::MAX_INFLIGHT_TRANSFER_BYTES
+        {
+            return Err(AgentError::File(FileFailure::Resource(
+                "aggregate in-flight transfer bytes over budget".into(),
+            )));
+        }
+        Ok(())
     }
 
     fn require_context(&self, access: PathAccess) -> AgentResult<TransferContext> {
@@ -477,8 +527,22 @@ impl<P: PathPolicy> FileService<P> {
             )));
         }
         let mut entries = Vec::new();
+        let mut name_bytes: usize = 0;
         for entry in std::fs::read_dir(&list_path)? {
             let entry = entry?;
+            // C-11: listing was unbounded — a directory with
+            // millions of entries built an unbounded Vec and an
+            // over-envelope response. Refuse explicitly (never
+            // silently truncate: the caller must not mistake a
+            // partial listing for the whole directory).
+            name_bytes += entry.file_name().len();
+            if entries.len() >= qfcore_protocol::budget::LIST_DIR_MAX_ENTRIES
+                || name_bytes > qfcore_protocol::budget::LIST_DIR_MAX_NAME_BYTES
+            {
+                return Err(AgentError::File(FileFailure::Resource(
+                    "directory listing exceeds entry/name budget".into(),
+                )));
+            }
             // Never follow symlinks for metadata: an escaping link
             // reports name only, no outside is_dir/len disclosure.
             let link_meta = std::fs::symlink_metadata(entry.path()).ok();
@@ -575,6 +639,7 @@ impl<P: PathPolicy> FileService<P> {
                 "generated transfer id collides with a terminated transfer".into(),
             )));
         }
+        self.check_inflight_budget(manifest.file_len)?;
         let binding = self.binding_for(
             &context,
             PathAccess::Read,
@@ -677,7 +742,19 @@ impl<P: PathPolicy> FileService<P> {
     pub fn begin_upload(&mut self, manifest: Manifest, dest_dir: &str) -> AgentResult<Vec<u32>> {
         let context = self.require_context(PathAccess::Write)?;
         manifest.validate()?;
-        if self.tombstones.contains_key(&manifest.transfer_id) {
+        if let Some(tombstone) = self.tombstones.get(&manifest.transfer_id) {
+            // B-15 idempotent re-begin: the identical finished
+            // transfer under the identical binding reports no
+            // missing chunks (caller then finishes idempotently);
+            // any other terminated id stays refused.
+            if tombstone.finished.is_some()
+                && tombstone.binding.as_ref().is_some_and(|binding| {
+                    binding.manifest_identity == manifest.content_identity_sha256()
+                        && binding.matches_context(&context)
+                })
+            {
+                return Ok(Vec::new());
+            }
             return Err(AgentError::File(FileFailure::Resource(
                 "transfer was terminated (cancelled/revoked/session ended); \
                  resume refused, use a new transfer id"
@@ -718,6 +795,8 @@ impl<P: PathPolicy> FileService<P> {
             existing.bitmap = existing.receiver.confirmed().clone();
             return Ok(existing.bitmap.missing());
         }
+        self.check_inflight_budget(manifest.file_len)?;
+        let declared_len = manifest.file_len;
         let receiver = match self.policy.allowlist() {
             Some(allowlist) => FileReceiver::new_authorized(manifest.clone(), &dir, allowlist)?,
             None => FileReceiver::new(manifest.clone(), &dir)?,
@@ -742,6 +821,7 @@ impl<P: PathPolicy> FileService<P> {
                 binding,
                 bitmap,
                 receiver,
+                declared_len,
             },
         );
         Ok(missing)
@@ -771,7 +851,7 @@ impl<P: PathPolicy> FileService<P> {
         let state = self.upload_state_mut(transfer_id)?;
         state.receiver.write_chunk(index, data)?;
         state.bitmap = state.receiver.confirmed().clone();
-        Ok(state.bitmap.missing().len() as u32)
+        Ok(state.bitmap.missing_count())
     }
 
     /// Confirmed-chunk bitmap for resume negotiation.
@@ -780,25 +860,64 @@ impl<P: PathPolicy> FileService<P> {
         // transfer state and must not leak across sessions/grants
         // through this accessor (spider audit A-18).
         let context = self.require_context(PathAccess::Write)?;
-        let state = self.uploads.get(&transfer_id).ok_or_else(|| {
-            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
-        })?;
-        if !state.binding.matches_context(&context) {
-            return Err(AgentError::File(FileFailure::Policy(
-                "upload binding does not match session context".into(),
-            )));
+        if let Some(state) = self.uploads.get(&transfer_id) {
+            if !state.binding.matches_context(&context) {
+                return Err(AgentError::File(FileFailure::Policy(
+                    "upload binding does not match session context".into(),
+                )));
+            }
+            return Ok(state.bitmap.clone());
         }
-        Ok(state.bitmap.clone())
+        // B-15: finished transfer reports its full bitmap so the
+        // FILE_PUT resume flow completes idempotently instead of
+        // erroring "unknown upload" after a successful begin —
+        // under the identical binding only (A-18).
+        if let Some(tombstone) = self.tombstones.get(&transfer_id) {
+            if let Some((_, bitmap)) = &tombstone.finished {
+                match &tombstone.binding {
+                    Some(binding) if binding.matches_context(&context) => {
+                        return Ok(bitmap.clone());
+                    }
+                    _ => {
+                        return Err(AgentError::File(FileFailure::Policy(
+                            "finished transfer binding does not match session context".into(),
+                        )));
+                    }
+                }
+            }
+        }
+        Err(AgentError::File(FileFailure::Resource(
+            "unknown upload transfer".into(),
+        )))
     }
 
     /// Finish: all chunks confirmed + whole-file hash verified by
     /// the receiver over the verified temp object, then atomic
     /// rename into the verified destination directory.
     pub fn finish_upload(&mut self, transfer_id: [u8; 16]) -> AgentResult<[u8; 32]> {
+        if !self.uploads.contains_key(&transfer_id) {
+            // B-15: duplicate finish after success (lost ack) is
+            // idempotent under the identical session binding.
+            let context = self.require_context(PathAccess::Write)?;
+            if let Some(tombstone) = self.tombstones.get(&transfer_id) {
+                if let Some((digest, _)) = tombstone.finished {
+                    if tombstone
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.matches_context(&context))
+                    {
+                        return Ok(digest);
+                    }
+                    return Err(AgentError::File(FileFailure::Policy(
+                        "finished transfer binding does not match session context".into(),
+                    )));
+                }
+            }
+        }
         {
             let state = self.upload_state_mut(transfer_id)?;
             if !state.bitmap.is_complete() {
-                return Err(AgentError::File(FileFailure::Resource(format!(
+                return Err(AgentError::File(FileFailure::Incomplete(format!(
                     "transfer incomplete: {}/{} chunks confirmed",
                     state.bitmap.confirmed_count(),
                     state.bitmap.total()
@@ -806,13 +925,18 @@ impl<P: PathPolicy> FileService<P> {
             }
         }
         let mut state = self.uploads.remove(&transfer_id).unwrap();
+        let finished_bitmap = state.bitmap.clone();
         match state.receiver.finish() {
             Ok(digest) => {
                 // Success is terminal too (spider audit B-06):
                 // tombstone the id so a completed transfer can
                 // never be re-presented/resumed under the same id;
                 // re-uploading the same file needs a new id.
-                self.tombstone(transfer_id, state.binding);
+                self.tombstone_with_outcome(
+                    transfer_id,
+                    Some(state.binding),
+                    Some((digest, finished_bitmap)),
+                );
                 Ok(digest)
             }
             Err(e) => {
@@ -889,4 +1013,64 @@ pub fn validate_download_resume(
     Ok((0..current.chunk_count())
         .map(|index| bitmap.is_confirmed(index))
         .collect())
+}
+
+#[cfg(test)]
+mod spider_c_tests {
+    use super::*;
+
+    fn service_with_root(root: &PathBuf) -> FileService<AllowlistPathPolicy> {
+        let mut service = FileService::new(
+            AllowlistPathPolicy::new(std::slice::from_ref(root), std::slice::from_ref(root))
+                .unwrap(),
+        );
+        service.set_session_context(TransferContext {
+            account_id: "alice".into(),
+            device_id: "dev-1".into(),
+            session_id: [1u8; 16],
+            generation: 1,
+            can_read: true,
+            can_write: true,
+        });
+        service
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qfcore-files-c-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn list_dir_over_entry_budget_refuses_explicitly_c11() {
+        let root = temp_root("listdir");
+        for i in 0..=qfcore_protocol::budget::LIST_DIR_MAX_ENTRIES {
+            std::fs::write(root.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let service = service_with_root(&root);
+        let err = service.list_dir(".").unwrap_err();
+        assert!(
+            err.to_string().contains("budget"),
+            "expected budget refusal, got {err}"
+        );
+        // A directory inside the budget still lists fully.
+        let small = temp_root("listdir-small");
+        std::fs::write(small.join("a.txt"), b"x").unwrap();
+        let service = service_with_root(&small);
+        assert_eq!(service.list_dir(".").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&small);
+    }
+
+    #[test]
+    fn inflight_declared_bytes_budget_c10() {
+        let root = temp_root("inflight");
+        let service = service_with_root(&root);
+        let cap = qfcore_protocol::budget::MAX_INFLIGHT_TRANSFER_BYTES;
+        assert!(service.check_inflight_budget(cap).is_ok());
+        assert!(service.check_inflight_budget(cap + 1).is_err());
+        assert!(service.check_inflight_budget(u64::MAX).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

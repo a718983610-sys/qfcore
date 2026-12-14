@@ -51,6 +51,28 @@ pub const MEMORY_PIPE_CAPACITY: usize = 16;
 /// public edge) x [`SERVER_CONNECTION_BUDGET_BYTES`] bounds the
 /// server's connection-driven memory near 1.1 GiB worst case.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Concurrent connections from one source IP (C-06): one hostile
+/// or NAT-shared source may hold at most 1/8 of all permits, so a
+/// single IP cannot starve every other peer. Over: RefuseNew.
+pub const MAX_CONNECTIONS_PER_IP: usize = 8;
+/// Registered device records retained (C-08: was a server-local
+/// literal). Re-registration of a known id is always allowed;
+/// records are never evicted to make room (evicting would drop
+/// the device-key binding and allow impersonation re-register).
+/// Over: RefuseNew.
+pub const MAX_REGISTERED_DEVICES: usize = 100_000;
+/// Closed-session tombstones retained, FIFO (C-08). Over:
+/// DropOldest.
+pub const MAX_CLOSED_SESSION_TOMBSTONES: usize = 4_096;
+/// Controller input receipts retained (C-08). Over: DropOldest.
+pub const CONTROLLER_RECEIPTS_CAPACITY: usize = 4_096;
+/// Controller pending-input records retained (C-08). Over:
+/// DropOldest.
+pub const CONTROLLER_PENDING_INPUT_CAPACITY: usize = 4_096;
+/// Display-set generations queued for the controller consumer
+/// (C-07): a flooding agent cannot grow this without bound;
+/// only the newest generations matter. Over: DropOldest.
+pub const DISPLAYS_CHANGED_CAPACITY: usize = 8;
 
 // --- Media / clipboard / audio (bytes) ---
 /// Raw desktop frame ceiling. Over: RefuseNew (keyframe re-request).
@@ -73,6 +95,26 @@ pub const MAX_CONCURRENT_TRANSFERS: usize = 64;
 pub const MAX_TRANSFER_TOMBSTONES: usize = 1_024;
 /// Controller upload window, chunks in flight. Over: Throttle.
 pub const UPLOAD_WINDOW_CHUNKS: usize = 32;
+/// Directory-listing entries per response (C-11). Over:
+/// RefuseNew (explicit error, never silent truncation).
+pub const LIST_DIR_MAX_ENTRIES: usize = 2_048;
+/// Total entry-name bytes per listing (C-11): with the entry cap
+/// the encoded response always fits one 1 MiB envelope.
+/// Over: RefuseNew.
+pub const LIST_DIR_MAX_NAME_BYTES: usize = 512 * 1024;
+/// Aggregate declared bytes of all concurrent transfers on one
+/// agent (C-10): per-transfer caps alone allowed 64 x 32 GiB of
+/// declared upload/download state. Over: RefuseNew.
+pub const MAX_INFLIGHT_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Default aggregate relay bandwidth across ALL sessions,
+/// bytes/sec (C-13): 4x the per-session default, so a handful of
+/// sessions cannot saturate the host link without bound.
+/// 0 in config = unlimited (operator opt-out only).
+pub const DEFAULT_GLOBAL_BANDWIDTH_BYTES_PER_SEC: u64 = 100_000_000;
+/// Per-message wire overhead charged to QoS in addition to the
+/// payload (C-13): LP4 prefix + tag/seq header + envelope
+/// framing, rounded up. Small messages no longer ride free.
+pub const QOS_WIRE_OVERHEAD_BYTES: usize = 16;
 
 // --- Per-channel sender-queue byte caps (C-03) ---
 // Item-count caps alone do not bound memory: 64 queued 1 MiB
@@ -213,6 +255,14 @@ mod tests {
         const { assert!(DECODER_BASELINE_BUDGET_BYTES > MAX_DESKTOP_RAW_BYTES) };
         const { assert!(REASSEMBLER_BUDGET_BYTES > MAX_DESKTOP_ENCODED_BYTES) };
         const { assert!(CONTROLLER_PENDING_FRAME_MAX_BYTES >= MAX_DESKTOP_RAW_BYTES) };
+        // C-06: one IP can never hold every permit.
+        const { assert!(MAX_CONNECTIONS_PER_IP < MAX_CONCURRENT_CONNECTIONS) };
+        // C-11: a max listing fits one envelope (names + per-entry
+        // framing allowance).
+        const { assert!(LIST_DIR_MAX_NAME_BYTES + LIST_DIR_MAX_ENTRIES * 32 < 1024 * 1024) };
+        // C-10: aggregate in-flight declared bytes is finite and
+        // below the old 64-transfer x 32 GiB product by 32x.
+        const { assert!(MAX_INFLIGHT_TRANSFER_BYTES <= 64 * 1024 * 1024 * 1024) };
         // Every capacity is finite and non-zero: no unbounded line.
         for cap in [
             EVENT_QUEUE_CAPACITY,
@@ -220,6 +270,10 @@ mod tests {
             DESKTOP_QUEUE_CAPACITY,
             MAX_CONCURRENT_CONNECTIONS,
             MAX_CONCURRENT_TRANSFERS,
+            MAX_CONNECTIONS_PER_IP,
+            MAX_REGISTERED_DEVICES,
+            DISPLAYS_CHANGED_CAPACITY,
+            LIST_DIR_MAX_ENTRIES,
         ] {
             assert!(cap > 0);
         }

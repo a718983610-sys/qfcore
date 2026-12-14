@@ -312,9 +312,9 @@ fn w8_short_blackout_5s_drops_inputs_then_reauth_resumes() {
     let _ = drive_to_completion(&mut harness, 3, 100, 5);
     assert_eq!(&harness.executed[5..], &[1, 2, 3]);
     // The old-generation frame is now rejected as stale, not executed.
-    // (`GenerationMismatch` maps to the wire code `RECOVERY_DENIED`,
+    // (`GenerationMismatch` maps to `SEQUENCE_VIOLATION` (B-08: stale frame, not permanent recovery denial),
     // PROTOCOL-v1 §8 — the variant is what matters here.)
-    assert_eq!(harness.submit_raw(&during), Err("RECOVERY_DENIED"));
+    assert_eq!(harness.submit_raw(&during), Err("SEQUENCE_VIOLATION"));
     assert_eq!(harness.executed.len(), 8);
 }
 
@@ -545,7 +545,7 @@ fn w11_interface_switch_drops_old_path_and_requires_reauth() {
     assert_eq!(harness.generation(), 2);
     assert_eq!(
         harness.submit_raw(&encode_input(1, 6, 31337)),
-        Err("RECOVERY_DENIED")
+        Err("SEQUENCE_VIOLATION")
     );
     let _ = drive_to_completion(&mut harness, 3, 10, 5);
     assert_eq!(&harness.executed[5..], &[1, 2, 3]);
@@ -568,7 +568,7 @@ fn w12_connection_migration_old_path_frame_rejected_after_reauth() {
     assert_eq!(harness.generation(), 2);
     // The migrated-away frame arrives late on the old path: rejected.
     let late = old_path.into_iter().next().expect("one old-path frame");
-    assert_eq!(harness.submit_raw(&late), Err("RECOVERY_DENIED"));
+    assert_eq!(harness.submit_raw(&late), Err("SEQUENCE_VIOLATION"));
     assert_eq!(harness.executed.len(), 5);
     // The new path works with the new generation, sequences from 1.
     let _ = drive_to_completion(&mut harness, 4, 10, 5);
@@ -593,7 +593,7 @@ fn stale_input_after_loss_is_never_executed() {
     assert_eq!(harness.submit_raw(&stale), Err("INPUT_NOT_READY"));
     harness.recover_to_input_ready();
     // Same stale frame after recovery: wrong generation now.
-    assert_eq!(harness.submit_raw(&stale), Err("RECOVERY_DENIED"));
+    assert_eq!(harness.submit_raw(&stale), Err("SEQUENCE_VIOLATION"));
     assert_eq!(harness.executed, vec![1, 2, 3]);
     let _ = drive_to_completion(&mut harness, 2, 10, 5);
     assert_eq!(&harness.executed[3..], &[1, 2]);

@@ -70,6 +70,10 @@ pub enum ControllerError {
         code: String,
         detail: String,
         retryable: bool,
+        /// Correlation ids from the ERROR frame (B-16), when the
+        /// peer sent them.
+        trace_id: Option<String>,
+        session_id: Option<[u8; 16]>,
     },
     Transport(TransportError),
     Session(SessionError),
@@ -96,12 +100,29 @@ impl ControllerError {
     /// Remote/local refusal with `retryable` derived from the
     /// single registry table (B-03) — never a hardcoded flag.
     pub fn remote(code: impl Into<String>, detail: impl Into<String>) -> Self {
-        let code = code.into();
+        Self::remote_with_correlation(code, detail, None, None)
+    }
+
+    /// Remote refusal with ERROR-frame correlation ids (B-16).
+    /// The code is contained to the registry at construction
+    /// (B-13: unknown/internal peer codes become POLICY_DENIED,
+    /// the proto sentinel becomes INTERNAL_ERROR) so `code`,
+    /// Display and `protocol_code()` can never disagree, and
+    /// `retryable` is derived from the contained code (B-03).
+    pub fn remote_with_correlation(
+        code: impl Into<String>,
+        detail: impl Into<String>,
+        trace_id: Option<String>,
+        session_id: Option<[u8; 16]>,
+    ) -> Self {
+        let code = qfcore_protocol::contract::contain_wire_error_code(&code.into()).to_string();
         let retryable = qfcore_protocol::contract::wire_error_retryable(&code).unwrap_or(false);
         Self::Remote {
             code,
             detail: detail.into(),
             retryable,
+            trace_id,
+            session_id,
         }
     }
     pub fn decode(detail: impl Into<String>) -> Self {
@@ -114,54 +135,24 @@ impl ControllerError {
     /// in `docs/ERROR-CODE-MAPPING.md`). No generic bucket: identity
     /// refusal, Closed terminal, lease expiry, network failure,
     /// sequence error, illegal protocol and file families stay
-    /// distinct. `ERROR_CODE_UNSPECIFIED` = local-only failure.
+    /// distinct; the proto sentinel never surfaces as a code.
     pub fn protocol_code(&self) -> &str {
         match self {
-            // Peer code passes through only if it is a frozen §8 code
-            // or a registered QFCT matchmaking extension; anything
-            // else is contained, never trusted as-is.
-            Self::Remote { code, .. } => {
-                if qfcore_protocol::frame::is_protocol_error_code(code)
-                    || matches!(
-                        code.as_str(),
-                        "DEVICE_OFFLINE"
-                            | "UNAUTHORIZED"
-                            | "DEVICE_BUSY"
-                            | "AGENT_REJECTED"
-                            | "REVOKED"
-                            | "REGISTRATION_DENIED"
-                            // Server matchmaking outcomes (B-02:
-                            // previously collapsed to POLICY_DENIED).
-                            | "TIMEOUT"
-                            | "TRANSPORT"
-                            | "CONFIG"
-                            | "SESSION_CLOSED"
-                            | "ERROR_CODE_UNSPECIFIED"
-                            | "PLATFORM_UNSUPPORTED"
-                            // QFCT clipboard extensions (P1-06).
-                            | "CLIPBOARD_FORMAT_UNSUPPORTED"
-                            | "CLIPBOARD_UNAVAILABLE"
-                            // QFCT audio extensions (P1-07).
-                            | "AUDIO_FORMAT_UNSUPPORTED"
-                            | "AUDIO_UNAVAILABLE"
-                            // QFCT input-receipt extension (P1-09):
-                            // local timeout report, never a peer claim.
-                            | "INPUT_UNCONFIRMED"
-                    )
-                {
-                    code
-                } else {
-                    "POLICY_DENIED"
-                }
-            }
+            // Already contained at construction (B-13); contain
+            // again so a hand-built Remote cannot smuggle an
+            // unregistered code through protocol_code().
+            Self::Remote { code, .. } => qfcore_protocol::contract::contain_wire_error_code(code),
             Self::Transport(e) => e.protocol_code(),
             Self::Session(e) => e.protocol_code(),
-            Self::Handshake(e) => e.code,
+            Self::Handshake(e) => qfcore_protocol::contract::contain_wire_error_code(e.code),
             Self::Decode { code, .. } => code,
             Self::FrameGap { .. } => "SEQUENCE_VIOLATION",
-            Self::HashMismatch(_) => "MALFORMED_FRAME",
-            Self::Io(_) => "ERROR_CODE_UNSPECIFIED",
-            Self::InvalidInput(_) => "POLICY_DENIED",
+            // B-12: integrity / local I/O / local input are
+            // distinct families, not malformed-frame / sentinel /
+            // policy collapse.
+            Self::HashMismatch(_) => "FILE_INTEGRITY_ERROR",
+            Self::Io(_) => "FILE_IO_ERROR",
+            Self::InvalidInput(_) => "INVALID_INPUT",
         }
     }
     /// Back-compat alias: the §8 code (see `protocol_code`).
@@ -176,7 +167,17 @@ impl std::fmt::Display for ControllerError {
                 code,
                 detail,
                 retryable,
-            } => write!(f, "remote refusal {code} (retryable={retryable}): {detail}"),
+                trace_id,
+                ..
+            } => match trace_id {
+                Some(trace_id) => write!(
+                    f,
+                    "remote refusal {code} (retryable={retryable}, trace_id={trace_id}): {detail}"
+                ),
+                None => {
+                    write!(f, "remote refusal {code} (retryable={retryable}): {detail}")
+                }
+            },
             Self::Transport(e) => write!(f, "transport: {e:?}"),
             Self::Session(e) => write!(f, "session: {e}"),
             Self::Handshake(e) => write!(f, "handshake {}: {}", e.code, e.detail),
@@ -301,8 +302,13 @@ fn expect_not_error(kind: u8, r: &mut Reader) -> Result<()> {
     if kind == msg::ERROR {
         // B-03: retryable is recomputed from the code via the
         // registry table; the peer's flag is not trusted.
-        let (code, detail, _peer_retryable) = wire::read_error(r)?;
-        Err(ControllerError::remote(code, detail))
+        let frame = wire::read_error_frame(r)?;
+        Err(ControllerError::remote_with_correlation(
+            frame.code,
+            frame.detail,
+            frame.trace_id,
+            frame.session_id,
+        ))
     } else {
         Ok(())
     }
@@ -1198,6 +1204,17 @@ pub struct DesktopChannel {
     displays_changed: Vec<DisplaySet>,
 }
 
+/// Queue one display-set generation for the consumer, coalesced
+/// to the latest snapshot (A-20/C-07): this is state, not an
+/// event log — a flooding agent sending DISPLAYS_CHANGED in a
+/// loop must not grow memory without bound while the consumer
+/// never drains, and only the newest set matters (the live set
+/// is already applied). Stricter than the budget capacity cap.
+fn push_displays_changed(queue: &mut Vec<DisplaySet>, set: DisplaySet) {
+    queue.clear();
+    queue.push(set);
+}
+
 /// One demuxed media-channel message.
 enum MediaEvent {
     Desktop(DecodedFrame),
@@ -1292,12 +1309,7 @@ impl DesktopChannel {
                 }
                 *guard = new_set.clone();
                 drop(guard);
-                // Coalesce to the latest snapshot (A-20): this is
-                // state, not an event log — a peer flooding
-                // DISPLAYS_CHANGED while the caller never drains
-                // must not grow memory without bound.
-                self.displays_changed.clear();
-                self.displays_changed.push(new_set);
+                push_displays_changed(&mut self.displays_changed, new_set);
                 return Ok(MediaEvent::Pending);
             }
             msg::AUDIO_FRAME => {
@@ -1652,7 +1664,7 @@ impl InputChannel {
         // Bounded receipt buffer (P1-11): a peer flooding receipts
         // (or a caller never awaiting them) must not grow memory;
         // oldest unconsumed receipts drop first.
-        const RECEIPTS_MAX: usize = 4_096;
+        const RECEIPTS_MAX: usize = qfcore_protocol::budget::CONTROLLER_RECEIPTS_CAPACITY;
         while self.receipts.len() >= RECEIPTS_MAX {
             self.receipts.pop_front();
         }
@@ -1791,7 +1803,7 @@ impl InputChannel {
         // Backpressure (P1-11): unconfirmed batches are never
         // silently dropped (P1-09), so a full pending map refuses
         // new input until receipts arrive or the channel rebuilds.
-        const PENDING_INPUT_MAX: usize = 4_096;
+        const PENDING_INPUT_MAX: usize = qfcore_protocol::budget::CONTROLLER_PENDING_INPUT_CAPACITY;
         if self.pending.len() >= PENDING_INPUT_MAX {
             return Err(ControllerError::InvalidInput(
                 "too many unconfirmed input batches; await receipts".into(),
@@ -2677,23 +2689,31 @@ mod upload_window_tests {
 
     #[test]
     fn server_matchmaking_codes_pass_through_not_collapsed() {
-        // B-02: TIMEOUT/TRANSPORT/CONFIG (and SESSION_CLOSED /
-        // ERROR_CODE_UNSPECIFIED) are registered extensions; the
+        // B-02/B-17: TIMEOUT/TRANSPORT/CONFIG, SESSION_CLOSED and
+        // the B-08..B-18 family extensions are registered; the
         // controller must surface them as-is, not POLICY_DENIED.
         for code in [
             "TIMEOUT",
             "TRANSPORT",
             "CONFIG",
             "SESSION_CLOSED",
-            "ERROR_CODE_UNSPECIFIED",
+            "INTERNAL_ERROR",
+            "ENCODER_UNAVAILABLE",
+            "FILE_IO_ERROR",
+            "FILE_INTEGRITY_ERROR",
+            "TRANSFER_INCOMPLETE",
             "PLATFORM_UNSUPPORTED",
         ] {
             let err = ControllerError::remote(code, "detail");
             assert_eq!(err.protocol_code(), code, "{code} collapsed");
         }
-        // Unknown peer codes are still contained.
+        // Unknown peer codes are still contained (B-13), and the
+        // proto sentinel becomes INTERNAL_ERROR (B-10), never a
+        // policy denial and never echoed as-is.
         let err = ControllerError::remote("FILE_POLICY", "internal name");
         assert_eq!(err.protocol_code(), "POLICY_DENIED");
+        let err = ControllerError::remote("ERROR_CODE_UNSPECIFIED", "boom");
+        assert_eq!(err.protocol_code(), "INTERNAL_ERROR");
     }
 
     #[test]
@@ -2741,5 +2761,28 @@ mod upload_window_tests {
         let expected: Vec<u32> = (0..100).filter(|i| i % 3 == 0).collect();
         assert_eq!(queued, expected);
         assert_eq!(window.confirmed_count(), 100);
+    }
+
+    #[test]
+    fn displays_changed_flood_is_bounded_c07() {
+        // 10k generations from a flooding agent: queue never
+        // exceeds the budget cap and keeps the newest sets.
+        let set = DisplaySet::new(vec![crate::display_compat::DisplayInfo {
+            id: DisplayId(0),
+            origin_x: 0,
+            origin_y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            scale: crate::display_compat::Scale::unity(),
+        }])
+        .unwrap();
+        let mut queue: Vec<DisplaySet> = Vec::new();
+        for _ in 0..10_000 {
+            push_displays_changed(&mut queue, set.clone());
+            assert!(queue.len() <= qfcore_protocol::budget::DISPLAYS_CHANGED_CAPACITY);
+        }
+        // Coalesced to the latest snapshot (A-20), stricter
+        // than the budget capacity cap.
+        assert_eq!(queue.len(), 1);
     }
 }

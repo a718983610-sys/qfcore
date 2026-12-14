@@ -23,6 +23,14 @@
 //! guarantee is the point, and the default session rate
 //! (25 MB/s) leaves file transfer ample headroom.
 //!
+//! Above the per-session buckets sits one global bucket shared
+//! by every session (C-13): aggregate relay bandwidth is capped
+//! (default 100 MB/s, config `global_bandwidth_bytes_per_sec`)
+//! so many sessions cannot saturate the host link without
+//! bound. QoS charges payload plus per-message wire overhead
+//! (`budget::QOS_WIRE_OVERHEAD_BYTES`), so floods of tiny
+//! messages no longer ride free.
+//!
 //! TODO(relay-contract): the frozen design calls for a transparent
 //! (end-to-end encrypted) relay; this terminating relay is the
 //! bring-up implementation and is registered for the final ruling.
@@ -86,6 +94,13 @@ pub struct TokenBucket {
     bytes: [AtomicU64; 3],
     waits: [AtomicU64; 3],
     wait_ms: [AtomicU64; 3],
+    /// Global aggregate bucket charged in addition to this
+    /// session bucket (C-13); `None` on the global bucket itself
+    /// and in unit tests.
+    parent: Option<Arc<TokenBucket>>,
+    /// Single-pool mode (the global bucket): every class charges
+    /// pool 0 at the aggregate rate.
+    single_pool: bool,
 }
 
 impl TokenBucket {
@@ -111,7 +126,37 @@ impl TokenBucket {
             bytes: Default::default(),
             waits: Default::default(),
             wait_ms: Default::default(),
+            parent: None,
+            single_pool: false,
         }
+    }
+
+    /// The global aggregate bucket (C-13): one pool for all
+    /// classes/sessions. `None`/0 = unlimited.
+    pub fn new_global(bytes_per_sec: Option<u64>) -> Self {
+        let rate = match bytes_per_sec {
+            None | Some(0) => 0.0,
+            Some(rate) => rate as f64,
+        };
+        Self {
+            state: StdMutex::new(BucketState {
+                tokens: [rate, 0.0, 0.0],
+                last: Instant::now(),
+            }),
+            rates: [rate, 0.0, 0.0],
+            bytes: Default::default(),
+            waits: Default::default(),
+            wait_ms: Default::default(),
+            parent: None,
+            single_pool: true,
+        }
+    }
+
+    /// Attach the global bucket charged after this session
+    /// bucket on every acquire (C-13).
+    pub fn with_parent(mut self, parent: Arc<TokenBucket>) -> Self {
+        self.parent = Some(parent);
+        self
     }
 
     pub fn stats(&self) -> QosStatsSnapshot {
@@ -133,7 +178,15 @@ impl TokenBucket {
     /// ever waits on its own pool: bulk (media/file) debt can never
     /// delay priority (input) traffic.
     pub async fn acquire(&self, class: QosClass, bytes: usize) {
-        let index = class.index();
+        // Charge the global aggregate first (C-13) so a session
+        // cannot spend its own burst while the host link is
+        // already saturated by other sessions. Boxed: async
+        // recursion through Arc needs indirection.
+        if let Some(parent) = &self.parent {
+            let parent = Arc::clone(parent);
+            Box::pin(async move { parent.acquire(class, bytes).await }).await;
+        }
+        let index = if self.single_pool { 0 } else { class.index() };
         self.bytes[index].fetch_add(bytes as u64, Ordering::Relaxed);
         let rate = self.rates[index];
         if rate <= 0.0 {
@@ -246,7 +299,11 @@ pub async fn relay_direction(
         tokio::select! {
             biased;
             _ = cancel.changed() => return (recv, forwarded, RelayOutcome::Cancelled),
-            _ = bucket.acquire(class, message.payload.len()) => {}
+            // C-13: charge wire overhead too, not payload only.
+            _ = bucket.acquire(
+                class,
+                message.payload.len() + qfcore_protocol::budget::QOS_WIRE_OVERHEAD_BYTES,
+            ) => {}
         }
         if *cancel.borrow() {
             return (recv, forwarded, RelayOutcome::Cancelled);
@@ -608,5 +665,60 @@ mod tests {
             .expect("relay stops after post-seal plaintext")
             .unwrap();
         assert_eq!(outcome, RelayOutcome::ModeMismatch);
+    }
+
+    #[tokio::test]
+    async fn global_bucket_caps_aggregate_across_sessions_c13() {
+        // Two session buckets (unlimited per-session) sharing a
+        // 64 KiB/s global bucket: the first spends the 1 s burst,
+        // the second session's acquire must wait on the global
+        // pool even though its own bucket is unlimited.
+        let global = Arc::new(TokenBucket::new_global(Some(64 * 1024)));
+        let a = TokenBucket::new(None).with_parent(Arc::clone(&global));
+        let b = TokenBucket::new(None).with_parent(Arc::clone(&global));
+        a.acquire(QosClass::File, 64 * 1024).await;
+        let start = Instant::now();
+        b.acquire(QosClass::Media, 32 * 1024).await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(400),
+            "second session not throttled by global bucket: {:?}",
+            start.elapsed()
+        );
+        // Global stats count both sessions, all classes in pool 0.
+        assert_eq!(global.stats().bytes[0], 96 * 1024);
+    }
+
+    #[tokio::test]
+    async fn qos_charges_wire_overhead_not_payload_only_c13() {
+        let (controller, relay_in) = Session::pair_memory(SessionConfig::default());
+        let (relay_out, agent) = Session::pair_memory(SessionConfig::default());
+        let bucket = Arc::new(TokenBucket::new(None));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut agent_input = agent.take_receiver(ChannelKind::Input).unwrap();
+        tokio::spawn(relay_direction(
+            relay_in.take_receiver(ChannelKind::Input).unwrap(),
+            relay_out.sender(ChannelKind::Input),
+            Arc::clone(&bucket),
+            ChannelKind::Input,
+            RelayMode::TerminatingDevCandidate,
+            cancel_rx,
+        ));
+        let mut w = qfcore_session::wire::Writer::new(11);
+        w.bytes(&[7u8; 100]);
+        let payload = w.finish();
+        controller
+            .sender(ChannelKind::Input)
+            .send(11, payload.clone())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent_input.recv())
+            .await
+            .expect("relayed")
+            .unwrap()
+            .expect("message");
+        assert_eq!(
+            bucket.stats().bytes[QosClass::Priority.index()],
+            (payload.len() + qfcore_protocol::budget::QOS_WIRE_OVERHEAD_BYTES) as u64
+        );
     }
 }

@@ -48,6 +48,7 @@ async fn wait_baseline(handle: &ServerHandle, cycle: usize) {
         if handle.active_sessions() == 0
             && handle.list_devices().len() == 1
             && !handle.list_devices()[0].busy
+            && handle.ip_connection_count() == 0
         {
             return;
         }
@@ -229,4 +230,37 @@ fn soak_single_use_registry_prunes_after_retention() {
         .expect("fresh present");
     assert_eq!(registry.len(), 1, "old burns pruned");
     assert!(registry.present(id, 0, 120_000, later).is_err());
+}
+
+#[tokio::test]
+async fn soak_abandoned_connections_return_to_baseline_c14_c15() {
+    // C-14/C-15 evidence: hundreds of connections that connect
+    // and vanish without a first message (or mid-registration)
+    // must leave no session, per-IP charge or device residue;
+    // budget counters only ever count refusals.
+    let mut authorizer = AllowlistAuthorizer::new();
+    authorizer.allow("alice", "dev-1", ALL_CAPS);
+    let mut config = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        TestTls::generate().expect("test tls"),
+        SigningKey::from_bytes(&TEST_ISSUER_SEED),
+        Arc::new(authorizer),
+    );
+    config.channel_timeout = Duration::from_millis(50);
+    let handle = Server::start_detached(config).expect("detached server");
+    for _ in 0..200 {
+        let (client, server_side) = Session::pair_memory(SessionConfig::default());
+        handle.serve_session(server_side);
+        drop(client);
+    }
+    for _ in 0..250 {
+        if handle.active_sessions() == 0 && handle.ip_connection_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(handle.active_sessions(), 0);
+    assert_eq!(handle.ip_connection_count(), 0);
+    assert!(handle.list_devices().is_empty(), "no device residue");
+    handle.shutdown();
 }

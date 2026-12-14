@@ -26,8 +26,8 @@ use crate::error::{AgentError, AgentResult};
 /// Explicit encode-failure codes. Carried as the prefix of
 /// `AgentError::Encode` messages (`"<CODE>: <detail>"`) so logs and
 /// diagnostics can classify without string guessing. Registered in
-/// `docs/ERROR-CODE-MAPPING.md`; these are local media codes with no
-/// wire semantics (protocol code stays `ERROR_CODE_UNSPECIFIED`).
+/// `docs/ERROR-CODE-MAPPING.md`; registered wire codes (B-17) and
+/// `AgentError::protocol_code` surfaces the explicit prefix (B-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeErrorCode {
     /// No encoder candidate was available at selection time.

@@ -1,6 +1,6 @@
 //! Regression: file/clipboard requests that beat handshake
 //! authorization must queue, not be refused (CI run 48961446711:
-//! real-QUIC clipboard get refused UNAUTHORIZED "handshake not
+//! real-QUIC clipboard get refused AUTH_REQUIRED "handshake not
 //! authorized").
 //!
 //! Root cause was a self-deadlock: the runner waited up to 5 s
@@ -378,7 +378,7 @@ async fn queued_requests_fail_closed_when_handshake_fails() {
 
     // Garbage handshake frame: the handshake task fails and ends
     // without authorizing; the queued request must fail closed
-    // with UNAUTHORIZED, not hang and not execute.
+    // with AUTH_REQUIRED, not hang and not execute.
     peer.control_send
         .send(TAG_HANDSHAKE_FRAME, vec![0xde, 0xad, 0xbe, 0xef])
         .await
@@ -388,7 +388,7 @@ async fn queued_requests_fail_closed_when_handshake_fails() {
     assert_eq!(kind, msg::ERROR);
     let (_, mut reader) = Reader::new(&payload).expect("qfct");
     let (code, _, _) = qfcore_session::wire::read_error(&mut reader).expect("error body");
-    assert_eq!(code, "UNAUTHORIZED");
+    assert_eq!(code, "AUTH_REQUIRED"); // B-14
 }
 
 #[tokio::test]

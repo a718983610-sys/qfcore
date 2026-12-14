@@ -177,21 +177,28 @@ impl FileTransferError {
         }
     }
 
-    /// PROTOCOL-v1 §8 semantics for this failure. `ERROR_CODE_UNSPECIFIED`
-    /// marks local I/O with no wire meaning; it is never sent as a §8 code.
+    /// Wire code for this failure (spider audit B-10/B-12: families
+    /// stay distinct and the proto sentinel `ERROR_CODE_UNSPECIFIED`
+    /// never goes on the wire). Integrity is not a malformed frame,
+    /// an incomplete transfer is retryable (send the missing
+    /// chunks), a cancelled/finished transfer is terminal state,
+    /// and local I/O is its own family — none collapse into
+    /// SESSION_EXPIRED/MALFORMED_FRAME.
     pub const fn protocol_code(&self) -> &'static str {
         match self {
             FileTransferError::PathDenied(_) => "POLICY_DENIED",
-            FileTransferError::HashMismatch { .. }
-            | FileTransferError::FileHashMismatch { .. }
-            | FileTransferError::InvalidFileName(_)
+            FileTransferError::HashMismatch { .. } | FileTransferError::FileHashMismatch { .. } => {
+                "FILE_INTEGRITY_ERROR"
+            }
+            FileTransferError::InvalidFileName(_)
             | FileTransferError::InvalidManifest(_)
             | FileTransferError::ChunkOutOfRange { .. }
             | FileTransferError::ChunkLengthMismatch { .. } => "MALFORMED_FRAME",
-            FileTransferError::IncompleteTransfer { .. }
-            | FileTransferError::Cancelled
-            | FileTransferError::AlreadyFinished => "SESSION_EXPIRED",
-            FileTransferError::Io(_) => "ERROR_CODE_UNSPECIFIED",
+            FileTransferError::IncompleteTransfer { .. } => "TRANSFER_INCOMPLETE",
+            FileTransferError::Cancelled | FileTransferError::AlreadyFinished => {
+                "FILE_TRANSFER_STATE"
+            }
+            FileTransferError::Io(_) => "FILE_IO_ERROR",
         }
     }
 }
@@ -791,6 +798,13 @@ impl ConfirmedBitmap {
     /// empty-file transfer).
     pub fn is_complete(&self) -> bool {
         self.confirmed_count() == self.total
+    }
+
+    /// Number of chunks not yet confirmed, without allocating
+    /// the index list (C-10: `missing().len()` allocated up to
+    /// 4 MiB per received chunk at MAX_CHUNKS).
+    pub fn missing_count(&self) -> u32 {
+        self.total - self.confirmed_count()
     }
 
     /// Indices of chunks not yet confirmed, in order.

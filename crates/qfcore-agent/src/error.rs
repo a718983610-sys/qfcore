@@ -22,6 +22,10 @@ pub enum FileFailure {
     /// Resource or transfer-state failure (unknown transfer, wrong
     /// kind, chunk out of range, cancelled/finished).
     Resource(String),
+    /// Transfer not yet complete: retryable once the missing
+    /// chunks are sent (spider audit B-09/B-12 — previously
+    /// collapsed into non-retryable SESSION_EXPIRED).
+    Incomplete(String),
     /// Local filesystem I/O failure.
     Io(String),
     /// Structurally illegal file request from the peer.
@@ -34,17 +38,24 @@ impl FileFailure {
             FileFailure::Policy(_) => "authorization",
             FileFailure::Integrity(_) => "integrity",
             FileFailure::Resource(_) => "resource",
+            FileFailure::Incomplete(_) => "incomplete",
             FileFailure::Io(_) => "io",
             FileFailure::Protocol(_) => "protocol",
         }
     }
 
+    /// Wire code per family (B-10/B-12): integrity, state,
+    /// incomplete and I/O are distinct registered families; the
+    /// proto sentinel never goes on the wire and a file-state
+    /// failure is not a session expiry.
     pub const fn protocol_code(&self) -> &'static str {
         match self {
             FileFailure::Policy(_) => "POLICY_DENIED",
-            FileFailure::Integrity(_) | FileFailure::Protocol(_) => "MALFORMED_FRAME",
-            FileFailure::Resource(_) => "SESSION_EXPIRED",
-            FileFailure::Io(_) => "ERROR_CODE_UNSPECIFIED",
+            FileFailure::Integrity(_) => "FILE_INTEGRITY_ERROR",
+            FileFailure::Protocol(_) => "MALFORMED_FRAME",
+            FileFailure::Resource(_) => "FILE_TRANSFER_STATE",
+            FileFailure::Incomplete(_) => "TRANSFER_INCOMPLETE",
+            FileFailure::Io(_) => "FILE_IO_ERROR",
         }
     }
 
@@ -53,6 +64,7 @@ impl FileFailure {
             FileFailure::Policy(d)
             | FileFailure::Integrity(d)
             | FileFailure::Resource(d)
+            | FileFailure::Incomplete(d)
             | FileFailure::Io(d)
             | FileFailure::Protocol(d) => d,
         }
@@ -61,13 +73,24 @@ impl FileFailure {
 
 impl From<FileTransferError> for FileFailure {
     fn from(error: FileTransferError) -> Self {
+        // Match the variant, not the category string: incomplete
+        // (retryable) must not merge with cancelled/finished
+        // (terminal) inside the old "state" bucket (B-09/B-12).
         let detail = error.to_string();
-        match error.category() {
-            "authorization" => FileFailure::Policy(detail),
-            "integrity" => FileFailure::Integrity(detail),
-            "io" => FileFailure::Io(detail),
-            "state" => FileFailure::Resource(detail),
-            _ => FileFailure::Protocol(detail),
+        match error {
+            FileTransferError::PathDenied(_) => FileFailure::Policy(detail),
+            FileTransferError::HashMismatch { .. } | FileTransferError::FileHashMismatch { .. } => {
+                FileFailure::Integrity(detail)
+            }
+            FileTransferError::Io(_) => FileFailure::Io(detail),
+            FileTransferError::IncompleteTransfer { .. } => FileFailure::Incomplete(detail),
+            FileTransferError::Cancelled | FileTransferError::AlreadyFinished => {
+                FileFailure::Resource(detail)
+            }
+            FileTransferError::InvalidFileName(_)
+            | FileTransferError::InvalidManifest(_)
+            | FileTransferError::ChunkOutOfRange { .. }
+            | FileTransferError::ChunkLengthMismatch { .. } => FileFailure::Protocol(detail),
         }
     }
 }
@@ -108,6 +131,11 @@ pub enum AgentError {
     /// expiry / revocation / stale generation / missing capability
     /// stay distinct (see `authz::AuthzDeny`).
     Unauthorized(crate::authz::AuthzDeny),
+    /// Recovery permanently denied (spider audit B-08: this code
+    /// was missing where it belongs — recovery refusal reported
+    /// generic UNAUTHORIZED/SESSION_EXPIRED). Lease expiry during
+    /// recovery keeps LEASE_EXPIRED per PROTOCOL-v1 §11.
+    RecoveryDenied(crate::authz::AuthzDeny),
     /// Session cleanup partially failed; the per-item ledger is
     /// retained on the agent (`cleanup_report`) for retry.
     Cleanup(String),
@@ -130,6 +158,7 @@ impl AgentError {
                 FileFailure::Policy(_) => "FILE_POLICY",
                 FileFailure::Integrity(_) => "FILE_INTEGRITY",
                 FileFailure::Resource(_) => "FILE_RESOURCE",
+                FileFailure::Incomplete(_) => "FILE_INCOMPLETE",
                 FileFailure::Io(_) => "FILE_IO",
                 FileFailure::Protocol(_) => "FILE_PROTOCOL",
             },
@@ -139,6 +168,7 @@ impl AgentError {
             AgentError::Transport(_) => "TRANSPORT",
             AgentError::State(_) => "STATE",
             AgentError::Unauthorized(_) => "UNAUTHORIZED",
+            AgentError::RecoveryDenied(_) => "RECOVERY_DENIED",
             AgentError::Cleanup(_) => "CLEANUP",
             AgentError::PlatformUnsupported(_) => "PLATFORM_UNSUPPORTED",
         }
@@ -148,19 +178,37 @@ impl AgentError {
     /// `docs/ERROR-CODE-MAPPING.md`). Capture/encode are local media
     /// failures with no wire meaning; they never masquerade as
     /// protocol or policy errors.
-    pub const fn protocol_code(&self) -> &'static str {
+    pub fn protocol_code(&self) -> &'static str {
         match self {
-            AgentError::Capture(_) | AgentError::Encode(_) => "ERROR_CODE_UNSPECIFIED",
+            // B-10/B-12: capture/encode are distinct registered
+            // families; an explicit encoder code prefix (P1-03)
+            // is the wire code, not buried in detail under the
+            // proto sentinel.
+            AgentError::Capture(_) => "CAPTURE_UNAVAILABLE",
+            AgentError::Encode(detail) => {
+                for code in [
+                    "ENCODER_UNAVAILABLE",
+                    "ENCODER_INIT_FAILED",
+                    "ENCODE_FAILED",
+                    "ENCODE_OUTPUT_INVALID",
+                    "BITRATE_UNSUPPORTED",
+                ] {
+                    if detail.starts_with(code) {
+                        return code;
+                    }
+                }
+                "ENCODE_FAILED"
+            }
             AgentError::Input(_) => "INPUT_NOT_READY",
             AgentError::InputSequence(_) => "SEQUENCE_VIOLATION",
-            AgentError::InputClosed(_) | AgentError::State(_) | AgentError::Cleanup(_) => {
-                "SESSION_EXPIRED"
-            }
+            AgentError::InputClosed(_) | AgentError::State(_) => "SESSION_EXPIRED",
+            AgentError::Cleanup(_) => "CLEANUP_FAILED",
             AgentError::File(f) => f.protocol_code(),
             AgentError::Clipboard(_) => "CLIPBOARD_UNAVAILABLE",
             AgentError::Audio(_) => "AUDIO_UNAVAILABLE",
             AgentError::Privacy(_) => "POLICY_DENIED",
             AgentError::Unauthorized(deny) => deny.protocol_code(),
+            AgentError::RecoveryDenied(deny) => deny.recovery_protocol_code(),
             AgentError::Transport(_) => "TRANSPORT_LOST",
             AgentError::PlatformUnsupported(_) => "PLATFORM_UNSUPPORTED",
         }
@@ -182,7 +230,7 @@ impl fmt::Display for AgentError {
             | AgentError::State(d)
             | AgentError::Cleanup(d)
             | AgentError::PlatformUnsupported(d) => d,
-            AgentError::Unauthorized(deny) => deny.reason(),
+            AgentError::Unauthorized(deny) | AgentError::RecoveryDenied(deny) => deny.reason(),
             AgentError::File(failure) => failure.detail(),
         };
         write!(f, "{}: {detail}", self.reason())

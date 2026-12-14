@@ -370,43 +370,13 @@ pub fn capability_catalog() -> Vec<CapabilityInfo> {
 }
 
 /// QFCT matchmaking / feature extension codes product code may see
-/// in addition to the frozen PROTOCOL-v1 §8 set. Registry detail:
-/// `docs/ERROR-CODE-MAPPING.md`.
-pub const PRODUCT_EXTENSION_ERROR_CODES: &[&str] = &[
-    "DEVICE_OFFLINE",
-    "UNAUTHORIZED",
-    "DEVICE_BUSY",
-    "AGENT_REJECTED",
-    "REVOKED",
-    "REGISTRATION_DENIED",
-    // Server matchmaking outcomes (spider audit B-02: these were
-    // sent on the wire but missing from the catalog/whitelist, so
-    // the controller collapsed them into POLICY_DENIED).
-    "TIMEOUT",
-    "TRANSPORT",
-    "CONFIG",
-    // Controller-local report of a SESSION_CLOSED frame; registered
-    // so it is not collapsed into POLICY_DENIED either.
-    "SESSION_CLOSED",
-    // Local-failure marker (file I/O, capture/encode, server
-    // config): sent only when no §8 meaning exists, registered so
-    // receivers surface it as-is instead of collapsing it.
-    "ERROR_CODE_UNSPECIFIED",
-    "CLIPBOARD_FORMAT_UNSUPPORTED",
-    "CLIPBOARD_UNAVAILABLE",
-    "AUDIO_FORMAT_UNSUPPORTED",
-    "AUDIO_UNAVAILABLE",
-    "INPUT_UNCONFIRMED",
-    "PLATFORM_UNSUPPORTED",
-    "CONFIG_INVALID",
-    "ACCOUNT_AUTHORITY_UNPROVISIONED",
-    "ACCOUNT_SESSION_INVALID",
-    // Handshake carrier for local internal failures: sent as proto
-    // UNSPECIFIED + "INTERNAL_ERROR: <detail>" and reconstructed by
-    // the receiver (spider audit D-06: it was on the wire but
-    // missing from the catalog and retryability registry).
-    "INTERNAL_ERROR",
-];
+/// in addition to the frozen PROTOCOL-v1 §8 set. Single registry in
+/// `contract::REGISTERED_EXTENSION_ERROR_CODES` (spider audit B-17:
+/// a second hand-maintained list here had already drifted — the
+/// encoder family and INTERNAL_ERROR were missing). Registry
+/// detail: `docs/ERROR-CODE-MAPPING.md`.
+pub const PRODUCT_EXTENSION_ERROR_CODES: &[&str] =
+    crate::contract::REGISTERED_EXTENSION_ERROR_CODES;
 
 /// Every stable error code product code should handle: frozen §8
 /// codes first, then registered extensions. Unknown peer codes are
@@ -977,10 +947,24 @@ mod tests {
             "TRANSPORT",
             "CONFIG",
             "SESSION_CLOSED",
+            // B-17: encoder family + internal/family extensions
+            // were missing from the catalog.
             "INTERNAL_ERROR",
+            "ENCODER_UNAVAILABLE",
+            "ENCODER_INIT_FAILED",
+            "ENCODE_FAILED",
+            "ENCODE_OUTPUT_INVALID",
+            "BITRATE_UNSUPPORTED",
+            "CAPTURE_UNAVAILABLE",
+            "FILE_IO_ERROR",
+            "FILE_INTEGRITY_ERROR",
+            "FILE_TRANSFER_STATE",
+            "TRANSFER_INCOMPLETE",
         ] {
             assert!(codes.contains(&code), "{code} must be catalogued");
         }
+        // B-10: the proto sentinel is not a wire/catalog code.
+        assert!(!codes.contains(&"ERROR_CODE_UNSPECIFIED"));
         // B-03: every catalogued code has exactly one retryability
         // verdict in the single registry table, and §8 codes agree
         // with the frozen §8 table.

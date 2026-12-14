@@ -70,7 +70,7 @@ fn make_agent(root: &Path) -> TestAgent {
 
 fn deny_of<T>(result: Result<T, AgentError>) -> AuthzDeny {
     match result {
-        Err(AgentError::Unauthorized(deny)) => deny,
+        Err(AgentError::Unauthorized(deny)) | Err(AgentError::RecoveryDenied(deny)) => deny,
         Err(e) => panic!("expected authorization denial, got {e}"),
         Ok(_) => panic!("expected authorization denial, operation succeeded"),
     }

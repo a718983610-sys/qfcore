@@ -74,6 +74,9 @@ fn authorized_agent(root: &Path) -> TestAgent {
 fn deny_of<T>(result: Result<T, AgentError>) -> AuthzDeny {
     match result {
         Err(AgentError::Unauthorized(deny)) => deny,
+        // B-08: recovery denials carry the same AuthzDeny in the
+        // dedicated RECOVERY_DENIED variant.
+        Err(AgentError::RecoveryDenied(deny)) => deny,
         Err(e) => panic!("expected authorization denial, got {e}"),
         Ok(_) => panic!("expected authorization denial, operation succeeded"),
     }

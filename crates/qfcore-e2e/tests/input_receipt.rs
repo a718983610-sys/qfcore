@@ -316,7 +316,7 @@ async fn input_receipts_executed_rejected_timeout_and_recovery() {
         .await
         .expect("rejected receipt");
     assert!(!receipt.executed, "{receipt:?}");
-    assert_eq!(receipt.code, "UNAUTHORIZED", "{receipt:?}");
+    assert_eq!(receipt.code, "POLICY_DENIED", "{receipt:?}"); // B-14 capability missing
     assert!(pointer_only.input.unconfirmed().is_empty());
     pointer_only.close().await.expect("close pointer-only");
     controller3.close();

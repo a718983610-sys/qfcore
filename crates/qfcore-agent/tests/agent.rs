@@ -867,18 +867,41 @@ fn finished_and_cancelled_transfer_ids_are_tombstoned() {
             data: data.clone(),
         })
         .unwrap();
-    service
+    let finished = service
         .handle(FileRequest::UploadFinish {
             transfer_id: [41u8; 16],
         })
         .unwrap();
+    // B-15: duplicate finish (lost ack) and re-begin of the
+    // identical finished transfer are idempotent, not terminal
+    // errors; re-binding the id to different data stays refused.
+    assert_eq!(
+        service
+            .handle(FileRequest::UploadFinish {
+                transfer_id: [41u8; 16],
+            })
+            .unwrap(),
+        finished
+    );
+    match service
+        .handle(FileRequest::UploadBegin {
+            manifest: manifest.clone(),
+            dest_dir: ".".into(),
+        })
+        .unwrap()
+    {
+        FileResponse::UploadMissing(missing) => assert!(missing.is_empty()),
+        other => panic!("unexpected {other:?}"),
+    }
+    let different = Manifest::build([41u8; 16], "other.bin", b"different").unwrap();
     let err = service
         .handle(FileRequest::UploadBegin {
-            manifest,
+            manifest: different,
             dest_dir: ".".into(),
         })
         .unwrap_err();
-    assert_eq!(err.protocol_code(), "SESSION_EXPIRED", "got {err}");
+    assert_eq!(err.protocol_code(), "FILE_TRANSFER_STATE", "got {err}");
+    let _ = manifest;
 
     // cancel_all_transfers -> upload id refused afterwards.
     let manifest2 = Manifest::build([42u8; 16], "up2.bin", &data).unwrap();
@@ -964,6 +987,9 @@ fn agent_wire_codes_are_catalogued_protocol_codes() {
         AgentError::File(FileFailure::Resource("x".into())),
         AgentError::File(FileFailure::Io("x".into())),
         AgentError::File(FileFailure::Protocol("x".into())),
+        AgentError::File(FileFailure::Incomplete("x".into())),
+        AgentError::RecoveryDenied(qfcore_agent::authz::AuthzDeny::Revoked),
+        AgentError::Encode("ENCODER_UNAVAILABLE: x".into()),
         AgentError::Clipboard("x".into()),
         AgentError::Audio("x".into()),
         AgentError::Privacy("x".into()),

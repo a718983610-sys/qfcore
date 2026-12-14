@@ -569,23 +569,160 @@ pub fn error_retryable(code: &str) -> Option<bool> {
 /// of trusting the peer's flag, so the three ends cannot disagree
 /// (spider audit B-03). `None` means "not a registered code";
 /// unknown codes are never retryable by default.
+/// Every registered QFCT extension code (spider audit B-17: this is
+/// the single registry; the product catalog re-exports it instead of
+/// maintaining a second list that can drift). `ERROR_CODE_UNSPECIFIED`
+/// is deliberately absent: it is the proto sentinel for "no code",
+/// never a wire code (B-10) — local failures use `INTERNAL_ERROR` or
+/// a family-specific extension below.
+pub const REGISTERED_EXTENSION_ERROR_CODES: &[&str] = &[
+    "DEVICE_OFFLINE",
+    "UNAUTHORIZED",
+    "DEVICE_BUSY",
+    "AGENT_REJECTED",
+    "REVOKED",
+    "REGISTRATION_DENIED",
+    "TIMEOUT",
+    "TRANSPORT",
+    "CONFIG",
+    "SESSION_CLOSED",
+    "INTERNAL_ERROR",
+    "INVALID_INPUT",
+    "CAPTURE_UNAVAILABLE",
+    "ENCODER_UNAVAILABLE",
+    "ENCODER_INIT_FAILED",
+    "ENCODE_FAILED",
+    "ENCODE_OUTPUT_INVALID",
+    "BITRATE_UNSUPPORTED",
+    "FILE_IO_ERROR",
+    "FILE_INTEGRITY_ERROR",
+    "FILE_TRANSFER_STATE",
+    "TRANSFER_INCOMPLETE",
+    "CLEANUP_FAILED",
+    "FIRST_FRAME_TIMEOUT",
+    "SEQUENCE_EXHAUSTED",
+    "CLIPBOARD_FORMAT_UNSUPPORTED",
+    "CLIPBOARD_UNAVAILABLE",
+    "AUDIO_FORMAT_UNSUPPORTED",
+    "AUDIO_UNAVAILABLE",
+    "INPUT_UNCONFIRMED",
+    "PLATFORM_UNSUPPORTED",
+    "CONFIG_INVALID",
+    "ACCOUNT_AUTHORITY_UNPROVISIONED",
+    "ACCOUNT_SESSION_INVALID",
+];
+
+/// True when `code` may legitimately appear on the QFCT wire: a
+/// frozen §8 code or a registered extension.
+pub fn is_registered_wire_error_code(code: &str) -> bool {
+    error_retryable(code).is_some() || REGISTERED_EXTENSION_ERROR_CODES.contains(&code)
+}
+
+/// Contain a peer-supplied error code (spider audit B-13: one rule
+/// for every receiver). Registered codes pass through; the proto
+/// sentinel `ERROR_CODE_UNSPECIFIED`/`UNSPECIFIED` becomes
+/// `INTERNAL_ERROR` (the peer failed locally, it did not deny by
+/// policy); anything else is untrusted and contained as
+/// `POLICY_DENIED`, never echoed back or trusted.
+pub fn contain_wire_error_code(code: &str) -> &str {
+    if is_registered_wire_error_code(code) {
+        // Return the registry's own &'static spelling.
+        if let Some(found) = REQUIRED_ERROR_CODES.iter().find(|c| **c == code) {
+            return found;
+        }
+        return REGISTERED_EXTENSION_ERROR_CODES
+            .iter()
+            .find(|c| **c == code)
+            .copied()
+            .unwrap_or("POLICY_DENIED");
+    }
+    match code {
+        "ERROR_CODE_UNSPECIFIED" | "UNSPECIFIED" => "INTERNAL_ERROR",
+        _ => "POLICY_DENIED",
+    }
+}
+
+/// Bound and redact an error `detail` before it goes on the wire
+/// (spider audit B-11). Local error strings routinely embed file
+/// paths, OS messages and identifiers; the peer only needs the code
+/// plus a short human hint. Details containing path separators are
+/// replaced wholesale (a path cannot be partially redacted safely),
+/// control characters are flattened, and the result is capped.
+pub fn sanitize_wire_error_detail(detail: &str) -> String {
+    const MAX_DETAIL_CHARS: usize = 256;
+    // Path-like token: absolute, home/relative-dot, drive, UNC or
+    // backslash form, or a slash token whose last segment looks
+    // like a file name. Plain "a/b" prose (cancelled/revoked)
+    // is not a path and stays readable.
+    let path_like = detail.contains('\\')
+        || detail.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| "(),:;[]{}".contains(c));
+            token.starts_with('/')
+                || token.starts_with("~/")
+                || token.starts_with("../")
+                || token.starts_with("./")
+                || (token.len() > 2 && token.as_bytes()[1] == b':' && token.as_bytes()[2] == b'/')
+                || token
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|last| token.contains('/') && last.contains('.'))
+        });
+    if path_like {
+        return "detail redacted".to_string();
+    }
+    let mut out: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_DETAIL_CHARS)
+        .collect();
+    if detail.chars().count() > MAX_DETAIL_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
 pub fn wire_error_retryable(code: &str) -> Option<bool> {
     if let Some(retryable) = error_retryable(code) {
         return Some(retryable);
     }
     match code {
-        // Transient matchmaking/transport states: retrying later
-        // (new connection / new session) can succeed.
-        "DEVICE_OFFLINE" | "DEVICE_BUSY" | "TIMEOUT" | "TRANSPORT" | "SESSION_CLOSED" => Some(true),
+        // Transient states: retrying later (new connection / new
+        // session / remaining chunks / next frame) can succeed.
+        // NOTE: senders must not use these codes for terminal
+        // outcomes — a torn-down session reported as DEVICE_BUSY /
+        // TIMEOUT would promise a retry that can never succeed
+        // (spider audit B-09); terminal recovery failure is
+        // RECOVERY_DENIED.
+        "DEVICE_OFFLINE"
+        | "DEVICE_BUSY"
+        | "TIMEOUT"
+        | "TRANSPORT"
+        | "SESSION_CLOSED"
+        | "TRANSFER_INCOMPLETE"
+        | "CAPTURE_UNAVAILABLE"
+        | "ENCODE_FAILED"
+        | "FIRST_FRAME_TIMEOUT" => Some(true),
         // Registered extensions that a blind retry cannot fix:
         // identity/policy refusals, unsupported feature/format,
-        // local configuration, and INPUT_UNCONFIRMED (the batch may
+        // local configuration/internal failure, file integrity/IO/
+        // state families, and INPUT_UNCONFIRMED (the batch may
         // already have executed — never auto-retry it).
         "UNAUTHORIZED"
         | "AGENT_REJECTED"
         | "REVOKED"
         | "REGISTRATION_DENIED"
         | "CONFIG"
+        | "INTERNAL_ERROR"
+        | "INVALID_INPUT"
+        | "ENCODER_UNAVAILABLE"
+        | "ENCODER_INIT_FAILED"
+        | "ENCODE_OUTPUT_INVALID"
+        | "BITRATE_UNSUPPORTED"
+        | "FILE_IO_ERROR"
+        | "FILE_INTEGRITY_ERROR"
+        | "FILE_TRANSFER_STATE"
+        | "CLEANUP_FAILED"
+        | "SEQUENCE_EXHAUSTED"
         | "CLIPBOARD_FORMAT_UNSUPPORTED"
         | "CLIPBOARD_UNAVAILABLE"
         | "AUDIO_FORMAT_UNSUPPORTED"
@@ -594,9 +731,7 @@ pub fn wire_error_retryable(code: &str) -> Option<bool> {
         | "PLATFORM_UNSUPPORTED"
         | "CONFIG_INVALID"
         | "ACCOUNT_AUTHORITY_UNPROVISIONED"
-        | "ACCOUNT_SESSION_INVALID"
-        | "ERROR_CODE_UNSPECIFIED"
-        | "INTERNAL_ERROR" => Some(false),
+        | "ACCOUNT_SESSION_INVALID" => Some(false),
         _ => None,
     }
 }
