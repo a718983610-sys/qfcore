@@ -420,7 +420,7 @@ pub fn generation_accepted(current_generation: u64, presented_generation: u64) -
 
 /// Recovery must move to exactly the next generation (`old + 1`).
 pub fn recovery_generation_valid(old_generation: u64, new_generation: u64) -> bool {
-    new_generation == old_generation + 1
+    old_generation.checked_add(1) == Some(new_generation)
 }
 
 /// Dangerous operations (automation.execute, file.write, clipboard.write,

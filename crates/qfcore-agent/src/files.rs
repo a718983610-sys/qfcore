@@ -286,7 +286,9 @@ pub struct FileService<P: PathPolicy> {
     context: Option<TransferContext>,
     downloads: HashMap<[u8; 16], DownloadState>,
     uploads: HashMap<[u8; 16], UploadState>,
-    tombstones: HashMap<[u8; 16], TransferBinding>,
+    /// Terminated ids. `None` binding = cancelled before it was
+    /// ever begun (cancel-before-begin still burns the id).
+    tombstones: HashMap<[u8; 16], Option<TransferBinding>>,
     tombstone_order: VecDeque<[u8; 16]>,
 }
 
@@ -354,6 +356,10 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     fn tombstone(&mut self, transfer_id: [u8; 16], binding: TransferBinding) {
+        self.tombstone_entry(transfer_id, Some(binding));
+    }
+
+    fn tombstone_entry(&mut self, transfer_id: [u8; 16], binding: Option<TransferBinding>) {
         if self.tombstones.insert(transfer_id, binding).is_none() {
             self.tombstone_order.push_back(transfer_id);
             while self.tombstone_order.len() > MAX_TOMBSTONES {
@@ -770,9 +776,18 @@ impl<P: PathPolicy> FileService<P> {
 
     /// Confirmed-chunk bitmap for resume negotiation.
     pub fn upload_bitmap(&self, transfer_id: [u8; 16]) -> AgentResult<ConfirmedBitmap> {
+        // Same context+binding check as chunk/finish: a bitmap is
+        // transfer state and must not leak across sessions/grants
+        // through this accessor (spider audit A-18).
+        let context = self.require_context(PathAccess::Write)?;
         let state = self.uploads.get(&transfer_id).ok_or_else(|| {
             AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
         })?;
+        if !state.binding.matches_context(&context) {
+            return Err(AgentError::File(FileFailure::Policy(
+                "upload binding does not match session context".into(),
+            )));
+        }
         Ok(state.bitmap.clone())
     }
 
@@ -814,6 +829,13 @@ impl<P: PathPolicy> FileService<P> {
         if let Some(mut state) = self.uploads.remove(&transfer_id) {
             state.receiver.cancel();
             self.tombstone(transfer_id, state.binding);
+        } else if !self.downloads.contains_key(&transfer_id) {
+            // Cancel-before-begin (spider audit A-22): the id is
+            // burned anyway, so a later begin under the cancelled
+            // id cannot resurrect a transfer the controller
+            // already cancelled. (A live download id is not an
+            // upload; cancelling it here must not kill it.)
+            self.tombstone_entry(transfer_id, None);
         }
     }
 

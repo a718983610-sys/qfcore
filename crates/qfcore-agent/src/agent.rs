@@ -277,6 +277,27 @@ where
         files: FileService<P>,
         clipboard: B,
     ) -> AgentResult<Self> {
+        // Duration extremes (spider audit A-24): a zero lease /
+        // heartbeat / renewal interval would expire or spin
+        // instantly, and a lease beyond the protocol maximum
+        // (LEASE_MAX_MS, 30 s) would keep a session alive past
+        // the design bound if renewals stop. Refuse at
+        // construction instead of misbehaving per-operation.
+        let lease_ms = config.lease_duration.as_millis();
+        if lease_ms == 0 || lease_ms > u128::from(qfcore_protocol::LEASE_MAX_MS) {
+            return Err(AgentError::State(format!(
+                "lease_duration {lease_ms} ms outside 1..={} ms",
+                qfcore_protocol::LEASE_MAX_MS
+            )));
+        }
+        if config.heartbeat_interval.is_zero() || config.lease_renew_interval.is_zero() {
+            return Err(AgentError::State(
+                "heartbeat/lease-renew interval must be non-zero".into(),
+            ));
+        }
+        // Note: lease_renew_interval >= lease_duration is a
+        // legitimate "never renew" configuration (expiry then
+        // stops the session by design), not an error.
         capture.set_frame_rate(config.fps)?;
         let limiter = FrameRateLimiter::new(config.fps)?;
         let default_display = config.display;
@@ -399,6 +420,10 @@ where
         self.authorize_op(ProtectedOp::AudioListen, Some(generation), now_ms)
             .map_err(|e| e.protocol_code())?;
         let config = config.validate()?;
+        // Restart replaces the stream: stop the old source first
+        // so a failed start never leaves the old config stamped
+        // over a stopped/failed source (spider audit A-21).
+        self.stop_audio();
         let running = self.audio.start(config).map_err(|e| e.protocol_code())?;
         self.audio_config = Some(running);
         self.audio_seq = 0;
@@ -424,7 +449,8 @@ where
         let Some(config) = self.audio_config else {
             return Ok(None);
         };
-        if let Err(e) = self.authorize_op(ProtectedOp::AudioListen, None, now_ms) {
+        let generation = self.authz.as_ref().map(|a| a.generation);
+        if let Err(e) = self.authorize_op(ProtectedOp::AudioListen, generation, now_ms) {
             self.stop_audio();
             return Err(e);
         }
@@ -434,8 +460,26 @@ where
                     self.stop_audio();
                     return Err(AgentError::Audio("FRAME_TOO_LARGE".into()));
                 }
+                // Exactly one 20 ms frame of the negotiated shape:
+                // a short/odd block is a broken source, never
+                // stamped and sent as if it were a full frame.
+                if pcm.len() != config.frame_bytes() {
+                    self.stop_audio();
+                    return Err(AgentError::Audio(format!(
+                        "audio source produced {} bytes, expected {}",
+                        pcm.len(),
+                        config.frame_bytes()
+                    )));
+                }
                 let frame = stamp_frame(self.audio_seq, config, pcm);
-                self.audio_seq += 1;
+                match self.audio_seq.checked_add(1) {
+                    Some(next) => self.audio_seq = next,
+                    None => {
+                        // Seq space exhausted: stop rather than wrap
+                        // to a seq the jitter buffer drops as late.
+                        self.stop_audio();
+                    }
+                }
                 Ok(Some(frame))
             }
             Ok(None) => Ok(None),
@@ -553,7 +597,18 @@ where
     /// Start/stop one display's independent frame stream
     /// (controller `SELECT_DISPLAY`). Enabling a display starts
     /// its seq at 0 with a keyframe; unknown ids are refused.
-    pub fn select_display(&mut self, display: DisplayId, enabled: bool) -> AgentResult<()> {
+    /// Core-guarded (spider audit A-18): the same continuous
+    /// authorization as viewing the desktop — a pending, revoked,
+    /// expired or view-less session cannot reshape the streams
+    /// by calling the core directly, bypassing the runner gate.
+    pub fn select_display(
+        &mut self,
+        display: DisplayId,
+        enabled: bool,
+        now_ms: u64,
+    ) -> AgentResult<()> {
+        let generation = self.authz.as_ref().map(|a| a.generation);
+        self.authorize_op(ProtectedOp::ViewDesktop, generation, now_ms)?;
         let _ = self.refresh_displays()?;
         let known = self
             .display_set
@@ -620,7 +675,7 @@ where
             return None;
         }
         self.last_heartbeat_ms = Some(now_ms);
-        self.heartbeats_sent += 1;
+        self.heartbeats_sent = self.heartbeats_sent.saturating_add(1);
         Some(self.heartbeats_sent)
     }
 
@@ -638,6 +693,13 @@ where
             return Err(AgentError::State(format!(
                 "cannot accept session in state {:?}",
                 self.state
+            )));
+        }
+        // Generation 0 is the registration-proof sentinel and
+        // u64::MAX can never advance for recovery (A-24).
+        if generation == 0 || generation == u64::MAX {
+            return Err(AgentError::State(format!(
+                "invalid session generation {generation}"
             )));
         }
         self.privacy.on_session_start(lock_required)?;
@@ -663,8 +725,30 @@ where
         granted: Vec<qfcore_protocol::Capability>,
         now_ms: u64,
     ) -> AgentResult<()> {
+        // Core guard (A-18): activation is only the pending ->
+        // authorized transition of a live session. Re-marking an
+        // already-authorized session would silently replace its
+        // granted capabilities without a fresh handshake, and
+        // marking a revoked/expired pending session would revive
+        // it; both are refused. Recovery resets `authorized`
+        // first, so its fresh handshake still lands here.
+        if self.state != AgentState::InSession {
+            return Err(AgentError::State(format!(
+                "cannot authorize in state {:?}",
+                self.state
+            )));
+        }
         let deadline = now_ms.saturating_add(self.config.lease_duration.as_millis() as u64);
         match self.authz.as_mut() {
+            Some(authz) if authz.revoked => {
+                Err(AgentError::Unauthorized(crate::authz::AuthzDeny::Revoked))
+            }
+            Some(authz) if authz.authorized => Err(AgentError::State(
+                "session already authorized; capability change needs a fresh handshake".into(),
+            )),
+            Some(authz) if now_ms >= authz.lease_deadline_ms => Err(AgentError::Unauthorized(
+                crate::authz::AuthzDeny::LeaseExpired,
+            )),
             Some(authz) => {
                 authz.activate(granted, deadline);
                 Ok(())
@@ -676,7 +760,17 @@ where
     /// Lease renewal acknowledged: extend the authorization lease
     /// (capped at the local maximum, never beyond).
     pub fn renew_lease(&mut self, now_ms: u64, granted_lease_ms: u64) {
+        // Renewal only extends a live authorization (A-18/A-24):
+        // it never revives a revoked, pending or already-expired
+        // lease, and a zero grant never moves the deadline.
         if let Some(authz) = self.authz.as_mut() {
+            if !authz.authorized
+                || authz.revoked
+                || granted_lease_ms == 0
+                || now_ms >= authz.lease_deadline_ms
+            {
+                return;
+            }
             let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
             authz.lease_deadline_ms = now_ms.saturating_add(capped);
         }
@@ -848,7 +942,8 @@ where
     /// no frame for that display only and does not advance its
     /// seq; other displays still flow.
     pub fn pump_frames(&mut self, now_ms: u64) -> AgentResult<Vec<EncodedFrame>> {
-        self.authorize_op(ProtectedOp::ViewDesktop, None, now_ms)?;
+        let generation = self.authz.as_ref().map(|a| a.generation);
+        self.authorize_op(ProtectedOp::ViewDesktop, generation, now_ms)?;
         let _ = self.refresh_displays()?;
         let mut out = Vec::new();
         for display in self.selected.iter().copied().collect::<Vec<_>>() {
@@ -872,7 +967,7 @@ where
                 encoder
             });
             if let Ok(encoded) = encoder.encode(&raw) {
-                self.frames_sent += 1;
+                self.frames_sent = self.frames_sent.saturating_add(1);
                 out.push(encoded);
             }
         }
@@ -961,8 +1056,31 @@ where
             | FileRequest::UploadFinish { .. }
             | FileRequest::UploadCancel { .. } => ProtectedOp::FileWrite,
         };
-        self.authorize_op(op, None, now_ms)?;
+        let generation = self.authz.as_ref().map(|a| a.generation);
+        self.authorize_op(op, generation, now_ms)?;
         self.files.handle(request)
+    }
+
+    /// Clipboard read through the core gate (A-18/A-21): the
+    /// runner no longer reaches the backend directly. Size cap
+    /// is enforced here so an oversize local clipboard is an
+    /// explicit refusal, never a truncated transfer.
+    pub fn clipboard_read(&mut self, generation: u64, now_ms: u64) -> AgentResult<String> {
+        self.authorize_op(ProtectedOp::ClipboardRead, Some(generation), now_ms)?;
+        let text = self.clipboard.read_text()?;
+        if text.len() > CLIPBOARD_TEXT_MAX_BYTES {
+            return Err(AgentError::Clipboard("FRAME_TOO_LARGE".into()));
+        }
+        Ok(text)
+    }
+
+    /// Clipboard write through the core gate (A-18/A-21).
+    pub fn clipboard_write(&mut self, text: &str, generation: u64, now_ms: u64) -> AgentResult<()> {
+        self.authorize_op(ProtectedOp::ClipboardWrite, Some(generation), now_ms)?;
+        if text.len() > CLIPBOARD_TEXT_MAX_BYTES {
+            return Err(AgentError::Clipboard("FRAME_TOO_LARGE".into()));
+        }
+        self.clipboard.write_text(text)
     }
 
     /// Transport lost mid-session: stop input at once, drop
@@ -1395,7 +1513,10 @@ where
     // as pending file requests): one slot, bounded deadline,
     // processed at the loop top once authorized, failed closed
     // otherwise. Never block waiting — see PendingFileRequest.
-    let mut pending_audio: Option<(AudioConfig, std::time::Instant)> = None;
+    // Bound to the session+epoch it arrived in, like pending
+    // file requests: a start queued in a dead session must never
+    // execute inside the next one (spider audit A-21).
+    let mut pending_audio: Option<(AudioConfig, std::time::Instant, Option<[u8; 16]>, u64)> = None;
     let mut next_audio_due = std::time::Instant::now();
 
     loop {
@@ -1504,10 +1625,17 @@ where
             }
         }
 
-        if let Some((config, queued_at)) = pending_audio {
+        if let Some((config, queued_at, bound_session, bound_epoch)) = pending_audio {
             let expired = queued_at.elapsed() >= PENDING_FILE_DEADLINE;
+            let bound_to_active = match active.as_ref() {
+                Some(session_state) => {
+                    (bound_session.is_none() && bound_epoch == session_epoch)
+                        || bound_session == Some(session_state.session_id)
+                }
+                None => bound_session.is_none() && bound_epoch == session_epoch,
+            };
             match active.as_ref() {
-                Some(session_state) if session_state.authorized => {
+                Some(session_state) if session_state.authorized && bound_to_active => {
                     pending_audio = None;
                     let generation = session_state.generation;
                     handle_audio_start(
@@ -1519,9 +1647,7 @@ where
                     )
                     .await;
                 }
-                _ if expired
-                    || active.is_none() && queued_at.elapsed() >= PENDING_FILE_DEADLINE =>
-                {
+                _ if expired || !bound_to_active => {
                     pending_audio = None;
                     send_error(&desktop_send, "UNAUTHORIZED", "handshake not authorized").await;
                 }
@@ -1724,7 +1850,7 @@ where
                     }
                     msg::SESSION_CLOSED | msg::SESSION_CLOSE => {
                         end_active(agent, &mut active).await;
-                        session_epoch += 1;
+                        session_epoch = session_epoch.saturating_add(1);
                         pending_file.clear();
                         pending_audio = None;
                     }
@@ -1825,6 +1951,7 @@ where
                                             let _ = agent.select_display(
                                                 DisplayId(display),
                                                 enabled,
+                                                started.elapsed().as_millis() as u64,
                                             );
                                         }
                                     }
@@ -1861,8 +1988,12 @@ where
                                             .await;
                                         }
                                         _ => {
-                                            pending_audio =
-                                                Some((config, std::time::Instant::now()));
+                                            pending_audio = Some((
+                                                config,
+                                                std::time::Instant::now(),
+                                                active.as_ref().map(|s| s.session_id),
+                                                session_epoch,
+                                            ));
                                         }
                                     },
                                     None => {
@@ -2047,7 +2178,24 @@ where
                         return Ok(());
                     }
                 }
-                if agent.state() == AgentState::InSession {
+                // DISPLAYS_CHANGED is desktop information: it must
+                // not leak to a controller whose handshake has not
+                // authorized yet, nor to one without view-desktop
+                // (spider audit A-20). The offer response already
+                // carries the initial set through the server; the
+                // unsolicited change notice waits for authorization.
+                // A change during the pending window is still
+                // detected after authorization, because refresh is
+                // skipped (not consumed) until then.
+                let desktop_authorized = active.as_ref().is_some_and(|s| s.authorized)
+                    && agent
+                        .authorize_op(
+                            ProtectedOp::ViewDesktop,
+                            active.as_ref().map(|s| s.generation),
+                            now_ms,
+                        )
+                        .is_ok();
+                if agent.state() == AgentState::InSession && desktop_authorized {
                     // Hotplug / resolution / scale change (P1-08):
                     // announce the new set before frames from it;
                     // affected displays restart as keyframes.
@@ -2055,7 +2203,17 @@ where
                         let mut w = Writer::new(msg::DISPLAYS_CHANGED);
                         w.u64(changed.generation);
                         w.displays(&changed.displays);
-                        let _ = send_qfct(&desktop_send, w.finish()).await;
+                        if send_qfct(&desktop_send, w.finish()).await.is_err() {
+                            // Channel-end symmetry (A-25): a dead
+                            // desktop send path ends the session
+                            // exactly like a dead control path,
+                            // instead of pumping into the void.
+                            if active.is_some() {
+                                agent.on_transport_lost();
+                                let _ = agent.abandon_session();
+                            }
+                            return Ok(());
+                        }
                     }
                     match agent.pump_frames(now_ms) {
                         Ok(frames) => {
@@ -2378,7 +2536,7 @@ where
     let is_recovery = active.as_ref().is_some_and(|s| {
         s.session_id == session_id
             && s.account_id == account_id
-            && generation == s.generation + 1
+            && s.generation.checked_add(1) == Some(generation)
             && agent.state() == AgentState::TransportLost
     });
     if is_recovery {
@@ -3214,7 +3372,14 @@ where
                 return false;
             };
             if chunk_generation != generation {
-                send_error(file_send, "SEQUENCE_VIOLATION", "chunk generation mismatch").await;
+                // Stale-generation chunk (spider audit A-25): drop
+                // it without an ERROR reply. Error frames carry no
+                // correlation id, so answering a straggler from
+                // the previous generation poisons the next
+                // request in this generation, which reads the
+                // stale SEQUENCE_VIOLATION as its own refusal.
+                // No current-generation requester waits on a
+                // wrong-generation chunk.
                 return false;
             }
             let Some(upload) = session_state.upload.as_ref() else {
@@ -3265,14 +3430,17 @@ where
         // independent capabilities; only text is implemented —
         // reserved formats and oversize are explicit refusals.
         msg::CLIPBOARD_GET_REQ => {
+            // Parse before authorization (A-21): a malformed frame
+            // is a terminal protocol violation on every channel,
+            // not masked as UNAUTHORIZED by an early gate check.
+            let Ok(format) = reader.u8() else { return true };
+            if reader.finish().is_err() {
+                return true;
+            }
             if let Err(e) = agent.authorize_op(ProtectedOp::ClipboardRead, Some(generation), now_ms)
             {
                 send_error(file_send, e.protocol_code(), &e.to_string()).await;
                 return false;
-            }
-            let Ok(format) = reader.u8() else { return true };
-            if reader.finish().is_err() {
-                return true;
             }
             if format != clipboard_format::TEXT {
                 send_error(
@@ -3283,7 +3451,7 @@ where
                 .await;
                 return false;
             }
-            match agent.clipboard_mut().read_text() {
+            match agent.clipboard_read(generation, now_ms) {
                 Ok(text) if text.len() > CLIPBOARD_TEXT_MAX_BYTES => {
                     send_error(
                         file_send,
@@ -3302,18 +3470,18 @@ where
             }
         }
         msg::CLIPBOARD_SET_REQ => {
-            if let Err(e) =
-                agent.authorize_op(ProtectedOp::ClipboardWrite, Some(generation), now_ms)
-            {
-                send_error(file_send, e.protocol_code(), &e.to_string()).await;
-                return false;
-            }
             let Ok(format) = reader.u8() else { return true };
             let Ok(data) = reader.bytes() else {
                 return true;
             };
             if reader.finish().is_err() {
                 return true;
+            }
+            if let Err(e) =
+                agent.authorize_op(ProtectedOp::ClipboardWrite, Some(generation), now_ms)
+            {
+                send_error(file_send, e.protocol_code(), &e.to_string()).await;
+                return false;
             }
             if format != clipboard_format::TEXT {
                 send_error(
@@ -3337,7 +3505,7 @@ where
                 send_error(file_send, "MALFORMED_FRAME", "clipboard text is not UTF-8").await;
                 return false;
             };
-            match agent.clipboard_mut().write_text(&text) {
+            match agent.clipboard_write(&text, generation, now_ms) {
                 Ok(()) => {
                     let _ = send_qfct(file_send, Writer::new(msg::CLIPBOARD_SET_OK).finish()).await;
                 }
