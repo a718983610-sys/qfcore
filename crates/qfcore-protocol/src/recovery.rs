@@ -311,6 +311,9 @@ impl RecoveryController {
         if self.state != SessionState::Recovering {
             return Err("reauth success is only valid from Recovering");
         }
+        if self.generation == u64::MAX {
+            return Err("generation exhausted; open a new session");
+        }
         self.generation += 1;
         self.lease_deadline_mono_ms = Some(now_ms.saturating_add(new_lease_ms));
         self.attempts = 0;

@@ -119,14 +119,30 @@ pub struct SessionAuthorization {
     pub granted: Vec<Capability>,
     pub authorized: bool,
     pub revoked: bool,
+    /// The single agent-side lease deadline (spider audit A-06):
+    /// set once from the server-granted remaining lease at offer
+    /// acceptance / recovery, extended only by a bound
+    /// LEASE_RENEW_OK. Handshake completion does NOT restart it,
+    /// and the runner holds no second Instant deadline.
     pub lease_deadline_ms: u64,
+    /// Whether this session generation requires the privacy
+    /// lock. Carried in the authorization facts so every
+    /// protected operation can be denied while the lock is not
+    /// actually engaged (A-05), and recovery re-applies the new
+    /// offer's requirement instead of the old generation's.
+    pub lock_required: bool,
 }
 
 impl SessionAuthorization {
     /// Pending authorization at offer acceptance: nothing may
     /// execute until [`SessionAuthorization::activate`] runs after
     /// the credential handshake verifies.
-    pub fn pending(session_id: [u8; 16], generation: u64, lease_deadline_ms: u64) -> Self {
+    pub fn pending(
+        session_id: [u8; 16],
+        generation: u64,
+        lease_deadline_ms: u64,
+        lock_required: bool,
+    ) -> Self {
         Self {
             session_id,
             generation,
@@ -134,25 +150,29 @@ impl SessionAuthorization {
             authorized: false,
             revoked: false,
             lease_deadline_ms,
+            lock_required,
         }
     }
 
     /// Handshake verified: record the credential's granted
-    /// capabilities (the offer's list is not authoritative) and
-    /// start the lease clock.
-    pub fn activate(&mut self, granted: Vec<Capability>, lease_deadline_ms: u64) {
+    /// capabilities (the offer's list is not authoritative). The
+    /// lease deadline is deliberately untouched (A-06): it was
+    /// fixed at offer acceptance from the server's remaining
+    /// lease, so a slow handshake consumes lease instead of
+    /// silently minting a fresh one the server does not share.
+    pub fn activate(&mut self, granted: Vec<Capability>) {
         self.granted = granted;
         self.authorized = true;
-        self.lease_deadline_ms = lease_deadline_ms;
     }
 }
 
 /// The single authorization gate. `generation` is the generation
-/// the operation claims (input/chunk frames); `None` means the
-/// operation is bound to the current context implicitly (desktop
-/// pump, file requests) and still checks every other fact.
-/// Recovery passes the proposed new generation, which must
-/// strictly advance.
+/// the operation claims (input/chunk frames). `None` is NOT an
+/// implicit-binding shortcut (spider audit A-19): it is denied as
+/// a stale generation, so no caller can skip the generation check
+/// by omitting it. Internal pumps pass the generation captured
+/// from the live authorization at entry. Recovery passes the
+/// proposed new generation, which must strictly advance.
 pub fn authorize(
     state: AgentState,
     authz: Option<&SessionAuthorization>,
@@ -177,14 +197,18 @@ pub fn authorize(
     if now_ms >= authz.lease_deadline_ms {
         return Err(AuthzDeny::LeaseExpired);
     }
-    if let Some(claimed) = generation {
-        let generation_ok = match op {
-            ProtectedOp::Recover => claimed > authz.generation,
-            _ => claimed == authz.generation,
-        };
-        if !generation_ok {
-            return Err(AuthzDeny::StaleGeneration);
-        }
+    let Some(claimed) = generation else {
+        return Err(AuthzDeny::StaleGeneration);
+    };
+    let generation_ok = match op {
+        // Recovery must advance, and never to u64::MAX: a session
+        // at MAX could never recover again (generation + 1 would
+        // overflow), so MAX is refused as a generation outright.
+        ProtectedOp::Recover => claimed > authz.generation && claimed != u64::MAX,
+        _ => claimed == authz.generation,
+    };
+    if !generation_ok {
+        return Err(AuthzDeny::StaleGeneration);
     }
     if let Some(capability) = op.capability() {
         if !authz.granted.contains(&capability) {

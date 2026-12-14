@@ -140,7 +140,9 @@ pub trait CaptureBackend {
 /// rely on most pixels staying identical).
 #[derive(Debug, Clone)]
 pub struct MockCaptureBackend {
-    displays: Vec<DisplayInfo>,
+    /// Shared across clones so a test can hotplug displays while
+    /// the runner task owns the agent (like MockClipboard).
+    displays: std::sync::Arc<std::sync::Mutex<Vec<DisplayInfo>>>,
     fps: u32,
     frame_counter: u64,
 }
@@ -154,7 +156,7 @@ impl Default for MockCaptureBackend {
 impl MockCaptureBackend {
     pub fn new() -> Self {
         Self {
-            displays: vec![
+            displays: std::sync::Arc::new(std::sync::Mutex::new(vec![
                 DisplayInfo {
                     id: DisplayId(0),
                     origin_x: 0,
@@ -171,7 +173,7 @@ impl MockCaptureBackend {
                     height_px: 200,
                     scale: Scale::from_percent(150).expect("150% is a valid scale"),
                 },
-            ],
+            ])),
             fps: 30,
             frame_counter: 0,
         }
@@ -181,7 +183,7 @@ impl MockCaptureBackend {
     /// scenarios: negative origins, mixed 100/125/150% scales).
     pub fn with_displays(displays: Vec<DisplayInfo>) -> Self {
         Self {
-            displays,
+            displays: std::sync::Arc::new(std::sync::Mutex::new(displays)),
             fps: 30,
             frame_counter: 0,
         }
@@ -190,7 +192,7 @@ impl MockCaptureBackend {
     /// Simulate hotplug / resolution / scale change: the next
     /// `displays()` enumeration returns the new layout.
     pub fn set_displays(&mut self, displays: Vec<DisplayInfo>) {
-        self.displays = displays;
+        *self.displays.lock().expect("capture lock") = displays;
     }
 
     pub const fn frames_captured(&self) -> u64 {
@@ -200,12 +202,14 @@ impl MockCaptureBackend {
 
 impl CaptureBackend for MockCaptureBackend {
     fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>> {
-        Ok(self.displays.clone())
+        Ok(self.displays.lock().expect("capture lock").clone())
     }
 
     fn capture(&mut self, display: DisplayId, now_ms: u64) -> AgentResult<RawFrame> {
         let info = self
             .displays
+            .lock()
+            .expect("capture lock")
             .iter()
             .find(|d| d.id == display)
             .copied()

@@ -811,10 +811,10 @@ impl Session {
         }
         match event {
             AuthorizationApproved => {
-                self.lease_deadline = Some(self.now_ms + LEASE_MAX_MS);
+                self.lease_deadline = Some(self.now_ms.saturating_add(LEASE_MAX_MS));
             }
             AuthorizationRenewed => {
-                self.lease_deadline = Some(self.now_ms + LEASE_MAX_MS);
+                self.lease_deadline = Some(self.now_ms.saturating_add(LEASE_MAX_MS));
             }
             ConnectRequested => {
                 // Connect timeout starts here (F-06).
@@ -840,8 +840,11 @@ impl Session {
                 self.in_recovery_cycle = true;
             }
             ReauthenticationSucceeded => {
-                self.generation += 1;
-                self.lease_deadline = Some(self.now_ms + LEASE_MAX_MS);
+                // Saturate, never wrap: a wrapped generation would
+                // resurrect generation 0/1 credentials. MAX itself
+                // is refused as a session generation upstream.
+                self.generation = self.generation.saturating_add(1);
+                self.lease_deadline = Some(self.now_ms.saturating_add(LEASE_MAX_MS));
                 self.last_input_seq = 0;
                 self.last_frame_seq = None;
                 self.seen_nonces.clear();

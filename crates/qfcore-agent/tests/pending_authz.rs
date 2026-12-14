@@ -37,7 +37,11 @@ use qfcore_protocol::Capability;
 use qfcore_session::wire::{clipboard_format, msg, Reader, Writer, TAG_HANDSHAKE_FRAME};
 use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, SessionConfig};
 
-const CAPS: &[Capability] = &[Capability::ClipboardRead, Capability::FileRead];
+const CAPS: &[Capability] = &[
+    Capability::ViewDesktop,
+    Capability::ClipboardRead,
+    Capability::FileRead,
+];
 
 /// Controller handshake channel whose third write (the version
 /// confirm) is held until the test releases the gate.
@@ -97,6 +101,8 @@ struct Peer {
     control_recv: ChannelReceiver,
     file_send: ChannelSender,
     file_recv: ChannelReceiver,
+    desktop_recv: ChannelReceiver,
+    capture: MockCaptureBackend,
     _session: Session,
     _agent_task: tokio::task::JoinHandle<()>,
     _root: std::path::PathBuf,
@@ -118,6 +124,11 @@ async fn start_agent(tag: &str) -> Peer {
     let file_recv = peer_side
         .take_receiver(ChannelKind::File)
         .expect("file receiver");
+    let desktop_recv = peer_side
+        .take_receiver(ChannelKind::Desktop)
+        .expect("desktop receiver");
+    let capture = MockCaptureBackend::new();
+    let agent_capture = capture.clone();
 
     let agent_root = root.clone();
     let agent_task = tokio::spawn(async move {
@@ -131,7 +142,7 @@ async fn start_agent(tag: &str) -> Peer {
         .expect("allowlist policy");
         let mut agent = Agent::new(
             config,
-            MockCaptureBackend::new(),
+            agent_capture,
             MockInputBackend::default(),
             DiffRleEncoder::new(),
             PrivacyLock::new(MockScreenPower::default()),
@@ -151,6 +162,8 @@ async fn start_agent(tag: &str) -> Peer {
         control_recv,
         file_send,
         file_recv,
+        desktop_recv,
+        capture,
         _session: peer_side,
         _agent_task: agent_task,
         _root: root,
@@ -196,6 +209,7 @@ impl Peer {
         w.u64(1);
         w.capabilities(CAPS);
         w.bool(false);
+        w.u64(30_000);
         self.control_send
             .send_qfct(w.finish())
             .await
@@ -421,4 +435,132 @@ async fn unknown_control_frame_is_terminal_protocol_violation() {
     })
     .await;
     assert!(after.is_ok(), "control channel must close after violation");
+}
+
+#[tokio::test]
+async fn displays_changed_not_leaked_before_authorization() {
+    // Spider audit A-20: a hotplug during the pending-handshake
+    // window must not send DISPLAYS_CHANGED to the not-yet
+    // authorized controller; after authorization the change is
+    // announced (refresh was skipped, not consumed).
+    let mut peer = start_agent("displays-leak").await;
+    let session_id = [44u8; 16];
+    peer.offer(session_id).await;
+
+    // Hotplug: primary display changes geometry.
+    peer.capture.set_displays(vec![qfcore_agent::DisplayInfo {
+        id: qfcore_agent::DisplayId(0),
+        origin_x: 0,
+        origin_y: 0,
+        width_px: 640,
+        height_px: 400,
+        scale: qfcore_agent::Scale::unity(),
+    }]);
+    let early = tokio::time::timeout(Duration::from_millis(600), peer.desktop_recv.recv()).await;
+    assert!(
+        early.is_err(),
+        "DISPLAYS_CHANGED must not leak before handshake authorization"
+    );
+
+    // Complete the handshake (gated channel, released at once
+    // once the version confirm is held).
+    let (held_tx, held_rx) = std_mpsc::channel::<()>();
+    let (release_tx, release_rx) = std_mpsc::channel::<()>();
+    let (inbox_tx, inbox_rx) = std_mpsc::channel::<Vec<u8>>();
+    let channel = GatedChannel {
+        send: peer.control_send.clone(),
+        inbox: inbox_rx,
+        handle: tokio::runtime::Handle::current(),
+        writes: 0,
+        held: Some(held_tx),
+        release: Some(release_rx),
+    };
+    let now = now_unix_ms();
+    let issued = IssuedAuthorization::issue(
+        AuthorizationPayloadV1 {
+            issuer: "qfcore-coordinator".into(),
+            kid: "coordinator-key-1".into(),
+            account_id: "alice".into(),
+            device_id: "dev-1".into(),
+            session_id,
+            generation: 1,
+            capabilities: CAPS.to_vec(),
+            issued_at_ms: now,
+            not_before_ms: now,
+            expires_at_ms: now + 120_000,
+            credential_id: [8u8; 16],
+            has_unknown_security_field: false,
+        },
+        &SigningKey::from_bytes(&TEST_ISSUER_SEED),
+    )
+    .expect("issue credential");
+    let device_key = test_device_signing_key();
+    let params = ControllerParams {
+        account_id: "alice".into(),
+        device_id: "dev-1".into(),
+        session_id,
+        generation: 1,
+        requested_capabilities: CAPS.to_vec(),
+        challenge: [9u8; 16],
+        device_verifying_key: *device_key.verifying_key(),
+        device_kid: device_kid_from_uncompressed_point(
+            device_key.verifying_key().to_sec1_point(false).as_bytes(),
+        )
+        .expect("kid"),
+        issued,
+        attempt_zero_rtt: false,
+        early_data: Vec::new(),
+        tls_cert_kid: None,
+    };
+    let handshake = tokio::task::spawn_blocking(move || {
+        run_controller_handshake(channel, &params, HandshakeConfig::default())
+    });
+    let held = tokio::task::spawn_blocking(move || {
+        held_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("version confirm held")
+    });
+    tokio::pin!(held);
+    loop {
+        tokio::select! {
+            _ = &mut held => break,
+            message = peer.control_recv.recv() => {
+                let message = message.expect("control recv").expect("control open");
+                if message.tag == TAG_HANDSHAKE_FRAME {
+                    let _ = inbox_tx.send(message.payload);
+                }
+            }
+        }
+    }
+    release_tx.send(()).expect("release gate");
+    let pump_inbox = inbox_tx.clone();
+    let mut control_recv = std::mem::replace(
+        &mut peer.control_recv,
+        Session::pair_memory(SessionConfig::default())
+            .1
+            .take_receiver(ChannelKind::Control)
+            .expect("dummy receiver"),
+    );
+    let pump = tokio::spawn(async move {
+        while let Ok(Some(message)) = control_recv.recv().await {
+            if message.tag == TAG_HANDSHAKE_FRAME {
+                let _ = pump_inbox.send(message.payload);
+            }
+        }
+    });
+
+    // First desktop message after authorization is the change
+    // notice, ahead of frames from the new set.
+    let message = tokio::time::timeout(Duration::from_secs(10), peer.desktop_recv.recv())
+        .await
+        .expect("desktop recv timeout")
+        .expect("desktop recv")
+        .expect("desktop open");
+    let (kind, _) = Reader::new(&message.payload).expect("qfct");
+    assert_eq!(kind, msg::DISPLAYS_CHANGED);
+    handshake
+        .await
+        .expect("handshake task")
+        .expect("handshake completes");
+    pump.abort();
 }

@@ -89,7 +89,7 @@ impl AudioSource for MockAudioSource {
 pub fn stamp_frame(seq: u64, config: AudioConfig, pcm: Vec<u8>) -> AudioFrame {
     AudioFrame {
         seq,
-        timestamp_ms: seq * u64::from(AUDIO_FRAME_MS),
+        timestamp_ms: seq.saturating_mul(u64::from(AUDIO_FRAME_MS)),
         config,
         pcm,
     }

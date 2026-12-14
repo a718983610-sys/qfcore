@@ -106,7 +106,7 @@ fn pointer_input(generation: u64, seq: u64) -> SequencedInput {
 fn pending_handshake_denies_every_operation() {
     let root = temp_root("pending");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     // Offer accepted, handshake not verified: nothing executes.
     assert_eq!(deny_of(agent.pump_frame(0)), AuthzDeny::NotAuthorized);
     assert_eq!(
@@ -122,7 +122,7 @@ fn pending_handshake_denies_every_operation() {
         AuthzDeny::NotAuthorized
     );
     assert_eq!(
-        deny_of(agent.authorize_op(ProtectedOp::ClipboardRead, None, 0)),
+        deny_of(agent.authorize_op(ProtectedOp::ClipboardRead, Some(1), 0)),
         AuthzDeny::NotAuthorized
     );
     assert!(agent.input_backend().events.is_empty());
@@ -140,7 +140,7 @@ fn pending_handshake_denies_every_operation() {
 fn missing_capability_denies_only_that_operation() {
     let root = temp_root("caps");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     // View + pointer only.
     agent
         .mark_authorized(vec![Capability::ViewDesktop, Capability::InputPointer], 0)
@@ -161,11 +161,11 @@ fn missing_capability_denies_only_that_operation() {
         AuthzDeny::CapabilityMissing
     );
     assert_eq!(
-        deny_of(agent.authorize_op(ProtectedOp::ClipboardWrite, None, 0)),
+        deny_of(agent.authorize_op(ProtectedOp::ClipboardWrite, Some(1), 0)),
         AuthzDeny::CapabilityMissing
     );
     assert_eq!(
-        deny_of(agent.authorize_op(ProtectedOp::FileWrite, None, 0)),
+        deny_of(agent.authorize_op(ProtectedOp::FileWrite, Some(1), 0)),
         AuthzDeny::CapabilityMissing
     );
 }
@@ -174,7 +174,7 @@ fn missing_capability_denies_only_that_operation() {
 fn lease_expiry_and_revocation_deny_next_operation() {
     let root = temp_root("expiry");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     // Default lease 30 s: at the deadline everything denies.
     agent.handle_input(key_input(1, 1), 29_999).unwrap();
@@ -199,7 +199,7 @@ fn lease_expiry_and_revocation_deny_next_operation() {
     // only the next authorize_op check (A-13).
     let root = temp_root("revoke-stop");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     let mut caps = ALL_CAPS.to_vec();
     caps.push(Capability::AudioListen);
     agent.mark_authorized(caps, 0).unwrap();
@@ -245,7 +245,7 @@ fn lease_expiry_and_revocation_deny_next_operation() {
     // Revocation denies immediately, well inside the lease.
     let root = temp_root("revoked");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     agent.handle_input(key_input(1, 1), 0).unwrap();
     agent.revoke_authorization();
@@ -264,7 +264,7 @@ fn lease_expiry_and_revocation_deny_next_operation() {
 fn stale_generation_denied_and_recovery_gated() {
     let root = temp_root("generation");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     assert_eq!(
         deny_of(agent.handle_input(key_input(0, 1), 0)),
@@ -280,10 +280,10 @@ fn stale_generation_denied_and_recovery_gated() {
     // old generation stays denied afterwards.
     agent.on_transport_lost();
     assert_eq!(
-        deny_of(agent.on_recovered(1, 0)),
+        deny_of(agent.on_recovered(1, false, 30_000, 0)),
         AuthzDeny::StaleGeneration
     );
-    agent.on_recovered(2, 0).unwrap();
+    agent.on_recovered(2, false, 30_000, 0).unwrap();
     // New generation starts pending: the old handshake does not
     // authorize it, so no frame pumps (seq-0 keyframe cannot be
     // dropped ahead of the new decoder) and no input executes
@@ -307,16 +307,19 @@ fn stale_generation_denied_and_recovery_gated() {
     // Revoked authorization cannot recover.
     agent.on_transport_lost();
     agent.revoke_authorization();
-    assert_eq!(deny_of(agent.on_recovered(3, 0)), AuthzDeny::Revoked);
+    assert_eq!(
+        deny_of(agent.on_recovered(3, false, 30_000, 0)),
+        AuthzDeny::Revoked
+    );
 
     // Lease-expired authorization cannot recover either.
     let root = temp_root("recover-expired");
     let mut agent = make_agent(&root);
-    agent.accept_session([1; 16], 1, false, 0).unwrap();
+    agent.accept_session([1; 16], 1, false, 30_000, 0).unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     agent.on_transport_lost();
     assert_eq!(
-        deny_of(agent.on_recovered(2, 30_000)),
+        deny_of(agent.on_recovered(2, false, 30_000, 30_000)),
         AuthzDeny::LeaseExpired
     );
 }

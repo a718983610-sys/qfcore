@@ -370,7 +370,7 @@ impl ResumeReceiver {
         if self.state == ReceiverState::Closed {
             return Err(ResumeError::SessionClosed);
         }
-        if new_generation != self.generation + 1 {
+        if self.generation.checked_add(1) != Some(new_generation) {
             return Err(ResumeError::WrongGeneration);
         }
         self.generation = new_generation;
@@ -543,7 +543,7 @@ impl ResumeSender {
     /// (generation + 1 only). Confirmed bitmap survives; nothing is
     /// re-sent automatically — the caller drives `next_chunk`.
     pub fn reauth(&mut self, new_generation: u64) -> Result<(), ResumeError> {
-        if new_generation != self.generation + 1 {
+        if self.generation.checked_add(1) != Some(new_generation) {
             return Err(ResumeError::WrongGeneration);
         }
         self.generation = new_generation;

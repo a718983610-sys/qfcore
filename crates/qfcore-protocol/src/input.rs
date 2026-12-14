@@ -214,6 +214,26 @@ impl InputSequencer {
         Err(SequencerError::NumberedInputDropRefused)
     }
 
+    /// Rewind after a rejected receipt (spider audit A-23): the
+    /// receiver does not consume the seq of a rejected input
+    /// (authz/landing/inject refusal), so the sender must reuse
+    /// that seq for its next input or every later input dies as
+    /// a sequence gap. Only rewinds to a seq already assigned
+    /// and not yet acknowledged as executed; outstanding seqs
+    /// at/after it are void (they were gap-rejected receiver
+    /// side). Returns whether the rewind happened.
+    pub fn rewind_to_rejected(&mut self, input_seq: u64) -> bool {
+        if input_seq == 0 || !self.outstanding.contains(&input_seq) {
+            return false;
+        }
+        if self.next_seq != 0 && input_seq >= self.next_seq {
+            return false;
+        }
+        self.outstanding.retain(|&seq| seq < input_seq);
+        self.next_seq = input_seq;
+        true
+    }
+
     /// Restart sequencing for a new session generation: the next
     /// sequence number is 1 again, pending moves and outstanding
     /// numbers are discarded (the old generation is void; its
