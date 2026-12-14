@@ -461,12 +461,30 @@ async fn file_upload_interrupted_then_resumed_clean() {
     let (session_id, token) = (session.session_id, session.recovery_token);
     let data: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let mut session = session;
-    // Cancel mid-upload by dropping the future (transport loss
-    // equivalent for the transfer), then drop the connection.
-    let mut noop = |_: qfcore_controller::TransferProgress| {};
+    // Cancel mid-upload deterministically: the progress callback
+    // fires on the agent's first ACK bitmap, so the transfer is
+    // provably started (manifest accepted, chunks confirmed) and
+    // provably unfinished (128 chunks, 32-chunk window: at most
+    // one window plus one ACK batch can have been sent). The old
+    // 30 ms timer raced both ends -- firing before the manifest
+    // landed (no tombstone to refuse later) or after a fast
+    // loopback upload had already completed.
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut started_tx = Some(started_tx);
+    let mut on_progress = |progress: qfcore_controller::TransferProgress| {
+        if progress.confirmed_chunks > 0 && progress.confirmed_chunks < progress.total_chunks {
+            if let Some(tx) = started_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    };
     tokio::select! {
-        _ = session.file.upload_with_id(".", "big.bin", data.clone(), [7u8; 16], &mut noop) => {}
-        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        result = session.file.upload_with_id(".", "big.bin", data.clone(), [7u8; 16], &mut on_progress) => {
+            panic!("upload finished before interruption: {result:?}");
+        }
+        signal = started_rx => {
+            signal.expect("first ACK progress signal");
+        }
     }
     let _ = session.into_recovery();
     controller.close();

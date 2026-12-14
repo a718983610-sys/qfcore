@@ -2300,22 +2300,38 @@ fn spawn_relay_supervisor(
                 // mode mismatch is never recoverable: the session is
                 // closed with that reason so both ends see it,
                 // instead of the relay swallowing the bytes.
-                let mut controller_side = false;
-                let mut mode_mismatch = false;
+                // Which peer vanished is decided by side AND
+                // outcome: a controller disappearance ends the
+                // controller-to-agent direction by recv EOF, but
+                // ends the agent-to-controller direction by send
+                // failure (desktop frames keep flowing into a dead
+                // transport). Reading the latter as an
+                // agent-initiated close released recoverable
+                // sessions instead of parking them (CI flake).
+                // A cancelled direction means the decision was
+                // already taken; never override it here.
+                let mut decision = RelayDecision::AgentClosed;
                 if let Some(Ok((side, index, recv, outcome))) = joined {
-                    controller_side = side == 0;
-                    mode_mismatch = outcome == RelayOutcome::ModeMismatch;
+                    decision = relay_decision(side, outcome);
                     tasks.spawn(async move { (side, index, recv, outcome) });
                 }
-                if mode_mismatch {
-                    shared.teardown_session(session_id, "relay_mode_mismatch");
-                    "relay_mode_mismatch".to_owned()
-                } else if controller_side {
-                    shared.transport_lost_session(session_id);
-                    "controller_transport_lost".to_owned()
-                } else {
-                    shared.teardown_session(session_id, "channel_closed");
-                    "channel_closed".to_owned()
+                match decision {
+                    RelayDecision::ModeMismatch => {
+                        shared.teardown_session(session_id, "relay_mode_mismatch");
+                        "relay_mode_mismatch".to_owned()
+                    }
+                    RelayDecision::AlreadyDecided => cancel_rx
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "cancelled".into()),
+                    RelayDecision::ControllerLost => {
+                        shared.transport_lost_session(session_id);
+                        "controller_transport_lost".to_owned()
+                    }
+                    RelayDecision::AgentClosed => {
+                        shared.teardown_session(session_id, "channel_closed");
+                        "channel_closed".to_owned()
+                    }
                 }
             }
         };
@@ -2417,6 +2433,29 @@ fn spawn_relay_supervisor(
         // and a new session admitted.
         shared.release_session(session_id);
     });
+}
+
+/// Supervisor verdict from the first relay direction to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayDecision {
+    ModeMismatch,
+    AlreadyDecided,
+    ControllerLost,
+    AgentClosed,
+}
+
+/// Side 0 is controller-to-agent, side 1 agent-to-controller.
+/// The peer that vanished is the receiver-closer on its own
+/// direction, or the send target on the opposite direction.
+fn relay_decision(side: usize, outcome: RelayOutcome) -> RelayDecision {
+    match (side, outcome) {
+        (_, RelayOutcome::ModeMismatch) => RelayDecision::ModeMismatch,
+        (_, RelayOutcome::Cancelled) => RelayDecision::AlreadyDecided,
+        (0, RelayOutcome::RecvClosed) | (1, RelayOutcome::SendFailed) => {
+            RelayDecision::ControllerLost
+        }
+        _ => RelayDecision::AgentClosed,
+    }
 }
 
 /// Adapt the reason-carrying cancel watch to the relay's bool watch.
@@ -2691,6 +2730,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("session never released after drain");
+    }
+
+    #[test]
+    fn relay_decision_attributes_vanished_peer() {
+        // Controller disappearance: recv EOF on its own
+        // direction, send failure on the agent's direction.
+        // Both park for recovery; neither is an agent close.
+        assert_eq!(
+            relay_decision(0, RelayOutcome::RecvClosed),
+            RelayDecision::ControllerLost
+        );
+        assert_eq!(
+            relay_decision(1, RelayOutcome::SendFailed),
+            RelayDecision::ControllerLost
+        );
+        assert_eq!(
+            relay_decision(1, RelayOutcome::RecvClosed),
+            RelayDecision::AgentClosed
+        );
+        assert_eq!(
+            relay_decision(0, RelayOutcome::SendFailed),
+            RelayDecision::AgentClosed
+        );
+        // A cancelled direction never overrides the decision
+        // that cancelled it (parking must survive).
+        assert_eq!(
+            relay_decision(1, RelayOutcome::Cancelled),
+            RelayDecision::AlreadyDecided
+        );
+        assert_eq!(
+            relay_decision(0, RelayOutcome::ModeMismatch),
+            RelayDecision::ModeMismatch
+        );
     }
 
     #[tokio::test]

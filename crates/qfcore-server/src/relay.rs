@@ -167,8 +167,18 @@ impl TokenBucket {
 /// Why [`relay_direction`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayOutcome {
-    /// Channel closed, send failed, or the session cancelled.
-    Closed,
+    /// The receiving side closed its channel (that peer ended
+    /// the direction).
+    RecvClosed,
+    /// Sending to the far peer failed (that peer's transport is
+    /// gone, even though this direction's receiver is fine).
+    /// Controller disappearance surfaces this way on the
+    /// agent-to-controller direction, so the supervisor must not
+    /// read it as an agent-initiated close.
+    SendFailed,
+    /// The session cancel fired; a close/parking decision was
+    /// already taken elsewhere and must not be overridden.
+    Cancelled,
     /// Transparent mode saw plaintext it must not forward. The
     /// caller closes the session with an explicit reason; the
     /// bytes are not silently discarded while the session stays up.
@@ -206,13 +216,13 @@ pub async fn relay_direction(
     let mut plaintext_drops: u32 = 0;
     loop {
         if *cancel.borrow() {
-            break;
+            return (recv, forwarded, RelayOutcome::Cancelled);
         }
         let message = tokio::select! {
-            _ = cancel.changed() => break,
+            _ = cancel.changed() => return (recv, forwarded, RelayOutcome::Cancelled),
             result = recv.recv() => match result {
                 Ok(Some(message)) => message,
-                _ => break,
+                _ => return (recv, forwarded, RelayOutcome::RecvClosed),
             },
         };
         // Transparent mode: forward ciphertext verbatim. Plaintext
@@ -235,23 +245,22 @@ pub async fn relay_direction(
         }
         tokio::select! {
             biased;
-            _ = cancel.changed() => break,
+            _ = cancel.changed() => return (recv, forwarded, RelayOutcome::Cancelled),
             _ = bucket.acquire(class, message.payload.len()) => {}
         }
         if *cancel.borrow() {
-            break;
+            return (recv, forwarded, RelayOutcome::Cancelled);
         }
         let bytes = message.payload.len() as u64;
         let send_result = tokio::select! {
-            _ = cancel.changed() => break,
+            _ = cancel.changed() => return (recv, forwarded, RelayOutcome::Cancelled),
             result = send.send(message.tag, message.payload) => result,
         };
         if send_result.is_err() {
-            break;
+            return (recv, forwarded, RelayOutcome::SendFailed);
         }
         forwarded += bytes;
     }
-    (recv, forwarded, RelayOutcome::Closed)
 }
 
 #[cfg(test)]
@@ -410,7 +419,7 @@ mod tests {
             .await
             .expect("cancellation must interrupt the wait")
             .expect("relay task");
-        assert_eq!(outcome, RelayOutcome::Closed);
+        assert_eq!(outcome, RelayOutcome::Cancelled);
         assert_eq!(forwarded, 0);
         assert!(!recv.is_ended(), "receiver remains available for pooling");
         assert_eq!(dest.stats(ChannelKind::File).messages_received, 0);

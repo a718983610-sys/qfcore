@@ -1297,6 +1297,12 @@ struct PendingFileRequest {
     /// accepted when it arrived; `None` when it beat even the
     /// offer on the control channel.
     session_id: Option<[u8; 16]>,
+    /// Session generation at queue time. A request queued under
+    /// a generation that transport loss ended must never execute
+    /// (or answer) inside the recovered generation: its sender
+    /// is gone and any error response would be read by the new
+    /// controller as the answer to its own first request.
+    generation: Option<u64>,
     epoch: u64,
     message: Message,
     queued_at: std::time::Instant,
@@ -1441,7 +1447,13 @@ where
                 let expired = now.duration_since(pending.queued_at) >= PENDING_FILE_DEADLINE;
                 match active.as_ref() {
                     Some(session_state) if session_state.authorized => {
-                        if (pending.session_id.is_none() && pending.epoch == session_epoch)
+                        if pending.generation.is_some()
+                            && pending.generation != Some(session_state.generation)
+                        {
+                            // Stale generation (transport loss
+                            // ended it): drop silently, never
+                            // answer into the recovered session.
+                        } else if (pending.session_id.is_none() && pending.epoch == session_epoch)
                             || pending.session_id == Some(session_state.session_id)
                         {
                             ready.push(pending.message.clone());
@@ -1684,6 +1696,7 @@ where
                                     // recovery, never replay them.
                                     pending_file.clear();
                                     pending_audio = None;
+                                    session_epoch += 1;
                                     // End the old handshake task; a
                                     // fresh one spawns on recovery.
                                     session_state.handshake_inbox = None;
@@ -1986,6 +1999,7 @@ where
                             // frames authorization depends on.
                             pending_file.push_back(PendingFileRequest {
                                 session_id: active.as_ref().map(|s| s.session_id),
+                                generation: active.as_ref().map(|s| s.generation),
                                 epoch: session_epoch,
                                 message,
                                 queued_at: std::time::Instant::now(),
@@ -3214,7 +3228,15 @@ where
                 return false;
             };
             if chunk_generation != generation {
-                send_error(file_send, "SEQUENCE_VIOLATION", "chunk generation mismatch").await;
+                // A chunk from a generation transport loss ended
+                // can still be in flight when the recovered
+                // session starts; its sender is gone, so drop it
+                // silently instead of answering into the new
+                // session's file channel. A future generation is
+                // a live protocol violation and still errors.
+                if chunk_generation > generation {
+                    send_error(file_send, "SEQUENCE_VIOLATION", "chunk generation mismatch").await;
+                }
                 return false;
             }
             let Some(upload) = session_state.upload.as_ref() else {
