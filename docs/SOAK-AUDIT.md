@@ -62,3 +62,33 @@ crates/qfcore-e2e/tests/longrun.rs：
 - 内存预算超限：剪贴板超 256 KiB 反复拒绝、原值保留、会话存活。
 - 放大：QFCORE_LONGRUN_DEVICES / QFCORE_LONGRUN_ROUNDS 环境变量
   （默认规模约 13s，CI 时限内）。
+
+## Soak 证据扩充与透明模式故障重跑（C-15 余项，2026-12-15）
+
+crates/qfcore-e2e/tests/soak2.rs（基线 feat/k-integration 0cc653e）：
+- 混合轮次：干净关闭 / 弃连+恢复+关闭 / 弃连+恢复+弃连+恢复+关闭
+  三种形状轮换（默认 12 轮），每轮媒体/输入回执/剪贴板/文件混合
+  负载，每轮后全基线断言（active_sessions=0、设备 online 不 busy、
+  per-IP 连接计数=0、metrics opened==closed、health sessions_active=0）；
+  恢复代次逐次恰好 +1。放大：QFCORE_SOAK2_CYCLES。
+- 弃连洪泛混合：原始连接即弃 + 每十个一个已认证控制器弃连
+  （默认 300），排空后无会话/per-IP 残留/设备残留，metrics 未动。
+  放大：QFCORE_SOAK2_ABANDONED。
+- 并发弃连恢复：多设备（默认 4）并发开会话+负载、同时弃连、
+  全部恢复（代次 +1）+负载+关闭，默认 2 轮，每轮全基线断言。
+  放大：QFCORE_SOAK2_DEVICES / QFCORE_SOAK2_ROUNDS。
+- 透明模式故障注入重跑：fault_injection.rs 四项内存场景
+  （租约到期自停 P0-09、撤销拆会话 P0-10 实时半、双会话并发
+  异常关闭+恢复 P0-12、文件上传中断墓碑 P0-17）在
+  RelayMode::Transparent + agent/controller 双端密封下全量重跑，
+  断言与终止式一致；恢复后重新密钥交换、代次恰好 +1。
+  撤销落盘重启半与模式无关，已有终止式证据，不重复。
+  重跑抓到真 bug 并已修：透明模式文件上传中断后恢复必失败——
+  agent 在 SESSION_TRANSPORT_LOST 时清透明密码器，队列中旧代次
+  密封可靠帧随后到达被当明文畸形帧终局，agent 连接死亡、恢复
+  offer 无处投递。修法：停放期间保留旧密码器排空旧帧（授权已
+  关、文件请求绑旧代次静默丢弃、输入代次校验），会话结束时
+  清除、恢复密钥交换时替换；pending 过期绑保留会话时静默丢弃，
+  不向已消失/未密封对端发错误。
+- 仍登记未关：多小时墙钟 soak 须运维用上述环境变量放大实跑，
+  CI 默认规模不能替代；默认中继模式仍为终止式，透明为 opt-in。
