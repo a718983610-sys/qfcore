@@ -205,7 +205,7 @@ mod tests {
         // C-01: QUIC per-connection buffering is single-digit MiB,
         // not the ~245 MiB quinn defaults.
         const { assert!(QUIC_CONNECTION_BUDGET_BYTES <= 8 * 1024 * 1024) };
-        assert_eq!(QUIC_MAX_CONCURRENT_BIDI_STREAMS, 4);
+        const { assert!(QUIC_MAX_CONCURRENT_BIDI_STREAMS == 4) };
         // C-04: retained controller media is globally capped well
         // under the old 16-display multiplier (>2.6 GiB), and each
         // sub-budget still admits one maximum-size frame.

@@ -378,12 +378,16 @@ fn privacy_lock_transitions_and_fail_closed() {
     assert_eq!(lock.state(), PrivacyState::Unlocked);
     assert!(lock.screen().on);
 
-    // Hardware failure while locking: Faulted, error surfaces.
+    // Hardware failure while locking: error surfaces, the session
+    // flag rolls back, and a later attempt can lock (A-04). The
+    // failure is not claimed as locked.
     let mut lock = PrivacyLock::new(MockScreenPower::default());
     lock.screen_mut().fail_next = true;
     assert!(lock.on_session_start(true).is_err());
-    assert_eq!(lock.state(), PrivacyState::Faulted);
-    assert!(!lock.is_locked(), "faulted is never claimed locked");
+    assert!(!lock.session_active());
+    assert!(!lock.is_locked());
+    assert_eq!(lock.state(), PrivacyState::Unlocked);
+    assert_eq!(lock.on_session_start(true).unwrap(), PrivacyState::Locked);
 }
 
 #[test]
@@ -650,6 +654,24 @@ fn cleanup_partial_failure_retains_responsibilities_and_retries_only_failed() {
     accept_authorized(&mut agent, 2, false);
     agent.end_session().unwrap();
     assert_eq!(agent.state(), AgentState::Registered);
+}
+
+#[test]
+fn list_dir_fails_closed_past_the_entry_cap() {
+    use qfcore_agent::files::MAX_LIST_DIR_ENTRIES;
+    let root = temp_root("listdir-cap");
+    for i in 0..=MAX_LIST_DIR_ENTRIES {
+        std::fs::write(root.join(format!("f{i}")), b"x").unwrap();
+    }
+    let mut service = FileService::new(
+        AllowlistPathPolicy::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap(),
+    );
+    service.set_session_context(test_context(1, 1));
+    let err = service.list_dir(".").unwrap_err();
+    assert!(
+        err.to_string().contains("entry cap"),
+        "listing past the cap must fail closed, got {err}"
+    );
 }
 
 #[test]

@@ -67,5 +67,7 @@ fn channel_queue_byte_caps_alias_central_budget_c03() {
     );
     // Server worst case (all permits, stalled flooding peers)
     // stays inside the documented bound, not ~139 GiB.
-    assert!(budget::SERVER_CONNECTION_BUDGET_BYTES <= 1024 * 1024 * 1024);
+    // Const block: a runtime assert on this constant is
+    // clippy::assertions_on_constants (same pin, fails the build).
+    const { assert!(budget::SERVER_CONNECTION_BUDGET_BYTES <= 1024 * 1024 * 1024) };
 }

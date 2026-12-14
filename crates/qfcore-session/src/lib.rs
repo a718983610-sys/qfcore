@@ -1862,6 +1862,27 @@ impl Session {
         self.receivers.lock().expect("receivers lock")[kind.index()].take()
     }
 
+    /// Put a receiver back after a failed open that took it and then
+    /// could not take the rest (A-16). An ended receiver is not
+    /// pooled. If the slot is already occupied the receiver is
+    /// returned to the caller.
+    pub fn return_receiver(
+        &self,
+        kind: ChannelKind,
+        receiver: ChannelReceiver,
+    ) -> Result<(), ChannelReceiver> {
+        if receiver.is_ended() {
+            return Err(receiver);
+        }
+        let mut slots = self.receivers.lock().expect("receivers lock");
+        let slot = &mut slots[kind.index()];
+        if slot.is_some() {
+            return Err(receiver);
+        }
+        *slot = Some(receiver);
+        Ok(())
+    }
+
     /// Take the lifecycle event receiver (once). The queue behind it
     /// is bounded; see [`SessionEvent`] for the full-queue policy.
     pub fn take_event_receiver(&self) -> Option<EventReceiver> {
@@ -1994,6 +2015,15 @@ async fn writer_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn returned_receiver_can_be_taken_again() {
+        let (session, _peer) = Session::pair_memory(SessionConfig::default());
+        let recv = session.take_receiver(ChannelKind::Input).unwrap();
+        assert!(session.take_receiver(ChannelKind::Input).is_none());
+        session.return_receiver(ChannelKind::Input, recv).unwrap();
+        assert!(session.take_receiver(ChannelKind::Input).is_some());
+    }
 
     #[test]
     fn codec_roundtrip_and_caps() {
@@ -2130,6 +2160,38 @@ mod tests {
             decoder.feed(&bad).as_slice(),
             [Err(SessionError::ProtocolViolation { .. })]
         ));
+    }
+
+    #[tokio::test]
+    async fn non_qfct_under_type_tag_is_terminal_reserved_tag_is_not() {
+        // D-01: the QUIC channel probes used to send raw bytes under
+        // tags 1..=9. Those tags are QFCT type numbers, so the
+        // receiver must end the channel instead of delivering them.
+        // Reserved tag 200 is the non-QFCT space and still delivers.
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let mut b_desktop = b.take_receiver(ChannelKind::Desktop).unwrap();
+        a.sender(ChannelKind::Desktop)
+            .send(9, b"raw".to_vec())
+            .await
+            .unwrap();
+        let err = b_desktop
+            .recv()
+            .await
+            .expect_err("raw payload under a QFCT type tag");
+        assert_eq!(err.protocol_code(), "MALFORMED_FRAME");
+        assert!(err.is_terminal_violation());
+        assert!(b_desktop.is_ended());
+        assert!(b_desktop.recv().await.unwrap().is_none());
+
+        let (a, b) = Session::pair_memory(SessionConfig::default());
+        let mut b_file = b.take_receiver(ChannelKind::File).unwrap();
+        a.sender(ChannelKind::File)
+            .send(200, b"probe".to_vec())
+            .await
+            .unwrap();
+        let msg = b_file.recv().await.unwrap().unwrap();
+        assert_eq!(msg.tag, 200);
+        assert_eq!(msg.payload, b"probe");
     }
 
     #[tokio::test]
@@ -2275,7 +2337,8 @@ mod tests {
         assert_eq!(decoder.buffered_len(), 1024);
         // Feed 4 MiB more: first completes the frame, the rest is
         // parsed as following frames (illegal) — never buffered whole.
-        let out = decoder.feed(&vec![0xFFu8; 4 * 1024 * 1024]);
+        let chunk = vec![0xFFu8; 4 * 1024 * 1024];
+        let out = decoder.feed(&chunk);
         assert!(decoder.buffered_len() <= DECODER_MAX_BUFFERED_BYTES);
         assert!(out
             .iter()

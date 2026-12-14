@@ -313,7 +313,8 @@ fn build_oversize_control_frame() -> Vec<u8> {
         out
     }
     let mut inner = vec![0x08, 0x01, 0x10, 0x01];
-    inner.extend_from_slice(&len_field(0x1a, &vec![0u8; 65_530]));
+    let filler = vec![0u8; 65_530];
+    inner.extend_from_slice(&len_field(0x1a, &filler));
     inner.extend_from_slice(&len_field(0x22, &[0x41u8; 16]));
     inner.extend_from_slice(&[0x28, 0x01]);
     assert!(inner.len() > CONTROL_PAYLOAD_MAX_BYTES);

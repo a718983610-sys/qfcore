@@ -410,18 +410,13 @@ async fn unknown_control_frame_is_terminal_protocol_violation() {
     // The agent connection is terminated: no further heartbeats,
     // the control channel closes.
     let after = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match peer.control_recv.recv().await {
-                Ok(Some(message)) => {
-                    let (kind, _) = Reader::new(&message.payload).expect("qfct");
-                    assert_ne!(
-                        kind,
-                        msg::HEARTBEAT,
-                        "agent must not keep running after a protocol violation"
-                    );
-                }
-                _ => break,
-            }
+        while let Ok(Some(message)) = peer.control_recv.recv().await {
+            let (kind, _) = Reader::new(&message.payload).expect("qfct");
+            assert_ne!(
+                kind,
+                msg::HEARTBEAT,
+                "agent must not keep running after a protocol violation"
+            );
         }
     })
     .await;

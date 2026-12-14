@@ -58,14 +58,22 @@ forwards ciphertext only.
    - Four steps: controller OFFER (ephemeral X25519 public key)
      -> agent ACCEPT (its ephemeral key + device-key ECDSA
      signature over the transcript: session id, generation, both
-     public keys) -> controller CONFIRM (signature verified
-     against the registered device public key, controller side
-     sealed) -> agent ACK (agent side sealed). Data flows only
-     after ACK, so neither side sends plaintext into a sealed
-     channel or ciphertext into an unsealed one. Frames the
-     agent sent before sealing are plaintext, dropped by the
-     transparent gate; the controller requests a fresh keyframe
-     after ACK to restart the desktop stream from a base.
+     public keys) -> controller CONFIRM (device signature already
+     verified; CONFIRM carries an HMAC-SHA256 under a key derived
+     from the X25519 shared secret, label `CONFIRM`, so the relay
+     cannot forge it) -> agent ACK (HMAC under label `ACK`).
+     An unauthenticated CONFIRM is refused and the agent sends
+     REJECT. Data flows only after a verified ACK, so neither
+     side sends plaintext into a sealed channel or ciphertext
+     into an unsealed one. A few pre-seal desktop frames may be
+     dropped; a reliable-channel plaintext, plaintext after an
+     envelope, or a desktop plaintext flood stops the relay and
+     the session closes with reason `relay_mode_mismatch` (not a
+     silent black hole). An agent that is not in transparent mode
+     answers OFFER with REJECT (`mode mismatch`) so the controller
+     fails immediately instead of waiting out the exchange
+     timeout. The controller requests a fresh keyframe after ACK
+     to restart the desktop stream from a base.
    - Binding: substituting either ephemeral key breaks the
      device signature or the transcript echo; the agent accepts
      a controller key only inside a session whose credential
@@ -89,10 +97,11 @@ forwards ciphertext only.
    - Opt-in switches: `ServerConfig.relay_mode`,
      `AgentConfig.transparent_relay`,
      `Controller::set_transparent_relay`. Mismatch fails closed:
-     transparent server + non-sealing endpoints = data dropped
-     at the gate / exchange timeout; sealing endpoints +
-     terminating server = envelopes forwarded unopened (still
-     end-to-end sealed, server just does not enforce it).
+     a non-sealing agent answers the key offer with REJECT, and
+     plaintext that is not a bounded pre-seal desktop burst stops
+     the relay (`relay_mode_mismatch` on SESSION_CLOSED). Sealing
+     endpoints + terminating server = envelopes forwarded unopened
+     (still end-to-end sealed, server just does not enforce it).
    - Evidence: identical `exercise_flow` e2e assertions green
      in transparent mode over in-memory transport; QUIC variant
      added (ignored locally where UDP is blocked, runs in CI).

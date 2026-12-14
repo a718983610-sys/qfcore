@@ -164,10 +164,42 @@ impl TokenBucket {
     }
 }
 
+/// Which relay task ending means the controller connection is
+/// gone (recoverable) rather than the agent hanging up.
+pub fn relay_end_is_controller_loss(side: usize, outcome: RelayOutcome) -> bool {
+    matches!(
+        (side, outcome),
+        (0, RelayOutcome::Closed) | (1, RelayOutcome::SendFailed)
+    )
+}
+
+/// Why [`relay_direction`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayOutcome {
+    /// The receive side ended, or the session cancelled. This is
+    /// the peer that was being read from going away.
+    Closed,
+    /// `send` failed. The peer being written to is gone; that is
+    /// not the same as the peer being read from hanging up.
+    SendFailed,
+    /// Transparent mode saw plaintext it must not forward. The
+    /// caller closes the session with an explicit reason; the
+    /// bytes are not silently discarded while the session stays up.
+    ModeMismatch,
+}
+
+/// Pre-seal desktop frames the transparent relay may drop before
+/// treating further plaintext as a mode mismatch. The agent can
+/// emit frames during key exchange (30 fps); the budget covers a
+/// slow exchange without forwarding any of them. One forwarded
+/// envelope ends the budget: later plaintext is immediate.
+pub(crate) const DESKTOP_PLAINTEXT_STARTUP_BUDGET: u32 = 300;
+
 /// Forward messages from `recv` to `send` until the channel closes,
-/// the send fails, or `cancel` flips true. Returns the receiver so
-/// the caller can drain and return it to its pool for the next
-/// session on the same connection, plus forwarded byte count.
+/// the send fails, `cancel` flips true, or transparent mode rejects
+/// a mismatched payload. Returns the receiver so the caller can
+/// drain and return it to its pool for the next session on the same
+/// connection, plus forwarded byte count and why the direction stopped.
 ///
 /// Backpressure: reliable channels await send capacity; the desktop
 /// channel's bounded lossy queue drops oldest frames instead.
@@ -179,10 +211,12 @@ pub async fn relay_direction(
     kind: ChannelKind,
     mode: RelayMode,
     mut cancel: watch::Receiver<bool>,
-) -> (ChannelReceiver, u64) {
+) -> (ChannelReceiver, u64, RelayOutcome) {
     recv.set_validate_tags(mode != RelayMode::Transparent);
     let class = QosClass::of(kind);
     let mut forwarded: u64 = 0;
+    let mut saw_envelope = false;
+    let mut plaintext_drops: u32 = 0;
     loop {
         if *cancel.borrow() {
             break;
@@ -194,11 +228,23 @@ pub async fn relay_direction(
                 _ => break,
             },
         };
-        // Transparent mode: forward ciphertext verbatim; anything
-        // that is not a well-formed envelope for this channel is
-        // dropped, never forwarded as plaintext.
+        // Transparent mode: forward ciphertext verbatim. Plaintext
+        // is never forwarded. Reliable channels reject it at once.
+        // Desktop may drop a bounded startup burst (pre-seal frames);
+        // past that, or after any envelope, the direction stops so
+        // the session is closed explicitly instead of black-holing.
         if mode == RelayMode::Transparent && !relay_accepts(kind, &message.payload) {
-            continue;
+            let startup_drop = kind.is_lossy()
+                && !saw_envelope
+                && plaintext_drops < DESKTOP_PLAINTEXT_STARTUP_BUDGET;
+            if startup_drop {
+                plaintext_drops += 1;
+                continue;
+            }
+            return (recv, forwarded, RelayOutcome::ModeMismatch);
+        }
+        if mode == RelayMode::Transparent {
+            saw_envelope = true;
         }
         tokio::select! {
             biased;
@@ -214,11 +260,11 @@ pub async fn relay_direction(
             result = send.send(message.tag, message.payload) => result,
         };
         if send_result.is_err() {
-            break;
+            return (recv, forwarded, RelayOutcome::SendFailed);
         }
         forwarded += bytes;
     }
-    (recv, forwarded)
+    (recv, forwarded, RelayOutcome::Closed)
 }
 
 #[cfg(test)]
@@ -282,7 +328,8 @@ mod tests {
                 let _ = file_send
                     .send_qfct({
                         let mut w = qfcore_session::wire::Writer::new(17);
-                        w.bytes(&vec![1u8; 32 * 1024 - 10]);
+                        let payload = vec![1u8; 32 * 1024 - 10];
+                        w.bytes(&payload);
                         w.finish()
                     })
                     .await;
@@ -294,7 +341,7 @@ mod tests {
             .sender(ChannelKind::Input)
             .send_qfct({
                 let mut w = qfcore_session::wire::Writer::new(11);
-                w.bytes(&vec![2u8; 54]);
+                w.bytes(&[2u8; 54]);
                 w.finish()
             })
             .await
@@ -323,6 +370,18 @@ mod tests {
     }
 
     #[test]
+    fn controller_loss_is_not_an_agent_hangup() {
+        // Reading the controller ended, or the write toward the
+        // controller failed: recoverable. The agent stopping, or a
+        // write toward the agent failing, is not.
+        assert!(relay_end_is_controller_loss(0, RelayOutcome::Closed));
+        assert!(relay_end_is_controller_loss(1, RelayOutcome::SendFailed));
+        assert!(!relay_end_is_controller_loss(1, RelayOutcome::Closed));
+        assert!(!relay_end_is_controller_loss(0, RelayOutcome::SendFailed));
+        assert!(!relay_end_is_controller_loss(1, RelayOutcome::ModeMismatch));
+    }
+
+    #[test]
     fn qos_class_ordering() {
         assert_eq!(QosClass::of(ChannelKind::Control), QosClass::Priority);
         assert_eq!(QosClass::of(ChannelKind::Input), QosClass::Priority);
@@ -345,7 +404,7 @@ mod tests {
             .sender(ChannelKind::File)
             .send_qfct({
                 let mut w = qfcore_session::wire::Writer::new(17);
-                w.bytes(&vec![7; 90]);
+                w.bytes(&[7u8; 90]);
                 w.finish()
             })
             .await
@@ -372,10 +431,11 @@ mod tests {
         .await
         .expect("relay entered bandwidth wait");
         cancel.send(true).unwrap();
-        let (mut recv, forwarded) = tokio::time::timeout(Duration::from_secs(1), task)
+        let (mut recv, forwarded, outcome) = tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("cancellation must interrupt the wait")
             .expect("relay task");
+        assert_eq!(outcome, RelayOutcome::Closed);
         assert_eq!(forwarded, 0);
         assert!(!recv.is_ended(), "receiver remains available for pooling");
         assert_eq!(dest.stats(ChannelKind::File).messages_received, 0);
@@ -464,5 +524,105 @@ mod tests {
             qfcore_session::wire::message_type(&open.open(&msg.payload).unwrap()),
             Some(26)
         );
+    }
+
+    #[tokio::test]
+    async fn transparent_relay_rejects_reliable_plaintext() {
+        let (controller, relay_in) = Session::pair_memory(SessionConfig::default());
+        let (relay_out, _agent) = Session::pair_memory(SessionConfig::default());
+        let bucket = Arc::new(TokenBucket::new(None));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        controller
+            .sender(ChannelKind::Input)
+            .send(200, b"plaintext-input".to_vec())
+            .await
+            .unwrap();
+        let (_recv, forwarded, outcome) = relay_direction(
+            relay_in.take_receiver(ChannelKind::Input).unwrap(),
+            relay_out.sender(ChannelKind::Input),
+            bucket,
+            ChannelKind::Input,
+            RelayMode::Transparent,
+            cancel_rx,
+        )
+        .await;
+        assert_eq!(outcome, RelayOutcome::ModeMismatch);
+        assert_eq!(forwarded, 0);
+        assert_eq!(relay_out.stats(ChannelKind::Input).messages_received, 0);
+    }
+
+    #[tokio::test]
+    async fn transparent_relay_rejects_desktop_plaintext_flood() {
+        let config = SessionConfig {
+            desktop_queue_capacity: (DESKTOP_PLAINTEXT_STARTUP_BUDGET as usize) + 8,
+            ..SessionConfig::default()
+        };
+        let (controller, relay_in) = Session::pair_memory(config);
+        let (relay_out, _agent) = Session::pair_memory(SessionConfig::default());
+        let bucket = Arc::new(TokenBucket::new(None));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let send = controller.sender(ChannelKind::Desktop);
+        for _ in 0..=DESKTOP_PLAINTEXT_STARTUP_BUDGET {
+            send.send(200, b"p".to_vec()).await.unwrap();
+        }
+        let (_recv, forwarded, outcome) = relay_direction(
+            relay_in.take_receiver(ChannelKind::Desktop).unwrap(),
+            relay_out.sender(ChannelKind::Desktop),
+            bucket,
+            ChannelKind::Desktop,
+            RelayMode::Transparent,
+            cancel_rx,
+        )
+        .await;
+        assert_eq!(outcome, RelayOutcome::ModeMismatch);
+        assert_eq!(forwarded, 0);
+        assert_eq!(relay_out.stats(ChannelKind::Desktop).messages_received, 0);
+    }
+
+    #[tokio::test]
+    async fn transparent_relay_rejects_plaintext_after_envelope() {
+        use crate::transparent::{Direction, EndpointKeys};
+        let (controller, relay_in) = Session::pair_memory(SessionConfig::default());
+        let (relay_out, agent) = Session::pair_memory(SessionConfig::default());
+        let bucket = Arc::new(TokenBucket::new(None));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut agent_desktop = agent.take_receiver(ChannelKind::Desktop).unwrap();
+        agent_desktop.set_validate_tags(false);
+        let task = tokio::spawn(relay_direction(
+            relay_in.take_receiver(ChannelKind::Desktop).unwrap(),
+            relay_out.sender(ChannelKind::Desktop),
+            bucket,
+            ChannelKind::Desktop,
+            RelayMode::Transparent,
+            cancel_rx,
+        ));
+        let session = [3u8; 16];
+        let a = EndpointKeys::generate().unwrap();
+        let b = EndpointKeys::generate().unwrap();
+        let envelope = a
+            .into_cipher(
+                &b.public_key,
+                &session,
+                ChannelKind::Desktop,
+                Direction::ControllerToAgent,
+            )
+            .unwrap()
+            .seal(b"sealed");
+        let send = controller.sender(ChannelKind::Desktop);
+        send.send(200, envelope.clone()).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), agent_desktop.recv())
+            .await
+            .expect("envelope forwarded")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.payload, envelope);
+        send.send(200, b"plaintext-after-seal".to_vec())
+            .await
+            .unwrap();
+        let (_recv, _forwarded, outcome) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("relay stops after post-seal plaintext")
+            .unwrap();
+        assert_eq!(outcome, RelayOutcome::ModeMismatch);
     }
 }

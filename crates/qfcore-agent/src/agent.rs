@@ -250,6 +250,9 @@ where
     /// Live per-operation authorization facts (P0-04); `None`
     /// outside a session, pending until the handshake verifies.
     authz: Option<SessionAuthorization>,
+    /// Offer asked for the privacy lock. Recovery must re-enforce
+    /// it (A-05); transport loss does not clear it.
+    lock_required: bool,
     state: AgentState,
     cleanup: Option<CleanupReport>,
     heartbeats_sent: u64,
@@ -296,6 +299,7 @@ where
             selected: BTreeSet::from([default_display]),
             gate: None,
             authz: None,
+            lock_required: false,
             state: AgentState::Idle,
             cleanup: None,
             heartbeats_sent: 0,
@@ -641,6 +645,7 @@ where
             )));
         }
         self.privacy.on_session_start(lock_required)?;
+        self.lock_required = lock_required;
         // Pending authorization: no protected operation may execute
         // until the credential handshake verifies (P0-04).
         self.authz = Some(SessionAuthorization::pending(
@@ -675,19 +680,60 @@ where
 
     /// Lease renewal acknowledged: extend the authorization lease
     /// (capped at the local maximum, never beyond).
-    pub fn renew_lease(&mut self, now_ms: u64, granted_lease_ms: u64) {
+    /// One grant, both agent clocks (A-06). The returned duration is
+    /// what the monotonic session deadline must add; the authorization
+    /// deadline is `now_ms` plus that same duration. Callers must not
+    /// cap the grant a second time.
+    pub fn project_lease(&mut self, now_ms: u64, granted_lease_ms: u64) -> std::time::Duration {
+        let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
         if let Some(authz) = self.authz.as_mut() {
-            let capped = granted_lease_ms.min(self.config.lease_duration.as_millis() as u64);
             authz.lease_deadline_ms = now_ms.saturating_add(capped);
         }
+        std::time::Duration::from_millis(capped)
+    }
+
+    /// A `LEASE_RENEW_OK` applies only to the generation that sent
+    /// the request (A-06). A late OK from the previous generation
+    /// must not extend the recovered session. `None` means no
+    /// request is outstanding.
+    pub fn lease_ok_binds(current_generation: u64, outstanding: Option<u64>) -> bool {
+        outstanding == Some(current_generation)
+    }
+
+    /// Lease renewal acknowledged. Same single grant as
+    /// [`Agent::project_lease`].
+    pub fn renew_lease(&mut self, now_ms: u64, granted_lease_ms: u64) {
+        let _ = self.project_lease(now_ms, granted_lease_ms);
     }
 
     /// Revocation received: every subsequent protected operation
     /// is denied at the gate, even before teardown completes.
+    /// Revocation: deny every later protected operation at the
+    /// gate, and stop media, input and files immediately. The gate
+    /// flag alone left in-flight transfers, pressed keys and audio
+    /// running until a later teardown (A-13). `files.revoke_all`
+    /// withdraws both file grants and tombstones transfers; it is
+    /// the production revocation path, not only a test helper.
     pub fn revoke_authorization(&mut self) {
         if let Some(authz) = self.authz.as_mut() {
             authz.revoked = true;
         }
+        self.stop_audio();
+        self.reset_streams();
+        self.files.revoke_all();
+        let release = self.input.release_all();
+        let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
+        report.set(
+            CleanupItem::InputRelease,
+            match release {
+                Ok(()) => CleanupStatus::Done,
+                Err(error) => CleanupStatus::Failed {
+                    error,
+                    recovery: CleanupItem::InputRelease.recovery(),
+                },
+            },
+        );
+        self.cleanup = Some(report);
     }
 
     pub fn authorization(&self) -> Option<&SessionAuthorization> {
@@ -746,6 +792,7 @@ where
             }
             self.gate = None;
             self.authz = None;
+            self.lock_required = false;
             self.stop_audio();
             if self.cleanup.is_none() {
                 self.cleanup = Some(CleanupReport::new());
@@ -1000,12 +1047,22 @@ where
         if release_failed {
             self.input.release_all()?;
         }
-        self.cleanup = None;
+        // Privacy before the generation commit (A-07). A fault here
+        // leaves the gate and authorization on the old generation,
+        // so the same recovery can be retried. A required lock is
+        // re-enforced, not merely reconciled to a possibly-unlocked
+        // desired state (A-05).
+        if self.lock_required {
+            crate::privacy::map_privacy(self.privacy.enforce_required_lock())?;
+        } else {
+            crate::privacy::map_privacy(self.privacy.reconcile())?;
+        }
         let gate = self
             .gate
             .as_mut()
             .ok_or_else(|| AgentError::State("no input gate".into()))?;
         gate.on_recovered(new_generation)?;
+        self.cleanup = None;
         if let Some(authz) = self.authz.as_mut() {
             authz.generation = new_generation;
             authz.lease_deadline_ms =
@@ -1021,11 +1078,30 @@ where
             authz.granted.clear();
         }
         self.reset_streams();
-        // Reconcile the physical screen with the lock's desired
-        // state before resuming; drift faults fail-closed.
-        self.privacy.reconcile()?;
         self.state = AgentState::InSession;
         Ok(())
+    }
+
+    /// Lease deadline reached (A-17). Stop media, input and files
+    /// immediately; authorization stays so the deny reason is
+    /// `LeaseExpired` until teardown drops it.
+    pub fn on_lease_expired(&mut self) {
+        self.stop_audio();
+        self.reset_streams();
+        self.files.revoke_all();
+        let release = self.input.release_all();
+        let mut report = self.cleanup.take().unwrap_or_else(CleanupReport::new);
+        report.set(
+            CleanupItem::InputRelease,
+            match release {
+                Ok(()) => CleanupStatus::Done,
+                Err(error) => CleanupStatus::Failed {
+                    error,
+                    recovery: CleanupItem::InputRelease.recovery(),
+                },
+            },
+        );
+        self.cleanup = Some(report);
     }
 
     /// Give up recovery: same unique close decision and cleanup
@@ -1149,6 +1225,10 @@ struct ActiveSession {
     /// offer acceptance, extended only by LEASE_RENEW_OK.
     lease_deadline: std::time::Instant,
     next_lease_renew: std::time::Instant,
+    /// Generation of the LEASE_RENEW_REQ in flight. `None` until a
+    /// request is sent, and cleared on transport loss so a late OK
+    /// cannot extend the next generation (A-06).
+    renew_generation: Option<u64>,
     granted: Vec<Capability>,
     authorized: bool,
     handshake_inbox: Option<std_mpsc::SyncSender<Vec<u8>>>,
@@ -1527,10 +1607,27 @@ where
                             &message.payload,
                         )
                         .await;
+                    } else if let Some(session_state) = active.as_ref() {
+                        // Mode off is an explicit reject, not a
+                        // silent ignore that leaves the controller
+                        // in the exchange timeout (A-14). No
+                        // plaintext fallback is negotiated.
+                        if let Some(frame) = qfcore_session::transparent::key_exchange::decode(
+                            &message.payload,
+                        ) {
+                            if frame.session_id == session_state.session_id
+                                && frame.generation == session_state.generation
+                            {
+                                send_kx_reject(
+                                    &control_send,
+                                    session_state.session_id,
+                                    session_state.generation,
+                                    qfcore_session::transparent::key_exchange::REJECT_MODE_MISMATCH,
+                                )
+                                .await;
+                            }
+                        }
                     }
-                    // Mode off: ignore. The controller fails closed
-                    // on its exchange timeout; no plaintext fallback
-                    // is negotiated here.
                     continue;
                 }
                 if message.tag == TAG_HANDSHAKE_FRAME {
@@ -1583,18 +1680,20 @@ where
                         }
                         if let (Ok(lease_session), Ok(lease_ms)) = parsed {
                             if let Some(session_state) = active.as_mut() {
-                                if session_state.session_id == lease_session {
-                                    // Cap at the local maximum: the
-                                    // server cannot extend the device
-                                    // lease beyond 30 s (design max).
-                                    let granted = Duration::from_millis(lease_ms)
-                                        .min(agent.config().lease_duration);
+                                // Same session and the generation that
+                                // asked (A-06). One capped grant updates
+                                // both the monotonic deadline and the
+                                // authorization deadline.
+                                if session_state.session_id == lease_session
+                                    && Agent::<C, I, E, S, P, B>::lease_ok_binds(
+                                        session_state.generation,
+                                        session_state.renew_generation,
+                                    )
+                                {
+                                    let now_ms = started.elapsed().as_millis() as u64;
+                                    let grant = agent.project_lease(now_ms, lease_ms);
                                     session_state.lease_deadline =
-                                        std::time::Instant::now() + granted;
-                                    agent.renew_lease(
-                                        started.elapsed().as_millis() as u64,
-                                        lease_ms,
-                                    );
+                                        std::time::Instant::now() + grant;
                                 }
                             }
                         }
@@ -1648,10 +1747,9 @@ where
                                     // End the old handshake task; a
                                     // fresh one spawns on recovery.
                                     session_state.handshake_inbox = None;
+                                    session_state.renew_generation = None;
                                     if let Some(done) = session_state.handshake_done.take() {
-                                        tokio::spawn(async move {
-                                            let _ = done.await;
-                                        });
+                                        cancel_handshake_task(done);
                                     }
                                     session_state.authorized_rx = None;
                                 }
@@ -1969,6 +2067,7 @@ where
                 // any frame/input/file work this tick.
                 if let Some(session_state) = active.as_ref() {
                     if std::time::Instant::now() >= session_state.lease_deadline {
+                        agent.on_lease_expired();
                         end_active(agent, &mut active).await;
                         let mut w = Writer::new(msg::SESSION_CLOSE);
                         w.str("lease_expired");
@@ -1984,6 +2083,7 @@ where
                     {
                         session_state.next_lease_renew = std::time::Instant::now()
                             + agent.config().lease_renew_interval;
+                        session_state.renew_generation = Some(session_state.generation);
                         let mut w = Writer::new(msg::LEASE_RENEW_REQ);
                         w.fixed(&session_state.session_id);
                         w.u64(session_state.generation);
@@ -2380,7 +2480,11 @@ where
         session_state.authorized = false;
         session_state.lease_deadline = std::time::Instant::now() + agent.config().lease_duration;
         session_state.next_lease_renew = std::time::Instant::now();
+        session_state.renew_generation = None;
         session_state.handshake_inbox = Some(inbox_tx);
+        if let Some(previous) = session_state.handshake_done.take() {
+            cancel_handshake_task(previous);
+        }
         session_state.handshake_done = Some(handshake_done);
         session_state.authorized_rx = Some(authorized_rx);
         session_state.upload = None;
@@ -2433,6 +2537,7 @@ where
         generation,
         lease_deadline: std::time::Instant::now() + agent.config().lease_duration,
         next_lease_renew: std::time::Instant::now(),
+        renew_generation: None,
         granted,
         authorized: false,
         handshake_inbox: Some(inbox_tx),
@@ -2505,6 +2610,28 @@ async fn maybe_accept_relay_keys(
     }
 }
 
+/// Tell the controller the exchange is refused. The frame is
+/// unauthenticated on purpose: a mismatch must fail closed now,
+/// and a relay that can inject this can already drop the exchange.
+async fn send_kx_reject(
+    control_send: &ChannelSender,
+    session_id: [u8; 16],
+    generation: u64,
+    reason: u8,
+) {
+    use qfcore_session::transparent::key_exchange as kx;
+    let frame = kx::Frame {
+        kind: kx::REJECT,
+        session_id,
+        generation,
+        public_key: vec![reason],
+        signature: Vec::new(),
+    };
+    let _ = control_send
+        .send(TAG_RELAY_KEY_FRAME, kx::encode(&frame))
+        .await;
+}
+
 /// One transparent-relay key-exchange frame from the controller.
 /// Strictly bound to the active session+generation; anything else
 /// (wrong session, stale generation, duplicate offer, confirm
@@ -2546,21 +2673,47 @@ async fn handle_relay_key_frame(
             else {
                 return;
             };
-            let Ok(ciphers) = keys.into_ciphers(
+            let transcript = kx::transcript(
+                &session_state.session_id,
+                session_state.generation,
+                &controller_public_key,
+                &keys.public_key,
+            );
+            let Ok(agreement) = keys.agree(
                 &controller_public_key,
                 &session_state.session_id,
                 Direction::AgentToController,
             ) else {
+                send_kx_reject(
+                    control_send,
+                    session_state.session_id,
+                    session_state.generation,
+                    kx::REJECT_CONFIRM_AUTH,
+                )
+                .await;
                 return;
             };
-            session.enable_transparent(ciphers);
+            // The relay can inject a CONFIRM; only the controller
+            // that holds the ephemeral private key can MAC it.
+            if !agreement.verify(kx::CONFIRM_LABEL, &transcript, &frame.signature) {
+                send_kx_reject(
+                    control_send,
+                    session_state.session_id,
+                    session_state.generation,
+                    kx::REJECT_CONFIRM_AUTH,
+                )
+                .await;
+                return;
+            }
+            let ack_mac = agreement.mac(kx::ACK_LABEL, &transcript);
+            session.enable_transparent(agreement.ciphers);
             session_state.relay_keys = Some(RelayKeyState::Sealed);
             let ack = kx::Frame {
                 kind: kx::ACK,
                 session_id: session_state.session_id,
                 generation: session_state.generation,
                 public_key: Vec::new(),
-                signature: Vec::new(),
+                signature: ack_mac.to_vec(),
             };
             let _ = control_send
                 .send(TAG_RELAY_KEY_FRAME, kx::encode(&ack))
@@ -2600,6 +2753,12 @@ async fn end_session_protocol_violation<C, I, E, S, P, B>(
     }
 }
 
+/// Stop a handshake task with its session (A-11). Abort, do not
+/// detach it onto a later session's control sender.
+fn cancel_handshake_task(done: tokio::task::JoinHandle<()>) {
+    done.abort();
+}
+
 async fn end_active<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
@@ -2620,9 +2779,10 @@ async fn end_active<C, I, E, S, P, B>(
         // that state immediately.
         session_state.handshake_inbox = None;
         if let Some(done) = session_state.handshake_done.take() {
-            tokio::spawn(async move {
-                let _ = done.await;
-            });
+            // A-11: the task is bound to this session. Abort it
+            // instead of detaching it onto the next session's
+            // control sender.
+            cancel_handshake_task(done);
         }
         let _ = agent.abandon_session();
     }

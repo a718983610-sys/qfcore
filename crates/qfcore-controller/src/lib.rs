@@ -597,16 +597,27 @@ impl Controller {
             }
         }
 
-        let take = |kind: ChannelKind| -> Result<(ChannelSender, ChannelReceiver)> {
-            let recv = self
-                .session
-                .take_receiver(kind)
-                .ok_or_else(|| ControllerError::decode("channel receiver already taken"))?;
-            Ok((self.session.sender(kind), recv))
-        };
-        let (desktop_send, desktop_recv) = take(ChannelKind::Desktop)?;
-        let (input_send, input_recv) = take(ChannelKind::Input)?;
-        let (file_send, file_recv) = take(ChannelKind::File)?;
+        let mut taken: Vec<(ChannelKind, ChannelReceiver)> = Vec::with_capacity(3);
+        for kind in [ChannelKind::Desktop, ChannelKind::Input, ChannelKind::File] {
+            match self.session.take_receiver(kind) {
+                Some(recv) => taken.push((kind, recv)),
+                None => {
+                    // A-16: give back anything already taken so a
+                    // later open can still use those channels.
+                    for (taken_kind, recv) in taken {
+                        let _ = self.session.return_receiver(taken_kind, recv);
+                    }
+                    return Err(ControllerError::decode("channel receiver already taken"));
+                }
+            }
+        }
+        let mut taken = taken.into_iter();
+        let desktop_recv = taken.next().expect("desktop taken").1;
+        let input_recv = taken.next().expect("input taken").1;
+        let file_recv = taken.next().expect("file taken").1;
+        let desktop_send = self.session.sender(ChannelKind::Desktop);
+        let input_send = self.session.sender(ChannelKind::Input);
+        let file_send = self.session.sender(ChannelKind::File);
         Ok(Session {
             control_send: self.control_send.clone(),
             control_recv: Arc::clone(&self.control_recv),
@@ -684,21 +695,26 @@ impl Controller {
                 )
             })?;
 
-        let ciphers = keys
-            .into_ciphers(
+        let agreement = keys
+            .agree(
                 &accept.public_key,
                 &session_id,
                 Direction::ControllerToAgent,
             )
             .map_err(|_| ControllerError::decode("key agreement failed"))?;
-        self.session.enable_transparent(ciphers);
+        // HMAC under the agreed key: the relay saw both public keys
+        // and cannot forge this tag. The agent refuses an
+        // unauthenticated CONFIRM.
+        let confirm_mac = agreement.mac(kx::CONFIRM_LABEL, &transcript);
+        let mac_key = agreement.mac_key();
+        self.session.enable_transparent(agreement.ciphers);
 
         let confirm = kx::Frame {
             kind: kx::CONFIRM,
             session_id,
             generation,
             public_key: Vec::new(),
-            signature: Vec::new(),
+            signature: confirm_mac.to_vec(),
         };
         if let Err(e) = self
             .control_send
@@ -710,9 +726,23 @@ impl Controller {
                 "key confirm send failed: {e}"
             )));
         }
-        if let Err(err) = self.recv_key_frame(kx::ACK, session_id, generation).await {
+        let ack = match self.recv_key_frame(kx::ACK, session_id, generation).await {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.session.disable_transparent();
+                return Err(err);
+            }
+        };
+        if !qfcore_session::transparent::verify_exchange_mac(
+            &mac_key,
+            kx::ACK_LABEL,
+            &transcript,
+            &ack.signature,
+        ) {
             self.session.disable_transparent();
-            return Err(err);
+            return Err(ControllerError::decode(
+                "agent key-exchange ACK authentication failed",
+            ));
         }
         // Frames the agent sent before sealing were plaintext and
         // the transparent relay dropped them, including possibly
@@ -757,10 +787,21 @@ impl Controller {
             }
             let frame = kx::decode(&message.payload)
                 .ok_or_else(|| ControllerError::decode("malformed key exchange frame"))?;
-            if frame.kind != want_kind
-                || frame.session_id != session_id
-                || frame.generation != generation
-            {
+            if frame.session_id != session_id || frame.generation != generation {
+                return Err(ControllerError::decode(
+                    "key exchange frame does not bind this session/generation",
+                ));
+            }
+            // Explicit refusal from the peer (mode mismatch or a
+            // CONFIRM the agent could not authenticate). Fail now;
+            // do not sit in the exchange timeout.
+            if frame.kind == kx::REJECT {
+                let reason = frame.public_key.first().copied().unwrap_or(0);
+                return Err(ControllerError::decode(format!(
+                    "transparent key exchange rejected ({reason})"
+                )));
+            }
+            if frame.kind != want_kind {
                 return Err(ControllerError::decode(
                     "key exchange frame does not bind this session/generation",
                 ));
@@ -778,6 +819,15 @@ impl Controller {
 #[cfg(test)]
 mod controller_receive_tests {
     use super::*;
+
+    #[test]
+    fn display_change_queue_drops_oldest() {
+        let mut buf = vec![1, 2, 3];
+        push_bounded(&mut buf, 4, 3);
+        assert_eq!(buf, vec![2, 3, 4]);
+        push_bounded(&mut buf, 5, 3);
+        assert_eq!(buf, vec![3, 4, 5]);
+    }
 
     #[tokio::test]
     async fn cancelled_control_receive_keeps_receiver_available() {
@@ -957,6 +1007,17 @@ impl Session {
     }
 }
 
+/// Keep at most `cap` items, dropping the oldest.
+fn push_bounded<T>(buf: &mut Vec<T>, item: T, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    while buf.len() >= cap {
+        buf.remove(0);
+    }
+    buf.push(item);
+}
+
 pub struct DesktopChannel {
     send: ChannelSender,
     recv: ChannelReceiver,
@@ -1069,7 +1130,9 @@ impl DesktopChannel {
                 }
                 *guard = new_set.clone();
                 drop(guard);
-                self.displays_changed.push(new_set);
+                // C-07: a flooding peer must not grow this queue
+                // without a bound. Keep the newest sets.
+                push_bounded(&mut self.displays_changed, new_set, 32);
                 return Ok(MediaEvent::Pending);
             }
             msg::AUDIO_FRAME => {

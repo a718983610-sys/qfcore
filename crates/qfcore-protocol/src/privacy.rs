@@ -123,17 +123,53 @@ impl<S: ScreenPowerBackend> PrivacyLock<S> {
     }
 
     /// Session started (authorized). If the session requires the
-    /// privacy lock, engage it before input is accepted; failure
-    /// faults the lock and errors (fail-closed).
+    /// privacy lock, engage it before input is accepted. Engage
+    /// failure rolls the session flag back (A-04): the machine is
+    /// not left `session_active` in `Faulted`, so the next attempt
+    /// can retry. The error is still returned — fail closed, the
+    /// session must not proceed claiming a lock it does not have.
     pub fn on_session_start(&mut self, lock_required: bool) -> Result<PrivacyState> {
         if self.session_active {
             return Err(PrivacyError::new("session already active"));
         }
+        // A previous engage that faulted with no session left must
+        // not brick the next start. Try to restore the panel; if
+        // that still fails, refuse this start and stay retryable.
+        if self.state == PrivacyState::Faulted {
+            self.desired_locked = false;
+            match self.screen.screen_on() {
+                Ok(()) => self.state = PrivacyState::Unlocked,
+                Err(e) => return Err(e),
+            }
+        }
         self.session_active = true;
         if lock_required {
-            self.lock()
+            match self.lock() {
+                Ok(state) => Ok(state),
+                Err(e) => {
+                    self.rollback_failed_engage();
+                    Err(e)
+                }
+            }
         } else {
             Ok(self.state)
+        }
+    }
+
+    /// Engage failed after `session_active` was set. Drop the
+    /// session, and return to `Unlocked` when the panel is on (or
+    /// can be turned back on). A panel that stays off is `Faulted`
+    /// with no session, which the next start may retry.
+    fn rollback_failed_engage(&mut self) {
+        self.session_active = false;
+        self.desired_locked = false;
+        match self.screen.is_screen_on() {
+            Ok(true) => self.state = PrivacyState::Unlocked,
+            Ok(false) => match self.screen.screen_on() {
+                Ok(()) => self.state = PrivacyState::Unlocked,
+                Err(_) => self.state = PrivacyState::Faulted,
+            },
+            Err(_) => self.state = PrivacyState::Faulted,
         }
     }
 
@@ -219,6 +255,27 @@ impl<S: ScreenPowerBackend> PrivacyLock<S> {
         }
     }
 
+    /// True when the reported panel does not match the desired lock
+    /// (A-05). Does not change state. A read failure is fail-closed.
+    pub fn physical_drift(&mut self) -> Result<bool> {
+        let on = self.screen.is_screen_on()?;
+        Ok((!on) != self.desired_locked)
+    }
+
+    /// The session requires the lock. Desired state becomes locked,
+    /// then reconcile drives a drifted (lit) panel back off. Recovery
+    /// calls this instead of a plain reconcile that might leave the
+    /// panel on (A-05).
+    pub fn enforce_required_lock(&mut self) -> Result<PrivacyState> {
+        if !self.session_active {
+            return Err(PrivacyError::new(
+                "lock may only be operated inside an authorized session",
+            ));
+        }
+        self.desired_locked = true;
+        self.reconcile()
+    }
+
     /// Reconcile desired vs reported physical state (the old bridge's
     /// known failure was exactly this drift). Returns the resulting
     /// state; unrecoverable drift faults (fail-closed).
@@ -277,5 +334,95 @@ impl<S: ScreenPowerBackend> PrivacyLock<S> {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Mock {
+        on: bool,
+        fail_next: bool,
+        /// After a successful off, the next off fails but leaves the
+        /// panel off (partial engage).
+        fail_off_after_apply: bool,
+    }
+
+    impl Mock {
+        fn lit() -> Self {
+            Self {
+                on: true,
+                ..Self::default()
+            }
+        }
+        fn gate(&mut self) -> Result<()> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(PrivacyError::new("mock screen power failure"));
+            }
+            Ok(())
+        }
+    }
+
+    impl ScreenPowerBackend for Mock {
+        fn screen_off(&mut self) -> Result<()> {
+            self.gate()?;
+            self.on = false;
+            if self.fail_off_after_apply {
+                self.fail_off_after_apply = false;
+                return Err(PrivacyError::new("off applied then failed"));
+            }
+            Ok(())
+        }
+        fn screen_on(&mut self) -> Result<()> {
+            self.gate()?;
+            self.on = true;
+            Ok(())
+        }
+        fn is_screen_on(&mut self) -> Result<bool> {
+            self.gate()?;
+            Ok(self.on)
+        }
+    }
+
+    #[test]
+    fn engage_failure_rolls_back_and_retries() {
+        let mut lock = PrivacyLock::new(Mock::lit());
+        lock.screen_mut().fail_next = true;
+        let err = lock.on_session_start(true).unwrap_err();
+        assert!(err.0.contains("mock"));
+        assert!(!lock.session_active());
+        assert_eq!(lock.state(), PrivacyState::Unlocked);
+        assert!(lock.screen().on);
+        // Second attempt, backend healthy: locks.
+        assert_eq!(lock.on_session_start(true).unwrap(), PrivacyState::Locked);
+        assert!(!lock.screen().on);
+        assert!(lock.session_active());
+    }
+
+    #[test]
+    fn engage_that_turns_the_panel_off_then_fails_restores_it() {
+        let mut lock = PrivacyLock::new(Mock::lit());
+        lock.screen_mut().fail_off_after_apply = true;
+        assert!(lock.on_session_start(true).is_err());
+        assert!(!lock.session_active());
+        assert!(lock.screen().on, "rollback turns the panel back on");
+        assert_eq!(lock.state(), PrivacyState::Unlocked);
+        assert_eq!(lock.on_session_start(true).unwrap(), PrivacyState::Locked);
+    }
+
+    #[test]
+    fn drift_is_visible_and_required_lock_heals_it() {
+        let mut lock = PrivacyLock::new(Mock::lit());
+        lock.on_session_start(true).unwrap();
+        assert!(!lock.physical_drift().unwrap());
+        // Local wake turns the panel on under a required lock.
+        lock.screen_mut().on = true;
+        assert!(lock.physical_drift().unwrap());
+        assert_eq!(lock.enforce_required_lock().unwrap(), PrivacyState::Locked);
+        assert!(!lock.screen().on);
+        assert!(!lock.physical_drift().unwrap());
     }
 }
