@@ -319,6 +319,16 @@ struct DeviceRecord {
     conn_id: u64,
     conn: Option<Arc<ConnState>>,
     busy_session: Option<[u8; 16]>,
+    /// The device/key binding is durable (persisted, or no state
+    /// path configured). A registration inserts its record with
+    /// `durable: false` and `conn: None` while the snapshot is
+    /// written outside the inner lock (C-12), and only activates
+    /// it once the write lands: a device must never be visible
+    /// (listed / online / openable) before its binding survives
+    /// a restart, or an observer that sees it online and restarts
+    /// the server loses the binding and a different key can take
+    /// over the device id (P0-02 regression).
+    durable: bool,
 }
 
 /// Session resource lifecycle (P0-12). Logical close and physical
@@ -475,6 +485,7 @@ impl Shared {
         let mut out: Vec<DeviceInfo> = inner
             .devices
             .iter()
+            .filter(|(_, record)| record.durable)
             .filter(|(id, _)| account.is_none_or(|a| self.authorizer.can_list(a, id)))
             .map(|(id, record)| self.device_info(id, record))
             .collect();
@@ -1107,6 +1118,7 @@ impl Server {
                         conn_id: 0,
                         conn: None,
                         busy_session: None,
+                        durable: true,
                     },
                 );
             }
@@ -1618,6 +1630,30 @@ async fn register_agent(
 
     let (conn_id, previous, snapshot) = {
         let mut inner = shared.inner.lock().expect("state mutex");
+        // Re-validate under the insert lock: the early check ran
+        // before the challenge round-trip, so a revocation or a
+        // competing registration binding this id to a different
+        // key may have landed in between. Without this, two
+        // different keys racing an unbound id both pass the early
+        // check and the later insert silently takes over.
+        if inner.revoked_devices.contains(&device_id) {
+            return Err(ServerError::Revoked);
+        }
+        if inner
+            .devices
+            .get(&device_id)
+            .is_some_and(|existing| existing.kid != kid)
+        {
+            drop(inner);
+            shared
+                .rate_limits
+                .lock()
+                .expect("rate limit mutex")
+                .record_device_registration_failure(&device_id, &source, now_unix_ms());
+            return Err(ServerError::RegistrationDenied(
+                "device id is bound to a different device key".into(),
+            ));
+        }
         inner.next_conn_id += 1;
         let conn_id = inner.next_conn_id;
         // Preserve displays learned from a previous registration.
@@ -1644,8 +1680,14 @@ async fn register_agent(
                 public_key,
                 last_seen: Instant::now(),
                 conn_id,
-                conn: Some(Arc::clone(conn)),
+                // Not yet visible/online: activated below only
+                // after the binding is durable. Before C-12 the
+                // persist ran under this lock, so no observer
+                // could see the device before it was on disk;
+                // off-lock persist must preserve that ordering.
+                conn: None,
                 busy_session: None,
+                durable: false,
             },
         );
         let snapshot = shared.snapshot_state(&mut inner);
@@ -1655,7 +1697,10 @@ async fn register_agent(
     // without holding the inner lock across disk IO (C-12): a
     // restart must not forget which key owns this device id
     // (P0-02). Failure rolls the registration back, unless a
-    // newer registration already replaced this record.
+    // newer registration already replaced this record. A skipped
+    // (coalesced) snapshot is still durable: sequence order is
+    // state order, so the newer snapshot that superseded this
+    // one was taken after this insert and includes the binding.
     if let Err(e) = shared.persist_snapshot(snapshot) {
         let mut inner = shared.inner.lock().expect("state mutex");
         if inner
@@ -1669,6 +1714,34 @@ async fn register_agent(
             }
         }
         return Err(e);
+    }
+    // Binding is durable: now the device becomes visible/online,
+    // unless it was revoked while the persist was in flight —
+    // then roll back instead of activating a revoked device.
+    {
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if inner.revoked_devices.contains(&device_id) {
+            if inner
+                .devices
+                .get(&device_id)
+                .is_some_and(|d| d.conn_id == conn_id)
+            {
+                inner.devices.remove(&device_id);
+                if let Some(previous) = previous {
+                    inner.devices.insert(device_id.clone(), previous);
+                }
+            }
+            return Err(ServerError::Revoked);
+        }
+        if let Some(device) = inner
+            .devices
+            .get_mut(&device_id)
+            .filter(|d| d.conn_id == conn_id)
+        {
+            device.durable = true;
+            device.conn = Some(Arc::clone(conn));
+            device.last_seen = Instant::now();
+        }
     }
     shared
         .rate_limits
@@ -2798,6 +2871,7 @@ mod tests {
                 conn_id: 1,
                 conn: Some(Arc::clone(&agent_conn)),
                 busy_session: Some(session_id),
+                durable: true,
             },
         );
         inner.sessions.insert(
