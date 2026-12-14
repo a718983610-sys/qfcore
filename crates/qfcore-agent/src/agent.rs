@@ -1947,7 +1947,17 @@ where
                         false
                     }
                     Some(session_state) => {
-                        if expired
+                        if expired && pending.session_id == Some(session_state.session_id) {
+                            // Bound to the retained (transport-
+                            // lost / not yet authorized) session:
+                            // the peer that could receive an
+                            // AUTH_REQUIRED error is gone or not
+                            // yet sealed for this generation, so
+                            // drop silently instead of emitting
+                            // an error into a dead or mismatched
+                            // data plane.
+                            false
+                        } else if expired
                             || (pending.session_id.is_some()
                                 && pending.session_id != Some(session_state.session_id))
                         {
@@ -2212,7 +2222,26 @@ where
                                     session_state.outstanding_renew = None;
                                     session_state.upload = None;
                                     session_state.relay_keys = None;
-                                    session.disable_transparent();
+                                    // Transparent ciphers are NOT
+                                    // dropped here: sealed reliable
+                                    // frames from the lost generation
+                                    // may still be queued behind this
+                                    // notice, and clearing the cipher
+                                    // would deliver them as malformed
+                                    // plaintext — a terminal violation
+                                    // that kills the agent connection
+                                    // and makes recovery impossible
+                                    // (transparent file-upload fault).
+                                    // Authorization is already off, so
+                                    // opened stale frames execute
+                                    // nothing: file requests queue
+                                    // bound to the old generation and
+                                    // are dropped silently after
+                                    // recovery, input is generation-
+                                    // checked. The ciphers are cleared
+                                    // at the loop top when the session
+                                    // ends, or replaced by the
+                                    // recovery key exchange.
                                     // Queued pre-authorization requests
                                     // belong to the lost transport;
                                     // the controller re-issues after
