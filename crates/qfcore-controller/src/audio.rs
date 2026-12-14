@@ -73,15 +73,15 @@ impl JitterBuffer {
     }
 
     pub fn push(&mut self, frame: AudioFrame) -> PushOutcome {
-        self.stats.received += 1;
+        self.stats.received = self.stats.received.saturating_add(1);
         if let Some(next) = self.next_seq {
             if frame.seq < next {
-                self.stats.duplicate_or_late += 1;
+                self.stats.duplicate_or_late = self.stats.duplicate_or_late.saturating_add(1);
                 return PushOutcome::DuplicateOrLate;
             }
         }
         if self.frames.contains_key(&frame.seq) {
-            self.stats.duplicate_or_late += 1;
+            self.stats.duplicate_or_late = self.stats.duplicate_or_late.saturating_add(1);
             return PushOutcome::DuplicateOrLate;
         }
         let mut outcome = PushOutcome::Buffered;
@@ -91,7 +91,7 @@ impl JitterBuffer {
             // resumes past it.
             if let Some((&oldest, _)) = self.frames.iter().next() {
                 self.frames.remove(&oldest);
-                self.stats.dropped_oldest += 1;
+                self.stats.dropped_oldest = self.stats.dropped_oldest.saturating_add(1);
                 outcome = PushOutcome::DroppedOldest;
             }
         }
@@ -108,8 +108,10 @@ impl JitterBuffer {
             None => *self.frames.keys().next()?,
         };
         let frame = self.frames.remove(&next)?;
-        self.next_seq = Some(next + 1);
-        self.stats.played += 1;
+        // u64::MAX has no successor; saturate so every later
+        // frame is duplicate/late instead of wrapping to 0.
+        self.next_seq = Some(next.saturating_add(1));
+        self.stats.played = self.stats.played.saturating_add(1);
         Some(frame)
     }
 

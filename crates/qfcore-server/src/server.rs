@@ -28,6 +28,7 @@ use qfcore_protocol::diag::{
 };
 use qfcore_protocol::display_compat::DisplayInfo;
 use qfcore_protocol::handshake::{now_unix_ms, random_challenge};
+use qfcore_protocol::revocation::{Coordinator, RevocationReason};
 use qfcore_protocol::signature::{
     device_kid_from_uncompressed_point, verify_device_proof, AuthorizationPayloadV1,
     DeviceProofPayloadV1, DeviceProofPurpose,
@@ -402,7 +403,18 @@ struct Inner {
     closed_sessions: VecDeque<[u8; 16]>,
     revoked_devices: HashSet<String>,
     revoked_accounts: HashSet<String>,
+    /// Protocol revocation registry (spider audit A-26): the
+    /// runtime authority for device revocation, seeded from the
+    /// persisted set at startup and updated by `revoke_device`.
+    /// `revoked_devices` remains the persisted mirror.
+    revocation: Coordinator,
     next_conn_id: u64,
+}
+
+impl Inner {
+    fn device_revoked(&self, device_id: &str) -> bool {
+        self.revocation.is_revoked(device_id).is_some() || self.revoked_devices.contains(device_id)
+    }
 }
 
 struct Shared {
@@ -547,8 +559,7 @@ impl Shared {
     fn claim_relay(&self, session_id: [u8; 16]) -> bool {
         let mut inner = self.inner.lock().expect("state mutex");
         let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
-            inner.revoked_devices.contains(&s.device_id)
-                || inner.revoked_accounts.contains(&s.account_id)
+            inner.device_revoked(&s.device_id) || inner.revoked_accounts.contains(&s.account_id)
         });
         if revoked {
             return false;
@@ -673,8 +684,7 @@ impl Shared {
         let cancel = {
             let mut inner = self.inner.lock().expect("state mutex");
             let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
-                inner.revoked_devices.contains(&s.device_id)
-                    || inner.revoked_accounts.contains(&s.account_id)
+                inner.device_revoked(&s.device_id) || inner.revoked_accounts.contains(&s.account_id)
             });
             match inner.sessions.get_mut(&session_id) {
                 Some(session)
@@ -948,6 +958,9 @@ impl ServerHandle {
         let sessions: Vec<[u8; 16]> = {
             let mut inner = self.shared.inner.lock().expect("state mutex");
             inner.revoked_devices.insert(device_id.to_owned());
+            inner
+                .revocation
+                .revoke(device_id, RevocationReason::AdminRevoked, now_unix_ms());
             // Persist before teardown: the revocation must survive
             // restart (P0-10). On IO failure the in-memory
             // revocation still applies (fail-closed locally) and
@@ -1068,6 +1081,14 @@ impl Server {
             let stored = store::load(path)?;
             inner.revoked_devices = stored.revoked_devices;
             inner.revoked_accounts = stored.revoked_accounts;
+            // Seed the protocol revocation registry from the
+            // persisted set so restored revocations are enforced
+            // through the same authority as live ones (A-26).
+            for device_id in &inner.revoked_devices {
+                inner
+                    .revocation
+                    .revoke(device_id, RevocationReason::AdminRevoked, now_unix_ms());
+            }
             for (id, device) in stored.devices {
                 inner.devices.insert(
                     id,
@@ -1391,7 +1412,7 @@ async fn handle_agent(
                         .sessions
                         .get(&session_id)
                         .is_some_and(|s| inner.revoked_accounts.contains(&s.account_id));
-                    if inner.revoked_devices.contains(&device_id) || account_revoked {
+                    if inner.device_revoked(&device_id) || account_revoked {
                         None
                     } else if let Some(session) = inner.sessions.get_mut(&session_id) {
                         if session.device_id == device_id
@@ -1493,7 +1514,7 @@ async fn register_agent(
 
     {
         let inner = shared.inner.lock().expect("state mutex");
-        if inner.revoked_devices.contains(&device_id) {
+        if inner.device_revoked(&device_id) {
             return Err(ServerError::Revoked);
         }
         if let Some(existing) = inner.devices.get(&device_id) {
@@ -1874,8 +1895,10 @@ async fn open_session(
         }) {
             return Err(ServerError::DeviceBusy);
         }
-        if inner.revoked_accounts.contains(account_id) || inner.revoked_devices.contains(device_id)
-        {
+        // device_revoked also consults the revocation
+        // Coordinator tombstones (A-26), not only the persisted
+        // mirror set.
+        if inner.revoked_accounts.contains(account_id) || inner.device_revoked(device_id) {
             return Err(ServerError::Revoked);
         }
         let device = inner
@@ -2208,9 +2231,7 @@ async fn recover_session(
             shared.teardown_session(session_id, "agent_channel_pool_broken");
             return Err(ServerError::DeviceOffline);
         }
-        if inner.revoked_accounts.contains(account_id)
-            || inner.revoked_devices.contains(&session.device_id)
-        {
+        if inner.revoked_accounts.contains(account_id) || inner.device_revoked(&session.device_id) {
             drop(inner);
             shared.teardown_session(session_id, "revoked_before_recovery");
             return Err(ServerError::Revoked);
@@ -2240,7 +2261,14 @@ async fn recover_session(
         let agent_conn = Arc::clone(&session.agent_conn);
         let device_id = session.device_id.clone();
         let granted = session.granted.clone();
-        let generation = session.generation + 1;
+        // Generation exhaustion (A-24): never wrap into a
+        // previously used generation; the session must close and
+        // a new one open instead.
+        let Some(generation) = session.generation.checked_add(1) else {
+            drop(inner);
+            shared.teardown_session(session_id, "generation_exhausted");
+            return Err(expired());
+        };
         let new_token = random_challenge().map_err(|e| ServerError::Protocol {
             code: "ERROR_CODE_UNSPECIFIED",
             detail: format!("secure random unavailable: {e}"),

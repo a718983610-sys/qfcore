@@ -292,7 +292,9 @@ impl InputGate {
             )));
         }
         self.unconfirmed.insert(input.input_seq);
-        self.expected_seq += 1;
+        // After u64::MAX there is no successor: 0 is the exhausted
+        // sentinel (no real seq is 0), never a wrap to seq 1.
+        self.expected_seq = input.input_seq.checked_add(1).unwrap_or(0);
         Ok(())
     }
 
@@ -308,7 +310,8 @@ impl InputGate {
     /// the same or the retry dies as a sequence violation and the
     /// streams desync. Only the latest accepted seq can roll back.
     pub fn rollback(&mut self, input_seq: u64) -> bool {
-        if input_seq.checked_add(1) == Some(self.expected_seq)
+        if (input_seq.checked_add(1) == Some(self.expected_seq)
+            || (input_seq == u64::MAX && self.expected_seq == 0))
             && self.unconfirmed.remove(&input_seq)
         {
             self.expected_seq = input_seq;

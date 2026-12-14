@@ -1292,6 +1292,11 @@ impl DesktopChannel {
                 }
                 *guard = new_set.clone();
                 drop(guard);
+                // Coalesce to the latest snapshot (A-20): this is
+                // state, not an event log — a peer flooding
+                // DISPLAYS_CHANGED while the caller never drains
+                // must not grow memory without bound.
+                self.displays_changed.clear();
                 self.displays_changed.push(new_set);
                 return Ok(MediaEvent::Pending);
             }
@@ -1307,6 +1312,24 @@ impl DesktopChannel {
                         pcm.len()
                     )));
                 }
+                // Same shape rules the agent enforces on start:
+                // a frame claiming an unsupported format/rate or
+                // a non-20ms payload never enters the jitter buffer.
+                let config = config.validate().map_err(|code| {
+                    ControllerError::decode(format!("audio frame config refused: {code}"))
+                })?;
+                if pcm.len() != config.frame_bytes() {
+                    return Err(ControllerError::decode(format!(
+                        "audio frame payload {} != negotiated {}",
+                        pcm.len(),
+                        config.frame_bytes()
+                    )));
+                }
+                if timestamp_ms != seq.saturating_mul(u64::from(wire::AUDIO_FRAME_MS)) {
+                    return Err(ControllerError::decode(
+                        "audio frame timestamp does not match seq",
+                    ));
+                }
                 self.jitter.push(AudioFrame {
                     seq,
                     timestamp_ms,
@@ -1318,6 +1341,9 @@ impl DesktopChannel {
             msg::AUDIO_START_OK => {
                 let config = read_audio_config(&mut r)?;
                 r.finish()?;
+                let config = config.validate().map_err(|code| {
+                    ControllerError::decode(format!("audio start config refused: {code}"))
+                })?;
                 return Ok(MediaEvent::AudioStarted(config));
             }
             msg::DESKTOP_FRAME => {
@@ -1579,6 +1605,11 @@ pub struct InputChannel {
     /// unconfirmed input is never replayed after recovery
     /// (fresh channel, fresh generation, fresh sequence space).
     pending: BTreeMap<u64, Instant>,
+    /// Earliest seq rejected without being consumed receiver-side
+    /// (A-23); once every pending batch is receipted, the
+    /// sequencer rewinds to it so the next input reuses the seq
+    /// instead of gap-failing forever.
+    rewind_to: Option<u64>,
     /// Receipts received but not yet consumed by `await_receipt`.
     receipts: VecDeque<InputReceipt>,
 }
@@ -1598,6 +1629,7 @@ impl InputChannel {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             pending: BTreeMap::new(),
+            rewind_to: None,
             receipts: VecDeque::new(),
         }
     }
@@ -1627,8 +1659,24 @@ impl InputChannel {
         // A stale-generation receipt never confirms this
         // generation's same-numbered batch (seq space restarts).
         if receipt.generation == self.generation {
-            self.pending.remove(&receipt.input_seq);
-            self.sequencer.acknowledge(receipt.input_seq);
+            let was_pending = self.pending.remove(&receipt.input_seq).is_some();
+            if receipt.executed {
+                self.sequencer.acknowledge(receipt.input_seq);
+            } else if was_pending && receipt.code != "SEQUENCE_VIOLATION" {
+                // Rejected inputs are not consumed receiver-side;
+                // gap rejections (SEQUENCE_VIOLATION) are the
+                // knock-on of an earlier rejection, whose seq is
+                // the rewind target — not their own.
+                self.rewind_to = Some(match self.rewind_to {
+                    Some(current) => current.min(receipt.input_seq),
+                    None => receipt.input_seq,
+                });
+            }
+            if self.pending.is_empty() {
+                if let Some(target) = self.rewind_to.take() {
+                    self.sequencer.rewind_to_rejected(target);
+                }
+            }
         }
         self.receipts.push_back(receipt);
     }

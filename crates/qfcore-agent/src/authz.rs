@@ -167,11 +167,12 @@ impl SessionAuthorization {
 }
 
 /// The single authorization gate. `generation` is the generation
-/// the operation claims (input/chunk frames); `None` means the
-/// operation is bound to the current context implicitly (desktop
-/// pump, file requests) and still checks every other fact.
-/// Recovery passes the proposed new generation, which must
-/// strictly advance.
+/// the operation claims (input/chunk frames). `None` is NOT an
+/// implicit-binding shortcut (spider audit A-19): it is denied as
+/// a stale generation, so no caller can skip the generation check
+/// by omitting it. Internal pumps pass the generation captured
+/// from the live authorization at entry. Recovery passes the
+/// proposed new generation, which must strictly advance.
 pub fn authorize(
     state: AgentState,
     authz: Option<&SessionAuthorization>,
@@ -196,14 +197,18 @@ pub fn authorize(
     if now_ms >= authz.lease_deadline_ms {
         return Err(AuthzDeny::LeaseExpired);
     }
-    if let Some(claimed) = generation {
-        let generation_ok = match op {
-            ProtectedOp::Recover => claimed > authz.generation,
-            _ => claimed == authz.generation,
-        };
-        if !generation_ok {
-            return Err(AuthzDeny::StaleGeneration);
-        }
+    let Some(claimed) = generation else {
+        return Err(AuthzDeny::StaleGeneration);
+    };
+    let generation_ok = match op {
+        // Recovery must advance, and never to u64::MAX: a session
+        // at MAX could never recover again (generation + 1 would
+        // overflow), so MAX is refused as a generation outright.
+        ProtectedOp::Recover => claimed > authz.generation && claimed != u64::MAX,
+        _ => claimed == authz.generation,
+    };
+    if !generation_ok {
+        return Err(AuthzDeny::StaleGeneration);
     }
     if let Some(capability) = op.capability() {
         if !authz.granted.contains(&capability) {

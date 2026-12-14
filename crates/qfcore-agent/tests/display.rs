@@ -116,8 +116,8 @@ fn mixed_scale_coordinate_round_trip_per_display() {
 #[test]
 fn per_display_streams_have_independent_seq_and_baseline() {
     let mut agent = make_agent();
-    agent.select_display(DisplayId(1), true).unwrap();
-    agent.select_display(DisplayId(2), true).unwrap();
+    agent.select_display(DisplayId(1), true, 0).unwrap();
+    agent.select_display(DisplayId(2), true, 0).unwrap();
     assert_eq!(
         agent.selected_displays(),
         vec![DisplayId(0), DisplayId(1), DisplayId(2)]
@@ -138,12 +138,12 @@ fn per_display_streams_have_independent_seq_and_baseline() {
         }
     }
     // Deselecting stops only that stream.
-    agent.select_display(DisplayId(1), false).unwrap();
+    agent.select_display(DisplayId(1), false, 0).unwrap();
     let frames = agent.pump_frames(99).unwrap();
     assert_eq!(frames.len(), 2);
     assert!(frames.iter().all(|f| f.display != DisplayId(1)));
     // Unknown display refused.
-    assert!(agent.select_display(DisplayId(9), true).is_err());
+    assert!(agent.select_display(DisplayId(9), true, 0).is_err());
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn negative_origin_input_lands_and_outside_is_refused() {
 #[test]
 fn hotplug_rebuilds_baseline_and_falls_back_to_primary() {
     let mut agent = make_agent();
-    agent.select_display(DisplayId(1), true).unwrap();
+    agent.select_display(DisplayId(1), true, 0).unwrap();
     let frames = agent.pump_frames(0).unwrap();
     assert_eq!(frames.len(), 2);
     assert!(frames.iter().all(|f| f.keyframe));
@@ -230,7 +230,7 @@ fn hotplug_rebuilds_baseline_and_falls_back_to_primary() {
 
     // Unplug everything except primary while only display 1 was
     // selected: selection falls back to primary, never empty.
-    agent.select_display(DisplayId(0), false).unwrap();
+    agent.select_display(DisplayId(0), false, 0).unwrap();
     agent.capture_mut().set_displays(vec![layout()[1]]);
     let event = agent.refresh_displays().unwrap().expect("unplug");
     assert_eq!(event.removed, vec![DisplayId(1)]);
@@ -246,8 +246,8 @@ fn selection_is_session_scoped_and_reset_on_close_and_reaccept() {
     // keep streaming into the next session (lease expiry, close
     // and revoke all funnel through the same reset).
     let mut agent = make_agent();
-    agent.select_display(DisplayId(1), true).unwrap();
-    agent.select_display(DisplayId(2), true).unwrap();
+    agent.select_display(DisplayId(1), true, 0).unwrap();
+    agent.select_display(DisplayId(2), true, 0).unwrap();
     assert_eq!(agent.selected_displays().len(), 3);
     agent.end_session().unwrap();
     assert_eq!(
@@ -255,7 +255,7 @@ fn selection_is_session_scoped_and_reset_on_close_and_reaccept() {
         vec![DisplayId(0)],
         "close resets selection to primary only"
     );
-    agent.accept_session([2; 16], 1, false, 0).unwrap();
+    agent.accept_session([2; 16], 1, false, 30_000, 0).unwrap();
     agent.mark_authorized(ALL_CAPS.to_vec(), 0).unwrap();
     assert_eq!(agent.selected_displays(), vec![DisplayId(0)]);
     let frames = agent.pump_frames(0).unwrap();
@@ -263,7 +263,7 @@ fn selection_is_session_scoped_and_reset_on_close_and_reaccept() {
     assert_eq!(frames[0].display, DisplayId(0));
     // Transport loss (recovery window) also resets: the fresh
     // controller re-selects explicitly after recovery.
-    agent.select_display(DisplayId(1), true).unwrap();
+    agent.select_display(DisplayId(1), true, 0).unwrap();
     agent.on_transport_lost();
     assert_eq!(agent.selected_displays(), vec![DisplayId(0)]);
 }

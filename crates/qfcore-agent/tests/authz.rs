@@ -122,7 +122,7 @@ fn pending_handshake_denies_every_operation() {
         AuthzDeny::NotAuthorized
     );
     assert_eq!(
-        deny_of(agent.authorize_op(ProtectedOp::ClipboardRead, None, 0)),
+        deny_of(agent.authorize_op(ProtectedOp::ClipboardRead, Some(1), 0)),
         AuthzDeny::NotAuthorized
     );
     assert!(agent.input_backend().events.is_empty());
@@ -161,11 +161,11 @@ fn missing_capability_denies_only_that_operation() {
         AuthzDeny::CapabilityMissing
     );
     assert_eq!(
-        deny_of(agent.authorize_op(ProtectedOp::ClipboardWrite, None, 0)),
+        deny_of(agent.authorize_op(ProtectedOp::ClipboardWrite, Some(1), 0)),
         AuthzDeny::CapabilityMissing
     );
     assert_eq!(
-        deny_of(agent.authorize_op(ProtectedOp::FileWrite, None, 0)),
+        deny_of(agent.authorize_op(ProtectedOp::FileWrite, Some(1), 0)),
         AuthzDeny::CapabilityMissing
     );
 }
