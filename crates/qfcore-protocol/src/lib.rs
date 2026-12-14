@@ -291,7 +291,9 @@ impl InputRejection {
             InputRejection::SessionExpired => "SESSION_EXPIRED",
             InputRejection::NotInputReady => "INPUT_NOT_READY",
             InputRejection::LeaseExpired => "LEASE_EXPIRED",
-            InputRejection::GenerationMismatch => "RECOVERY_DENIED",
+            // B-08: stale-generation input is a sequence/generation
+            // violation, not a permanent recovery denial.
+            InputRejection::GenerationMismatch => "SEQUENCE_VIOLATION",
             InputRejection::NonceReplay => "NONCE_REPLAY",
             InputRejection::SequenceViolation => "SEQUENCE_VIOLATION",
             InputRejection::PolicyDenied => "POLICY_DENIED",

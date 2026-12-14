@@ -198,7 +198,7 @@ async fn transport_loss_recovery_generation_exactly_one() {
 
     // Wrong token on a fresh authenticated connection: refused,
     // generation does not advance. (Poll: parking is async; while
-    // the relay drains the answer is DEVICE_BUSY.)
+    // the relay drains the answer is RECOVERY_DENIED.)
     let mut controller2 = connect(&handle).await;
     let mut wrong_code = String::new();
     for _ in 0..250 {
@@ -206,14 +206,14 @@ async fn transport_loss_recovery_generation_exactly_one() {
             Ok(_) => panic!("wrong token must be refused"),
             Err(e) => {
                 wrong_code = e.code().to_string();
-                if wrong_code == "UNAUTHORIZED" {
+                if wrong_code == "RECOVERY_DENIED" {
                     break;
                 }
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(wrong_code, "UNAUTHORIZED");
+    assert_eq!(wrong_code, "RECOVERY_DENIED"); // B-08
 
     // Correct token: same session_id, generation exactly 2, fresh
     // token, full handshake, keyframe first.
@@ -250,7 +250,7 @@ async fn transport_loss_recovery_generation_exactly_one() {
         .await
         .err()
         .expect("duplicate recovery must be refused");
-    assert_eq!(err.code(), "DEVICE_BUSY", "got {err}");
+    assert_eq!(err.code(), "RECOVERY_DENIED", "got {err}"); // B-09 consumed token is terminal, not retryable busy
     controller3.close();
 
     // Recovered session is fully usable: input (fresh seq space)
@@ -269,7 +269,7 @@ async fn transport_loss_recovery_generation_exactly_one() {
     let latest_token = recovered.recovery_token;
 
     // Clean close tombstones the id: recovery afterwards is
-    // refused SESSION_EXPIRED, a new session is required.
+    // refused RECOVERY_DENIED (B-08), a new session is required.
     tokio::time::timeout(Duration::from_secs(10), recovered.close())
         .await
         .expect("close within timeout")
@@ -283,7 +283,7 @@ async fn transport_loss_recovery_generation_exactly_one() {
         .await
         .err()
         .expect("closed session must not recover");
-    assert_eq!(err.code(), "SESSION_EXPIRED", "got {err}");
+    assert_eq!(err.code(), "RECOVERY_DENIED", "got {err}");
 
     // A brand-new session (fresh connection: Session::close ends
     // the channel senders) still opens at generation 1.

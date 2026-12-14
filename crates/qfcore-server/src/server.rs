@@ -74,6 +74,12 @@ pub enum ServerError {
     Transport(String),
     /// Invalid server configuration.
     Config(String),
+    /// Recovery permanently denied (spider audit B-08/B-09):
+    /// terminal for this session — the caller must open a new
+    /// session, and retrying the same recovery can never succeed,
+    /// so this is never reported with a retryable code
+    /// (DEVICE_BUSY/TIMEOUT/DEVICE_OFFLINE) after teardown.
+    RecoveryDenied(String),
 }
 
 impl ServerError {
@@ -88,10 +94,11 @@ impl ServerError {
             Self::Timeout => "TIMEOUT",
             Self::Revoked => "REVOKED",
             Self::RegistrationDenied(_) => "REGISTRATION_DENIED",
-            Self::Protocol { code, .. } => code,
-            Self::Remote { code, .. } => code,
+            Self::Protocol { code, .. } => qfcore_protocol::contract::contain_wire_error_code(code),
+            Self::Remote { code, .. } => qfcore_protocol::contract::contain_wire_error_code(code),
             Self::Transport(_) => "TRANSPORT",
             Self::Config(_) => "CONFIG",
+            Self::RecoveryDenied(_) => "RECOVERY_DENIED",
         }
     }
 
@@ -115,22 +122,24 @@ impl ServerError {
             Self::DeviceOffline => "TRANSPORT_LOST",
             // Authenticated but not allowed / busy / agent refused:
             // policy, not identity absence.
-            Self::Unauthorized | Self::DeviceBusy | Self::AgentRejected => "POLICY_DENIED",
+            Self::Unauthorized => "POLICY_DENIED",
+            // B-12: busy / agent-refused are not policy denials;
+            // their registered extension codes are the semantics.
+            Self::DeviceBusy => "DEVICE_BUSY",
+            Self::AgentRejected => "AGENT_REJECTED",
             Self::Timeout => "FRAME_TIMEOUT",
             Self::Revoked => "DEVICE_REVOKED",
             // Registration identity proof failed: authentication
             // required/failed, distinct from policy denial.
             Self::RegistrationDenied(_) => "AUTH_REQUIRED",
-            Self::Protocol { code, .. } => code,
-            Self::Remote { code, .. } => {
-                if qfcore_protocol::frame::is_protocol_error_code(code) {
-                    code
-                } else {
-                    "POLICY_DENIED"
-                }
-            }
+            Self::Protocol { code, .. } => qfcore_protocol::contract::contain_wire_error_code(code),
+            // B-13: same containment rule as the controller —
+            // registered extensions pass, unknown codes are
+            // POLICY_DENIED, the sentinel is INTERNAL_ERROR.
+            Self::Remote { code, .. } => qfcore_protocol::contract::contain_wire_error_code(code),
             Self::Transport(_) => "TRANSPORT_LOST",
-            Self::Config(_) => "ERROR_CODE_UNSPECIFIED",
+            Self::Config(_) => "CONFIG",
+            Self::RecoveryDenied(_) => "RECOVERY_DENIED",
         }
     }
 }
@@ -149,6 +158,7 @@ impl fmt::Display for ServerError {
             Self::Remote { code, detail } => write!(f, "{code}: {detail}"),
             Self::Transport(e) => write!(f, "transport error: {e}"),
             Self::Config(m) => write!(f, "config error: {m}"),
+            Self::RecoveryDenied(m) => write!(f, "recovery denied: {m}"),
         }
     }
 }
@@ -1255,12 +1265,10 @@ async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
 }
 
 async fn send_error(send: &ChannelSender, err: &ServerError) {
-    let mut w = Writer::new(msg::ERROR);
-    w.str(err.code());
-    w.str(&err.to_string());
-    // B-03: retryable from the single registry table.
-    w.bool(qfcore_protocol::contract::wire_error_retryable(err.code()).unwrap_or(false));
-    let _ = send_qfct(send, w.finish()).await;
+    // B-03/B-11/B-13/B-16: registry retryable, contained code,
+    // sanitized detail, fresh trace_id on every ERROR frame.
+    let bytes = wire::error_message(err.code(), &err.to_string());
+    let _ = send_qfct(send, bytes).await;
 }
 
 fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
@@ -1918,11 +1926,11 @@ async fn open_session(
         // transport-lost session advances it by exactly one
         // (P0-11, see recover_session).
         let session_id = random_challenge().map_err(|e| ServerError::Protocol {
-            code: "ERROR_CODE_UNSPECIFIED",
+            code: "INTERNAL_ERROR",
             detail: format!("secure random unavailable: {e}"),
         })?;
         let recovery_token = random_challenge().map_err(|e| ServerError::Protocol {
-            code: "ERROR_CODE_UNSPECIFIED",
+            code: "INTERNAL_ERROR",
             detail: format!("secure random unavailable: {e}"),
         })?;
         let now = now_unix_ms();
@@ -1938,7 +1946,7 @@ async fn open_session(
             not_before_ms: now,
             expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
             credential_id: random_challenge().map_err(|e| ServerError::Protocol {
-                code: "ERROR_CODE_UNSPECIFIED",
+                code: "INTERNAL_ERROR",
                 detail: format!("secure random unavailable: {e}"),
             })?,
             has_unknown_security_field: false,
@@ -2159,10 +2167,11 @@ async fn recover_session(
     {
         return Err(ServerError::DeviceBusy);
     }
-    let expired = || ServerError::Protocol {
-        code: "SESSION_EXPIRED",
-        detail: "session is closed or unknown; open a new session".into(),
-    };
+    // B-08: recovery of a closed/unknown session is a permanent
+    // recovery denial (must open a new session), not a generic
+    // expiry the caller might retry as recovery.
+    let expired =
+        || ServerError::RecoveryDenied("session is closed or unknown; open a new session".into());
 
     // Validate and advance atomically: exactly one generation step
     // per consumed token.
@@ -2184,19 +2193,35 @@ async fn recover_session(
             return Err(expired());
         };
         if session.account_id != account_id {
-            return Err(ServerError::Unauthorized);
+            return Err(ServerError::RecoveryDenied(
+                "session belongs to a different account".into(),
+            ));
         }
         if session.phase == SessionPhase::Active && session.consumed_token == Some(token) {
             // Duplicate presentation of the just-consumed
             // token: the generation already advanced exactly
-            // once; never advance it again.
-            return Err(ServerError::DeviceBusy);
+            // once; never advance it again. B-09: this was
+            // DEVICE_BUSY (retryable) although retrying the same
+            // consumed token can never succeed — terminal denial.
+            return Err(ServerError::RecoveryDenied(
+                "recovery token already consumed; session already recovered".into(),
+            ));
         }
         if session.phase != SessionPhase::TransportLost {
-            return Err(ServerError::DeviceBusy);
+            // Still Active with the current (unconsumed) token:
+            // transport loss may not have parked yet — genuinely
+            // retryable. Any other token/state is terminal.
+            if session.recovery_token == token {
+                return Err(ServerError::DeviceBusy);
+            }
+            return Err(ServerError::RecoveryDenied(
+                "session is not awaiting recovery".into(),
+            ));
         }
         if session.recovery_token != token {
-            return Err(ServerError::Unauthorized);
+            return Err(ServerError::RecoveryDenied(
+                "recovery token does not match".into(),
+            ));
         }
         if inner.revoked_accounts.contains(account_id)
             || inner.revoked_devices.contains(&session.device_id)
@@ -2208,18 +2233,27 @@ async fn recover_session(
         if Instant::now() >= session.lease_deadline {
             drop(inner);
             shared.teardown_session(session_id, "recovery_lease_expired");
-            return Err(expired());
+            // §11 priority: lease expiry during recovery is
+            // LEASE_EXPIRED, not RECOVERY_DENIED/SESSION_EXPIRED.
+            return Err(ServerError::Protocol {
+                code: "LEASE_EXPIRED",
+                detail: "session lease expired during recovery".into(),
+            });
         }
         // Recovery is not a new authorization: the authorizer
         // must still cover every originally granted capability.
         let ceiling = shared
             .authorizer
             .authorize(account_id, &session.device_id)
-            .ok_or(ServerError::Unauthorized)?;
+            .ok_or_else(|| {
+                ServerError::RecoveryDenied("authorization no longer covers session".into())
+            })?;
         if !session.granted.iter().all(|c| ceiling.contains(c)) {
             drop(inner);
             shared.teardown_session(session_id, "authorization_narrowed");
-            return Err(ServerError::Unauthorized);
+            return Err(ServerError::RecoveryDenied(
+                "authorization narrowed since session open".into(),
+            ));
         }
         let device = inner
             .devices
@@ -2232,7 +2266,7 @@ async fn recover_session(
         let granted = session.granted.clone();
         let generation = session.generation + 1;
         let new_token = random_challenge().map_err(|e| ServerError::Protocol {
-            code: "ERROR_CODE_UNSPECIFIED",
+            code: "INTERNAL_ERROR",
             detail: format!("secure random unavailable: {e}"),
         })?;
         // Fresh credential binding the new generation.
@@ -2249,7 +2283,7 @@ async fn recover_session(
             not_before_ms: now,
             expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
             credential_id: random_challenge().map_err(|e| ServerError::Protocol {
-                code: "ERROR_CODE_UNSPECIFIED",
+                code: "INTERNAL_ERROR",
                 detail: format!("secure random unavailable: {e}"),
             })?,
             has_unknown_security_field: false,
@@ -2313,18 +2347,24 @@ async fn recover_session(
         .is_err()
     {
         shared.teardown_session(session_id, "recovery_offer_undeliverable");
-        return Err(ServerError::DeviceOffline);
+        return Err(ServerError::RecoveryDenied(
+            "recovery offer undeliverable; session closed".into(),
+        ));
     }
     let reply = match tokio::time::timeout(shared.offer_timeout, offer_rx).await {
         Ok(Ok(reply)) => reply,
         _ => {
             shared.teardown_session(session_id, "recovery_offer_timeout");
-            return Err(ServerError::Timeout);
+            return Err(ServerError::RecoveryDenied(
+                "recovery offer timed out; session closed".into(),
+            ));
         }
     };
     if !reply.accepted {
         shared.teardown_session(session_id, "recovery_agent_rejected");
-        return Err(ServerError::AgentRejected);
+        return Err(ServerError::RecoveryDenied(
+            "agent refused recovery; session closed".into(),
+        ));
     }
     let displays = if reply.displays.is_empty() {
         shared
@@ -2340,7 +2380,9 @@ async fn recover_session(
     };
     if displays.is_empty() {
         shared.teardown_session(session_id, "recovery_agent_no_displays");
-        return Err(ServerError::AgentRejected);
+        return Err(ServerError::RecoveryDenied(
+            "agent reported no displays on recovery; session closed".into(),
+        ));
     }
 
     let (mut controller_receivers, mut agent_receivers) = match (
@@ -2362,7 +2404,9 @@ async fn recover_session(
                 agent_conn.return_receivers(receivers).await;
             }
             shared.teardown_session(session_id, "recovery_channel_setup_timeout");
-            return Err(ServerError::Timeout);
+            return Err(ServerError::RecoveryDenied(
+                "recovery channel setup timed out; session closed".into(),
+            ));
         }
     };
     if !shared.claim_relay(session_id) {
@@ -2659,6 +2703,11 @@ mod tests {
             ServerError::protocol("x"),
             ServerError::Transport("x".into()),
             ServerError::Config("x".into()),
+            ServerError::RecoveryDenied("x".into()),
+            ServerError::Remote {
+                code: "FILE_POLICY".into(),
+                detail: "x".into(),
+            },
         ];
         for err in &errors {
             assert!(
@@ -2679,6 +2728,24 @@ mod tests {
         assert_eq!(
             qfcore_protocol::contract::wire_error_retryable(ServerError::Config("x".into()).code()),
             Some(false)
+        );
+        // B-08/B-09/B-13: recovery denial is terminal; unknown
+        // peer code contained identically to the controller.
+        assert_eq!(
+            ServerError::RecoveryDenied("x".into()).code(),
+            "RECOVERY_DENIED"
+        );
+        assert_eq!(
+            qfcore_protocol::contract::wire_error_retryable("RECOVERY_DENIED"),
+            Some(false)
+        );
+        assert_eq!(
+            ServerError::Remote {
+                code: "FILE_POLICY".into(),
+                detail: "x".into()
+            }
+            .code(),
+            "POLICY_DENIED"
         );
     }
 

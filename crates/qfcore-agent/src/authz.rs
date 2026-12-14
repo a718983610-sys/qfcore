@@ -88,15 +88,31 @@ impl AuthzDeny {
         }
     }
 
-    /// PROTOCOL-v1 §8 semantics for the denial.
+    /// PROTOCOL-v1 §8 semantics for the denial (spider audit
+    /// B-14: session responsibility was confused — revocation,
+    /// missing authorization, stale generation and missing
+    /// capability all collapsed into UNAUTHORIZED, so a caller
+    /// could not tell "re-register the device" from "re-auth"
+    /// from "stale frame").
     pub const fn protocol_code(self) -> &'static str {
         match self {
             AuthzDeny::LeaseExpired => "LEASE_EXPIRED",
-            AuthzDeny::NoSession | AuthzDeny::WrongState => "SESSION_EXPIRED",
-            AuthzDeny::NotAuthorized
-            | AuthzDeny::Revoked
-            | AuthzDeny::StaleGeneration
-            | AuthzDeny::CapabilityMissing => "UNAUTHORIZED",
+            AuthzDeny::Revoked => "DEVICE_REVOKED",
+            AuthzDeny::NoSession | AuthzDeny::NotAuthorized => "AUTH_REQUIRED",
+            AuthzDeny::StaleGeneration => "SEQUENCE_VIOLATION",
+            AuthzDeny::CapabilityMissing => "POLICY_DENIED",
+            AuthzDeny::WrongState => "SESSION_EXPIRED",
+        }
+    }
+
+    /// Wire code when the denied operation is session recovery
+    /// (B-08): permanent identity/authorization refusal is
+    /// RECOVERY_DENIED; lease expiry during recovery stays
+    /// LEASE_EXPIRED (PROTOCOL-v1 §11 priority rule).
+    pub const fn recovery_protocol_code(self) -> &'static str {
+        match self {
+            AuthzDeny::LeaseExpired => "LEASE_EXPIRED",
+            _ => "RECOVERY_DENIED",
         }
     }
 }
@@ -202,5 +218,11 @@ pub fn authorize_op(
     generation: Option<u64>,
     now_ms: u64,
 ) -> AgentResult<()> {
-    authorize(state, authz, op, generation, now_ms).map_err(AgentError::from)
+    authorize(state, authz, op, generation, now_ms).map_err(|deny| {
+        if op == ProtectedOp::Recover {
+            AgentError::RecoveryDenied(deny)
+        } else {
+            AgentError::Unauthorized(deny)
+        }
+    })
 }

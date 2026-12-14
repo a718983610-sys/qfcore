@@ -108,8 +108,11 @@ impl TransportError {
             | Self::UnexpectedEndOfStream
             | Self::StreamClosed
             | Self::ZeroRttRejected => "TRANSPORT_LOST",
+            // B-10/B-12: local configuration failure is its own
+            // registered family; the proto sentinel never goes on
+            // the wire.
             Self::Certificate(_) | Self::InvalidValue(_) | Self::CaNotProvisioned => {
-                "ERROR_CODE_UNSPECIFIED"
+                "CONFIG_INVALID"
             }
         }
     }

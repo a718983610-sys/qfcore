@@ -1100,13 +1100,10 @@ async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> AgentResult<()> {
 }
 
 async fn send_error(send: &ChannelSender, code: &str, detail: &str) {
-    let mut w = Writer::new(msg::ERROR);
-    w.str(code);
-    w.str(detail);
-    // B-03: retryable comes from the single registry table, never
-    // a hardcoded flag that can disagree with the receiver.
-    w.bool(qfcore_protocol::contract::wire_error_retryable(code).unwrap_or(false));
-    let _ = send_qfct(send, w.finish()).await;
+    // B-03/B-11/B-13/B-16: registry retryable, contained code,
+    // sanitized detail, fresh trace_id on every ERROR frame.
+    let bytes = qfcore_session::wire::error_message(code, detail);
+    let _ = send_qfct(send, bytes).await;
 }
 
 /// Blocking handshake channel: writes go to the control channel,
@@ -1417,7 +1414,7 @@ where
             // Handshake ended without authorizing: queued requests
             // fail closed and the session ends.
             for _ in pending_file.drain(..) {
-                send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
+                send_error(&file_send, "AUTH_REQUIRED", "handshake not authorized").await;
             }
             if active.is_some() {
                 end_active(agent, &mut active).await;
@@ -1476,7 +1473,7 @@ where
                 }
             });
             for _ in 0..failed {
-                send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
+                send_error(&file_send, "AUTH_REQUIRED", "handshake not authorized").await;
             }
             for message in ready {
                 if handle_file_message(
@@ -1523,7 +1520,7 @@ where
                     || active.is_none() && queued_at.elapsed() >= PENDING_FILE_DEADLINE =>
                 {
                     pending_audio = None;
-                    send_error(&desktop_send, "UNAUTHORIZED", "handshake not authorized").await;
+                    send_error(&desktop_send, "AUTH_REQUIRED", "handshake not authorized").await;
                 }
                 _ => {}
             }
@@ -1991,7 +1988,7 @@ where
                                 queued_at: std::time::Instant::now(),
                             });
                         } else {
-                            send_error(&file_send, "UNAUTHORIZED", "handshake not authorized").await;
+                            send_error(&file_send, "AUTH_REQUIRED", "handshake not authorized").await;
                         }
                     }
                     _ => {
@@ -3014,9 +3011,7 @@ where
                     }
                     let _ = send_qfct(file_send, w.finish()).await;
                 }
-                Ok(_) => {
-                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await
-                }
+                Ok(_) => send_error(file_send, "MALFORMED_FRAME", "unexpected response").await,
                 Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
@@ -3032,7 +3027,7 @@ where
             let manifest = match agent.handle_file(FileRequest::Download { path }, now_ms) {
                 Ok(FileResponse::DownloadManifest(manifest)) => manifest,
                 Ok(_) => {
-                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await;
+                    send_error(file_send, "MALFORMED_FRAME", "unexpected response").await;
                     return false;
                 }
                 Err(e) => {
@@ -3194,9 +3189,7 @@ where
                         Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
                     }
                 }
-                Ok(_) => {
-                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await
-                }
+                Ok(_) => send_error(file_send, "MALFORMED_FRAME", "unexpected response").await,
                 Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
@@ -3255,9 +3248,7 @@ where
                         }
                     }
                 }
-                Ok(_) => {
-                    send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await
-                }
+                Ok(_) => send_error(file_send, "MALFORMED_FRAME", "unexpected response").await,
                 Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
             }
         }
@@ -3374,7 +3365,7 @@ async fn finish_upload<C, I, E, S, P, B>(
         Ok(FileResponse::UploadFinished { .. }) => {
             let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
         }
-        Ok(_) => send_error(file_send, "ERROR_CODE_UNSPECIFIED", "unexpected response").await,
+        Ok(_) => send_error(file_send, "MALFORMED_FRAME", "unexpected response").await,
         Err(e) => send_error(file_send, e.protocol_code(), &e.to_string()).await,
     }
 }

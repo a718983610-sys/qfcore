@@ -356,7 +356,7 @@ fn p04_old_generation_chunk_rejected_after_reauth() {
     for (gen, index, piece) in [(1u64, 2u32, chunk2.clone()), (1u64, 0u32, chunk0.clone())] {
         let err = receiver.accept_chunk(gen, index, &piece).unwrap_err();
         assert_eq!(err, ResumeError::WrongGeneration);
-        assert_eq!(err.code(), "RECOVERY_DENIED");
+        assert_eq!(err.code(), "SEQUENCE_VIOLATION"); // B-08 stale generation
     }
     assert_eq!(receiver.confirmed_bitmap(), bitmap_before.as_slice());
     // The same chunk under the new generation is accepted.

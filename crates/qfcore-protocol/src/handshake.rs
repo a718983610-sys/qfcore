@@ -501,17 +501,23 @@ fn read_trusted_frame(
 /// error frames — they are terminal notifications, and the receiver
 /// never checks their sequence.
 fn send_error(channel: &mut dyn HandshakeChannel, error: &HandshakeError) -> HandshakeError {
+    // B-11: detail is sanitized before it leaves the process (no
+    // paths/OS strings); an unknown local code is contained
+    // without echoing the code or its detail to the peer.
+    let safe_detail = crate::contract::sanitize_wire_error_detail(&error.detail);
     let (code, detail) = if error.code == "INTERNAL_ERROR" {
-        (0, format!("INTERNAL_ERROR: {}", error.detail))
+        (0, format!("INTERNAL_ERROR: {safe_detail}"))
     } else {
         match error_code_str_to_proto(error.code) {
-            Some(code) => (code, error.detail.clone()),
-            None => (
-                7, // POLICY_DENIED: contain an unknown local code.
-                format!("unknown local error code {}: {}", error.code, error.detail),
-            ),
+            Some(code) => (code, safe_detail),
+            None => (7, "unknown local error code".to_string()), // POLICY_DENIED
         }
     };
+    static TRACE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let trace_id = format!(
+        "err-{}",
+        TRACE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let envelope = ProtoEnvelope {
         protocol_major: Some(u32::from(NEGOTIATED_MAJOR)),
         protocol_minor: Some(u32::from(NEGOTIATED_MINOR)),
@@ -523,7 +529,8 @@ fn send_error(channel: &mut dyn HandshakeChannel, error: &HandshakeError) -> Han
         input_seq: 0,
         payload: ProtoError {
             error_code: code,
-            trace_id: Vec::new(),
+            // B-16 / PROTOCOL-v1 §8: error frames carry trace_id.
+            trace_id: trace_id.into_bytes(),
             session_id: Vec::new(),
             // B-03: single registry table decides retryability.
             retryable: crate::contract::wire_error_retryable(error.code).unwrap_or(false),
@@ -556,12 +563,11 @@ fn parse_error_frame(frame: &TrustedFrame) -> Result<HandshakeError, HandshakeEr
         if let Some(detail) = error.detail.strip_prefix("INTERNAL_ERROR: ") {
             return Ok(HandshakeError::new("INTERNAL_ERROR", detail.to_string()));
         }
+        // B-11/B-13: do not echo untrusted peer detail back into
+        // logs/callers as if it were our own diagnostic.
         return Ok(HandshakeError::new(
             "POLICY_DENIED",
-            format!(
-                "peer sent unspecified error code with detail: {}",
-                error.detail
-            ),
+            "peer sent unspecified error code",
         ));
     }
     Ok(HandshakeError::new(

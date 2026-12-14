@@ -284,12 +284,22 @@ const MAX_TOMBSTONES: usize = qfcore_protocol::budget::MAX_TRANSFER_TOMBSTONES;
 /// upload does not count as new.
 pub const MAX_CONCURRENT_TRANSFERS: usize = qfcore_protocol::budget::MAX_CONCURRENT_TRANSFERS;
 
+/// Terminated transfer id. `finished` is set only for a
+/// successfully finished upload so a duplicate finish/begin under
+/// the identical binding is idempotent (B-15: lost FILE_DONE ack
+/// must not turn success into a terminal error), while the id
+/// still can never be re-bound to different data.
+struct Tombstone {
+    binding: TransferBinding,
+    finished: Option<([u8; 32], ConfirmedBitmap)>,
+}
+
 pub struct FileService<P: PathPolicy> {
     policy: P,
     context: Option<TransferContext>,
     downloads: HashMap<[u8; 16], DownloadState>,
     uploads: HashMap<[u8; 16], UploadState>,
-    tombstones: HashMap<[u8; 16], TransferBinding>,
+    tombstones: HashMap<[u8; 16], Tombstone>,
     tombstone_order: VecDeque<[u8; 16]>,
 }
 
@@ -357,7 +367,17 @@ impl<P: PathPolicy> FileService<P> {
     }
 
     fn tombstone(&mut self, transfer_id: [u8; 16], binding: TransferBinding) {
-        if self.tombstones.insert(transfer_id, binding).is_none() {
+        self.tombstone_with_outcome(transfer_id, binding, None);
+    }
+
+    fn tombstone_with_outcome(
+        &mut self,
+        transfer_id: [u8; 16],
+        binding: TransferBinding,
+        finished: Option<([u8; 32], ConfirmedBitmap)>,
+    ) {
+        let entry = Tombstone { binding, finished };
+        if self.tombstones.insert(transfer_id, entry).is_none() {
             self.tombstone_order.push_back(transfer_id);
             while self.tombstone_order.len() > MAX_TOMBSTONES {
                 if let Some(old) = self.tombstone_order.pop_front() {
@@ -714,7 +734,17 @@ impl<P: PathPolicy> FileService<P> {
     pub fn begin_upload(&mut self, manifest: Manifest, dest_dir: &str) -> AgentResult<Vec<u32>> {
         let context = self.require_context(PathAccess::Write)?;
         manifest.validate()?;
-        if self.tombstones.contains_key(&manifest.transfer_id) {
+        if let Some(tombstone) = self.tombstones.get(&manifest.transfer_id) {
+            // B-15 idempotent re-begin: the identical finished
+            // transfer under the identical binding reports no
+            // missing chunks (caller then finishes idempotently);
+            // any other terminated id stays refused.
+            if tombstone.finished.is_some()
+                && tombstone.binding.manifest_identity == manifest.content_identity_sha256()
+                && tombstone.binding.matches_context(&context)
+            {
+                return Ok(Vec::new());
+            }
             return Err(AgentError::File(FileFailure::Resource(
                 "transfer was terminated (cancelled/revoked/session ended); \
                  resume refused, use a new transfer id"
@@ -816,20 +846,45 @@ impl<P: PathPolicy> FileService<P> {
 
     /// Confirmed-chunk bitmap for resume negotiation.
     pub fn upload_bitmap(&self, transfer_id: [u8; 16]) -> AgentResult<ConfirmedBitmap> {
-        let state = self.uploads.get(&transfer_id).ok_or_else(|| {
-            AgentError::File(FileFailure::Resource("unknown upload transfer".into()))
-        })?;
-        Ok(state.bitmap.clone())
+        if let Some(state) = self.uploads.get(&transfer_id) {
+            return Ok(state.bitmap.clone());
+        }
+        // B-15: finished transfer reports its full bitmap so the
+        // FILE_PUT resume flow completes idempotently instead of
+        // erroring "unknown upload" after a successful begin.
+        if let Some(tombstone) = self.tombstones.get(&transfer_id) {
+            if let Some((_, bitmap)) = &tombstone.finished {
+                return Ok(bitmap.clone());
+            }
+        }
+        Err(AgentError::File(FileFailure::Resource(
+            "unknown upload transfer".into(),
+        )))
     }
 
     /// Finish: all chunks confirmed + whole-file hash verified by
     /// the receiver over the verified temp object, then atomic
     /// rename into the verified destination directory.
     pub fn finish_upload(&mut self, transfer_id: [u8; 16]) -> AgentResult<[u8; 32]> {
+        if !self.uploads.contains_key(&transfer_id) {
+            // B-15: duplicate finish after success (lost ack) is
+            // idempotent under the identical session binding.
+            let context = self.require_context(PathAccess::Write)?;
+            if let Some(tombstone) = self.tombstones.get(&transfer_id) {
+                if let Some((digest, _)) = tombstone.finished {
+                    if tombstone.binding.matches_context(&context) {
+                        return Ok(digest);
+                    }
+                    return Err(AgentError::File(FileFailure::Policy(
+                        "finished transfer binding does not match session context".into(),
+                    )));
+                }
+            }
+        }
         {
             let state = self.upload_state_mut(transfer_id)?;
             if !state.bitmap.is_complete() {
-                return Err(AgentError::File(FileFailure::Resource(format!(
+                return Err(AgentError::File(FileFailure::Incomplete(format!(
                     "transfer incomplete: {}/{} chunks confirmed",
                     state.bitmap.confirmed_count(),
                     state.bitmap.total()
@@ -837,13 +892,18 @@ impl<P: PathPolicy> FileService<P> {
             }
         }
         let mut state = self.uploads.remove(&transfer_id).unwrap();
+        let finished_bitmap = state.bitmap.clone();
         match state.receiver.finish() {
             Ok(digest) => {
                 // Success is terminal too (spider audit B-06):
                 // tombstone the id so a completed transfer can
                 // never be re-presented/resumed under the same id;
                 // re-uploading the same file needs a new id.
-                self.tombstone(transfer_id, state.binding);
+                self.tombstone_with_outcome(
+                    transfer_id,
+                    state.binding,
+                    Some((digest, finished_bitmap)),
+                );
                 Ok(digest)
             }
             Err(e) => {

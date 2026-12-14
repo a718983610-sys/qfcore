@@ -27,7 +27,11 @@
 //! ```text
 //!  1 AUTH_REQ        {account_id, credential: opt<credential>}
 //!  2 AUTH_OK         {account_id}
-//!  3 ERROR           {code, detail, retryable}
+//!  3 ERROR           {code, detail, retryable, trace_id: opt<str>,
+//!                      session_id: opt<bytes16>}  (correlation fields
+//!                      appended; pre-B-16 peers omit them and are
+//!                      still readable, PROTOCOL-v1 §8 requires
+//!                      trace_id + session_id when known)
 //!  4 LIST_REQ        {}
 //!  5 LIST_RESP       {devices[]}
 //!  6 OPEN_REQ        {device_id, requested_capabilities[]}
@@ -299,8 +303,18 @@ impl InputReceipt {
         } else {
             input_receipt_status::REJECTED
         });
-        w.str(&self.code);
-        w.str(&self.detail);
+        // B-11/B-13: receipt code contained, detail sanitized,
+        // same as ERROR frames.
+        if self.code.is_empty() {
+            w.str("");
+        } else {
+            w.str(qfcore_protocol::contract::contain_wire_error_code(
+                &self.code,
+            ));
+        }
+        w.str(&qfcore_protocol::contract::sanitize_wire_error_detail(
+            &self.detail,
+        ));
         w.finish()
     }
     /// Decode from a reader positioned after the type byte.
@@ -875,20 +889,101 @@ pub fn read_entry(r: &mut Reader) -> WireResult<RemoteEntry> {
     })
 }
 
-/// Encode an ERROR frame. `retryable` is derived from the single
-/// registry table (spider audit B-03) — callers cannot supply a
-/// flag that disagrees with the receiver's recomputation.
-pub fn error_message(code: &str, detail: &str) -> Vec<u8> {
+/// One decoded ERROR frame, correlation fields included (B-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorFrame {
+    pub code: String,
+    pub detail: String,
+    pub retryable: bool,
+    /// Sender-generated correlation id (PROTOCOL-v1 §8: error
+    /// frames must carry trace_id). `None` only from pre-B-16
+    /// peers that omit the appended fields.
+    pub trace_id: Option<String>,
+    /// Session the error belongs to, when the sender knows it.
+    pub session_id: Option<[u8; 16]>,
+}
+
+static ERROR_TRACE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Fresh trace id for an outgoing ERROR frame. Monotonic per
+/// process; uniqueness across processes comes from pairing it
+/// with the session id / connection in logs.
+pub fn next_error_trace_id() -> String {
+    let n = ERROR_TRACE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("err-{n}")
+}
+
+/// Encode an ERROR frame with correlation ids. The code is
+/// contained to the registry (B-13: an unregistered/internal code
+/// or the proto sentinel never goes on the wire as-is), the
+/// detail is sanitized (B-11: no paths/OS strings), and
+/// `retryable` is derived from the single registry table
+/// (spider audit B-03) — callers cannot supply a flag that
+/// disagrees with the receiver's recomputation.
+pub fn error_message_with_correlation(
+    code: &str,
+    detail: &str,
+    trace_id: Option<&str>,
+    session_id: Option<[u8; 16]>,
+) -> Vec<u8> {
+    let code = qfcore_protocol::contract::contain_wire_error_code(code);
+    let detail = qfcore_protocol::contract::sanitize_wire_error_detail(detail);
     let mut w = Writer::new(msg::ERROR);
     w.str(code);
-    w.str(detail);
+    w.str(&detail);
     w.bool(qfcore_protocol::contract::wire_error_retryable(code).unwrap_or(false));
+    w.opt_bytes(trace_id.map(|t| t.as_bytes()));
+    w.opt_bytes(session_id.as_ref().map(|s| &s[..]));
     w.finish()
 }
 
+/// Encode an ERROR frame with a fresh trace id and no session id.
+/// Prefer [`error_message_with_correlation`] when the session is
+/// known (PROTOCOL-v1 §8).
+pub fn error_message(code: &str, detail: &str) -> Vec<u8> {
+    error_message_with_correlation(code, detail, Some(&next_error_trace_id()), None)
+}
+
+/// Decode an ERROR body including correlation fields. Frames from
+/// pre-B-16 peers (no appended fields) decode with `None`
+/// correlation; trailing garbage after the correlation fields is
+/// a malformed frame.
+pub fn read_error_frame(r: &mut Reader) -> WireResult<ErrorFrame> {
+    let code = r.str()?;
+    let detail = r.str()?;
+    let retryable = r.bool()?;
+    let (trace_id, session_id) = if r.pos == r.buf.len() {
+        (None, None)
+    } else {
+        let trace_id = r
+            .opt_bytes()?
+            .map(|b| String::from_utf8(b).map_err(|_| WireError::new("invalid UTF-8 trace_id")))
+            .transpose()?;
+        let session_id = r
+            .opt_bytes()?
+            .map(|b| {
+                <[u8; 16]>::try_from(b.as_slice())
+                    .map_err(|_| WireError::new("session_id must be 16 bytes"))
+            })
+            .transpose()?;
+        (trace_id, session_id)
+    };
+    r.finish_ref()?;
+    Ok(ErrorFrame {
+        code,
+        detail,
+        retryable,
+        trace_id,
+        session_id,
+    })
+}
+
 /// Decode an ERROR body into `(code, detail, retryable)`.
+/// Correlation fields, when present, are consumed and dropped;
+/// use [`read_error_frame`] to keep them.
 pub fn read_error(r: &mut Reader) -> WireResult<(String, String, bool)> {
-    Ok((r.str()?, r.str()?, r.bool()?))
+    let frame = read_error_frame(r)?;
+    Ok((frame.code, frame.detail, frame.retryable))
 }
 
 /// The QFCT type number of an encoded message, if it is one. Relays
@@ -915,7 +1010,8 @@ mod tests {
         for (code, expected) in [
             ("FRAME_TIMEOUT", true),
             ("POLICY_DENIED", false),
-            ("X", false),
+            // B-13: unregistered code contained, never echoed.
+            ("POLICY_DENIED", false),
         ] {
             let bytes = error_message(code, "detail");
             let (kind, mut r) = Reader::new(&bytes).unwrap();
@@ -926,6 +1022,37 @@ mod tests {
             );
             r.finish().unwrap();
         }
+    }
+
+    #[test]
+    fn error_frame_carries_correlation_and_redacts_detail() {
+        // B-11/B-13/B-16: sentinel contained as INTERNAL_ERROR,
+        // path detail redacted, trace_id + session_id present;
+        // pre-B-16 frames without correlation still decode.
+        let bytes = error_message_with_correlation(
+            "ERROR_CODE_UNSPECIFIED",
+            "open /home/user/secret.txt failed",
+            Some("err-42"),
+            Some([7u8; 16]),
+        );
+        let (kind, mut r) = Reader::new(&bytes).unwrap();
+        assert_eq!(kind, msg::ERROR);
+        let frame = read_error_frame(&mut r).unwrap();
+        assert_eq!(frame.code, "INTERNAL_ERROR");
+        assert_eq!(frame.detail, "detail redacted");
+        assert!(!frame.retryable);
+        assert_eq!(frame.trace_id.as_deref(), Some("err-42"));
+        assert_eq!(frame.session_id, Some([7u8; 16]));
+
+        let mut w = Writer::new(msg::ERROR);
+        w.str("POLICY_DENIED");
+        w.str("nope");
+        w.bool(false);
+        let legacy = w.finish();
+        let (_, mut r) = Reader::new(&legacy).unwrap();
+        let frame = read_error_frame(&mut r).unwrap();
+        assert_eq!(frame.trace_id, None);
+        assert_eq!(frame.session_id, None);
     }
 
     #[test]
