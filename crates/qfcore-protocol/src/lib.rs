@@ -107,6 +107,7 @@ pub mod file_transfer;
 pub mod frame;
 pub mod handshake;
 pub mod input;
+pub mod key_rotation;
 pub mod ksp_verify;
 pub mod nonce;
 pub mod path_policy;

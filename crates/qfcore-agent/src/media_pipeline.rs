@@ -782,6 +782,42 @@ mod tests {
         assert_eq!(controller.target_bps(), 20_000_000);
     }
 
+    /// Pinned response of the current AIMD constants to a scripted
+    /// sample. This is the controller's arithmetic, not a measurement
+    /// of a real network: RTT is recorded and not used, and the 5% /
+    /// 150 ms thresholds are unchanged until a field trace exists.
+    #[test]
+    fn bitrate_scripted_curve_is_pinned() {
+        let mut controller = AdaptiveBitrate::new(2_000_000, 200_000, 20_000_000);
+        let steps = [
+            NetworkFeedback {
+                loss_ppm: 0,
+                rtt_ms: 20,
+                queue_delay_ms: 10,
+            },
+            NetworkFeedback {
+                loss_ppm: 80_000,
+                rtt_ms: 80,
+                queue_delay_ms: 20,
+            },
+            NetworkFeedback {
+                loss_ppm: 0,
+                rtt_ms: 40,
+                queue_delay_ms: 200,
+            },
+            NetworkFeedback {
+                loss_ppm: 20_000,
+                rtt_ms: 40,
+                queue_delay_ms: 80,
+            },
+        ];
+        let curve: Vec<u32> = steps
+            .into_iter()
+            .map(|sample| controller.on_feedback(sample))
+            .collect();
+        assert_eq!(curve, vec![2_200_001, 1_540_000, 1_078_000, 1_078_000]);
+    }
+
     #[test]
     fn bitrate_sink_refuses_lossless_and_records_mock() {
         let mut diff = DiffRleEncoder::new();

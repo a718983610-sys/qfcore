@@ -13,7 +13,15 @@ qfcore-agent service uninstall                     # 停服务并删除注册
 qfcore-agent service start|stop|status
 qfcore-agent service print-unit                    # 预览 systemd unit，不改系统
 qfcore-agent service print-commands                # 预览 sc.exe 命令，不改系统
+qfcore-agent service stage-install <root> <version>
+qfcore-agent service stage-upgrade <root> <version>
+qfcore-agent service stage-rollback <root>
+qfcore-agent service stage-uninstall <root>
 ```
+
+`stage-*` 只改 `<root>` 里的 `current/` 与 `previous/`（原子改名、失败把上一版放回）。
+不调用 systemctl / sc.exe，也不表示服务已经装上或已经切到新二进制。
+注册仍走 `install`，真机 SCM / systemd 仍未在此环境执行。
 
 ## Windows
 

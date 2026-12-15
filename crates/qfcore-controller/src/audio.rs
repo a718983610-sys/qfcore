@@ -140,6 +140,109 @@ impl Default for JitterBuffer {
     }
 }
 
+/// Playback failed. The sink did not accept the PCM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackError(pub String);
+
+impl std::fmt::Display for PlaybackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audio playback: {}", self.0)
+    }
+}
+
+impl std::error::Error for PlaybackError {}
+
+/// Where decoded PCM goes. A real device sink (not WASAPI — that
+/// capture/render backend is a separate track) implements this.
+/// Underrun is counted and is not written as if it were received audio.
+pub trait PcmSink {
+    fn write_pcm(&mut self, pcm: &[u8]) -> Result<(), PlaybackError>;
+    fn underrun(&mut self, missing_bytes: usize);
+}
+
+/// In-memory sink used to check the playback clock. Not a speaker.
+#[derive(Debug, Default, Clone)]
+pub struct MemorySink {
+    pub pcm: Vec<u8>,
+    pub underruns: u64,
+    pub underrun_bytes: u64,
+}
+
+impl PcmSink for MemorySink {
+    fn write_pcm(&mut self, pcm: &[u8]) -> Result<(), PlaybackError> {
+        self.pcm.extend_from_slice(pcm);
+        Ok(())
+    }
+
+    fn underrun(&mut self, missing_bytes: usize) {
+        self.underruns = self.underruns.saturating_add(1);
+        self.underrun_bytes = self.underrun_bytes.saturating_add(missing_bytes as u64);
+    }
+}
+
+/// Plays the jitter buffer one 20 ms frame per tick, in seq order,
+/// skipping gaps the buffer has already given up on. A tick with
+/// nothing ready is an underrun: silence is not invented and then
+/// labeled as a received frame.
+pub struct PlaybackEndpoint<S: PcmSink> {
+    jitter: JitterBuffer,
+    sink: S,
+    frame_bytes: Option<usize>,
+    underruns: u64,
+    played_frames: u64,
+}
+
+impl<S: PcmSink> PlaybackEndpoint<S> {
+    pub fn new(sink: S, capacity: usize) -> Self {
+        Self {
+            jitter: JitterBuffer::new(capacity),
+            sink,
+            frame_bytes: None,
+            underruns: 0,
+            played_frames: 0,
+        }
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.underruns
+    }
+
+    pub fn played_frames(&self) -> u64 {
+        self.played_frames
+    }
+
+    pub fn sink(&self) -> &S {
+        &self.sink
+    }
+
+    pub fn push(&mut self, frame: AudioFrame) -> PushOutcome {
+        self.jitter.push(frame)
+    }
+
+    /// Play the next frame, or record an underrun.
+    /// `Ok(true)` means one received frame was written.
+    pub fn tick(&mut self) -> Result<bool, PlaybackError> {
+        if let Some(frame) = self.jitter.pop_skip_gap() {
+            let expected = frame.config.frame_bytes();
+            if frame.pcm.len() != expected {
+                return Err(PlaybackError(format!(
+                    "frame {} is {} bytes, {} expected",
+                    frame.seq,
+                    frame.pcm.len(),
+                    expected
+                )));
+            }
+            self.sink.write_pcm(&frame.pcm)?;
+            self.frame_bytes = Some(expected);
+            self.played_frames = self.played_frames.saturating_add(1);
+            return Ok(true);
+        }
+        self.underruns = self.underruns.saturating_add(1);
+        self.sink.underrun(self.frame_bytes.unwrap_or(0));
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +288,39 @@ mod tests {
         assert_eq!(jb.pop_skip_gap().unwrap().seq, 4);
         assert_eq!(jb.stats().gap_frames_skipped, 1);
         assert_eq!(jb.stats().dropped_oldest, 1);
+    }
+
+    #[test]
+    fn playback_writes_received_pcm_and_counts_underrun() {
+        fn full(seq: u64) -> AudioFrame {
+            let config = AudioConfig {
+                format: audio_format::PCM_S16LE,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            AudioFrame {
+                seq,
+                timestamp_ms: seq * 20,
+                pcm: vec![seq as u8; config.frame_bytes()],
+                config,
+            }
+        }
+        let mut play = PlaybackEndpoint::new(MemorySink::default(), 8);
+        assert!(!play.tick().unwrap());
+        assert_eq!(play.underruns(), 1);
+        play.push(full(1));
+        play.push(full(0));
+        assert!(play.tick().unwrap());
+        assert!(play.tick().unwrap());
+        let mut expected = full(0).pcm;
+        expected.extend(full(1).pcm);
+        assert_eq!(play.sink().pcm, expected);
+        assert!(!play.tick().unwrap());
+        assert_eq!(play.played_frames(), 2);
+        assert_eq!(play.sink().underruns, 2);
+        let mut short = full(2);
+        short.pcm.clear();
+        play.push(short);
+        assert!(play.tick().is_err());
     }
 }

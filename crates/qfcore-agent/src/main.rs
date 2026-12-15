@@ -466,13 +466,14 @@ fn main() -> ExitCode {
 /// install would register, before anything is changed.
 fn service_command(rest: &[String]) -> ExitCode {
     use qfcore_agent::service::{
-        install, start, status, stop, systemd_unit, uninstall, uninstall_manifest, Platform,
-        ServiceSpec,
+        install, start, status, stop, systemd_unit, uninstall, uninstall_manifest,
+        LocalServiceLayout, Platform, ServiceSpec,
     };
     let Some(verb) = rest.first().map(String::as_str) else {
         eprintln!(
             "usage: qfcore-agent service \
              install|uninstall|start|stop|status|print-unit|print-commands \
+             |stage-install|stage-upgrade|stage-rollback|stage-uninstall \
              [-- <agent args>...]"
         );
         return ExitCode::from(2);
@@ -488,7 +489,7 @@ fn service_command(rest: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let spec = ServiceSpec::new(exe, agent_args);
+    let spec = ServiceSpec::new(exe.clone(), agent_args);
     let result = match verb {
         "install" => install(&spec),
         "uninstall" => uninstall(&spec).inspect(|()| {
@@ -533,6 +534,40 @@ fn service_command(rest: &[String]) -> ExitCode {
             }
             Err(e) => Err(e),
         },
+        "stage-install" | "stage-upgrade" | "stage-rollback" | "stage-uninstall" => {
+            let Some(root) = rest.get(1) else {
+                eprintln!("usage: qfcore-agent service {verb} <root> [version]");
+                return ExitCode::from(2);
+            };
+            let layout = LocalServiceLayout::new(root);
+            match verb {
+                "stage-install" | "stage-upgrade" => {
+                    let Some(version) = rest.get(2) else {
+                        eprintln!("qfcore-agent: {verb} needs <root> <version>");
+                        return ExitCode::from(2);
+                    };
+                    let bytes = match std::fs::read(&exe) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            eprintln!("qfcore-agent: read exe: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if verb == "stage-install" {
+                        layout.install(version, &bytes)
+                    } else {
+                        layout.upgrade(version, &bytes)
+                    }
+                }
+                "stage-rollback" => layout.rollback().map(|version| {
+                    eprintln!("qfcore-agent: rolled back to {version}");
+                }),
+                "stage-uninstall" => layout.uninstall().map(|versions| {
+                    eprintln!("qfcore-agent: removed local releases {versions:?}");
+                }),
+                _ => unreachable!(),
+            }
+        }
         other => {
             eprintln!("qfcore-agent: unknown service verb {other}");
             return ExitCode::from(2);

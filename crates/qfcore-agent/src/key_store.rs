@@ -51,6 +51,9 @@ pub enum DeviceKeyError {
     Io(io::Error),
     InvalidKey(String),
     NotAvailable(String),
+    /// Rotation was refused or could not be staged. The current key
+    /// file is left in place unless a later commit has already run.
+    Rotation(String),
 }
 
 impl fmt::Display for DeviceKeyError {
@@ -59,6 +62,7 @@ impl fmt::Display for DeviceKeyError {
             Self::Io(e) => write!(f, "device key store I/O error: {e}"),
             Self::InvalidKey(m) => write!(f, "device key store: {m}"),
             Self::NotAvailable(m) => write!(f, "device key store unavailable: {m}"),
+            Self::Rotation(m) => write!(f, "device key rotation: {m}"),
         }
     }
 }
@@ -119,6 +123,7 @@ fn key_from_scalar(scalar: &[u8]) -> Result<SigningKey, DeviceKeyError> {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     const KEY_FILE: &str = "device.key";
@@ -176,6 +181,61 @@ mod unix {
             .map_err(DeviceKeyError::Io)?;
         std::fs::rename(&tmp, path).map_err(DeviceKeyError::Io)?;
         Ok(key)
+    }
+
+    pub fn load_existing(dir: &Path) -> Result<SigningKey, DeviceKeyError> {
+        match std::fs::read(dir.join(KEY_FILE)) {
+            Ok(bytes) => load(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(DeviceKeyError::InvalidKey("no device key to rotate".into()))
+            }
+            Err(e) => Err(DeviceKeyError::Io(e)),
+        }
+    }
+
+    pub fn write_secret(dir: &Path, name: &str, scalar: &[u8]) -> Result<(), DeviceKeyError> {
+        if scalar.len() != 32 {
+            return Err(DeviceKeyError::InvalidKey(format!(
+                "secret scalar must be 32 bytes, got {}",
+                scalar.len()
+            )));
+        }
+        std::fs::create_dir_all(dir).map_err(DeviceKeyError::Io)?;
+        let tmp = dir.join(format!("{name}.tmp"));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(DeviceKeyError::Io)?;
+            file.write_all(scalar).map_err(DeviceKeyError::Io)?;
+            file.sync_all().map_err(DeviceKeyError::Io)?;
+        }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(DeviceKeyError::Io)?;
+        std::fs::rename(&tmp, dir.join(name)).map_err(DeviceKeyError::Io)?;
+        Ok(())
+    }
+
+    pub fn read_secret(dir: &Path, name: &str) -> Result<Vec<u8>, DeviceKeyError> {
+        let bytes = std::fs::read(dir.join(name))?;
+        if bytes.len() != 32 {
+            return Err(DeviceKeyError::InvalidKey(format!(
+                "{name} must be exactly 32 bytes, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    pub fn remove_secret(dir: &Path, name: &str) -> Result<(), DeviceKeyError> {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DeviceKeyError::Io(e)),
+        }
     }
 }
 
@@ -348,6 +408,313 @@ mod windows {
         std::fs::rename(&tmp, path).map_err(DeviceKeyError::Io)?;
         Ok(key)
     }
+
+    pub fn load_existing(dir: &Path) -> Result<SigningKey, DeviceKeyError> {
+        let path = dir.join(KEY_FILE);
+        match std::fs::read(&path) {
+            Ok(sealed) => {
+                let secret = unseal(&sealed)?;
+                if secret.0.len() != 32 {
+                    return Err(DeviceKeyError::InvalidKey(format!(
+                        "unsealed device key must be 32 bytes, got {}",
+                        secret.0.len()
+                    )));
+                }
+                key_from_scalar(&secret.0)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(DeviceKeyError::InvalidKey("no device key to rotate".into()))
+            }
+            Err(e) => Err(DeviceKeyError::Io(e)),
+        }
+    }
+
+    pub fn write_secret(dir: &Path, name: &str, scalar: &[u8]) -> Result<(), DeviceKeyError> {
+        if scalar.len() != 32 {
+            return Err(DeviceKeyError::InvalidKey(format!(
+                "secret scalar must be 32 bytes, got {}",
+                scalar.len()
+            )));
+        }
+        std::fs::create_dir_all(dir).map_err(DeviceKeyError::Io)?;
+        let sealed = seal(scalar)?;
+        let tmp = dir.join(format!("{name}.tmp"));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(DeviceKeyError::Io)?;
+            file.write_all(&sealed).map_err(DeviceKeyError::Io)?;
+            file.sync_all().map_err(DeviceKeyError::Io)?;
+        }
+        std::fs::rename(&tmp, dir.join(name)).map_err(DeviceKeyError::Io)?;
+        Ok(())
+    }
+
+    pub fn read_secret(dir: &Path, name: &str) -> Result<Vec<u8>, DeviceKeyError> {
+        let sealed = std::fs::read(dir.join(name))?;
+        let mut secret = unseal(&sealed)?;
+        if secret.0.len() != 32 {
+            return Err(DeviceKeyError::InvalidKey(format!(
+                "unsealed {name} must be 32 bytes, got {}",
+                secret.0.len()
+            )));
+        }
+        // `SecretBytes` zeros on drop; take the buffer out so the
+        // caller receives the scalar and drop only wipes the empty shell.
+        Ok(std::mem::take(&mut secret.0))
+    }
+
+    pub fn remove_secret(dir: &Path, name: &str) -> Result<(), DeviceKeyError> {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DeviceKeyError::Io(e)),
+        }
+    }
+}
+
+/// A replacement key staged on disk, not yet the current key.
+/// The private scalar stays in the pending file; this struct is
+/// safe to send to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRotation {
+    pub statement: qfcore_protocol::key_rotation::RotationStatement,
+    pub signature: Vec<u8>,
+}
+
+#[cfg(unix)]
+const CURRENT_NAME: &str = "device.key";
+#[cfg(unix)]
+const PENDING_NAME: &str = "device.key.pending";
+#[cfg(windows)]
+const CURRENT_NAME: &str = "device.key.dpapi";
+#[cfg(windows)]
+const PENDING_NAME: &str = "device.key.pending.dpapi";
+const ROTATION_STMT: &str = "device.rotation";
+
+#[cfg(any(unix, windows))]
+fn platform_load_existing(dir: &Path) -> Result<SigningKey, DeviceKeyError> {
+    #[cfg(unix)]
+    {
+        unix::load_existing(dir)
+    }
+    #[cfg(windows)]
+    {
+        windows::load_existing(dir)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn platform_write(dir: &Path, name: &str, scalar: &[u8]) -> Result<(), DeviceKeyError> {
+    #[cfg(unix)]
+    {
+        unix::write_secret(dir, name, scalar)
+    }
+    #[cfg(windows)]
+    {
+        windows::write_secret(dir, name, scalar)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn platform_read(dir: &Path, name: &str) -> Result<Vec<u8>, DeviceKeyError> {
+    #[cfg(unix)]
+    {
+        unix::read_secret(dir, name)
+    }
+    #[cfg(windows)]
+    {
+        windows::read_secret(dir, name)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn platform_remove(dir: &Path, name: &str) -> Result<(), DeviceKeyError> {
+    #[cfg(unix)]
+    {
+        unix::remove_secret(dir, name)
+    }
+    #[cfg(windows)]
+    {
+        windows::remove_secret(dir, name)
+    }
+}
+
+fn rotation_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(ROTATION_STMT)
+}
+
+fn write_rotation_file(
+    dir: &Path,
+    statement: &qfcore_protocol::key_rotation::RotationStatement,
+    signature: &[u8],
+) -> Result<(), DeviceKeyError> {
+    let mut body = statement.canonical();
+    for byte in signature {
+        body.extend(format!("{byte:02x}").into_bytes());
+    }
+    body.push(b'\n');
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join("device.rotation.tmp");
+    std::fs::write(&tmp, &body)?;
+    std::fs::rename(&tmp, rotation_path(dir))?;
+    Ok(())
+}
+
+/// Read a staged statement, if one is on disk. Used to resubmit
+/// after a crash between server accept and commit.
+pub fn read_staged_rotation(dir: &Path) -> Result<Option<StagedRotation>, DeviceKeyError> {
+    let text = match std::fs::read_to_string(rotation_path(dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(DeviceKeyError::Io(e)),
+    };
+    let mut lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    let sig_hex = lines.pop().ok_or_else(|| {
+        DeviceKeyError::Rotation("staged rotation file is missing its signature".into())
+    })?;
+    if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DeviceKeyError::Rotation(
+            "staged rotation signature is not 64 hex bytes".into(),
+        ));
+    }
+    let mut signature = vec![0u8; 64];
+    for (index, byte) in signature.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&sig_hex[index * 2..index * 2 + 2], 16)
+            .map_err(|_| DeviceKeyError::Rotation("staged rotation signature is not hex".into()))?;
+    }
+    let mut canonical = lines.join("\n");
+    canonical.push('\n');
+    let statement = qfcore_protocol::key_rotation::RotationStatement::parse(&canonical)
+        .map_err(|e| DeviceKeyError::Rotation(e.to_string()))?;
+    Ok(Some(StagedRotation {
+        statement,
+        signature,
+    }))
+}
+
+/// Stage a new device key. The current key file is not replaced.
+/// Fails if a rotation is already staged, so a pending scalar is
+/// never overwritten and lost.
+#[cfg(any(unix, windows))]
+pub fn stage_device_key_rotation(
+    config_dir: &Path,
+    device_id: &str,
+    nonce: [u8; 16],
+) -> Result<StagedRotation, DeviceKeyError> {
+    if read_staged_rotation(config_dir)?.is_some() {
+        return Err(DeviceKeyError::Rotation(
+            "a rotation is already staged; commit or abort it first".into(),
+        ));
+    }
+    let old = platform_load_existing(config_dir)?;
+    let mut scalar = [0u8; 32];
+    scalar[..16].copy_from_slice(&Nonce128::try_random()?.0);
+    scalar[16..].copy_from_slice(&Nonce128::try_random()?.0);
+    let secret = SecretBytes(scalar.to_vec());
+    scalar.fill(0);
+    let new_key = key_from_scalar(&secret.0)?;
+    let new_public = qfcore_protocol::key_rotation::signing_public(&new_key)
+        .map_err(|e| DeviceKeyError::Rotation(e.to_string()))?;
+    let (statement, signature) =
+        qfcore_protocol::key_rotation::RotationStatement::sign(&old, &new_public, device_id, nonce)
+            .map_err(|e| DeviceKeyError::Rotation(e.to_string()))?;
+    platform_write(config_dir, PENDING_NAME, &secret.0)?;
+    if let Err(error) = write_rotation_file(config_dir, &statement, &signature) {
+        let _ = platform_remove(config_dir, PENDING_NAME);
+        return Err(error);
+    }
+    Ok(StagedRotation {
+        statement,
+        signature,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn stage_device_key_rotation(
+    config_dir: &Path,
+    device_id: &str,
+    nonce: [u8; 16],
+) -> Result<StagedRotation, DeviceKeyError> {
+    let _ = (config_dir, device_id, nonce);
+    Err(DeviceKeyError::NotAvailable(
+        "no device key backend for this platform".into(),
+    ))
+}
+
+/// Promote the staged scalar to the current key and drop the
+/// statement. Call only after the server ring has accepted it.
+#[cfg(any(unix, windows))]
+pub fn commit_staged_device_key(config_dir: &Path) -> Result<(), DeviceKeyError> {
+    let mut scalar = platform_read(config_dir, PENDING_NAME).map_err(|error| match error {
+        DeviceKeyError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
+            DeviceKeyError::Rotation("no staged device key to commit".into())
+        }
+        other => other,
+    })?;
+    platform_write(config_dir, CURRENT_NAME, &scalar)?;
+    scalar.fill(0);
+    platform_remove(config_dir, PENDING_NAME)?;
+    match std::fs::remove_file(rotation_path(config_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DeviceKeyError::Io(e)),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn commit_staged_device_key(config_dir: &Path) -> Result<(), DeviceKeyError> {
+    let _ = config_dir;
+    Err(DeviceKeyError::NotAvailable(
+        "no device key backend for this platform".into(),
+    ))
+}
+
+/// Delete a staged key and its statement. The current key is kept.
+#[cfg(any(unix, windows))]
+pub fn abort_staged_device_key(config_dir: &Path) -> Result<(), DeviceKeyError> {
+    platform_remove(config_dir, PENDING_NAME)?;
+    match std::fs::remove_file(rotation_path(config_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DeviceKeyError::Io(e)),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn abort_staged_device_key(config_dir: &Path) -> Result<(), DeviceKeyError> {
+    let _ = config_dir;
+    Err(DeviceKeyError::NotAvailable(
+        "no device key backend for this platform".into(),
+    ))
+}
+
+/// Stage, ask `ring` to accept, then commit. A rejected statement
+/// aborts the stage and leaves the current key in place. If the
+/// ring accepts and the commit fails, the staged files remain so
+/// commit can be retried; the ring must not be rolled back by this
+/// function (the server has already switched).
+#[cfg(any(unix, windows))]
+pub fn rotate_enrolled_device_key(
+    config_dir: &Path,
+    device_id: &str,
+    nonce: [u8; 16],
+    ring: &mut qfcore_protocol::key_rotation::DeviceKeyRing,
+) -> Result<[u8; 32], DeviceKeyError> {
+    let staged = stage_device_key_rotation(config_dir, device_id, nonce)?;
+    match ring.rotate(&staged.statement, &staged.signature) {
+        Ok(kid) => {
+            commit_staged_device_key(config_dir)?;
+            Ok(kid)
+        }
+        Err(error) => {
+            abort_staged_device_key(config_dir)?;
+            Err(DeviceKeyError::Rotation(error.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +795,44 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("device.key.dpapi"), b"not-a-dpapi-blob").expect("write bad");
         assert!(load_or_create_device_key(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rotation_commits_only_after_the_ring_accepts() {
+        use qfcore_protocol::key_rotation::{signing_public, DeviceKeyRing};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        let old = load_or_create_device_key(&dir).expect("create");
+        let old_public = signing_public(&old).unwrap();
+        let mut ring = DeviceKeyRing::new();
+        ring.enroll("dev-1", &old_public).unwrap();
+
+        let err = rotate_enrolled_device_key(&dir, "other-device", [1u8; 16], &mut ring);
+        assert!(matches!(err, Err(DeviceKeyError::Rotation(_))));
+        assert_eq!(
+            load_or_create_device_key(&dir).unwrap().to_bytes(),
+            old.to_bytes()
+        );
+        assert!(read_staged_rotation(&dir).unwrap().is_none());
+        assert!(!dir.join("device.key.pending").exists());
+
+        let kid = rotate_enrolled_device_key(&dir, "dev-1", [2u8; 16], &mut ring).unwrap();
+        let current = load_or_create_device_key(&dir).unwrap();
+        assert_ne!(current.to_bytes(), old.to_bytes());
+        assert!(ring.accepts_kid("dev-1", &kid));
+        let old_kid =
+            qfcore_protocol::signature::device_kid_from_uncompressed_point(&old_public).unwrap();
+        assert!(!ring.accepts_kid("dev-1", &old_kid));
+        let mode = std::fs::metadata(dir.join("device.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(read_staged_rotation(&dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

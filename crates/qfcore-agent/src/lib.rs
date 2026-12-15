@@ -43,7 +43,8 @@ pub use files::{
     AllowlistPathPolicy, FileRequest, FileResponse, FileService, PathPolicy, TransferContext,
 };
 pub use input::{
-    InputBackend, InputEvent, InputGate, KeyCode, MockInputBackend, MouseButton, SequencedInput,
+    is_extended_vk, key_matrix, InputBackend, InputEvent, InputGate, KeyCode, MockInputBackend,
+    MouseButton, SequencedInput,
 };
 pub use media_pipeline::{
     default_candidates, encode_error, encode_error_code, probe_hardware_h264, probe_software_h264,

@@ -34,7 +34,9 @@ pub fn is_secret_key(key: &str) -> bool {
     SECRET_KEY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Scrub `secret=value`-shaped fragments from free text.
+/// Scrub `secret=value`-shaped fragments, `Bearer` tokens and PEM
+/// blocks from free text. A bearer token or a PEM block is not a
+/// `key=value` pair, so the first pass would have left it intact.
 pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for token in text.split_inclusive(|c: char| c.is_whitespace() || c == ';' || c == ',') {
@@ -50,7 +52,77 @@ pub fn redact_text(text: &str) -> String {
         }
         out.push_str(token);
     }
+    redact_bearer_and_pem(&out)
+}
+
+fn redact_bearer_and_pem(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if starts_with_ignore_ascii(&chars[i..], "bearer")
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let after = i + "bearer".len();
+            if after < chars.len() && chars[after].is_whitespace() {
+                let mut end = after;
+                while end < chars.len() && chars[end].is_whitespace() {
+                    end += 1;
+                }
+                let token_start = end;
+                while end < chars.len() && !chars[end].is_whitespace() {
+                    end += 1;
+                }
+                if token_start < end {
+                    out.push_str("Bearer [REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if starts_with_ignore_ascii(&chars[i..], "-----begin") {
+            if let Some(end) = find_pem_end(&chars[i..]) {
+                out.push_str("[REDACTED-PEM]");
+                i += end;
+                continue;
+            }
+            out.push_str("[REDACTED-PEM]");
+            break;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
     out
+}
+
+fn starts_with_ignore_ascii(chars: &[char], prefix: &str) -> bool {
+    let prefix: Vec<char> = prefix.chars().collect();
+    if chars.len() < prefix.len() {
+        return false;
+    }
+    chars
+        .iter()
+        .zip(prefix.iter())
+        .all(|(c, p)| c.to_ascii_lowercase() == *p)
+}
+
+fn find_pem_end(chars: &[char]) -> Option<usize> {
+    let marker: Vec<char> = "-----end".chars().collect();
+    let mut i = "-----begin".len();
+    while i + marker.len() <= chars.len() {
+        if starts_with_ignore_ascii(&chars[i..], "-----end") {
+            let mut end = i + marker.len();
+            while end < chars.len() && chars[end] != '\n' {
+                end += 1;
+            }
+            if end < chars.len() && chars[end] == '\n' {
+                end += 1;
+            }
+            return Some(end);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn json_escape(s: &str) -> String {
@@ -272,6 +344,34 @@ mod tests {
         assert!(line.contains("\"error_code\":\"UNAUTHORIZED\""));
         assert!(!line.contains("supersecret"));
         assert!(line.contains("token=[REDACTED]"));
+    }
+
+    #[test]
+    fn bearer_and_pem_are_stripped_from_bundles() {
+        let health = HealthSnapshot {
+            component: "agent".into(),
+            version: "0".into(),
+            uptime_ms: 1,
+            devices_online: 0,
+            devices_total: 0,
+            sessions_active: 0,
+            metrics: Metrics::new().snapshot(),
+        };
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEsecretmaterial\n-----END PRIVATE KEY-----\n";
+        let bundle = diagnostic_bundle(
+            &health,
+            &[
+                ("note", "Authorization: Bearer abc.def.ghi tail"),
+                ("body", pem),
+                ("token", "must-drop-the-whole-field"),
+            ],
+        );
+        assert!(!bundle.contains("abc.def.ghi"));
+        assert!(!bundle.contains("MIIEsecretmaterial"));
+        assert!(!bundle.contains("must-drop"));
+        assert!(bundle.contains("Bearer [REDACTED]"));
+        assert!(bundle.contains("[REDACTED-PEM]"));
+        assert!(bundle.contains("\"component\":\"agent\""));
     }
 
     #[test]
