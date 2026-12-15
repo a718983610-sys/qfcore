@@ -566,6 +566,9 @@ where
     /// a departed id onto another output or onto the same output
     /// when it comes back; otherwise this match would alias.
     pub fn refresh_displays(&mut self) -> AgentResult<Option<DisplaysChanged>> {
+        if !self.capture.should_refresh_displays() {
+            return Ok(None);
+        }
         let fresh = self.capture.displays()?;
         let new_set = match &self.display_set {
             None => DisplaySet::new(fresh)

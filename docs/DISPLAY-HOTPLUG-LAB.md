@@ -27,6 +27,15 @@ OS 脚本只记录 WinForms 边界。产品观察记录编号、几何、缩放�
 
 模拟枚举（`HotplugIds` 单测、mock 换布局）只回归“编号不复用、选择不误挂”的规则，不是物理热插拔证据。
 
+## 显示事件门（2026-12-15，不是物理热插拔）
+
+`DisplayEventGate`：第一次 `poll` 总是重新枚举；之后只有 epoch 变化才再枚举。`always=true` 表示操作系统监视没起来，于是每个 tick 都枚举，回到原来的行为。Linux 单测 `display_event_gate_refreshes_once_then_only_on_epoch` 通过。代理的 `refresh_displays` 在 `should_refresh_displays` 为 false 时直接返回，不碰采集后端。
+
+Windows 路径（本机未编译，`windows.rs` 是 `cfg(windows)`）：隐藏顶层窗口，父窗口是桌面（`null`），不是 `HWND_MESSAGE`，因为纯消息窗口收不到广播 `WM_DISPLAYCHANGE`。窗口过程在 `WM_DISPLAYCHANGE` 时增加 epoch；`DXGI_ERROR_ACCESS_LOST` 也增加 epoch。监视窗口创建失败则 `always=true`。同一进程里第二次 `RegisterClass` 同名类会失败，从而退回每 tick 轮询。这些 Win32 代码没有在本机编译或运行。
+
+物理拔插仍是 **NOT_RUN**。上面的门和单测不能写成热插拔全绿。
+
+
 ```text
 python tools/display-hotplug/product_validate.py --candidate <SHA> before.json removed.json restored.json
 ```

@@ -31,7 +31,8 @@ use qfcore_session::wire::AudioConfig;
 use crate::audio::{parse_mix_format, PcmPipeline, PcmSourceFormat};
 
 use crate::capture::{
-    continuity_key_from_utf16, DisplayId, DisplayInfo, EnumeratedOutput, HotplugIds, Scale,
+    continuity_key_from_utf16, DisplayEventGate, DisplayId, DisplayInfo, EnumeratedOutput,
+    HotplugIds, Scale,
 };
 
 use crate::capture::{CaptureBackend, RawFrame};
@@ -374,6 +375,13 @@ pub struct WindowsCaptureBackend {
     /// number is not reused when that output comes back.
     ids: HotplugIds,
     fps: u32,
+    /// Moves when WM_DISPLAYCHANGE arrives or DXGI access is lost.
+    /// Enumeration runs only when [`DisplayEventGate`] says so.
+    display_gate: DisplayEventGate,
+    /// Hidden top-level window (not HWND_MESSAGE). Null when the
+    /// watch failed to start; the gate then polls every tick.
+    watch_hwnd: *mut c_void,
+    watch_thread: Option<thread::JoinHandle<()>>,
 }
 
 // COM pointers are used only from the owning thread (&mut self APIs).
@@ -406,6 +414,9 @@ impl WindowsCaptureBackend {
             com_release(dxgi_device);
             check(hr, "IDXGIDevice::GetAdapter")?;
 
+            let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (watch_thread, watch_hwnd, watch_ok) =
+                spawn_display_watch(std::sync::Arc::clone(&epoch));
             let mut backend = Self {
                 device,
                 context,
@@ -415,6 +426,9 @@ impl WindowsCaptureBackend {
                 infos: Vec::new(),
                 ids: HotplugIds::new(),
                 fps: 30,
+                display_gate: DisplayEventGate::new(epoch, !watch_ok),
+                watch_hwnd,
+                watch_thread,
             };
             backend.enumerate()?;
             Ok(backend)
@@ -532,9 +546,11 @@ impl WindowsCaptureBackend {
         }
         if hr == DXGI_ERROR_ACCESS_LOST {
             // Mode change / secure desktop / driver reset: drop the
-            // duplication so the next call recreates it.
+            // duplication so the next call recreates it, and move
+            // the display epoch so the next poll re-enumerates.
             com_release(dup);
             self.duplications[slot] = None;
+            DisplayEventGate::bump(&*self.display_gate.epoch());
             return Err(AgentError::Capture(
                 "DXGI access lost; duplication will be recreated".into(),
             ));
@@ -629,6 +645,12 @@ impl WindowsCaptureBackend {
 impl Drop for WindowsCaptureBackend {
     fn drop(&mut self) {
         unsafe {
+            if !self.watch_hwnd.is_null() {
+                let _ = PostMessageW(self.watch_hwnd, WM_CLOSE, 0, 0);
+            }
+            if let Some(thread) = self.watch_thread.take() {
+                let _ = thread.join();
+            }
             for dup in self.duplications.drain(..).flatten() {
                 com_release(dup);
             }
@@ -648,8 +670,14 @@ impl CaptureBackend for WindowsCaptureBackend {
         // drops duplication objects, recreated lazily on capture.
         // Ids come from HotplugIds: enumeration index is not identity,
         // and a departed output's number is not reused on return.
+        // Callers use `should_refresh_displays` so this is not every
+        // loop tick when the watch is running.
         unsafe { self.enumerate()? };
         Ok(self.infos.clone())
+    }
+
+    fn should_refresh_displays(&mut self) -> bool {
+        self.display_gate.poll()
     }
 
     fn capture(&mut self, display: DisplayId, now_ms: u64) -> AgentResult<RawFrame> {
@@ -740,6 +768,31 @@ extern "system" {
     fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn RegisterClassW(class: *const WNDCLASSW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn GetMessageW(msg: *mut MSG, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const MSG) -> i32;
+    fn DispatchMessageW(msg: *const MSG) -> isize;
+    fn PostQuitMessage(exit_code: i32);
+    fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn OpenClipboard(hwnd: *mut c_void) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -770,6 +823,148 @@ extern "system" {
         out: *mut *mut c_void,
     ) -> HRESULT;
     fn CoTaskMemFree(ptr: *mut c_void);
+}
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+/// Not HWND_MESSAGE. Message-only windows do not receive the
+/// broadcast WM_DISPLAYCHANGE.
+const GWLP_USERDATA: i32 = -21;
+
+#[repr(C)]
+struct WNDCLASSW {
+    style: u32,
+    wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    instance: *mut c_void,
+    icon: *mut c_void,
+    cursor: *mut c_void,
+    background: *mut c_void,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+#[repr(C)]
+struct MSG {
+    hwnd: *mut c_void,
+    message: u32,
+    _pad_message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    _pad_time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+fn wide_z(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe extern "system" fn display_wndproc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if msg == WM_DISPLAYCHANGE {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const std::sync::atomic::AtomicU64;
+        if !raw.is_null() {
+            DisplayEventGate::bump(&*raw);
+        }
+        return 0;
+    }
+    if msg == WM_CLOSE {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if msg == WM_DESTROY {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const std::sync::atomic::AtomicU64;
+        if !raw.is_null() {
+            drop(std::sync::Arc::from_raw(raw));
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Hidden top-level window. Returns `(thread, hwnd, watch_started)`.
+/// `watch_started` is false when the window was not created; callers
+/// then poll every tick. This is not evidence of a physical hotplug.
+/// The parent is the desktop (`null`), never `HWND_MESSAGE`.
+fn spawn_display_watch(
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> (Option<thread::JoinHandle<()>>, *mut c_void, bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let leaked = std::sync::Arc::into_raw(std::sync::Arc::clone(&epoch));
+    let thread = thread::spawn(move || unsafe {
+        let class = wide_z("QfcoreDisplayWatch");
+        let title = wide_z("qfcore-display-watch");
+        let instance = GetModuleHandleW(std::ptr::null());
+        let atom = RegisterClassW(&WNDCLASSW {
+            style: 0,
+            wnd_proc: display_wndproc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            instance,
+            icon: null_mut(),
+            cursor: null_mut(),
+            background: null_mut(),
+            menu_name: std::ptr::null(),
+            class_name: class.as_ptr(),
+        });
+        if atom == 0 {
+            drop(std::sync::Arc::from_raw(leaked));
+            let _ = tx.send(null_mut());
+            return;
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            drop(std::sync::Arc::from_raw(leaked));
+            let _ = tx.send(null_mut());
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
+        let _ = tx.send(hwnd);
+        let mut msg = MSG {
+            hwnd: null_mut(),
+            message: 0,
+            _pad_message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            _pad_time: 0,
+            pt_x: 0,
+            pt_y: 0,
+        };
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(hwnd) if !hwnd.is_null() => (Some(thread), hwnd, true),
+        _ => {
+            let _ = thread.join();
+            (None, null_mut(), false)
+        }
+    }
 }
 
 fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
