@@ -187,3 +187,233 @@ mod tests {
         assert_eq!(jb.stats().dropped_oldest, 1);
     }
 }
+
+/// Playback sink: the last mile between the jitter buffer and a
+/// real output device. Platform sinks (WASAPI render etc.) plug
+/// in here; until one is wired the shipped sinks are explicit
+/// (null / WAV file), never a silent pretend-play.
+pub trait AudioSink {
+    fn write_frame(&mut self, frame: &AudioFrame) -> Result<(), String>;
+    fn frames_written(&self) -> u64;
+}
+
+/// Discards audio but counts it: explicit mute, not a stub.
+#[derive(Debug, Default)]
+pub struct NullSink {
+    written: u64,
+    bytes: u64,
+}
+impl AudioSink for NullSink {
+    fn write_frame(&mut self, frame: &AudioFrame) -> Result<(), String> {
+        self.written += 1;
+        self.bytes += frame.pcm.len() as u64;
+        Ok(())
+    }
+    fn frames_written(&self) -> u64 {
+        self.written
+    }
+}
+impl NullSink {
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// Writes a canonical 44-byte-header WAV (PCM s16le) so playback
+/// can be verified byte-for-byte without an audio device.
+pub struct WavFileSink {
+    file: std::fs::File,
+    written: u64,
+    data_bytes: u32,
+    sample_rate: u32,
+    channels: u16,
+}
+impl WavFileSink {
+    pub fn create(path: &std::path::Path, sample_rate: u32, channels: u16) -> Result<Self, String> {
+        if sample_rate == 0 || channels == 0 {
+            return Err("wav sink: sample_rate/channels must be non-zero".into());
+        }
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        file.write_all(&wav_header(sample_rate, channels, 0))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            file,
+            written: 0,
+            data_bytes: 0,
+            sample_rate,
+            channels,
+        })
+    }
+    /// Patch header sizes; call before reading the file back.
+    pub fn finish(mut self) -> Result<u64, String> {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        self.file
+            .write_all(&wav_header(
+                self.sample_rate,
+                self.channels,
+                self.data_bytes,
+            ))
+            .map_err(|e| e.to_string())?;
+        self.file.sync_all().map_err(|e| e.to_string())?;
+        Ok(self.written)
+    }
+}
+fn wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    h[32..34].copy_from_slice(&(channels * 2).to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    h
+}
+impl AudioSink for WavFileSink {
+    fn write_frame(&mut self, frame: &AudioFrame) -> Result<(), String> {
+        if frame.config.sample_rate != self.sample_rate
+            || u16::from(frame.config.channels) != self.channels
+            || frame.config.format != qfcore_session::wire::audio_format::PCM_S16LE
+        {
+            return Err("wav sink: frame format does not match sink format".into());
+        }
+        if !frame.pcm.len().is_multiple_of(2) {
+            return Err("wav sink: odd PCM byte count for s16le".into());
+        }
+        use std::io::Write;
+        self.file.write_all(&frame.pcm).map_err(|e| e.to_string())?;
+        self.data_bytes = self
+            .data_bytes
+            .checked_add(frame.pcm.len() as u32)
+            .ok_or("wav sink: data exceeds WAV size limit")?;
+        self.written += 1;
+        Ok(())
+    }
+    fn frames_written(&self) -> u64 {
+        self.written
+    }
+}
+
+/// Player: jitter buffer + sink + volume/mute. Volume scales
+/// s16le samples (0..=100 percent); muted frames are counted,
+/// never written as fake silence.
+pub struct AudioPlayer<S: AudioSink> {
+    buffer: JitterBuffer,
+    sink: S,
+    volume_percent: u8,
+    muted: bool,
+    muted_frames: u64,
+}
+impl<S: AudioSink> AudioPlayer<S> {
+    pub fn new(sink: S) -> Self {
+        Self {
+            buffer: JitterBuffer::default(),
+            sink,
+            volume_percent: 100,
+            muted: false,
+            muted_frames: 0,
+        }
+    }
+    pub fn set_volume_percent(&mut self, percent: u8) {
+        self.volume_percent = percent.min(100);
+    }
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+    pub fn muted_frames(&self) -> u64 {
+        self.muted_frames
+    }
+    pub fn stats(&self) -> JitterStats {
+        self.buffer.stats()
+    }
+    pub fn into_sink(self) -> S {
+        self.sink
+    }
+    pub fn push(&mut self, frame: AudioFrame) -> PushOutcome {
+        self.buffer.push(frame)
+    }
+    /// Play every currently playable frame (gap-skipping).
+    /// Returns frames actually written to the sink.
+    pub fn pump(&mut self) -> Result<usize, String> {
+        let mut played = 0;
+        while let Some(mut frame) = self.buffer.pop_skip_gap() {
+            if self.muted {
+                self.muted_frames += 1;
+                continue;
+            }
+            if self.volume_percent != 100 {
+                scale_s16le(&mut frame.pcm, self.volume_percent);
+            }
+            self.sink.write_frame(&frame)?;
+            played += 1;
+        }
+        Ok(played)
+    }
+}
+fn scale_s16le(pcm: &mut [u8], percent: u8) {
+    for pair in pcm.as_chunks_mut::<2>().0 {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+        let scaled = (sample * i32::from(percent) / 100).clamp(-32768, 32767) as i16;
+        pair.copy_from_slice(&scaled.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+    fn pcm_frame(seq: u64, sample: i16) -> AudioFrame {
+        AudioFrame {
+            seq,
+            timestamp_ms: seq * 20,
+            config: qfcore_session::wire::AudioConfig {
+                format: qfcore_session::wire::audio_format::PCM_S16LE,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            pcm: sample.to_le_bytes().repeat(2),
+        }
+    }
+    #[test]
+    fn player_volume_mute_and_wav_round_trip() {
+        let dir = std::env::temp_dir().join(format!("qfcore-wav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.wav");
+        let sink = WavFileSink::create(&path, 48_000, 2).unwrap();
+        let mut player = AudioPlayer::new(sink);
+        player.set_volume_percent(50);
+        player.push(pcm_frame(0, 1000));
+        player.push(pcm_frame(2, 2000));
+        assert_eq!(player.pump().unwrap(), 2);
+        assert_eq!(player.stats().gap_frames_skipped, 1);
+        player.set_muted(true);
+        player.push(pcm_frame(3, 3000));
+        assert_eq!(player.pump().unwrap(), 0);
+        assert_eq!(player.muted_frames(), 1);
+        assert_eq!(player.into_sink().finish().unwrap(), 2);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
+        assert_eq!(i16::from_le_bytes(bytes[44..46].try_into().unwrap()), 500);
+        assert_eq!(i16::from_le_bytes(bytes[48..50].try_into().unwrap()), 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn wav_sink_rejects_format_mismatch() {
+        let dir = std::env::temp_dir().join(format!("qfcore-wav2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sink = WavFileSink::create(&dir.join("x.wav"), 44_100, 1).unwrap();
+        assert!(sink.write_frame(&pcm_frame(0, 1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
