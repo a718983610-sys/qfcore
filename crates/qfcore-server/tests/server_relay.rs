@@ -70,6 +70,7 @@ fn start_server(configure: impl FnOnce(&mut ServerConfig)) -> Fixture {
         SigningKey::from_bytes(&[7u8; 32]),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_millis(600);
     config.offer_timeout = Duration::from_secs(5);
     config.channel_timeout = Duration::from_secs(5);

@@ -93,6 +93,7 @@ async fn start_env(
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_millis(900);
     config.state_path = state_path;
     let handle = Server::start_detached(config).expect("detached server");
@@ -318,6 +319,7 @@ async fn revocation_tears_down_and_survives_restart() {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.state_path = Some(state);
     let handle = Server::start_detached(config).expect("restarted server");
     let (agent_side, server_side) = Session::pair_memory(SessionConfig::default());
@@ -587,6 +589,7 @@ async fn quic_transport_loss_recovery() {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     let handle = Server::start(config).expect("server start");
     let addr = handle.local_addr();
