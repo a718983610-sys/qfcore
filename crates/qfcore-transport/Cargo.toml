@@ -22,8 +22,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # x509-parser feature: Issuer::from_ca_cert_der for loading
 # operator-held CA material (src/ca.rs).
 rcgen = { version = "0.14", features = ["x509-parser"] }
-# SHA-256 certificate pins (production TLS pinning, src/production.rs).
+# SHA-256 certificate pins (production TLS pinning, src/production.rs)
+# and OCSP CertID hashes (src/ocsp.rs).
 sha2 = "0.10"
+# ECDSA P-256 for OCSP response signatures. Already in the lockfile
+# via rustls; direct use only. rustls 0.23 does not validate OCSP.
+ring = "0.17"
 # Certificate validity windows for the self-built private CA
 # (src/ca.rs). Already in the lockfile via rcgen; direct use only.
 time = "0.3"

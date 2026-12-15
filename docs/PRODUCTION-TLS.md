@@ -27,7 +27,7 @@
   - `StaticIssuer`：运维提供的 DER 材料（现有 `--cert-der`/`--key-der` 路径），人工配置通道。
   - `ca::CaIssuer`（2026-12-15）：自建 CA 在线签发，只持中间 + 根证书锚；根证书经 `ProductionTlsConfig.roots_der` 注入，transport 代码不改。
 - **配置可替换**：`ProductionTlsConfig { server_name, pins, roots_der, crls_der }`。`roots_der` 为空时以被钉扎叶子为锚、pin 决定信任，且不得带 CRL（这条路径没有 CRL 签发者）。有 CA 根时链校验、CRL 吊销与 pin 三重把关：`crls_der` 至少一条，缺了直接拒绝建配置。
-- **吊销（CRL）**：根 CRL 覆盖中间、中间 CRL 覆盖叶子，由 `ca::CaAuthority::issue_crl` 与 `qfcore-ca crl` 签发，随根证书和钉扎同一配置通道下发，握手时不联网抓取。校验走生产客户端同一 rustls WebPKI 校验器：信任锚以下整链、未知吊销状态拒绝、过期 CRL 拒绝。被列入的证书拒绝，未列入且链与钉扎都通过的证书接受。钉扎不能豁免吊销。OCSP 装订不是结论：rustls 0.23 不核验 OCSP 响应，本路径不把装订当成通过或跳过。
+- **吊销（CRL + 可选 OCSP）**：根 CRL 覆盖中间、中间 CRL 覆盖叶子，由 `ca::CaAuthority::issue_crl` 与 `qfcore-ca crl` 签发，随根证书和钉扎同一配置通道下发，握手时不联网抓取。校验走生产客户端同一 rustls WebPKI 校验器：信任锚以下整链、未知吊销状态拒绝、过期 CRL 拒绝。被列入的证书拒绝，未列入且链与钉扎都通过的证书接受。钉扎不能豁免吊销。OCSP 由 `qfcore-ca ocsp` 离线签发（`issue_ocsp_response`），客户端把响应放进 `ocsp_der` 后由本库验签，不交给 rustls：rustls 0.23 仍不核验握手装订，装订字节被丢弃。`ocsp_der` 为空表示没配置 OCSP，不是 OCSP 通过，也不代替 CRL。配了 OCSP 时，叶子和中间都必须有窗口内的 good 响应；revoked 与 unknown 失败关闭，good 不能压过 revoked。
 - **0-RTT**：生产配置与实验配置一致关闭（R-0）。
 - **无测试密钥拒绝运行**：不变。三二进制仍须 `--test-keys`（开发模式门控）或真实材料，无材料拒绝启动；本模块不 mint 任何生产外观证书。
 
@@ -47,4 +47,5 @@
   已由 rustls WebPKI 校验单测实测，pin 强制与配置拒绝已有单元
   测试，CRL 吊销（列入拒绝、未列入接受、未知状态与过期 CRL
   失败关闭）已有单元测试。QUIC 回环仍走实验身份但已协商正式
-  ALPN。OCSP 装订未核验（rustls 0.23 不校验该响应）。
+  ALPN。握手 OCSP 装订仍未核验（rustls 0.23 不校验该响应）；
+  配置进 `ocsp_der` 的离线响应由本库验签，空集合不是通过。

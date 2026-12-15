@@ -1196,6 +1196,7 @@ dependencies = [
  "qfcore-protocol",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "sha2 0.10.9",
  "time",
