@@ -62,6 +62,7 @@ fn start_server(
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     config.state_path = state_path;
     config.lease_renewal_enabled = lease_renewal_enabled;

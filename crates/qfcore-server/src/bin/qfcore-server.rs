@@ -319,6 +319,11 @@ fn run() -> Result<(), String> {
             Arc::new(authorizer),
         );
         config.verbose_logs = true;
+        // A1-1: tokenless self-assert only in explicit dev mode.
+        // `--test-keys` already passed the triple gate (flag +
+        // debug build + QFCORE_DEV_MODE=1) above; a pinned
+        // --account-pubkey still forces a token server-side.
+        config.allow_dev_self_assert = args.test_keys;
         if args.transparent_relay {
             config.relay_mode = RelayMode::Transparent;
             eprintln!(

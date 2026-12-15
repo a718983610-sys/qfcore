@@ -88,6 +88,7 @@ fn start_server_mode(relay_mode: RelayMode) -> ServerHandle {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     config.relay_mode = relay_mode;
     Server::start_detached(config).expect("detached server")
@@ -1024,6 +1025,7 @@ async fn quic_flow(transparent_relay: bool) {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     if transparent_relay {
         config.relay_mode = RelayMode::Transparent;

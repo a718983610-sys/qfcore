@@ -75,6 +75,7 @@ async fn soak_repeated_sessions_return_to_baseline() {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     let handle = Server::start_detached(config).expect("detached server");
 
@@ -247,6 +248,7 @@ async fn soak_abandoned_connections_return_to_baseline_c14_c15() {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.channel_timeout = Duration::from_millis(50);
     let handle = Server::start_detached(config).expect("detached server");
     for _ in 0..200 {

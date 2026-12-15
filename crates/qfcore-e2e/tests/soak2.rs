@@ -171,6 +171,7 @@ async fn start_env(
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     if transparent {
         config.relay_mode = RelayMode::Transparent;
@@ -438,6 +439,7 @@ async fn abandon_flood(transparent: bool) {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.channel_timeout = Duration::from_millis(50);
     if transparent {
         config.relay_mode = RelayMode::Transparent;
