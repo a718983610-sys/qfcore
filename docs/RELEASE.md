@@ -88,7 +88,10 @@ schema=2 幂等；未来 schema、重复 schema 键失败关闭。
 
 ## 6. 未关项
 
-- 正式签名公钥配给、轮换、吊销与签名环境尚未建立；
+- 正式签名已定版 Ed25519（2026-12-15，`docs/PRODUCTION-TRUST.md`）：
+  密钥生成、公钥配给清单、轮换与验签工具已实现
+  （`qfcore_protocol::release_signing` + `qfcore-release-sign`）；
+  真实发布密钥未生成、签名环境未建立，仪式须站长在场；
 - CI Release job 的测试计数尚未由测试 job 实际注入（现为显式 not_run）；
 - Windows 真机安装/升级/回退/服务卸载未验收；
 - 正式安装包、生产部署与 MeshCentral 迁移清理未执行、未授权。

@@ -1,8 +1,11 @@
 //! Production TLS: formal ALPN, certificate pinning, replaceable
 //! issuance configuration.
 //!
-//! Status (2026-12-13): there is **no formal CA yet**. This module
-//! therefore ships the *interfaces and enforcement*, not credentials:
+//! Status (2026-12-15): the formal CA is **decided** — a self-built
+//! private CA (offline root -> intermediate -> leaf, see
+//! [`crate::ca`] and `docs/PRODUCTION-TRUST.md`). The ceremony has
+//! not been run yet, so this module still ships the *interfaces
+//! and enforcement*, not credentials:
 //!
 //! - ALPN is the frozen production value [`PRODUCTION_ALPN`]
 //!   (`qfcore/1`, QFCORE-ADR-018); the experiment value
@@ -11,13 +14,15 @@
 //!   whose SHA-256 fingerprint matches a configured
 //!   [`CertificatePin`], on top of normal chain validation against
 //!   caller-supplied roots. No roots are bundled and no CA is faked:
-//!   when the product side settles on a CA, its roots are supplied
-//!   through [`ProductionTlsConfig`] without code changes.
-//! - Issuance goes through [`CertificateIssuer`]. Until a CA exists,
-//!   [`UnprovisionedIssuer`] fails closed with
-//!   [`TransportError::CaNotProvisioned`]; [`StaticIssuer`] serves
-//!   operator-supplied DER material (the replaceable configuration
-//!   path the binaries already use via `--cert-der`/`--key-der`).
+//!   after the ceremony the root is supplied through
+//!   [`ProductionTlsConfig`] without code changes.
+//! - Issuance goes through [`CertificateIssuer`]: [`crate::ca::CaIssuer`]
+//!   is the production path (online intermediate); until the
+//!   ceremony provisions it, [`UnprovisionedIssuer`] fails closed
+//!   with [`TransportError::CaNotProvisioned`]; [`StaticIssuer`]
+//!   serves operator-supplied DER material (the replaceable
+//!   configuration path the binaries already use via
+//!   `--cert-der`/`--key-der`).
 //! - The no-test-keys gate is unchanged: binaries refuse to run
 //!   without either explicit dev-mode test keys or real material;
 //!   nothing here mints a production-looking certificate.

@@ -22,12 +22,16 @@
 //!   capture, no file access and no command execution anywhere in this
 //!   crate. The layout gate (`scripts/verify_layout.py`) and this doc
 //!   both forbid those references.
-//! - **Production TLS is interface + pinning, no CA yet.** The frozen
+//! - **Production TLS is pinning + self-built private CA.** The frozen
 //!   ALPN `qfcore/1` is negotiated everywhere; [`production`] carries
-//!   certificate pinning and the replaceable issuer configuration.
-//!   No formal CA exists yet, so issuance fails closed instead of
-//!   faking credentials. TEST-ONLY self-signed identities
-//!   ([`tls::TestTls`]) remain for the loopback experiment only.
+//!   certificate pinning and the replaceable issuer configuration,
+//!   and [`ca`] is the decided production trust root (2026-12-15):
+//!   offline root -> intermediate -> leaf, with pin rotation. No
+//!   root has been provisioned into a deployment yet, so until the
+//!   operator runs the `qfcore-ca` ceremony issuance still fails
+//!   closed instead of faking credentials. TEST-ONLY self-signed
+//!   identities ([`tls::TestTls`]) remain for the loopback
+//!   experiment only.
 //! - **Not 0-RTT.** The v1 control channel disables 0-RTT (hard line
 //!   R-0, QFCORE-G2-001 §三): the client config sets
 //!   `enable_early_data = false`, the server config sets
@@ -88,6 +92,7 @@
 //! single-process calls are not evidence and are not used as
 //! such here: every test binds real sockets.
 
+pub mod ca;
 mod connection;
 mod endpoint;
 mod error;
@@ -95,6 +100,10 @@ pub mod production;
 mod stream;
 mod tls;
 
+pub use ca::{
+    CaAuthority, CaIssuer, CaKind, PinSet, INTERMEDIATE_MAX_VALIDITY_DAYS,
+    LEAF_DEFAULT_VALIDITY_DAYS, LEAF_MAX_VALIDITY_DAYS, PIN_SET_MAX_PINS, ROOT_MAX_VALIDITY_DAYS,
+};
 pub use connection::QuicConnection;
 pub use endpoint::{QuicConnecting, QuicEndpoint, ZeroRttOutcome};
 pub use error::TransportError;

@@ -12,9 +12,13 @@
 //! Signing status: the only key shipped in this tree is the fixed
 //! update TEST key from [`crate::update`]. It is registered as
 //! non-production, is rejected by [`ReleasePolicy::Production`], and
-//! must never authorize a real release. Production provisioning must
-//! supply a real verifying key through [`ReleaseVerifier`]; no real
-//! private key belongs in this repository or in a release bundle.
+//! must never authorize a real release. Production signing is
+//! decided (2026-12-15, `docs/PRODUCTION-TRUST.md`): an Ed25519
+//! release key generated and held in the operator signing
+//! environment, provisioned to verifiers as a public-key manifest
+//! via [`crate::release_signing`]; the ceremony has not been run
+//! yet, and no real private key belongs in this repository or in
+//! a release bundle.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
