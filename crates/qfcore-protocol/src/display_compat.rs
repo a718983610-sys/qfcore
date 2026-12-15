@@ -907,7 +907,10 @@ mod tests {
             set.replacing(vec![]).expect("generation has room"),
             Err(DisplaySetError::Empty)
         );
-        let stamped = next.clone().with_generation(9).expect("non-zero generation");
+        let stamped = next
+            .clone()
+            .with_generation(9)
+            .expect("non-zero generation");
         assert_eq!(stamped.generation(), 9);
         assert_eq!(stamped.displays(), next.displays());
         assert!(next.with_generation(0).is_none());
