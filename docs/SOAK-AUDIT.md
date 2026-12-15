@@ -92,3 +92,28 @@ crates/qfcore-e2e/tests/soak2.rs（基线 feat/k-integration 0cc653e）：
   不向已消失/未密封对端发错误。
 - 仍登记未关：多小时墙钟 soak 须运维用上述环境变量放大实跑，
   CI 默认规模不能替代；默认中继模式仍为终止式，透明为 opt-in。
+
+## 墙钟长稳 harness 与 30 分钟实跑（C-15，2026-12-15）
+
+crates/qfcore-e2e/tests/wallclock.rs：环境变量控制时长
+（QFCORE_WALLCLOCK_SECS，默认 20s CI 冒烟；放大可跑数小时，
+上限 7 天防误设）、轮次节奏 QFCORE_WALLCLOCK_CYCLE_MS
+（默认 1000）。形状：dev-1 长会话全程保活（每轮帧/输入回执/
+剪贴板/文件下载，租约 30s/续租 10s 生产形状），dev-2 轮换
+干净关闭/弃连+恢复/弃连+恢复+弃连+恢复；每轮断言 churn 侧
+回基线（仅保活会话 active、dev-2 online 不 busy、per-IP=0、
+opened==closed+1、health 一致）；fd/RSS（Linux /proc）预热后
+采样，结束断言 fd ≤ 基线+16、RSS ≤ 基线+50%+64MiB。
+
+实跑证据（基线 26211bd，Linux 本机 debug 构建，
+QFCORE_WALLCLOCK_SECS=1800、QFCORE_WALLCLOCK_CYCLE_MS=5000，
+2026-12-15 05:39:59–06:10:09 UTC）：elapsed=1800s、churn
+305 轮、sessions_opened==sessions_closed==306、queue_dropped=0、
+base_fd=10 max_fd=10、base_rss=14928KiB max_rss=18252KiB，
+结束全基线断言通过，1 passed（1801.76s）。
+DEVICE_BUSY 319 次为恢复停放窗内重试的预期拒绝，非故障。
+
+仍登记未关：多小时（>30 分钟）墙钟 soak 仍须运维用
+QFCORE_WALLCLOCK_SECS 放大实跑（如 14400=4h），本次 30 分钟
+不冒充多小时证据；QUIC 真链路墙钟（本 harness 为内存会话）
+与透明模式墙钟未跑。
