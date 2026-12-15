@@ -127,8 +127,46 @@ forwards ciphertext only.
   the account-auth story (P0-01). Transparent mode must not be
   claimed as production end-to-end security until the formal
   identity/authority qualification lands.
-- Fault-injection and long-run suites have not been re-run in
-  transparent mode; only the shared e2e flow has.
+- Fault injection was re-run in transparent mode (soak2 suite:
+  lease expiry, revocation, concurrent abnormal close, file
+  upload interruption); multi-hour wall-clock soak has not run
+  in either mode.
 - Desktop lossy channel: dropped envelopes create sequence gaps;
   the replay window tolerates gaps, and frame-gap/keyframe
   recovery already handles loss above this layer.
+
+## Default-switch decision (2026-12-15)
+
+Decision: the default stays terminating until real-machine
+acceptance passes. Opt-in (`--transparent-relay` /
+`transparent_relay` config) is the only way to seal today; no
+silent flip, no plaintext fallback when sealing was requested.
+
+The default may flip to `Transparent` only when every gate
+below is evidenced (not merely implemented):
+
+1. Real-machine acceptance on the target Windows host:
+   transparent session end-to-end (desktop/input/file/
+   clipboard/audio), recovery re-exchange, revocation and
+   lease-expiry teardown, service install/upgrade/rollback/
+   uninstall, privacy-lock physical blanking confirmed.
+2. QUIC transparent e2e green in CI on Linux and Windows
+   (not only in-memory transport).
+3. Fault-injection + soak suites green in transparent mode at
+   amplified scale, plus one multi-hour wall-clock soak with
+   resource baselines returning to zero.
+4. Formal identity/authority qualification (P0-01): account
+   session binding so the device key the controller verifies
+   against is not solely server-registry trust.
+5. Production TLS with a real CA and certificate issuance
+   wired into the binaries (no test TLS on the data path).
+6. Formal contract alignment: transparent relay written into
+   the frozen contract by a formal decision, not by this doc.
+7. Mixed-version behaviour proven: old terminating-only peers
+   get an explicit REJECT/`relay_mode_mismatch`, never a
+   silent black hole or plaintext downgrade.
+8. Rollback switch rehearsed: flipping back to terminating
+   by config alone, with in-flight sessions failing closed.
+
+Until then, claiming end-to-end encryption by default is
+prohibited; the terminating default is a development candidate.

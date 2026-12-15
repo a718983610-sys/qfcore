@@ -342,8 +342,9 @@ impl SessionChannels {
                 .map_err(|e| ServerError::Transport(e.to_string()))?;
             let bytes = recv_qfct(&mut self.control_recv).await?;
             let mut reader = expect_ok(&bytes, msg::SESSION_CLOSED)?;
-            reader.str()?;
-            reader.finish()?;
+            // A-10 binding fields appended; legacy shape readable.
+            qfcore_session::wire::read_session_closed(&mut reader)
+                .map_err(|e| ServerError::Transport(e.to_string()))?;
             Ok(())
         })
         .await

@@ -28,10 +28,12 @@
 //!  1 AUTH_REQ        {account_id, credential: opt<credential>}
 //!  2 AUTH_OK         {account_id}
 //!  3 ERROR           {code, detail, retryable, trace_id: opt<str>,
-//!                      session_id: opt<bytes16>}  (correlation fields
-//!                      appended; pre-B-16 peers omit them and are
-//!                      still readable, PROTOCOL-v1 §8 requires
-//!                      trace_id + session_id when known)
+//!                      session_id: opt<bytes16>,
+//!                      generation: opt<u64>}  (correlation/binding
+//!                      fields appended; pre-B-16 peers omit them
+//!                      and pre-binding peers omit generation —
+//!                      both still readable, PROTOCOL-v1 §8
+//!                      requires trace_id + session_id when known)
 //!  4 LIST_REQ        {}
 //!  5 LIST_RESP       {devices[]}
 //!  6 OPEN_REQ        {device_id, requested_capabilities[]}
@@ -67,7 +69,12 @@
 //!                      from it, capped at the local 30 s max)
 //! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
 //! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
-//! 30 SESSION_CLOSED  {reason}   (server -> both ends: session is over)
+//! 30 SESSION_CLOSED  {reason, session_id: opt<bytes16>,
+//!                      generation: opt<u64>}  (server -> both ends:
+//!                      session is over; binding fields appended,
+//!                      legacy {reason}-only frames still readable.
+//!                      A bound notice for another session/generation
+//!                      must not kill the current session — A-10)
 //! 31 LEASE_RENEW_REQ {session_id, generation, seq}
 //!                      (agent -> server; seq is a per-runner
 //!                      monotonic renewal sequence, A-06)
@@ -1041,6 +1048,106 @@ pub struct ErrorFrame {
     pub trace_id: Option<String>,
     /// Session the error belongs to, when the sender knows it.
     pub session_id: Option<[u8; 16]>,
+    /// Generation of that session, when known. `None` from
+    /// pre-binding peers (field appended after session_id).
+    pub generation: Option<u64>,
+}
+
+impl ErrorFrame {
+    /// True when this error is bound to a different
+    /// session/generation than `current` and must not be
+    /// attributed to it. Unbound (legacy) frames match anything:
+    /// they carry no evidence either way.
+    pub fn bound_elsewhere(&self, current: Option<([u8; 16], u64)>) -> bool {
+        binding_elsewhere(self.session_id, self.generation, current)
+    }
+}
+
+/// Shared A-10 binding check: a notice/error carrying a
+/// session_id (and optionally generation) that differs from the
+/// receiver's current session belongs to a dead session and must
+/// not act on the current one. Absent fields (legacy peers)
+/// cannot prove otherwise and are treated as matching.
+pub fn binding_elsewhere(
+    session_id: Option<[u8; 16]>,
+    generation: Option<u64>,
+    current: Option<([u8; 16], u64)>,
+) -> bool {
+    match (session_id, current) {
+        (Some(sid), Some((cur_sid, cur_gen))) => {
+            sid != cur_sid || generation.is_some_and(|g| g != cur_gen)
+        }
+        _ => false,
+    }
+}
+
+/// One decoded SESSION_CLOSED notice (A-10 binding fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionClosed {
+    pub reason: String,
+    pub session_id: Option<[u8; 16]>,
+    pub generation: Option<u64>,
+}
+
+impl SessionClosed {
+    pub fn bound_elsewhere(&self, current: Option<([u8; 16], u64)>) -> bool {
+        binding_elsewhere(self.session_id, self.generation, current)
+    }
+}
+
+/// Encode SESSION_CLOSED with session binding. Pass `None`
+/// only when the sender genuinely does not know the session
+/// (legacy shape); servers that know it must bind it so a stale
+/// notice queued ahead of a new session cannot kill that session.
+pub fn session_closed_message(
+    reason: &str,
+    session_id: Option<[u8; 16]>,
+    generation: Option<u64>,
+) -> Vec<u8> {
+    let mut w = Writer::new(msg::SESSION_CLOSED);
+    w.str(reason);
+    w.opt_bytes(session_id.as_ref().map(|s| &s[..]));
+    match generation {
+        Some(g) => {
+            w.bool(true);
+            w.u64(g);
+        }
+        None => {
+            w.bool(false);
+        }
+    }
+    w.finish()
+}
+
+/// Decode a SESSION_CLOSED body. Legacy `{reason}`-only frames
+/// decode with `None` binding; trailing garbage is malformed.
+pub fn read_session_closed(r: &mut Reader) -> WireResult<SessionClosed> {
+    let reason = r.str()?;
+    let (session_id, generation) = if r.pos == r.buf.len() {
+        (None, None)
+    } else {
+        let session_id = r
+            .opt_bytes()?
+            .map(|b| {
+                <[u8; 16]>::try_from(b.as_slice())
+                    .map_err(|_| WireError::new("session_id must be 16 bytes"))
+            })
+            .transpose()?;
+        let generation = if r.pos == r.buf.len() {
+            None
+        } else if r.bool()? {
+            Some(r.u64()?)
+        } else {
+            None
+        };
+        (session_id, generation)
+    };
+    r.finish_ref()?;
+    Ok(SessionClosed {
+        reason,
+        session_id,
+        generation,
+    })
 }
 
 static ERROR_TRACE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1066,6 +1173,22 @@ pub fn error_message_with_correlation(
     trace_id: Option<&str>,
     session_id: Option<[u8; 16]>,
 ) -> Vec<u8> {
+    error_message_with_binding(code, detail, trace_id, session_id, None)
+}
+
+/// Encode an ERROR frame bound to a session generation (A-10).
+/// The generation field is appended after session_id, so
+/// pre-binding peers that stop after session_id... cannot parse
+/// it — receivers must use [`read_error_frame`], which accepts
+/// every historical shape. Same containment/sanitization/
+/// retryable rules as [`error_message_with_correlation`].
+pub fn error_message_with_binding(
+    code: &str,
+    detail: &str,
+    trace_id: Option<&str>,
+    session_id: Option<[u8; 16]>,
+    generation: Option<u64>,
+) -> Vec<u8> {
     let code = qfcore_protocol::contract::contain_wire_error_code(code);
     let detail = qfcore_protocol::contract::sanitize_wire_error_detail(detail);
     let mut w = Writer::new(msg::ERROR);
@@ -1074,6 +1197,15 @@ pub fn error_message_with_correlation(
     w.bool(qfcore_protocol::contract::wire_error_retryable(code).unwrap_or(false));
     w.opt_bytes(trace_id.map(|t| t.as_bytes()));
     w.opt_bytes(session_id.as_ref().map(|s| &s[..]));
+    match generation {
+        Some(g) => {
+            w.bool(true);
+            w.u64(g);
+        }
+        None => {
+            w.bool(false);
+        }
+    }
     w.finish()
 }
 
@@ -1092,8 +1224,8 @@ pub fn read_error_frame(r: &mut Reader) -> WireResult<ErrorFrame> {
     let code = r.str()?;
     let detail = r.str()?;
     let retryable = r.bool()?;
-    let (trace_id, session_id) = if r.pos == r.buf.len() {
-        (None, None)
+    let (trace_id, session_id, generation) = if r.pos == r.buf.len() {
+        (None, None, None)
     } else {
         let trace_id = r
             .opt_bytes()?
@@ -1106,7 +1238,16 @@ pub fn read_error_frame(r: &mut Reader) -> WireResult<ErrorFrame> {
                     .map_err(|_| WireError::new("session_id must be 16 bytes"))
             })
             .transpose()?;
-        (trace_id, session_id)
+        // A-10: generation appended after session_id; absent in
+        // pre-binding frames.
+        let generation = if r.pos == r.buf.len() {
+            None
+        } else if r.bool()? {
+            Some(r.u64()?)
+        } else {
+            None
+        };
+        (trace_id, session_id, generation)
     };
     r.finish_ref()?;
     Ok(ErrorFrame {
@@ -1115,6 +1256,7 @@ pub fn read_error_frame(r: &mut Reader) -> WireResult<ErrorFrame> {
         retryable,
         trace_id,
         session_id,
+        generation,
     })
 }
 
@@ -1193,6 +1335,59 @@ mod tests {
         let frame = read_error_frame(&mut r).unwrap();
         assert_eq!(frame.trace_id, None);
         assert_eq!(frame.session_id, None);
+        assert_eq!(frame.generation, None);
+    }
+
+    #[test]
+    fn binding_fields_round_trip_and_legacy_readable() {
+        // A-10: ERROR + SESSION_CLOSED carry session_id+generation;
+        // every historical shape still decodes; a bound notice
+        // for a dead session/generation is elsewhere, legacy
+        // unbound is not.
+        let bytes = error_message_with_binding(
+            "POLICY_DENIED",
+            "nope",
+            Some("err-1"),
+            Some([3u8; 16]),
+            Some(7),
+        );
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        let frame = read_error_frame(&mut r).unwrap();
+        assert_eq!(frame.session_id, Some([3u8; 16]));
+        assert_eq!(frame.generation, Some(7));
+        assert!(!frame.bound_elsewhere(Some(([3u8; 16], 7))));
+        assert!(frame.bound_elsewhere(Some(([3u8; 16], 8))));
+        assert!(frame.bound_elsewhere(Some(([4u8; 16], 7))));
+
+        // Pre-binding ERROR (correlation, no generation).
+        let mut w = Writer::new(msg::ERROR);
+        w.str("POLICY_DENIED");
+        w.str("nope");
+        w.bool(false);
+        w.opt_bytes(Some(b"err-0"));
+        w.opt_bytes(Some(&[3u8; 16]));
+        let legacy = w.finish();
+        let (_, mut r) = Reader::new(&legacy).unwrap();
+        let frame = read_error_frame(&mut r).unwrap();
+        assert_eq!(frame.session_id, Some([3u8; 16]));
+        assert_eq!(frame.generation, None);
+
+        let bytes = session_closed_message("revoked", Some([3u8; 16]), Some(7));
+        let (kind, mut r) = Reader::new(&bytes).unwrap();
+        assert_eq!(kind, msg::SESSION_CLOSED);
+        let notice = read_session_closed(&mut r).unwrap();
+        assert_eq!(notice.reason, "revoked");
+        assert!(!notice.bound_elsewhere(Some(([3u8; 16], 7))));
+        assert!(notice.bound_elsewhere(Some(([3u8; 16], 8))));
+
+        // Legacy {reason}-only SESSION_CLOSED.
+        let mut w = Writer::new(msg::SESSION_CLOSED);
+        w.str("closed");
+        let legacy = w.finish();
+        let (_, mut r) = Reader::new(&legacy).unwrap();
+        let notice = read_session_closed(&mut r).unwrap();
+        assert_eq!(notice.session_id, None);
+        assert!(!notice.bound_elsewhere(Some(([3u8; 16], 7))));
     }
 
     #[test]

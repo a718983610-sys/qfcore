@@ -287,7 +287,10 @@ async fn recv_msg(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
         Some(message) => {
             if message.tag == u16::from(msg::SESSION_CLOSED) {
                 let (_, mut r) = Reader::new(&message.payload)?;
-                let reason = r.str().unwrap_or_else(|_| "session closed".into());
+                // A-10: bound and legacy shapes both readable.
+                let reason = wire::read_session_closed(&mut r)
+                    .map(|n| n.reason)
+                    .unwrap_or_else(|_| "session closed".into());
                 return Err(ControllerError::remote("SESSION_CLOSED", reason));
             }
             Ok(message.payload)

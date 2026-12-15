@@ -686,7 +686,7 @@ impl Shared {
                     (
                         Some(session.cancel),
                         Some(session.device_id),
-                        Some(session.agent_conn),
+                        Some((session.agent_conn, session.generation)),
                     )
                 }
                 // Relay already draining after a transport-loss
@@ -714,18 +714,18 @@ impl Shared {
                 &format!("device={} reason={reason}", device_id.unwrap_or_default()),
             );
         }
-        if let Some(agent_conn) = notify_agent {
+        if let Some((agent_conn, generation)) = notify_agent {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let reason = reason.to_owned();
                 let timeout = self.channel_timeout;
                 handle.spawn(async move {
-                    let mut w = Writer::new(msg::SESSION_CLOSED);
-                    w.str(&reason);
-                    let _ = tokio::time::timeout(
-                        timeout,
-                        send_qfct(&agent_conn.control_send, w.finish()),
-                    )
-                    .await;
+                    // A-10: bind the notice to this session so a
+                    // stale copy cannot kill a later session.
+                    let bytes =
+                        wire::session_closed_message(&reason, Some(session_id), Some(generation));
+                    let _ =
+                        tokio::time::timeout(timeout, send_qfct(&agent_conn.control_send, bytes))
+                            .await;
                 });
             }
         }
@@ -1396,16 +1396,25 @@ async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
         .map_err(|e| ServerError::Transport(e.to_string()))
 }
 
-async fn send_error(send: &ChannelSender, session_id: Option<[u8; 16]>, err: &ServerError) {
+async fn send_error(
+    send: &ChannelSender,
+    binding: Option<([u8; 16], Option<u64>)>,
+    err: &ServerError,
+) {
     // B-03/B-11/B-13/B-16: registry retryable, contained code,
     // sanitized detail, fresh trace_id on every ERROR frame, and
     // the real session id whenever the caller knows it (None
     // only before any session exists on this connection).
-    let bytes = wire::error_message_with_correlation(
+    let (session_id, generation) = match binding {
+        Some((sid, gen)) => (Some(sid), gen),
+        None => (None, None),
+    };
+    let bytes = wire::error_message_with_binding(
         err.code(),
         &err.to_string(),
         Some(&wire::next_error_trace_id()),
         session_id,
+        generation,
     );
     let _ = send_qfct(send, bytes).await;
 }
@@ -1414,7 +1423,7 @@ async fn send_error(send: &ChannelSender, session_id: Option<[u8; 16]>, err: &Se
 /// one is bound (B-16 session_id threading).
 async fn send_conn_error(conn: &ConnState, err: &ServerError) {
     let session_id = *conn.active_session.lock().expect("active session mutex");
-    send_error(&conn.control_send, session_id, err).await;
+    send_error(&conn.control_send, session_id.map(|id| (id, None)), err).await;
 }
 
 fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
@@ -1620,8 +1629,12 @@ async fn handle_agent(
                         // Unknown / revoked / mismatched lease:
                         // refuse and tear the session down; the
                         // agent also stops at its own deadline.
-                        send_error(&conn.control_send, Some(session_id), &ServerError::Revoked)
-                            .await;
+                        send_error(
+                            &conn.control_send,
+                            Some((session_id, Some(generation))),
+                            &ServerError::Revoked,
+                        )
+                        .await;
                         shared.teardown_session(session_id, "lease_renewal_refused");
                     }
                 }
@@ -2960,14 +2973,22 @@ fn spawn_relay_supervisor(
         // Notify both ends (best effort) before release, so
         // SESSION_CLOSED is queued ahead of any next session's
         // control traffic on these connections.
+        // A-10: bind to session+generation (generation read
+        // before release; absent only if already released).
+        let generation = shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get(&session_id)
+            .map(|s| s.generation);
         for conn in [&controller_conn, &agent_conn] {
-            let mut w = Writer::new(msg::SESSION_CLOSED);
-            w.str(&reason);
+            let bytes = wire::session_closed_message(&reason, Some(session_id), generation);
             // Bounded: a full control queue must not park the
             // supervisor (and the busy markers it releases).
             let _ = tokio::time::timeout(
                 shared.channel_timeout,
-                send_qfct(&conn.control_send, w.finish()),
+                send_qfct(&conn.control_send, bytes.clone()),
             )
             .await;
         }
