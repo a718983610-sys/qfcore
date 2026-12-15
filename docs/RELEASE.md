@@ -103,3 +103,23 @@ files. Covered end-to-end (manifest -> sign -> apply ->
 restart -> rollback -> crash recovery) in
 `crates/qfcore-protocol/tests/update_e2e.rs`. Library-level;
 production signing ceremony remains an operations step.
+
+## 签名流程演练（2026-12-15，REHEARSAL ONLY）
+
+`crates/qfcore-protocol/tests/release_rehearsal.rs` 在临时目录生成一把
+演练私钥（0600），签一份 `BuildManifest`（schema `qfcore.release-manifest.v1`，
+版本 `0.1.0-alpha`，commit 为集成头 `e3c5826ed6dc1d28d13168d4e1e49cb7f7ba3aa3`，
+测试计数 `passed=6 failed=0 ignored=0 not_run=1`），然后删除该私钥。
+
+本次本机 `cargo test -p qfcore-protocol --test release_rehearsal`：1 passed，0.14s。
+标准输出含 `REHEARSAL ONLY` 与 `CI was not observed`。观察到的断言：
+
+- `ReleasePolicy::Production` 拒绝该清单，错误是 `TestsNotGreen`（因为 `not_run` 不是 0）。没有把这次演练写成 CI 全绿。
+- `ReleasePolicy::Development` 验签通过，key id 与保管密钥一致。
+- 改产物首字节后验签失败。
+- 只有退役密钥、没有仍有效密钥的配给被拒绝（`provisioning needs at least one active key`）。轮换后旧密钥为 retired、后继密钥为 active：旧签名是 `RetiredKey`，后继签名被接受。后继密钥同样是演练密钥，不是生产配给。
+- `ReleaseManager` 安装 `0.1.0-alpha`，升级到 `0.1.1`，回退回到 `0.1.0-alpha`，`identity/keep` 字节不变。
+- 函数返回前临时目录被删除，私钥路径不存在。
+
+这不是发布候选，不是站长在场的生产仪式，没有部署，没有观察 GitHub Actions。
+正式签名环境与真实发布密钥仍是 §6 的未关项。
