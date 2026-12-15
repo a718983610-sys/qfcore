@@ -85,8 +85,12 @@ async fn recv_qfct(recv: &mut ChannelReceiver) -> Result<Vec<u8>> {
 }
 
 fn expect_ok(bytes: &[u8], want: u8) -> Result<Reader<'_>> {
-    let (kind, mut reader) =
-        Reader::new(bytes).map_err(|e| ServerError::protocol(format!("bad QFCT message: {e}")))?;
+    // B3-03: preserve INCOMPATIBLE_VERSION instead of collapsing
+    // every decode failure into MALFORMED_FRAME.
+    let (kind, mut reader) = Reader::new(bytes).map_err(|e| ServerError::Protocol {
+        code: e.protocol_code(),
+        detail: format!("bad QFCT message: {e}"),
+    })?;
     if kind == msg::ERROR {
         let code = reader
             .str()

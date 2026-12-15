@@ -2094,7 +2094,7 @@ where
                 .await;
             }
             for message in ready {
-                if handle_file_message(
+                if let Some(code) = handle_file_message(
                     agent,
                     &mut active,
                     &file_send,
@@ -2109,6 +2109,7 @@ where
                         &mut active,
                         &control_send,
                         &file_send,
+                        code,
                         "malformed or unexpected file-channel frame; session terminated",
                     )
                     .await;
@@ -2215,11 +2216,17 @@ where
                 // terminal protocol violation — end the session
                 // and the agent connection, never silently
                 // continue as if nothing arrived.
-                let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
+                let (kind, mut reader) = match Reader::new(&message.payload) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
                     send_error(
                         &control_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))),
-                        "MALFORMED_FRAME",
-                        "malformed control frame; connection terminated",
+                        e.protocol_code(),
+                        if e.protocol_code() == "INCOMPATIBLE_VERSION" {
+                            "incompatible QFCT version; connection terminated"
+                        } else {
+                            "malformed control frame; connection terminated"
+                        },
                     )
                     .await;
                     if active.is_some() {
@@ -2228,6 +2235,7 @@ where
                     return Err(AgentError::Transport(
                         "protocol violation: malformed control frame".into(),
                     ));
+                    }
                 };
                 match kind {
                     msg::LEASE_RENEW_OK => {
@@ -2511,6 +2519,7 @@ where
                                             &mut active,
                                             &control_send,
                                             &desktop_send,
+                                            "MALFORMED_FRAME",
                                             "malformed KEYFRAME_REQ; session terminated",
                                         )
                                         .await;
@@ -2555,6 +2564,7 @@ where
                                             &mut active,
                                             &control_send,
                                             &desktop_send,
+                                            "MALFORMED_FRAME",
                                             "malformed SELECT_DISPLAY; session terminated",
                                         )
                                         .await;
@@ -2597,6 +2607,7 @@ where
                                             &mut active,
                                             &control_send,
                                             &desktop_send,
+                                            "MALFORMED_FRAME",
                                             "malformed AUDIO_START_REQ; session terminated",
                                         )
                                         .await;
@@ -2615,6 +2626,7 @@ where
                                         &mut active,
                                         &control_send,
                                         &desktop_send,
+                                        "MALFORMED_FRAME",
                                         "malformed AUDIO_STOP_REQ; session terminated",
                                     )
                                     .await;
@@ -2628,6 +2640,7 @@ where
                                     &mut active,
                                     &control_send,
                                     &desktop_send,
+                                    "MALFORMED_FRAME",
                                     &format!(
                                         "unexpected desktop message type {kind}; session terminated"
                                     ),
@@ -2636,13 +2649,18 @@ where
                                 pending_file.clear();
                                 pending_audio = None;
                             }
-                            Err(_) => {
+                            Err(e) => {
                                 end_session_protocol_violation(
                                     agent,
                                     &mut active,
                                     &control_send,
                                     &desktop_send,
-                                    "malformed desktop frame; session terminated",
+                                    e.protocol_code(),
+                                    if e.protocol_code() == "INCOMPATIBLE_VERSION" {
+                                        "incompatible QFCT version; session terminated"
+                                    } else {
+                                        "malformed desktop frame; session terminated"
+                                    },
                                 )
                                 .await;
                                 pending_file.clear();
@@ -2662,13 +2680,14 @@ where
             incoming = input_recv.recv() => {
                 match incoming {
                     Ok(Some(message)) => {
-                        if handle_input_message(agent, active.as_ref(), &input_send, &message, started.elapsed().as_millis() as u64).await {
+                        if let Some(code) = handle_input_message(agent, active.as_ref(), &input_send, &message, started.elapsed().as_millis() as u64).await {
                             // B-04 terminal protocol violation.
                             end_session_protocol_violation(
                                 agent,
                                 &mut active,
                                 &control_send,
                                 &input_send,
+                                code,
                                 "malformed or unexpected input-channel frame; session terminated",
                             )
                             .await;
@@ -2690,13 +2709,14 @@ where
                     Ok(Some(message)) => {
                         poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
                         if active.as_ref().is_some_and(|s| s.authorized) {
-                            if handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await {
+                            if let Some(code) = handle_file_message(agent, &mut active, &file_send, &message, started.elapsed().as_millis() as u64).await {
                                 // B-04 terminal protocol violation.
                                 end_session_protocol_violation(
                                     agent,
                                     &mut active,
                                     &control_send,
                                     &file_send,
+                                    code,
                                     "malformed or unexpected file-channel frame; session terminated",
                                 )
                                 .await;
@@ -2992,7 +3012,8 @@ where
     send_qfct(control_send, w.finish()).await?;
 
     let message = recv_control(control_recv).await?;
-    let (kind, mut reader) = Reader::new(&message.payload).map_err(transport_err)?;
+    let (kind, mut reader) = Reader::new(&message.payload)
+        .map_err(|e| AgentError::Transport(format!("{}: {}", e.protocol_code(), e.detail)))?;
     if kind == msg::ERROR {
         let (code, detail, _) =
             qfcore_session::wire::read_error(&mut reader).map_err(transport_err)?;
@@ -3026,7 +3047,8 @@ where
     send_qfct(control_send, w.finish()).await?;
 
     let message = recv_control(control_recv).await?;
-    let (kind, mut reader) = Reader::new(&message.payload).map_err(transport_err)?;
+    let (kind, mut reader) = Reader::new(&message.payload)
+        .map_err(|e| AgentError::Transport(format!("{}: {}", e.protocol_code(), e.detail)))?;
     if kind == msg::ERROR {
         let (code, detail, _) =
             qfcore_session::wire::read_error(&mut reader).map_err(transport_err)?;
@@ -3155,9 +3177,41 @@ where
         w.fixed(&session_id);
         w.bool(accepted);
         w.displays(displays);
-        w.str(detail);
+        // B3-02: offer-response detail is wire detail too —
+        // sanitize (redact secrets, wholesale-redact paths)
+        // exactly like ERROR/receipt details.
+        w.str(&qfcore_protocol::contract::sanitize_wire_error_detail(
+            detail,
+        ));
         w.finish()
     };
+
+    // B3-05: an offer granting nothing, or granting the same
+    // capability twice, is refused outright (both the recovery
+    // and the fresh-session path): an empty grant would open a
+    // session that can do nothing yet holds the agent busy, and
+    // duplicates make the granted set ambiguous. The agent stays
+    // available for a well-formed offer.
+    if granted.is_empty() {
+        let _ = send_qfct(
+            control_send,
+            reply(false, &[], "granted capabilities empty"),
+        )
+        .await;
+        return false;
+    }
+    if granted
+        .iter()
+        .enumerate()
+        .any(|(i, cap)| granted[..i].contains(cap))
+    {
+        let _ = send_qfct(
+            control_send,
+            reply(false, &[], "duplicate granted capability"),
+        )
+        .await;
+        return false;
+    }
 
     // Recovery offer (P0-11): same session_id, generation exactly
     // one above the retained transport-lost session, same
@@ -3176,7 +3230,7 @@ where
             return false;
         }
         if let Err(e) = agent.on_recovered(generation, lock_required, lease_ms, now_ms) {
-            let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
+            let _ = send_qfct(control_send, reply(false, &[], e.wire_detail())).await;
             return false;
         }
         let displays = match agent.displays() {
@@ -3247,7 +3301,7 @@ where
         return false;
     }
     if let Err(e) = agent.accept_session(session_id, generation, lock_required, lease_ms, now_ms) {
-        let _ = send_qfct(control_send, reply(false, &[], &e.to_string())).await;
+        let _ = send_qfct(control_send, reply(false, &[], e.wire_detail())).await;
         return false;
     }
     let displays = match agent.displays() {
@@ -3474,6 +3528,7 @@ async fn end_session_protocol_violation<C, I, E, S, P, B>(
     active: &mut Option<ActiveSession>,
     control_send: &ChannelSender,
     channel_send: &ChannelSender,
+    code: &str,
     detail: &str,
 ) where
     C: CaptureBackend,
@@ -3486,7 +3541,7 @@ async fn end_session_protocol_violation<C, I, E, S, P, B>(
     send_error(
         channel_send,
         active.as_ref().map(|s| (s.session_id, Some(s.generation))),
-        "MALFORMED_FRAME",
+        code,
         detail,
     )
     .await;
@@ -3528,16 +3583,18 @@ async fn end_active<C, I, E, S, P, B>(
     }
 }
 
-/// Returns true on a terminal protocol violation (B-04: unknown
-/// type or a header too malformed to receipt); malformed bodies
-/// with a parseable generation+seq still get a rejected receipt.
+/// Returns `Some(code)` on a terminal protocol violation (B-04:
+/// unknown type or a header too malformed to receipt; B3-03: the
+/// code follows the wire error kind, so a version mismatch is
+/// `INCOMPATIBLE_VERSION`); malformed bodies with a parseable
+/// generation+seq still get a rejected receipt and return `None`.
 async fn handle_input_message<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: Option<&ActiveSession>,
     input_send: &ChannelSender,
     message: &Message,
     now_ms: u64,
-) -> bool
+) -> Option<&'static str>
 where
     C: CaptureBackend,
     I: InputBackend,
@@ -3546,17 +3603,18 @@ where
     P: PathPolicy,
     B: ClipboardBackend,
 {
-    let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
-        return true;
+    let (kind, mut reader) = match Reader::new(&message.payload) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(e.protocol_code()),
     };
     if !matches!(kind, msg::INPUT_EVENT | msg::RELEASE_ALL) {
-        return true;
+        return Some("MALFORMED_FRAME");
     }
     // P1-09: every sequenced input gets exactly one effect
     // receipt. Generation+seq parse first so even a malformed
     // body or a missing session is answered, never silence.
     let (Ok(generation), Ok(input_seq)) = (reader.u64(), reader.u64()) else {
-        return true;
+        return Some("MALFORMED_FRAME");
     };
     let receipt = |executed: bool, code: &str, detail: &str| {
         if executed {
@@ -3572,7 +3630,7 @@ where
             receipt(false, "SESSION_EXPIRED", "no active session"),
         )
         .await;
-        return false;
+        return None;
     }
     // Generation rides the wire (P0-11): stale-generation input
     // is rejected by the gate, never re-stamped as current.
@@ -3584,7 +3642,7 @@ where
                     receipt(false, "MALFORMED_FRAME", "bad input event"),
                 )
                 .await;
-                return false;
+                return None;
             };
             let mut display = None;
             let event = match event_kind {
@@ -3595,7 +3653,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
@@ -3604,7 +3662,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     InputEvent::MouseMove { x, y }
                 }
@@ -3615,7 +3673,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
@@ -3624,7 +3682,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     let Ok(button) = reader.u8() else {
                         let _ = send_qfct(
@@ -3632,7 +3690,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     let Ok(down) = reader.bool() else {
                         let _ = send_qfct(
@@ -3640,7 +3698,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     let button = match button {
                         0 => MouseButton::Left,
@@ -3654,7 +3712,7 @@ where
                                 receipt(false, "MALFORMED_FRAME", "bad input event"),
                             )
                             .await;
-                            return false;
+                            return None;
                         }
                     };
                     InputEvent::MouseButton { x, y, button, down }
@@ -3666,7 +3724,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     display = Some(DisplayId(d));
                     let (Ok(x), Ok(y)) = (reader.i32(), reader.i32()) else {
@@ -3675,7 +3733,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     let (Ok(dx), Ok(dy)) = (reader.i32(), reader.i32()) else {
                         let _ = send_qfct(
@@ -3683,7 +3741,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     InputEvent::Wheel { x, y, dx, dy }
                 }
@@ -3694,7 +3752,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     let Ok(down) = reader.bool() else {
                         let _ = send_qfct(
@@ -3702,7 +3760,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     let Ok(code) = u16::try_from(code) else {
                         let _ = send_qfct(
@@ -3710,7 +3768,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     InputEvent::Key {
                         key: KeyCode(code),
@@ -3724,7 +3782,7 @@ where
                             receipt(false, "MALFORMED_FRAME", "bad input event"),
                         )
                         .await;
-                        return false;
+                        return None;
                     };
                     InputEvent::Text { text }
                 }
@@ -3734,7 +3792,7 @@ where
                         receipt(false, "MALFORMED_FRAME", "bad input event"),
                     )
                     .await;
-                    return false;
+                    return None;
                 }
             };
             SequencedInput {
@@ -3765,26 +3823,27 @@ where
             receipt(false, "MALFORMED_FRAME", "trailing bytes in input frame"),
         )
         .await;
-        return false;
+        return None;
     }
     let bytes = match agent.handle_input(event, now_ms) {
         Ok(()) => receipt(true, "", ""),
-        Err(e) => receipt(false, e.protocol_code(), &e.to_string()),
+        Err(e) => receipt(false, e.protocol_code(), e.wire_detail()),
     };
     let _ = send_qfct(input_send, bytes).await;
-    false
+    None
 }
 
-/// Returns true on a terminal protocol violation (B-04: unknown
-/// type or truncated/malformed frame fields); semantic refusals
-/// are answered with an ERROR frame and return false.
+/// Returns `Some(code)` on a terminal protocol violation (B-04:
+/// unknown type or truncated/malformed frame fields; B3-03: the
+/// code follows the wire error kind); semantic refusals are
+/// answered with an ERROR frame and return `None`.
 async fn handle_file_message<C, I, E, S, P, B>(
     agent: &mut Agent<C, I, E, S, P, B>,
     active: &mut Option<ActiveSession>,
     file_send: &ChannelSender,
     message: &Message,
     now_ms: u64,
-) -> bool
+) -> Option<&'static str>
 where
     C: CaptureBackend,
     I: InputBackend,
@@ -3798,19 +3857,20 @@ where
     // Never wait for authorization here: this runs on the runner
     // loop that forwards handshake frames, so waiting would
     // deadlock the handshake it waits for.
-    let Some(session_state) = active.as_mut() else {
-        return false;
-    };
+    let session_state = active.as_mut()?;
     let generation = session_state.generation;
     let session_id = session_state.session_id;
-    let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
-        return true;
+    let (kind, mut reader) = match Reader::new(&message.payload) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(e.protocol_code()),
     };
     match kind {
         msg::FILE_LIST_REQ => {
-            let Ok(path) = reader.str() else { return true };
+            let Ok(path) = reader.str() else {
+                return Some("MALFORMED_FRAME");
+            };
             if reader.finish().is_err() {
-                return true;
+                return Some("MALFORMED_FRAME");
             }
             match agent.handle_file(FileRequest::ListDir { path }, now_ms) {
                 Ok(FileResponse::Listing(entries)) => {
@@ -3842,20 +3902,22 @@ where
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await
                 }
             }
         }
         msg::FILE_GET_REQ => {
-            let Ok(path) = reader.str() else { return true };
+            let Ok(path) = reader.str() else {
+                return Some("MALFORMED_FRAME");
+            };
             let (Ok(resume_manifest), Ok(resume_bitmap)) = (reader.opt_bytes(), reader.opt_bytes())
             else {
-                return true;
+                return Some("MALFORMED_FRAME");
             };
             if reader.finish().is_err() {
-                return true;
+                return Some("MALFORMED_FRAME");
             }
             let manifest = match agent.handle_file(FileRequest::Download { path }, now_ms) {
                 Ok(FileResponse::DownloadManifest(manifest)) => manifest,
@@ -3867,17 +3929,17 @@ where
                         "unexpected response",
                     )
                     .await;
-                    return false;
+                    return None;
                 }
                 Err(e) => {
                     send_error(
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await;
-                    return false;
+                    return None;
                 }
             };
             // Resume (P0-17): a presented manifest+bitmap is a
@@ -3899,7 +3961,7 @@ where
                                 )
                                 .await;
                                 agent.files_mut().finish_download(manifest.transfer_id);
-                                return false;
+                                return None;
                             }
                         };
                     let bitmap = match qfcore_protocol::file_transfer::ConfirmedBitmap::decode(
@@ -3915,7 +3977,7 @@ where
                             )
                             .await;
                             agent.files_mut().finish_download(manifest.transfer_id);
-                            return false;
+                            return None;
                         }
                     };
                     match validate_download_resume(&presented, &bitmap, &manifest) {
@@ -3925,11 +3987,11 @@ where
                                 file_send,
                                 Some((session_id, Some(generation))),
                                 e.protocol_code(),
-                                &e.to_string(),
+                                e.wire_detail(),
                             )
                             .await;
                             agent.files_mut().finish_download(manifest.transfer_id);
-                            return false;
+                            return None;
                         }
                     }
                 }
@@ -3943,14 +4005,14 @@ where
                     )
                     .await;
                     agent.files_mut().finish_download(manifest.transfer_id);
-                    return false;
+                    return None;
                 }
             }
             let download_started = std::time::Instant::now();
             let mut w = Writer::new(msg::FILE_MANIFEST);
             w.bytes(&manifest.encode());
             if send_qfct(file_send, w.finish()).await.is_err() {
-                return false;
+                return None;
             }
             for index in 0..manifest.chunk_count() {
                 if confirmed[index as usize] {
@@ -3970,11 +4032,11 @@ where
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await;
                     agent.files_mut().finish_download(manifest.transfer_id);
-                    return false;
+                    return None;
                 }
                 match agent
                     .files_mut()
@@ -3997,7 +4059,7 @@ where
                             Ok(Ok(())) => {}
                             _ => {
                                 agent.files_mut().finish_download(manifest.transfer_id);
-                                return false;
+                                return None;
                             }
                         }
                         tokio::task::yield_now().await;
@@ -4007,10 +4069,10 @@ where
                             file_send,
                             Some((session_id, Some(generation))),
                             e.protocol_code(),
-                            &e.to_string(),
+                            e.wire_detail(),
                         )
                         .await;
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -4018,12 +4080,14 @@ where
             let _ = send_qfct(file_send, Writer::new(msg::FILE_DONE).finish()).await;
         }
         msg::FILE_PUT_REQ => {
-            let Ok(path) = reader.str() else { return true };
+            let Ok(path) = reader.str() else {
+                return Some("MALFORMED_FRAME");
+            };
             let Ok(manifest_bytes) = reader.bytes() else {
-                return true;
+                return Some("MALFORMED_FRAME");
             };
             if reader.finish().is_err() {
-                return true;
+                return Some("MALFORMED_FRAME");
             }
             let manifest = match qfcore_protocol::file_transfer::Manifest::decode(&manifest_bytes) {
                 Ok(manifest) => manifest,
@@ -4035,7 +4099,7 @@ where
                         &e.to_string(),
                     )
                     .await;
-                    return false;
+                    return None;
                 }
             };
             let transfer_id = manifest.transfer_id;
@@ -4057,7 +4121,7 @@ where
                             let mut w = Writer::new(msg::FILE_BITMAP);
                             w.bytes(&bitmap.encode());
                             if send_qfct(file_send, w.finish()).await.is_err() {
-                                return false;
+                                return None;
                             }
                             if complete {
                                 // Resume of a fully confirmed upload:
@@ -4071,7 +4135,7 @@ where
                                 file_send,
                                 Some((session_id, Some(generation))),
                                 e.protocol_code(),
-                                &e.to_string(),
+                                e.wire_detail(),
                             )
                             .await
                         }
@@ -4091,7 +4155,7 @@ where
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await
                 }
@@ -4099,10 +4163,10 @@ where
         }
         msg::FILE_CHUNK => {
             let Ok(frame) = reader.bytes() else {
-                return true;
+                return Some("MALFORMED_FRAME");
             };
             if reader.finish().is_err() {
-                return true;
+                return Some("MALFORMED_FRAME");
             }
             let Some((chunk_generation, index, data)) =
                 qfcore_protocol::resume::decode_chunk_frame(&frame)
@@ -4114,7 +4178,7 @@ where
                     "bad chunk frame",
                 )
                 .await;
-                return false;
+                return None;
             };
             if chunk_generation != generation {
                 // A chunk from a generation transport loss ended
@@ -4132,7 +4196,7 @@ where
                     )
                     .await;
                 }
-                return false;
+                return None;
             }
             let Some(upload) = session_state.upload.as_ref() else {
                 send_error(
@@ -4142,7 +4206,7 @@ where
                     "no upload in progress",
                 )
                 .await;
-                return false;
+                return None;
             };
             let transfer_id = upload.transfer_id;
             match agent.handle_file(
@@ -4176,7 +4240,7 @@ where
                                         file_send,
                                         Some((session_id, Some(generation))),
                                         e.protocol_code(),
-                                        &e.to_string(),
+                                        e.wire_detail(),
                                     )
                                     .await;
                                 }
@@ -4198,7 +4262,7 @@ where
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await
                 }
@@ -4213,9 +4277,11 @@ where
             // Parse before authorization (A-21): a malformed frame
             // is a terminal protocol violation on every channel,
             // not masked as UNAUTHORIZED by an early gate check.
-            let Ok(format) = reader.u8() else { return true };
+            let Ok(format) = reader.u8() else {
+                return Some("MALFORMED_FRAME");
+            };
             if reader.finish().is_err() {
-                return true;
+                return Some("MALFORMED_FRAME");
             }
             match agent.clipboard_read_format(format, generation, now_ms) {
                 Ok(data) => {
@@ -4229,19 +4295,21 @@ where
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await
                 }
             }
         }
         msg::CLIPBOARD_SET_REQ => {
-            let Ok(format) = reader.u8() else { return true };
+            let Ok(format) = reader.u8() else {
+                return Some("MALFORMED_FRAME");
+            };
             let Ok(data) = reader.bytes() else {
-                return true;
+                return Some("MALFORMED_FRAME");
             };
             if reader.finish().is_err() {
-                return true;
+                return Some("MALFORMED_FRAME");
             }
             match agent.clipboard_write_format(format, &data, generation, now_ms) {
                 Ok(()) => {
@@ -4252,15 +4320,15 @@ where
                         file_send,
                         Some((session_id, Some(generation))),
                         e.protocol_code(),
-                        &e.to_string(),
+                        e.wire_detail(),
                     )
                     .await
                 }
             }
         }
-        _ => return true,
+        _ => return Some("MALFORMED_FRAME"),
     }
-    false
+    None
 }
 
 async fn finish_upload<C, I, E, S, P, B>(
@@ -4302,7 +4370,7 @@ async fn finish_upload<C, I, E, S, P, B>(
                 file_send,
                 Some((session_state.session_id, Some(session_state.generation))),
                 e.protocol_code(),
-                &e.to_string(),
+                e.wire_detail(),
             )
             .await
         }

@@ -780,21 +780,26 @@ pub const fn is_known_type(kind: u8) -> bool {
 /// Validate tag/type consistency (D-01..D-03): QFCT payloads must
 /// ride under tag == type; reserved type 8 and unknown types are
 /// terminal; non-QFCT payloads only under reserved tags 100/101.
-pub fn validate_tag_payload(tag: u16, payload: &[u8]) -> Result<(), &'static str> {
+///
+/// On failure returns `(code, detail)` where `code` is the
+/// PROTOCOL-v1 §8 wire code (spider audit B3-03): a version
+/// mismatch is `INCOMPATIBLE_VERSION`, never collapsed into
+/// `MALFORMED_FRAME` by the caller.
+pub fn validate_tag_payload(tag: u16, payload: &[u8]) -> Result<(), (&'static str, &'static str)> {
     let is_qfct = payload.len() >= 6 && &payload[0..4] == MAGIC;
     if is_qfct {
         if payload[4] != VERSION {
-            return Err("incompatible QFCT version");
+            return Err(("INCOMPATIBLE_VERSION", "incompatible QFCT version"));
         }
         let kind = payload[5];
         if kind == msg::CHANNEL_HELLO {
-            return Err("reserved CHANNEL_HELLO type");
+            return Err(("MALFORMED_FRAME", "reserved CHANNEL_HELLO type"));
         }
         if !is_known_type(kind) {
-            return Err("unknown QFCT message type");
+            return Err(("MALFORMED_FRAME", "unknown QFCT message type"));
         }
         if tag != u16::from(kind) {
-            return Err("session tag does not equal QFCT type");
+            return Err(("MALFORMED_FRAME", "session tag does not equal QFCT type"));
         }
         return Ok(());
     }
@@ -803,7 +808,7 @@ pub fn validate_tag_payload(tag: u16, payload: &[u8]) -> Result<(), &'static str
     if tag >= TAG_HANDSHAKE_FRAME {
         return Ok(());
     }
-    Err("non-QFCT payload under QFCT type tag")
+    Err(("MALFORMED_FRAME", "non-QFCT payload under QFCT type tag"))
 }
 
 impl<'a> Reader<'a> {
@@ -1528,6 +1533,22 @@ mod tests {
         assert!(validate_tag_payload(TAG_HANDSHAKE_FRAME, b"envelope").is_ok());
         assert!(validate_tag_payload(9, b"raw").is_err());
         assert!(validate_tag_payload(200, b"helper").is_ok());
+        // B3-03: version mismatch returns INCOMPATIBLE_VERSION,
+        // other tag violations MALFORMED_FRAME.
+        let mut v2 = Writer::new(msg::HEARTBEAT).finish();
+        v2[4] = VERSION + 1;
+        assert_eq!(
+            validate_tag_payload(u16::from(msg::HEARTBEAT), &v2)
+                .expect_err("version")
+                .0,
+            "INCOMPATIBLE_VERSION"
+        );
+        assert_eq!(
+            validate_tag_payload(u16::from(msg::ERROR), &bytes)
+                .expect_err("tag mismatch")
+                .0,
+            "MALFORMED_FRAME"
+        );
         let reserved = Writer::new(msg::CHANNEL_HELLO).finish();
         assert!(validate_tag_payload(8, &reserved).is_err());
         assert!(Reader::new(&reserved).is_err());

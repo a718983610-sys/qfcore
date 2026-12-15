@@ -643,39 +643,30 @@ pub fn contain_wire_error_code(code: &str) -> &str {
 }
 
 /// Bound and redact an error `detail` before it goes on the wire
-/// (spider audit B-11). Local error strings routinely embed file
-/// paths, OS messages and identifiers; the peer only needs the code
-/// plus a short human hint. Details containing path separators are
-/// replaced wholesale (a path cannot be partially redacted safely),
-/// control characters are flattened, and the result is capped.
+/// (spider audit B-11, B3-02). Local error strings routinely embed
+/// secrets, file paths, OS messages and identifiers; the peer only
+/// needs the code plus a short human hint. Secrets are redacted
+/// first ([`crate::diag::redact_secrets`]: `token=...` in any
+/// query position, Basic/Digest/JWT/userinfo, space-separated
+/// values), then the result is checked for paths — a detail that
+/// still mentions a path (absolute, drive, UNC, backslash, home,
+/// or a relative path of >=2 segments) is replaced wholesale,
+/// because a path cannot be partially redacted safely. Redacting
+/// first keeps a merely secret-bearing detail readable instead of
+/// wholesale-redacting it for a slash inside the secret value.
+/// Control characters are flattened and the result is capped.
 pub fn sanitize_wire_error_detail(detail: &str) -> String {
     const MAX_DETAIL_CHARS: usize = 256;
-    // Path-like token: absolute, home/relative-dot, drive, UNC or
-    // backslash form, or a slash token whose last segment looks
-    // like a file name. Plain "a/b" prose (cancelled/revoked)
-    // is not a path and stays readable.
-    let path_like = detail.contains('\\')
-        || detail.split_whitespace().any(|token| {
-            let token = token.trim_matches(|c: char| "(),:;[]{}".contains(c));
-            token.starts_with('/')
-                || token.starts_with("~/")
-                || token.starts_with("../")
-                || token.starts_with("./")
-                || (token.len() > 2 && token.as_bytes()[1] == b':' && token.as_bytes()[2] == b'/')
-                || token
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|last| token.contains('/') && last.contains('.'))
-        });
-    if path_like {
+    let redacted = crate::diag::redact_secrets(detail);
+    if crate::diag::contains_path(&redacted) {
         return "detail redacted".to_string();
     }
-    let mut out: String = detail
+    let mut out: String = redacted
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(MAX_DETAIL_CHARS)
         .collect();
-    if detail.chars().count() > MAX_DETAIL_CHARS {
+    if redacted.chars().count() > MAX_DETAIL_CHARS {
         out.push_str("...");
     }
     out

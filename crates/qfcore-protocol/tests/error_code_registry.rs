@@ -72,6 +72,48 @@ fn detail_sanitization_redacts_paths_and_bounds_length() {
         "transfer terminated (cancelled/revoked/session ended)"
     );
     assert_eq!(sanitize_wire_error_detail("a\nb\tc"), "a b c");
+    // B3-02: secrets are redacted first, so a secret-bearing
+    // detail stays readable (not wholesale-redacted for a slash
+    // inside the secret value) and never leaks the secret.
+    for (input, leaked) in [
+        ("auth failed token=abc123secret", "abc123secret"),
+        ("auth failed token=abc/def.txt", "abc/def"),
+        ("cb?x=1&token=abc123secret", "abc123secret"),
+        ("password hunter2secret", "hunter2secret"),
+        ("otp=123456", "123456"),
+        (
+            "Authorization: Basic dXNlcjpodW50ZXIyc2VjcmV0",
+            "dXNlcjpodW50ZXIyc2VjcmV0",
+        ),
+        (
+            "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        ),
+        (
+            "connect https://alice:hunter2secret@example.com/cb",
+            "hunter2secret",
+        ),
+    ] {
+        let out = sanitize_wire_error_detail(input);
+        assert!(!out.contains(leaked), "{input} -> {out}");
+        assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        assert_ne!(out, "detail redacted", "{input} wholesale-redacted");
+    }
+    // B3-02: relative paths of >=2 segments are wholesale-redacted
+    // even without a file extension or leading slash.
+    for input in [
+        "open config/credentials failed",
+        "open relative/path/to/file failed",
+        "open secrets/prod/key failed",
+        "open config\\secret failed",
+        "open ~/secrets/prod failed",
+    ] {
+        assert_eq!(
+            sanitize_wire_error_detail(input),
+            "detail redacted",
+            "{input}"
+        );
+    }
     let long = "x".repeat(1000);
     let out = sanitize_wire_error_detail(&long);
     assert!(
