@@ -42,6 +42,49 @@ const HARDWARE_ENCODERS: &[&str] = &[
 
 const PROBE_EDGE: u32 = 32;
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Hard cap on buffered live-encoder stdout (C1-2): one maximum
+/// encoded frame. A runaway or hostile ffmpeg that emits more
+/// than this without the reader draining an access unit is
+/// stopped and the encode fails — the buffer never grows past
+/// the cap. Same number as the wire encoded-frame ceiling.
+pub(crate) const H264_STDOUT_CAP_BYTES: usize = qfcore_protocol::budget::MAX_DESKTOP_ENCODED_BYTES;
+/// Bitrate deadband (C1-5): a target within +/-10% of the
+/// running bitrate does not restart ffmpeg. The media pipeline
+/// re-applies its AIMD target every frame (+5% probes), so
+/// without this every frame restarted the encoder.
+const BITRATE_DEADBAND_DIVISOR: u64 = 10;
+/// Minimum interval between bitrate-driven restarts (C1-5).
+/// A larger change arriving sooner is held as pending and
+/// applied once the interval elapses (or piggybacked on a
+/// restart happening anyway), never dropped silently.
+const BITRATE_MIN_RESTART_INTERVAL: Duration = Duration::from_secs(2);
+
+/// True when `target` is more than +/-10% away from `current`
+/// (exactly +/-10% is inside the deadband).
+fn bitrate_outside_deadband(current: u32, target: u32) -> bool {
+    let diff = u64::from(current.abs_diff(target));
+    diff * BITRATE_DEADBAND_DIVISOR > u64::from(current.max(1))
+}
+
+/// Append `chunk` to `buf` under a hard cap (C1-2). Returns
+/// false — appending nothing — when the chunk would exceed
+/// `cap`; the caller then fails the encode and kills ffmpeg.
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    if buf.len().saturating_add(chunk.len()) > cap {
+        return false;
+    }
+    buf.extend_from_slice(chunk);
+    true
+}
+
+/// Buffered live-encoder stdout plus its overflow latch.
+#[derive(Default)]
+struct StdoutBuffer {
+    bytes: Vec<u8>,
+    /// Set when output exceeded [`H264_STDOUT_CAP_BYTES`]; the
+    /// reader thread stops and `write_and_read` fails + kills.
+    overflowed: bool,
+}
 
 struct ProbeCache {
     hardware: Result<&'static str, String>,
@@ -406,7 +449,7 @@ fn sanitize(bytes: &[u8]) -> String {
 struct Live {
     child: Child,
     stdin: ChildStdin,
-    output: Arc<(Mutex<Vec<u8>>, Condvar)>,
+    output: Arc<(Mutex<StdoutBuffer>, Condvar)>,
     stderr: Arc<Mutex<Vec<u8>>>,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
@@ -429,7 +472,14 @@ impl Drop for Live {
 /// encoder ids; anything else is refused before a process starts.
 pub(crate) struct FfmpegH264Encoder {
     name: &'static str,
+    /// Bitrate the live (or next) ffmpeg process runs at.
     bitrate_bps: u32,
+    /// Out-of-deadband target held by the C1-5 minimum restart
+    /// interval; applied when due, never silently dropped.
+    pending_bitrate_bps: Option<u32>,
+    /// When a bitrate change last restarted (or piggybacked on
+    /// a restart of) the encoder.
+    last_bitrate_restart: Option<Instant>,
     live: Option<Live>,
     dims: Option<(u32, u32)>,
     restart_before_next: bool,
@@ -448,6 +498,8 @@ impl FfmpegH264Encoder {
         Ok(Self {
             name,
             bitrate_bps: DEFAULT_H264_BITRATE_BPS,
+            pending_bitrate_bps: None,
+            last_bitrate_restart: None,
             live: None,
             dims: None,
             restart_before_next: false,
@@ -465,11 +517,40 @@ impl FfmpegH264Encoder {
     }
 
     fn retune_bitrate(&mut self, bps: u32) {
+        self.retune_bitrate_at(bps, Instant::now());
+    }
+
+    fn retune_bitrate_at(&mut self, bps: u32, now: Instant) {
         let bps = bps.max(1);
-        if self.bitrate_bps != bps {
-            self.bitrate_bps = bps;
-            self.restart_before_next = true;
+        // C1-5 deadband: within +/-10% of the running bitrate
+        // is not worth an ffmpeg restart (the pipeline calls
+        // this every frame). Returning inside the band also
+        // cancels any held pending change.
+        if !bitrate_outside_deadband(self.bitrate_bps, bps) {
+            self.pending_bitrate_bps = None;
+            return;
         }
+        if self.bitrate_restart_due(now) {
+            self.apply_bitrate(bps, now);
+        } else {
+            // Too soon since the last bitrate restart: hold the
+            // newest target; `encode` applies it when due.
+            self.pending_bitrate_bps = Some(bps);
+        }
+    }
+
+    fn bitrate_restart_due(&self, now: Instant) -> bool {
+        match self.last_bitrate_restart {
+            None => true,
+            Some(last) => now.duration_since(last) >= BITRATE_MIN_RESTART_INTERVAL,
+        }
+    }
+
+    fn apply_bitrate(&mut self, bps: u32, now: Instant) {
+        self.bitrate_bps = bps;
+        self.pending_bitrate_bps = None;
+        self.restart_before_next = true;
+        self.last_bitrate_restart = Some(now);
     }
 
     pub(crate) fn encode(
@@ -502,10 +583,20 @@ impl FfmpegH264Encoder {
         }
         let force_keyframe = force_keyframe || self.force_idr;
         self.force_idr = false;
-        let restart = force_keyframe
+        let mut restart = force_keyframe
             || self.restart_before_next
             || self.live.is_none()
             || self.dims != Some((width, height));
+        // C1-5: a held bitrate change applies when its minimum
+        // restart interval has elapsed, or piggybacks free on a
+        // restart happening anyway (keyframe/dims/first frame).
+        if let Some(pending) = self.pending_bitrate_bps {
+            let now = Instant::now();
+            if restart || self.bitrate_restart_due(now) {
+                self.apply_bitrate(pending, now);
+                restart = true;
+            }
+        }
         if restart {
             self.stop();
             self.start(width, height)?;
@@ -571,7 +662,7 @@ impl FfmpegH264Encoder {
                 ));
             }
         };
-        let output = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let output = Arc::new((Mutex::new(StdoutBuffer::default()), Condvar::new()));
         let output_reader = Arc::clone(&output);
         let stdout_thread = thread::spawn(move || {
             let mut stdout = stdout;
@@ -582,7 +673,18 @@ impl FfmpegH264Encoder {
                     Ok(n) => {
                         let (lock, cv) = &*output_reader;
                         let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-                        guard.extend_from_slice(&buf[..n]);
+                        // C1-2 hard cap: never buffer past one
+                        // maximum encoded frame. On overflow,
+                        // latch the flag, wake the reader, and
+                        // stop draining — write_and_read fails
+                        // the encode and kills the process.
+                        if !append_capped(&mut guard.bytes, &buf[..n], H264_STDOUT_CAP_BYTES) {
+                            guard.overflowed = true;
+                            guard.bytes.clear();
+                            guard.bytes.shrink_to_fit();
+                            cv.notify_all();
+                            break;
+                        }
                         cv.notify_all();
                     }
                 }
@@ -628,7 +730,7 @@ impl FfmpegH264Encoder {
             })?;
             let unread = {
                 let guard = live.output.0.lock().unwrap_or_else(|err| err.into_inner());
-                !guard.is_empty()
+                guard.overflowed || !guard.bytes.is_empty()
             };
             if unread {
                 return Err(encode_error(
@@ -652,6 +754,21 @@ impl FfmpegH264Encoder {
         };
         let deadline = Instant::now() + ENCODE_TIMEOUT;
         loop {
+            // C1-2: stdout overflow fails the encode and kills
+            // ffmpeg (stop drops Live, which kills + waits).
+            let overflowed = {
+                let guard = output.0.lock().unwrap_or_else(|err| err.into_inner());
+                guard.overflowed
+            };
+            if overflowed {
+                self.stop();
+                return Err(encode_error(
+                    EncodeErrorCode::EncodeFailed,
+                    format!(
+                        "H.264 encoder stdout exceeded the {H264_STDOUT_CAP_BYTES}-byte cap;                          encoder process killed"
+                    ),
+                ));
+            }
             if Instant::now() > deadline {
                 let detail = {
                     let guard = stderr.lock().unwrap_or_else(|err| err.into_inner());
@@ -665,7 +782,7 @@ impl FfmpegH264Encoder {
             }
             let (len, ready) = {
                 let guard = output.0.lock().unwrap_or_else(|err| err.into_inner());
-                (guard.len(), access_unit_has_vcl(&guard))
+                (guard.bytes.len(), access_unit_has_vcl(&guard.bytes))
             };
             if len > 0 && ready {
                 let (lock, cv) = &*output;
@@ -673,12 +790,16 @@ impl FfmpegH264Encoder {
                 let (guard, wait) = cv
                     .wait_timeout(guard, Duration::from_millis(40))
                     .unwrap_or_else(|err| err.into_inner());
-                let len_now = guard.len();
-                let still = access_unit_has_vcl(&guard);
+                let len_now = guard.bytes.len();
+                let still = access_unit_has_vcl(&guard.bytes);
+                let overflowed = guard.overflowed;
                 drop(guard);
+                if overflowed {
+                    continue; // handled at the top of the loop
+                }
                 if wait.timed_out() && len_now == len && still {
                     let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-                    let au = std::mem::take(&mut *guard);
+                    let au = std::mem::take(&mut guard.bytes);
                     return Ok(au);
                 }
                 continue;
@@ -745,6 +866,64 @@ mod tests {
         assert!(!access_unit_is_idr(&pframe));
         assert!(access_unit_has_vcl(&pframe));
         assert!(!access_unit_has_vcl(&[0, 0, 0, 1, 0x09, 0xf0]));
+    }
+
+    #[test]
+    fn stdout_buffer_hard_cap_c1_2() {
+        assert_eq!(H264_STDOUT_CAP_BYTES, 72 * 1024 * 1024);
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, &[1u8; 8], 16));
+        assert!(append_capped(&mut buf, &[2u8; 8], 16));
+        assert_eq!(buf.len(), 16);
+        // One byte past the cap: refused whole, buffer untouched.
+        assert!(!append_capped(&mut buf, &[3u8; 1], 16));
+        assert_eq!(buf.len(), 16);
+        assert!(!buf.contains(&3));
+        // A single chunk larger than the cap never lands.
+        let mut empty = Vec::new();
+        assert!(!append_capped(&mut empty, &[0u8; 17], 16));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn bitrate_deadband_and_min_restart_interval_c1_5() {
+        // Exactly +/-10% is inside; beyond is outside.
+        assert!(!bitrate_outside_deadband(2_000_000, 2_200_000));
+        assert!(!bitrate_outside_deadband(2_000_000, 1_800_000));
+        assert!(bitrate_outside_deadband(2_000_000, 2_200_001));
+        assert!(bitrate_outside_deadband(2_000_000, 1_799_999));
+        // The pipeline's +5% AIMD probe never restarts.
+        assert!(!bitrate_outside_deadband(2_000_000, 2_100_000));
+
+        let mut enc = FfmpegH264Encoder::new("libx264").unwrap();
+        let t0 = Instant::now();
+        // Inside deadband: no restart, no pending.
+        enc.retune_bitrate_at(2_100_000, t0);
+        assert!(!enc.restart_before_next);
+        assert_eq!(enc.pending_bitrate_bps, None);
+        assert_eq!(enc.bitrate_bps, 2_000_000);
+        // First out-of-band change applies immediately.
+        enc.retune_bitrate_at(4_000_000, t0);
+        assert!(enc.restart_before_next);
+        assert_eq!(enc.bitrate_bps, 4_000_000);
+        enc.restart_before_next = false; // simulate the restart
+                                         // Another big change 100 ms later is held, not applied.
+        enc.retune_bitrate_at(1_000_000, t0 + Duration::from_millis(100));
+        assert!(!enc.restart_before_next);
+        assert_eq!(enc.bitrate_bps, 4_000_000);
+        assert_eq!(enc.pending_bitrate_bps, Some(1_000_000));
+        assert!(!enc.bitrate_restart_due(t0 + Duration::from_millis(100)));
+        // Newest held target wins; returning inside the band
+        // of the running bitrate cancels the pending change.
+        enc.retune_bitrate_at(500_000, t0 + Duration::from_millis(200));
+        assert_eq!(enc.pending_bitrate_bps, Some(500_000));
+        enc.retune_bitrate_at(4_100_000, t0 + Duration::from_millis(300));
+        assert_eq!(enc.pending_bitrate_bps, None);
+        // After the 2 s interval an out-of-band change applies.
+        enc.retune_bitrate_at(1_000_000, t0 + Duration::from_secs(2));
+        assert!(enc.restart_before_next);
+        assert_eq!(enc.bitrate_bps, 1_000_000);
+        assert_eq!(enc.pending_bitrate_bps, None);
     }
 
     #[test]
