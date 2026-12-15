@@ -25,6 +25,8 @@ pub mod audio;
 pub mod frame_codec;
 mod h264_decode;
 pub mod product;
+#[cfg(windows)]
+mod wasapi_render;
 /// QFCT v1 wire format (defined in the session crate, shared by all
 /// three ends).
 pub use qfcore_session::wire;

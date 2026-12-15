@@ -506,6 +506,39 @@ fn scale_s16le(pcm: &mut [u8], percent: u8) {
     }
 }
 
+/// Convert interleaved s16le PCM to f32 in [-1, 1].
+///
+/// WASAPI shared mode often mixes in float. This is the pure
+/// conversion the render sink uses; it does not open a device.
+pub fn s16le_interleaved_to_f32(pcm: &[u8]) -> Result<Vec<f32>, String> {
+    if !pcm.len().is_multiple_of(2) {
+        return Err("s16le byte length is odd".to_owned());
+    }
+    let mut out = Vec::with_capacity(pcm.len() / 2);
+    for pair in pcm.chunks_exact(2) {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        out.push(sample as f32 / 32768.0);
+    }
+    Ok(out)
+}
+
+/// Play received frames on a WASAPI render endpoint.
+///
+/// On a host that is not Windows this returns an error and does
+/// not pretend a speaker played. A Linux unit test of that error
+/// is not a Windows playback pass.
+pub fn play_received_frames(frames: &[AudioFrame]) -> Result<u64, String> {
+    #[cfg(windows)]
+    {
+        crate::wasapi_render::play(frames)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = frames;
+        Err("WASAPI render sink did not open: this host has no Windows audio endpoint".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod player_tests {
     use super::*;
@@ -545,6 +578,28 @@ mod player_tests {
         assert_eq!(i16::from_le_bytes(bytes[48..50].try_into().unwrap()), 1000);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn s16le_converts_to_unit_float_without_a_device() {
+        let pcm = [0x00, 0x40]; // 16384
+        let out = s16le_interleaved_to_f32(&pcm).expect("even length");
+        assert!((out[0] - 0.5).abs() < 1e-6, "{}", out[0]);
+        let neg = (-32768i16).to_le_bytes();
+        let out = s16le_interleaved_to_f32(&neg).unwrap();
+        assert!((out[0] + 1.0).abs() < 1e-6);
+        assert!(s16le_interleaved_to_f32(&[0x01]).is_err());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn wasapi_render_sink_does_not_pretend_to_open_off_windows() {
+        let error = play_received_frames(&[]).expect_err("no speaker");
+        assert!(
+            error.contains("did not open"),
+            "must say the sink did not open, got {error}"
+        );
+    }
+
     #[test]
     fn wav_sink_rejects_format_mismatch() {
         let dir = std::env::temp_dir().join(format!("qfcore-wav2-{}", std::process::id()));
