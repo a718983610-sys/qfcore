@@ -243,8 +243,10 @@ async fn transport_loss_recovery_generation_exactly_one() {
     assert_eq!(input.key_downs(), 1);
     assert!(input.pressed_empty());
 
-    // Duplicate recovery with the consumed token (another fresh
-    // connection) must not advance the generation again.
+    // Duplicate recovery with the consumed token on another
+    // connection must not advance the generation again. The
+    // connection that recovered replays the same RECOVER_OK
+    // (consumed_recovery_token_resend_is_idempotent).
     let mut controller3 = connect(&handle).await;
     let err = controller3
         .recover_session(session_id, token)
@@ -307,6 +309,146 @@ async fn transport_loss_recovery_generation_exactly_one() {
     .expect("fresh frame");
     fresh.close().await.expect("close fresh");
 
+    agent_task.abort();
+    handle.shutdown();
+}
+
+/// Lost-ack resend of the token that just recovered this
+/// connection returns the same RECOVER_OK. Generation does not
+/// advance, the rotated token does not rotate again, and the
+/// live relay is not replaced. A different connection presenting
+/// that token is still refused, so the resend cannot open a
+/// second recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consumed_recovery_token_resend_is_idempotent() {
+    let (handle, input, agent_task, _root) = start().await;
+    let mut controller = connect(&handle).await;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(10),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open within timeout")
+    .expect("open session");
+    let session_id = session.session_id;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    )
+    .await
+    .expect("frame within timeout")
+    .expect("first frame");
+    session.send_first_frame_marker().await.expect("marker");
+    let (lost_id, token) = session.into_recovery();
+    assert_eq!(lost_id, session_id);
+    controller.close();
+    wait_until("session retained busy", || {
+        handle.active_sessions() == 1 && handle.list_devices()[0].busy
+    })
+    .await;
+
+    let mut controller2 = connect(&handle).await;
+    // Parking is async. Until the relay has parked the session the
+    // current token is still the live one and the answer is
+    // DEVICE_BUSY, which a later retry can succeed.
+    let mut recovered = None;
+    for _ in 0..250 {
+        match controller2.recover_session(session_id, token).await {
+            Ok(session) => {
+                recovered = Some(session);
+                break;
+            }
+            Err(e) if e.code() == "DEVICE_BUSY" => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("recover failed: {e}"),
+        }
+    }
+    let mut recovered = recovered.expect("recover once the session is parked");
+    assert_eq!(recovered.generation, 2);
+    let rotated = recovered.recovery_token;
+    assert_ne!(rotated, token);
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        recovered.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    )
+    .await
+    .expect("frame within timeout")
+    .expect("recovered frame");
+    assert!(frame.keyframe);
+    recovered.send_first_frame_marker().await.expect("marker");
+
+    let ack = tokio::time::timeout(
+        Duration::from_secs(10),
+        controller2.resend_recovery(session_id, token),
+    )
+    .await
+    .expect("resend within timeout")
+    .expect("idempotent resend");
+    assert_eq!(ack.session_id, session_id);
+    assert_eq!(ack.generation, 2, "resend must not advance generation");
+    assert_eq!(
+        ack.recovery_token, rotated,
+        "resend must not rotate the token"
+    );
+    assert_eq!(handle.active_sessions(), 1);
+
+    let ack2 = controller2
+        .resend_recovery(session_id, token)
+        .await
+        .expect("second resend");
+    assert_eq!(ack2.generation, 2);
+    assert_eq!(ack2.recovery_token, rotated);
+
+    // The original relay is still the one recovery: input at
+    // generation 2 lands, and nothing was applied a second time.
+    recovered
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x43,
+            down: true,
+        })
+        .await
+        .expect("input after resend");
+    wait_until("key after resend landed", || input.key_downs() == 1).await;
+    assert_eq!(handle.active_sessions(), 1);
+
+    // A different connection must not open a second recovery.
+    let mut controller3 = connect(&handle).await;
+    let err = controller3
+        .recover_session(session_id, token)
+        .await
+        .err()
+        .expect("other connection must be refused");
+    assert_eq!(err.code(), "RECOVERY_DENIED", "got {err}");
+    controller3.close();
+    let ack3 = controller2
+        .resend_recovery(session_id, token)
+        .await
+        .expect("owner resend still idempotent");
+    assert_eq!(ack3.generation, 2);
+    assert_eq!(ack3.recovery_token, rotated);
+
+    // A wrong token on the owning connection is a denial and
+    // does not tear the live recovery down.
+    let err = controller2
+        .resend_recovery(session_id, [0xab; 16])
+        .await
+        .expect_err("wrong token must be refused");
+    assert_eq!(err.code(), "RECOVERY_DENIED", "got {err}");
+    let ack4 = controller2
+        .resend_recovery(session_id, token)
+        .await
+        .expect("legitimate token still replays");
+    assert_eq!(ack4.generation, 2);
+    assert_eq!(ack4.recovery_token, rotated);
+    assert_eq!(input.key_downs(), 1);
+    assert_eq!(handle.active_sessions(), 1);
+
+    tokio::time::timeout(Duration::from_secs(10), recovered.close())
+        .await
+        .expect("close within timeout")
+        .expect("close recovered");
     agent_task.abort();
     handle.shutdown();
 }

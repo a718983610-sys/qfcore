@@ -638,6 +638,51 @@ impl Controller {
         Ok(session)
     }
 
+    /// Re-present a recovery token on this connection and read the
+    /// server's `RECOVER_OK` without a second handshake or channel
+    /// takeover.
+    ///
+    /// The server answers a repeat of the token that just recovered
+    /// this connection with the same generation and the same rotated
+    /// token. That resend does not open another recovery.
+    pub async fn resend_recovery(
+        &mut self,
+        session_id: [u8; 16],
+        recovery_token: [u8; 16],
+    ) -> Result<RecoveryAck> {
+        let mut w = Writer::new(msg::RECOVER_REQ);
+        w.fixed(&session_id);
+        w.fixed(&recovery_token);
+        send_msg(&self.control_send, w.finish()).await?;
+        let bytes = self.recv_control().await?;
+        let (kind, mut r) = Reader::new(&bytes)?;
+        expect_not_error(kind, &mut r)?;
+        if kind != msg::RECOVER_OK {
+            return Err(ControllerError::decode(format!(
+                "expected RECOVER_OK, got type {kind}"
+            )));
+        }
+        let device_id = r.str()?;
+        let got_id = r.fixed::<16>()?;
+        let generation = r.u64()?;
+        let _credential = wire::read_credential(&mut r)?;
+        let _device_public_key = r.bytes()?;
+        let _displays = r.displays()?;
+        let rotated = r.fixed::<16>()?;
+        r.finish()?;
+        if got_id != session_id {
+            return Err(ControllerError::decode(
+                "server recovered a different session",
+            ));
+        }
+        Ok(RecoveryAck {
+            device_id,
+            session_id: got_id,
+            generation,
+            recovery_token: rotated,
+        })
+    }
+
     /// Shared OPEN_OK / RECOVER_OK tail. A-16: the server has
     /// already created (or recovered) the session and marked the
     /// device busy before this runs, so EVERY failure here —
@@ -1054,6 +1099,17 @@ mod controller_receive_tests {
         controller.close();
         peer.close();
     }
+}
+
+/// Identity fields of a `RECOVER_OK` read back without attaching
+/// the session's channels. Used when the same recovery token is
+/// presented again on the connection that already recovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryAck {
+    pub device_id: String,
+    pub session_id: [u8; 16],
+    pub generation: u64,
+    pub recovery_token: [u8; 16],
 }
 
 pub struct Session {

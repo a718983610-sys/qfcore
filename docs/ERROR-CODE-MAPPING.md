@@ -169,9 +169,12 @@ OPEN_REQ/RECOVER_REQ/HEARTBEAT/OFFER_RESPONSE 终局断开连接；
 - B-08 RECOVERY_DENIED 归位：只用于恢复永久拒绝（server recover_session
   终局失败、agent Recover 授权拒绝）；旧代次帧/输入/文件块改
   SEQUENCE_VIOLATION，不再冒充永久拒绝。恢复中租约到期 LEASE_EXPIRED。
-- B-09 恢复幂等/retryable 不说谎：已消费恢复令牌重复呈现、恢复终局
-  失败一律 RECOVERY_DENIED（不可重试），不再 DEVICE_BUSY/TIMEOUT/
-  DEVICE_OFFLINE 承诺不可能成功的重试；TRANSFER_INCOMPLETE 可重试。
+- B-09 恢复幂等/retryable 不说谎：恢复终局失败一律 RECOVERY_DENIED
+  （不可重试），不再用 DEVICE_BUSY/TIMEOUT/DEVICE_OFFLINE 承诺
+  不可能成功的重试。已消费恢复令牌在完成恢复的同一连接上重发是
+  幂等成功（同一 RECOVER_OK，代次与轮换后的令牌都不再变）；其它
+  连接的重复呈现仍是 RECOVERY_DENIED，不会开出第二次恢复。
+  TRANSFER_INCOMPLETE 可重试。
 - B-10 哨兵不上线：ERROR_CODE_UNSPECIFIED 移出目录，本地失败按家族编码。
 - B-11 detail 泄漏面：上线前 `sanitize_wire_error_detail`——含路径分隔符
   整段脱敏、控制字符压平、256 字符上限；握手 ERROR 同样处理，未知码不回显。
