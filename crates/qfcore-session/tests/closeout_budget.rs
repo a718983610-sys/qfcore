@@ -6,18 +6,25 @@ use std::time::Instant;
 use qfcore_session::{Session, SessionConfig};
 
 fn vm_rss_kib() -> u64 {
-    let text = std::fs::read_to_string("/proc/self/status").expect("status");
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("0")
-                .parse()
-                .unwrap_or(0);
-        }
+    #[cfg(not(target_os = "linux"))]
+    {
+        return 0;
     }
-    0
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").expect("status");
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(0);
+            }
+        }
+        0
+    }
 }
 
 #[test]
