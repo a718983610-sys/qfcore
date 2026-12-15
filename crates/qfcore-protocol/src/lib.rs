@@ -113,6 +113,7 @@ pub mod path_policy;
 pub mod privacy;
 pub mod product;
 pub mod proto;
+pub mod provisioning;
 pub mod ratelimit;
 pub mod recovery;
 pub mod release;
