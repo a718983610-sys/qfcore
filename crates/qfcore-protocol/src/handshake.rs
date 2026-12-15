@@ -139,6 +139,7 @@
 //! the model would then check it against its own TEST-ONLY id instead
 //! of the wire id.
 
+use crate::sync::MutexExt as _;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1358,7 +1359,7 @@ impl DeviceServer {
 
     /// Record a session id as closed (never reactivatable).
     fn mark_closed(&self, session_id: [u8; 16]) {
-        let mut shared = self.shared.lock().expect("device shared state lock");
+        let mut shared = self.shared.lock_recover();
         if shared.closed_sessions.insert(session_id) {
             shared.closed_order.push_back(session_id);
             while shared.closed_order.len() > CLOSED_SESSION_TOMBSTONES_MAX {
@@ -1643,7 +1644,7 @@ impl DeviceServer {
             return Err(send_error(channel, &error));
         }
         let verified = {
-            let mut shared = self.shared.lock().expect("device shared state lock");
+            let mut shared = self.shared.lock_recover();
             verify_issued_authorization(
                 &credential.issued,
                 &self.issuer_verifying_key,

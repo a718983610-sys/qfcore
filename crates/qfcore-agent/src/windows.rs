@@ -14,6 +14,10 @@
 //! TODO(agent-windows): compile with the windows target, run the
 //! G3 closed-loop on an isolated Windows machine, fix what breaks,
 //! then remove this banner.
+//! Unsafe rationale: raw Win32/COM FFI only; every pointer is
+//! null-checked before dereference, COM refs are released via
+//! `com_release` exactly once, and buffers are sized from the
+//! API-reported lengths before any slice is formed.
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 

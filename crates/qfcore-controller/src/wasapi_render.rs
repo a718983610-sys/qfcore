@@ -6,6 +6,9 @@
 //! buffer). Nothing here was executed against a speaker. A failure
 //! to open the endpoint is returned; silence is not reported as
 //! playback.
+//! Unsafe rationale: raw WASAPI COM FFI only; pointers are
+//! null-checked, the mix-format buffer is copied with its
+//! API-reported size, and COM refs are released exactly once.
 
 #![allow(non_snake_case)]
 

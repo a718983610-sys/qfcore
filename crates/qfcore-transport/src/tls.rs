@@ -136,7 +136,7 @@ impl TestTls {
     /// TEST-ONLY marking so the certificate is recognisable as an
     /// experiment artifact even outside this code.
     pub fn generate() -> Result<Self, Error> {
-        let key = KeyPair::generate()?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         Self::from_key_pair(key)
     }
 

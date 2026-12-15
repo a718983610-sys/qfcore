@@ -179,7 +179,7 @@ impl CaAuthority {
     ) -> Result<Self, Error> {
         check_common_name(common_name)?;
         check_validity(validity_days, CaKind::Root.max_validity_days())?;
-        let key = KeyPair::generate()?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let params = ca_params(common_name, CaKind::Root, validity_days, now_unix)?;
         let certified = CertifiedIssuer::self_signed(params, key)?;
         Ok(Self::from_certified(
@@ -206,7 +206,7 @@ impl CaAuthority {
         check_common_name(common_name)?;
         check_validity(validity_days, CaKind::Intermediate.max_validity_days())?;
         check_child_within_parent(validity_days, now_unix, self.not_after_unix)?;
-        let key = KeyPair::generate()?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let params = ca_params(common_name, CaKind::Intermediate, validity_days, now_unix)?;
         let certified = CertifiedIssuer::signed_by(params, key, &self.issuer)?;
         Ok(Self::from_certified(
@@ -246,7 +246,7 @@ impl CaAuthority {
         params.use_authority_key_identifier_extension = true;
         params.serial_number = Some(random_serial()?);
         set_validity(&mut params, validity_days, now_unix)?;
-        let leaf_key = KeyPair::generate()?;
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let leaf = params.signed_by(&leaf_key, &self.issuer)?;
         Ok(IssuedCertificate {
             chain_der: vec![leaf.der().to_vec(), self.cert_der.clone()],

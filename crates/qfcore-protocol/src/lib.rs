@@ -122,6 +122,7 @@ pub mod release_signing;
 pub mod resume;
 pub mod revocation;
 pub mod signature;
+pub mod sync;
 pub mod update;
 pub mod weaknet;
 

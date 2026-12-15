@@ -13,6 +13,7 @@
 //!   been compiled or run on Windows yet (see README 未验证项).
 
 use crate::error::{AgentError, AgentResult};
+use qfcore_protocol::sync::MutexExt as _;
 
 /// Display geometry types are the protocol crate's model (single
 /// definition site; the earlier local mirror is deleted).
@@ -214,7 +215,7 @@ impl MockCaptureBackend {
     /// topology change. It does not observe a physical connector
     /// and is not physical hotplug evidence.
     pub fn set_displays(&mut self, displays: Vec<DisplayInfo>) {
-        *self.displays.lock().expect("capture lock") = displays;
+        *self.displays.lock_recover() = displays;
     }
 
     pub const fn frames_captured(&self) -> u64 {
@@ -273,7 +274,7 @@ pub fn probe_connected_drm() -> Vec<String> {
 
 impl CaptureBackend for MockCaptureBackend {
     fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>> {
-        Ok(self.displays.lock().expect("capture lock").clone())
+        Ok(self.displays.lock_recover().clone())
     }
 
     fn capture(&mut self, display: DisplayId, now_ms: u64) -> AgentResult<RawFrame> {

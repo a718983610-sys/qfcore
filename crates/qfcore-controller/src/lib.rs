@@ -31,6 +31,7 @@ mod wasapi_render;
 /// three ends).
 pub use qfcore_session::wire;
 
+use qfcore_protocol::sync::RwLockExt as _;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -1376,7 +1377,7 @@ impl DesktopChannel {
     }
     /// Current display snapshot (hotplug-updated).
     pub fn displays(&self) -> DisplaySet {
-        self.displays.read().expect("display lock").clone()
+        self.displays.read_recover().clone()
     }
     /// Display-set generations seen since the last drain
     /// (hotplug / resolution / scale changes, P1-08).
@@ -1421,7 +1422,7 @@ impl DesktopChannel {
         send_msg(&self.send, w.finish()).await
     }
     pub async fn request_keyframe(&mut self) -> Result<()> {
-        let primary = self.displays.read().expect("display lock").primary().id;
+        let primary = self.displays.read_recover().primary().id;
         self.request_keyframe_display(primary).await
     }
     /// Receive and demux one media-channel message: desktop
@@ -1444,7 +1445,7 @@ impl DesktopChannel {
                     })?;
                 // Removed/geometry/scale-changed displays lose
                 // their baseline; next frame must be keyframe.
-                let mut guard = self.displays.write().expect("display lock");
+                let mut guard = self.displays.write_recover();
                 for old in guard.displays() {
                     match new_set.display(old.id) {
                         Some(new) if new == old => {}
@@ -1924,7 +1925,7 @@ impl InputChannel {
         }
     }
     pub fn displays(&self) -> DisplaySet {
-        self.displays.read().expect("display lock").clone()
+        self.displays.read_recover().clone()
     }
     pub fn pressed_keys(&self) -> &HashSet<u32> {
         &self.pressed_keys

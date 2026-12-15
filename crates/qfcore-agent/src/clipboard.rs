@@ -9,6 +9,7 @@
 //! clipboard does not currently hold is `CLIPBOARD_UNAVAILABLE`
 //! (text keeps its legacy empty-string read).
 
+use qfcore_protocol::sync::MutexExt as _;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{AgentError, AgentResult};
@@ -67,23 +68,23 @@ impl MockClipboard {
     }
 
     pub fn image(&self) -> Option<Vec<u8>> {
-        self.image.lock().expect("clipboard lock").clone()
+        self.image.lock_recover().clone()
     }
 
     pub fn files(&self) -> Option<Vec<String>> {
-        self.files.lock().expect("clipboard lock").clone()
+        self.files.lock_recover().clone()
     }
 
     pub fn text(&self) -> String {
-        self.text.lock().expect("clipboard lock").clone()
+        self.text.lock_recover().clone()
     }
 
     pub fn set_fail(&self, fail: bool) {
-        *self.fail.lock().expect("clipboard lock") = fail;
+        *self.fail.lock_recover() = fail;
     }
 
     fn check(&self) -> AgentResult<()> {
-        if *self.fail.lock().expect("clipboard lock") {
+        if *self.fail.lock_recover() {
             Err(AgentError::Clipboard("mock clipboard unavailable".into()))
         } else {
             Ok(())
@@ -99,9 +100,9 @@ impl ClipboardBackend for MockClipboard {
 
     fn write_text(&mut self, text: &str) -> AgentResult<()> {
         self.check()?;
-        *self.text.lock().expect("clipboard lock") = text.to_string();
-        *self.image.lock().expect("clipboard lock") = None;
-        *self.files.lock().expect("clipboard lock") = None;
+        *self.text.lock_recover() = text.to_string();
+        *self.image.lock_recover() = None;
+        *self.files.lock_recover() = None;
         Ok(())
     }
 
@@ -113,8 +114,8 @@ impl ClipboardBackend for MockClipboard {
 
     fn write_image(&mut self, png: &[u8]) -> AgentResult<()> {
         self.check()?;
-        *self.image.lock().expect("clipboard lock") = Some(png.to_vec());
-        *self.files.lock().expect("clipboard lock") = None;
+        *self.image.lock_recover() = Some(png.to_vec());
+        *self.files.lock_recover() = None;
         Ok(())
     }
 
@@ -126,8 +127,8 @@ impl ClipboardBackend for MockClipboard {
 
     fn write_file_list(&mut self, paths: &[String]) -> AgentResult<()> {
         self.check()?;
-        *self.files.lock().expect("clipboard lock") = Some(paths.to_vec());
-        *self.image.lock().expect("clipboard lock") = None;
+        *self.files.lock_recover() = Some(paths.to_vec());
+        *self.image.lock_recover() = None;
         Ok(())
     }
 }

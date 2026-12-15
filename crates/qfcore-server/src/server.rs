@@ -10,6 +10,7 @@
 //! paired controller and agent; desktop/input/file messages are
 //! relayed per channel while a session is active.
 
+use qfcore_protocol::sync::MutexExt as _;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -573,7 +574,7 @@ impl Shared {
     }
 
     fn list_devices(&self, account: Option<&str>) -> Vec<DeviceInfo> {
-        let inner = self.inner.lock().expect("state mutex");
+        let inner = self.inner.lock_recover();
         let mut out: Vec<DeviceInfo> = inner
             .devices
             .iter()
@@ -640,7 +641,7 @@ impl Shared {
         let (Some(path), Some((seq, state))) = (&self.state_path, snapshot) else {
             return Ok(());
         };
-        let mut last = self.persist_gate.lock().expect("persist gate");
+        let mut last = self.persist_gate.lock_recover();
         if seq <= *last {
             return Ok(());
         }
@@ -677,7 +678,7 @@ impl Shared {
     /// is gone or its lease already expired — the caller must
     /// not offer/renew it back to life.
     fn lease_remaining_ms(&self, session_id: [u8; 16]) -> Option<u64> {
-        let inner = self.inner.lock().expect("state mutex");
+        let inner = self.inner.lock_recover();
         let session = inner.sessions.get(&session_id)?;
         let remaining = session
             .lease_deadline
@@ -693,7 +694,7 @@ impl Shared {
     /// is still Active and neither device nor account was
     /// revoked while the offer/channel setup was awaiting.
     fn claim_relay(&self, session_id: [u8; 16]) -> bool {
-        let mut inner = self.inner.lock().expect("state mutex");
+        let mut inner = self.inner.lock_recover();
         let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
             inner.device_revoked(&s.device_id) || inner.revoked_accounts.contains(&s.account_id)
         });
@@ -720,7 +721,7 @@ impl Shared {
         override_recoverable: bool,
     ) {
         let (cancel, device_id, notify_agent) = {
-            let mut inner = self.inner.lock().expect("state mutex");
+            let mut inner = self.inner.lock_recover();
             inner.pending_offers.remove(&session_id);
             match inner.sessions.get_mut(&session_id) {
                 Some(session) if session.phase == SessionPhase::Active => {
@@ -818,7 +819,7 @@ impl Shared {
             return;
         }
         let cancel = {
-            let mut inner = self.inner.lock().expect("state mutex");
+            let mut inner = self.inner.lock_recover();
             let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
                 inner.device_revoked(&s.device_id) || inner.revoked_accounts.contains(&s.account_id)
             });
@@ -854,7 +855,7 @@ impl Shared {
     /// channel closures must still find (and terminally close)
     /// its session instead of leaving it parked (CI fix8).
     fn session_for_conn(&self, conn: &Arc<ConnState>, agent_side: bool) -> Option<[u8; 16]> {
-        let inner = self.inner.lock().expect("state mutex");
+        let inner = self.inner.lock_recover();
         let side_matches = |s: &SessionRecord| {
             Arc::ptr_eq(
                 if agent_side {
@@ -865,7 +866,7 @@ impl Shared {
                 conn,
             )
         };
-        if let Some(session_id) = *conn.active_session.lock().expect("conn mutex") {
+        if let Some(session_id) = *conn.active_session.lock_recover() {
             // Validate the marker against the record: a stale
             // marker must not close a session this connection no
             // longer owns (A-15).
@@ -912,7 +913,7 @@ impl Shared {
     /// session vanished meanwhile.
     fn park_recoverable(self: &Arc<Self>, session_id: [u8; 16]) -> Option<(Arc<ConnState>, u64)> {
         let (agent_conn, generation, lease_deadline) = {
-            let mut inner = self.inner.lock().expect("state mutex");
+            let mut inner = self.inner.lock_recover();
             let session = inner.sessions.get_mut(&session_id)?;
             if !session.recoverable {
                 return None;
@@ -996,7 +997,7 @@ impl Shared {
             }
         }
         for conn in [&session.agent_conn, &session.controller_conn] {
-            let mut active = conn.active_session.lock().expect("conn mutex");
+            let mut active = conn.active_session.lock_recover();
             if *active == Some(session_id) {
                 *active = None;
             }
@@ -1006,7 +1007,7 @@ impl Shared {
     /// Supervisor: relay tasks have ended, draining begins. Busy
     /// markers remain set.
     fn mark_draining(&self, session_id: [u8; 16]) {
-        let mut inner = self.inner.lock().expect("state mutex");
+        let mut inner = self.inner.lock_recover();
         if let Some(session) = inner.sessions.get_mut(&session_id) {
             if session.phase == SessionPhase::Closing {
                 session.phase = SessionPhase::Draining;
@@ -1018,7 +1019,7 @@ impl Shared {
     /// cleared, both ends notified. Only now are the session record
     /// removed and busy/active markers cleared (Released).
     fn release_session(&self, session_id: [u8; 16]) {
-        let mut inner = self.inner.lock().expect("state mutex");
+        let mut inner = self.inner.lock_recover();
         if let Some(mut session) = inner.sessions.remove(&session_id) {
             self.metrics.inc_sessions_closed();
             session.phase = SessionPhase::Released;
@@ -1041,7 +1042,7 @@ impl IpConnectionGuard {
     /// Claim one share; `None` when this IP already holds
     /// `budget::MAX_CONNECTIONS_PER_IP` live connections.
     fn claim(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
-        let mut map = counts.lock().expect("ip counts mutex");
+        let mut map = counts.lock_recover();
         let entry = map.entry(ip).or_insert(0);
         if *entry >= qfcore_protocol::budget::MAX_CONNECTIONS_PER_IP {
             return None;
@@ -1056,7 +1057,7 @@ impl IpConnectionGuard {
 
 impl Drop for IpConnectionGuard {
     fn drop(&mut self) {
-        let mut map = self.counts.lock().expect("ip counts mutex");
+        let mut map = self.counts.lock_recover();
         if let Some(entry) = map.get_mut(&self.ip) {
             *entry -= 1;
             if *entry == 0 {
@@ -1160,7 +1161,7 @@ impl ServerHandle {
         use qfcore_protocol::key_rotation::DeviceKeyRing;
 
         let (snapshot, rollback) = {
-            let mut inner = self.shared.inner.lock().expect("state mutex");
+            let mut inner = self.shared.inner.lock_recover();
             if inner.device_revoked(&statement.device_id) {
                 return Err(ServerError::Revoked);
             }
@@ -1224,7 +1225,7 @@ impl ServerHandle {
             (snapshot, (old_kid, old_public, new_kid))
         };
         if let Err(error) = self.shared.persist_snapshot(snapshot) {
-            let mut inner = self.shared.inner.lock().expect("state mutex");
+            let mut inner = self.shared.inner.lock_recover();
             if let Some(device) = inner.devices.get_mut(&statement.device_id) {
                 if device.kid == statement.new_kid {
                     device.kid = rollback.0;
@@ -1246,7 +1247,7 @@ impl ServerHandle {
     /// down any live session immediately.
     pub fn revoke_device(&self, device_id: &str) {
         let (sessions, snapshot): (Vec<[u8; 16]>, _) = {
-            let mut inner = self.shared.inner.lock().expect("state mutex");
+            let mut inner = self.shared.inner.lock_recover();
             inner.revoked_devices.insert(device_id.to_owned());
             inner
                 .revocation
@@ -1278,7 +1279,7 @@ impl ServerHandle {
     /// live sessions immediately.
     pub fn revoke_account(&self, account_id: &str) {
         let (sessions, snapshot): (Vec<[u8; 16]>, _) = {
-            let mut inner = self.shared.inner.lock().expect("state mutex");
+            let mut inner = self.shared.inner.lock_recover();
             inner.revoked_accounts.insert(account_id.to_owned());
             let snapshot = self.shared.snapshot_state(&mut inner);
             let sessions = inner
@@ -1455,7 +1456,7 @@ impl Server {
                     break;
                 };
                 let stale: Vec<[u8; 16]> = {
-                    let inner = shared.inner.lock().expect("state mutex");
+                    let inner = shared.inner.lock_recover();
                     inner
                         .sessions
                         .iter()
@@ -1588,7 +1589,7 @@ async fn send_error(
 /// ERROR on a connection, correlated to its active session when
 /// one is bound (B-16 session_id threading).
 async fn send_conn_error(conn: &ConnState, err: &ServerError) {
-    let session_id = *conn.active_session.lock().expect("active session mutex");
+    let session_id = *conn.active_session.lock_recover();
     send_error(&conn.control_send, session_id.map(|id| (id, None)), err).await;
 }
 
@@ -1597,7 +1598,7 @@ async fn send_conn_error(conn: &ConnState, err: &ServerError) {
 /// the ERROR is on the pipe before the abort, or the peer only
 /// sees the close.
 async fn send_auth_refusal(conn: &ConnState, err: &ServerError) {
-    let session_id = *conn.active_session.lock().expect("active session mutex");
+    let session_id = *conn.active_session.lock_recover();
     let bytes = wire::error_message_with_binding(
         err.code(),
         &err.to_string(),
@@ -1714,7 +1715,7 @@ async fn handle_agent(
                 if reader.u64().is_err() || reader.finish().is_err() {
                     break;
                 }
-                let mut inner = shared.inner.lock().expect("state mutex");
+                let mut inner = shared.inner.lock_recover();
                 if let Some(device) = inner.devices.get_mut(&device_id) {
                     if device.conn_id == conn_id {
                         device.last_seen = Instant::now();
@@ -1737,7 +1738,7 @@ async fn handle_agent(
                 // that learned/guessed the session id must not
                 // forge acceptance or displays for this device.
                 let pending = {
-                    let mut inner = shared.inner.lock().expect("state mutex");
+                    let mut inner = shared.inner.lock_recover();
                     let bound = inner.sessions.get(&session_id).is_some_and(|session| {
                         session.device_id == device_id && Arc::ptr_eq(&session.agent_conn, &conn)
                     });
@@ -1773,7 +1774,7 @@ async fn handle_agent(
                     continue;
                 }
                 let renewed = {
-                    let mut inner = shared.inner.lock().expect("state mutex");
+                    let mut inner = shared.inner.lock_recover();
                     let account_revoked = inner
                         .sessions
                         .get(&session_id)
@@ -1833,7 +1834,7 @@ async fn handle_agent(
     }
 
     let busy = {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         match inner.devices.get_mut(&device_id) {
             Some(device) if device.conn_id == conn_id => {
                 device.conn = None;
@@ -1907,7 +1908,7 @@ async fn register_agent(
         .map_err(|_| ServerError::RegistrationDenied("invalid device public key".into()))?;
 
     {
-        let inner = shared.inner.lock().expect("state mutex");
+        let inner = shared.inner.lock_recover();
         if inner.device_revoked(&device_id) {
             return Err(ServerError::Revoked);
         }
@@ -1981,7 +1982,7 @@ async fn register_agent(
     }
 
     let (conn_id, previous, snapshot) = {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         // A-15 registration race: the checks before the
         // challenge await are stale by now. Two concurrent
         // registrations of one device, a revocation landing
@@ -2065,7 +2066,7 @@ async fn register_agent(
     // state order, so the newer snapshot that superseded this
     // one was taken after this insert and includes the binding.
     if let Err(e) = shared.persist_snapshot(snapshot) {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         if inner
             .devices
             .get(&device_id)
@@ -2082,7 +2083,7 @@ async fn register_agent(
     // unless it was revoked while the persist was in flight —
     // then roll back instead of activating a revoked device.
     {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         if inner.revoked_devices.contains(&device_id) {
             if inner
                 .devices
@@ -2123,7 +2124,7 @@ async fn forward_handshake(
     payload: Vec<u8>,
     tag: u16,
 ) {
-    let Some(session_id) = *from.active_session.lock().expect("conn mutex") else {
+    let Some(session_id) = *from.active_session.lock_recover() else {
         return;
     };
     // A-11/A-15: forward only inside a live session this
@@ -2133,7 +2134,7 @@ async fn forward_handshake(
     // that is exactly how a detached task from a dead session
     // would contaminate the next one.
     let peer = {
-        let inner = shared.inner.lock().expect("state mutex");
+        let inner = shared.inner.lock_recover();
         inner.sessions.get(&session_id).and_then(|session| {
             if session.phase != SessionPhase::Active {
                 return None;
@@ -2207,7 +2208,7 @@ async fn handle_controller(
             return Err(ServerError::Unauthorized);
         }
         let verified = {
-            let mut inner = shared.inner.lock().expect("state mutex");
+            let mut inner = shared.inner.lock_recover();
             verify_issued_authorization(
                 &credential,
                 &shared.issuer_signing_key.verifying_key(),
@@ -2339,7 +2340,7 @@ async fn handle_controller(
         }
     }
 
-    let active = *conn.active_session.lock().expect("conn mutex");
+    let active = *conn.active_session.lock_recover();
     if let Some(session_id) = active {
         // Transport loss, not a close decision: the session is
         // retained for recovery until its lease deadline (P0-11).
@@ -2376,7 +2377,7 @@ async fn open_session(
     }
 
     let (agent_conn, granted, session_id, credential, device_public_key, cancel_rx, recovery_token) = {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         // A-15: marker check above is outside the lock; re-judge
         // against the session table atomically (parked sessions
         // on this connection do not block a new session).
@@ -2489,8 +2490,8 @@ async fn open_session(
         if let Some(device) = inner.devices.get_mut(device_id) {
             device.busy_session = Some(session_id);
         }
-        *agent_conn.active_session.lock().expect("conn mutex") = Some(session_id);
-        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        *agent_conn.active_session.lock_recover() = Some(session_id);
+        *controller_conn.active_session.lock_recover() = Some(session_id);
         (
             agent_conn,
             granted,
@@ -2548,7 +2549,7 @@ async fn open_session(
             .unwrap_or_default()
     } else {
         // Remember the agent's current displays for list queries.
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         if let Some(device) = inner.devices.get_mut(device_id) {
             device.displays = reply.displays.clone();
         }
@@ -2687,7 +2688,7 @@ async fn recover_session(
     session_id: [u8; 16],
     token: [u8; 16],
 ) -> Result<()> {
-    if let Some(active_id) = *controller_conn.active_session.lock().expect("conn mutex") {
+    if let Some(active_id) = *controller_conn.active_session.lock_recover() {
         // This connection already hosts a session. Recovering a
         // different id would bind two sessions to one connection.
         // The same id may be a lost-ack resend of the recovery
@@ -2714,7 +2715,7 @@ async fn recover_session(
     // `break` with the frame while every other path returns.
     #[allow(clippy::never_loop)]
     let prep = loop {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         if inner.closed_sessions.contains(&session_id) {
             return Err(expired());
         }
@@ -2886,7 +2887,7 @@ async fn recover_session(
         session.controller_conn = Arc::clone(controller_conn);
         let (cancel_tx, cancel_rx) = watch::channel(None);
         session.cancel = cancel_tx;
-        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        *controller_conn.active_session.lock_recover() = Some(session_id);
         break RecoveryPrep::Fresh(Box::new(FreshRecovery {
             agent_conn,
             device_id,
@@ -3067,7 +3068,7 @@ async fn recover_session(
     // or moved on is not remembered; the OK for this attempt
     // is still delivered.
     {
-        let mut inner = shared.inner.lock().expect("state mutex");
+        let mut inner = shared.inner.lock_recover();
         if let Some(session) = inner.sessions.get_mut(&session_id) {
             if session.phase == SessionPhase::Active
                 && Arc::ptr_eq(&session.controller_conn, controller_conn)
@@ -3481,7 +3482,7 @@ mod tests {
             conn_state(&controller_server).expect("controller conn");
         let session_id = [9u8; 16];
         let (cancel_tx, _cancel_rx) = watch::channel(None);
-        let mut inner = handle.shared.inner.lock().expect("state mutex");
+        let mut inner = handle.shared.inner.lock_recover();
         inner.devices.insert(
             "dev-1".into(),
             DeviceRecord {
@@ -3529,8 +3530,8 @@ mod tests {
                 relay_started,
             },
         );
-        *agent_conn.active_session.lock().expect("conn mutex") = Some(session_id);
-        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        *agent_conn.active_session.lock_recover() = Some(session_id);
+        *controller_conn.active_session.lock_recover() = Some(session_id);
         drop(inner);
         (
             session_id,
@@ -3557,7 +3558,7 @@ mod tests {
             .revoked_devices
             .insert("dev-1".into());
         assert!(!handle.shared.claim_relay(session_id));
-        let inner = handle.shared.inner.lock().expect("state mutex");
+        let inner = handle.shared.inner.lock_recover();
         assert!(!inner.sessions[&session_id].relay_started);
     }
 
@@ -3747,7 +3748,7 @@ mod tests {
         // Second parked session on the same controller conn.
         let second_id = [10u8; 16];
         {
-            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let mut inner = handle.shared.inner.lock_recover();
             let (cancel_tx, _cancel_rx) = watch::channel(None);
             inner.sessions.insert(
                 second_id,
@@ -3907,7 +3908,7 @@ mod tests {
         // Parked: the same frame must not be forwarded.
         handle.shared.transport_lost_session(session_id);
         assert!(handle.shared.park_recoverable(session_id).is_some());
-        *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
+        *controller_conn.active_session.lock_recover() = Some(session_id);
         forward_handshake(
             &handle.shared,
             &controller_conn,
@@ -4022,7 +4023,7 @@ mod tests {
             let guard = IpConnectionGuard::claim(&counts, ip).expect("claim");
             drop(guard);
         }
-        assert!(counts.lock().unwrap().is_empty(), "historical IPs retained");
+        assert!(counts.lock_recover().is_empty(), "historical IPs retained");
         // Cap: MAX shares held, next refused; another IP unaffected.
         let held: Vec<_> = (0..qfcore_protocol::budget::MAX_CONNECTIONS_PER_IP)
             .map(|_| IpConnectionGuard::claim(&counts, ip).expect("within cap"))
@@ -4030,7 +4031,7 @@ mod tests {
         assert!(IpConnectionGuard::claim(&counts, ip).is_none(), "over cap");
         assert!(IpConnectionGuard::claim(&counts, other).is_some());
         drop(held);
-        assert!(counts.lock().unwrap().is_empty());
+        assert!(counts.lock_recover().is_empty());
     }
 
     #[tokio::test]
@@ -4166,7 +4167,7 @@ mod tests {
         let consumed = [3u8; 16];
         let rotated = [5u8; 16];
         {
-            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let mut inner = handle.shared.inner.lock_recover();
             let session = inner.sessions.get_mut(&session_id).expect("session");
             session.generation = 2;
             session.recovery_token = rotated;
@@ -4227,7 +4228,7 @@ mod tests {
         assert_eq!(again.payload, message.payload);
 
         {
-            let inner = handle.shared.inner.lock().expect("state mutex");
+            let inner = handle.shared.inner.lock_recover();
             let session = &inner.sessions[&session_id];
             assert_eq!(session.generation, 2);
             assert_eq!(session.recovery_token, rotated);
@@ -4245,7 +4246,7 @@ mod tests {
         assert_eq!(err.code(), "RECOVERY_DENIED");
         drop(other_peer);
         {
-            let inner = handle.shared.inner.lock().expect("state mutex");
+            let inner = handle.shared.inner.lock_recover();
             let session = &inner.sessions[&session_id];
             assert_eq!(session.generation, 2);
             assert_eq!(session.recovery_token, rotated);
@@ -4265,7 +4266,7 @@ mod tests {
         .expect_err("wrong token");
         assert_eq!(err.code(), "RECOVERY_DENIED");
         {
-            let inner = handle.shared.inner.lock().expect("state mutex");
+            let inner = handle.shared.inner.lock_recover();
             assert_eq!(inner.sessions[&session_id].generation, 2);
         }
         assert!(
@@ -4358,7 +4359,7 @@ mod tests {
         store::save(&path, &state).unwrap();
         let handle = Server::start_detached(config_at(&path)).unwrap();
         {
-            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let mut inner = handle.shared.inner.lock_recover();
             let device = inner.devices.get_mut("dev-1").unwrap();
             device.busy_session = Some([7u8; 16]);
         }
@@ -4369,7 +4370,7 @@ mod tests {
             Err(ServerError::DeviceBusy)
         ));
         {
-            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let mut inner = handle.shared.inner.lock_recover();
             let device = inner.devices.get_mut("dev-1").unwrap();
             device.busy_session = None;
             device.durable = false;
@@ -4379,7 +4380,7 @@ mod tests {
             Err(ServerError::RegistrationDenied(_))
         ));
         {
-            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let mut inner = handle.shared.inner.lock_recover();
             inner.devices.get_mut("dev-1").unwrap().durable = true;
         }
         let (statement, signature) =

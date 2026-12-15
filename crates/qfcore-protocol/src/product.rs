@@ -17,6 +17,7 @@
 //! must not be presented as production authentication.
 //! `--test-keys` stays development-only ([`crate::dev_mode`]).
 
+use crate::sync::MutexExt as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -550,7 +551,7 @@ impl LabAccountAuthority {
                 "lab session needs non-empty ids and expires_at > issued_at",
             ));
         }
-        self.sessions.lock().unwrap().insert(
+        self.sessions.lock_recover().insert(
             (session.account_id.clone(), session.session_id.clone()),
             session,
         );
@@ -574,7 +575,7 @@ impl LabAccountAuthority {
 
 impl AccountAuthority for LabAccountAuthority {
     fn authorize_account(&self, account_id: &str) -> ProductResult<()> {
-        if self.revoked_accounts.lock().unwrap().contains(account_id) {
+        if self.revoked_accounts.lock_recover().contains(account_id) {
             return Err(ProductError::new(
                 "ACCOUNT_SESSION_INVALID",
                 format!("lab account {account_id:?} is revoked"),
@@ -715,10 +716,10 @@ impl StateHub {
     }
 
     pub fn publish(&self, event: ProductState) {
-        let mut subscribers = self.subscribers.lock().unwrap();
+        let mut subscribers = self.subscribers.lock_recover();
         subscribers.retain(|weak| match weak.upgrade() {
             Some(queue) => {
-                let mut queue = queue.lock().unwrap();
+                let mut queue = queue.lock_recover();
                 if queue.events.len() >= STATE_SUBSCRIPTION_CAPACITY {
                     queue.events.pop_front();
                     queue.dropped += 1;
@@ -739,12 +740,12 @@ pub struct StateSubscription {
 impl StateSubscription {
     /// Take all pending events in publish order.
     pub fn drain(&self) -> Vec<ProductState> {
-        self.queue.lock().unwrap().events.drain(..).collect()
+        self.queue.lock_recover().events.drain(..).collect()
     }
 
     /// Events dropped because this subscriber fell behind.
     pub fn dropped(&self) -> u64 {
-        self.queue.lock().unwrap().dropped
+        self.queue.lock_recover().dropped
     }
 }
 
