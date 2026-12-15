@@ -11,7 +11,7 @@ fn answers() -> WizardAnswers {
         account_id: "acct-1".into(),
         device_name: "probe".into(),
         fps: 30,
-        allow_read: vec![PathBuf::from("/tmp")],
+        allow_read: vec![std::env::temp_dir()],
         allow_write: vec![],
         server_cert_der: None,
     }
