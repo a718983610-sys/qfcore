@@ -253,6 +253,33 @@ impl UpdateManager {
         self.dir.join(name)
     }
 
+    /// Crash recovery (takeover 2026-12-15): an interrupted apply
+    /// can leave no `current.bin` (renamed to previous, new one
+    /// not yet written) and stray temp files. Restore the
+    /// retained release as current and clear temps. Returns true
+    /// if a restore happened. Never invents an artifact.
+    pub fn recover(&self) -> Result<bool, UpdateError> {
+        for tmp in [
+            "current.tmp",
+            "previous.tmp",
+            "current.swap-tmp",
+            "previous.swap-tmp",
+        ] {
+            let _ = fs::remove_file(self.path(tmp));
+        }
+        if !self.path("current.bin").exists() && self.path("previous.bin").exists() {
+            rename_replace(&self.path("previous.bin"), &self.path("current.bin"))?;
+            if self.path("previous.version").exists() {
+                rename_replace(
+                    &self.path("previous.version"),
+                    &self.path("current.version"),
+                )?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Installed version, if any artifact is present.
     pub fn current_version(&self) -> Result<Option<Version>, UpdateError> {
         read_version(&self.path("current.version"))
@@ -304,6 +331,7 @@ impl UpdateManager {
             return Err(UpdateError::SessionsActive);
         }
         fs::create_dir_all(&self.dir)?;
+        self.recover()?;
         // Retain the outgoing release as the rollback target.
         if self.path("current.bin").exists() {
             rename_replace(&self.path("current.bin"), &self.path("previous.bin"))?;
@@ -327,6 +355,7 @@ impl UpdateManager {
         if active_sessions > 0 {
             return Err(UpdateError::SessionsActive);
         }
+        self.recover()?;
         let previous = self
             .previous_version()?
             .ok_or(UpdateError::NoPreviousVersion)?;
