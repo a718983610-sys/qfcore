@@ -125,7 +125,10 @@ impl FrameRateLimiter {
 /// Capture backend contract. Implementations are single-threaded
 /// (`&mut self`): the desktop loop owns the backend.
 pub trait CaptureBackend {
-    /// Enumerate displays (snapshot; ids are snapshot-local).
+    /// Enumerate displays. Ids are not hardware handles. A backend
+    /// that reports hotplug must not recycle an id onto a different
+    /// output, or onto an output that disappeared and came back
+    /// ([`HotplugIds`]). The mock returns whatever the test stored.
     fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>>;
     /// Capture one frame from `display` at monotonic time `now_ms`.
     fn capture(&mut self, display: DisplayId, now_ms: u64) -> AgentResult<RawFrame>;
@@ -189,8 +192,9 @@ impl MockCaptureBackend {
         }
     }
 
-    /// Simulate hotplug / resolution / scale change: the next
-    /// `displays()` enumeration returns the new layout.
+    /// Replace the enumerated layout. Tests use this to simulate a
+    /// topology change. It does not observe a physical connector
+    /// and is not physical hotplug evidence.
     pub fn set_displays(&mut self, displays: Vec<DisplayInfo>) {
         *self.displays.lock().expect("capture lock") = displays;
     }
@@ -259,5 +263,277 @@ impl CaptureBackend for MockCaptureBackend {
 
     fn frame_rate(&self) -> u32 {
         self.fps
+    }
+}
+
+/// One OS output before a [`DisplayId`] is assigned.
+///
+/// `continuity_key` is an opaque backend key (DXGI uses the display
+/// device name, not a serial number). It is not copied into
+/// [`DisplayInfo`] and must not be logged as identity evidence. An
+/// empty key proves nothing: the same geometry keeps its id across a
+/// refresh only when that match is unique. A key that left the live
+/// set and comes back gets a new id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumeratedOutput {
+    pub continuity_key: Vec<u8>,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: Scale,
+}
+
+/// Display-id space is a `u32` counter and does not wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotplugIdError {
+    Exhausted,
+}
+
+impl std::fmt::Display for HotplugIdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("display id space exhausted")
+    }
+}
+
+impl std::error::Error for HotplugIdError {}
+
+#[derive(Clone, Debug)]
+struct LiveOutput {
+    key: Vec<u8>,
+    info: DisplayInfo,
+}
+
+/// Assigns [`DisplayId`]s for one process.
+///
+/// A still-attached output keeps its id when enumeration order
+/// changes. An output that disappeared is retired: the same
+/// continuity key coming back is a new id, never the old number.
+/// Index order is not identity.
+#[derive(Debug)]
+pub struct HotplugIds {
+    next: u32,
+    live: Vec<LiveOutput>,
+}
+
+impl Default for HotplugIds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HotplugIds {
+    pub fn new() -> Self {
+        Self {
+            next: 0,
+            live: Vec::new(),
+        }
+    }
+
+    /// Test-only counter so exhaustion can be reached without
+    /// issuing four billion ids. Not a production constructor.
+    #[cfg(test)]
+    fn new_at(next: u32) -> Self {
+        Self {
+            next,
+            live: Vec::new(),
+        }
+    }
+
+    /// Ids for `outputs`, in the same order. On [`HotplugIdError`]
+    /// the previous live set is unchanged.
+    pub fn assign(
+        &mut self,
+        outputs: &[EnumeratedOutput],
+    ) -> Result<Vec<DisplayInfo>, HotplugIdError> {
+        let mut used = vec![false; self.live.len()];
+        let mut planned: Vec<Option<DisplayId>> = vec![None; outputs.len()];
+        for (index, output) in outputs.iter().enumerate() {
+            if output.continuity_key.is_empty() {
+                continue;
+            }
+            if let Some(pos) = self
+                .live
+                .iter()
+                .enumerate()
+                .find(|(pos, live)| !used[*pos] && live.key == output.continuity_key)
+                .map(|(pos, _)| pos)
+            {
+                used[pos] = true;
+                planned[index] = Some(self.live[pos].info.id);
+            }
+        }
+        for (index, output) in outputs.iter().enumerate() {
+            if planned[index].is_some() || !output.continuity_key.is_empty() {
+                continue;
+            }
+            let matches: Vec<usize> = self
+                .live
+                .iter()
+                .enumerate()
+                .filter(|(pos, live)| {
+                    !used[*pos] && live.key.is_empty() && same_geometry(&live.info, output)
+                })
+                .map(|(pos, _)| pos)
+                .collect();
+            if matches.len() == 1 {
+                let pos = matches[0];
+                used[pos] = true;
+                planned[index] = Some(self.live[pos].info.id);
+            }
+        }
+        let mut next = self.next;
+        let mut fresh = Vec::with_capacity(outputs.len());
+        for (index, output) in outputs.iter().enumerate() {
+            let id = if let Some(id) = planned[index] {
+                id
+            } else {
+                let id = DisplayId(next);
+                next = next.checked_add(1).ok_or(HotplugIdError::Exhausted)?;
+                id
+            };
+            fresh.push(LiveOutput {
+                key: output.continuity_key.clone(),
+                info: DisplayInfo {
+                    id,
+                    origin_x: output.origin_x,
+                    origin_y: output.origin_y,
+                    width_px: output.width_px,
+                    height_px: output.height_px,
+                    scale: output.scale,
+                },
+            });
+        }
+        self.next = next;
+        self.live = fresh;
+        Ok(self.live.iter().map(|live| live.info).collect())
+    }
+}
+
+fn same_geometry(info: &DisplayInfo, output: &EnumeratedOutput) -> bool {
+    info.origin_x == output.origin_x
+        && info.origin_y == output.origin_y
+        && info.width_px == output.width_px
+        && info.height_px == output.height_px
+        && info.scale == output.scale
+}
+
+/// UTF-16 device name with the trailing NUL cut off, as little-endian
+/// bytes. An all-zero name is an empty key (no continuity).
+/// The Windows backend is the caller; Linux builds keep it for tests.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn continuity_key_from_utf16(units: &[u16]) -> Vec<u8> {
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    let mut key = Vec::with_capacity(end.saturating_mul(2));
+    for unit in &units[..end] {
+        key.extend_from_slice(&unit.to_le_bytes());
+    }
+    key
+}
+
+#[cfg(test)]
+mod hotplug_id_tests {
+    use super::*;
+
+    fn keyed(key: &[u8], x: i32, w: u32, h: u32) -> EnumeratedOutput {
+        EnumeratedOutput {
+            continuity_key: key.to_vec(),
+            origin_x: x,
+            origin_y: 0,
+            width_px: w,
+            height_px: h,
+            scale: Scale::unity(),
+        }
+    }
+
+    #[test]
+    fn order_change_keeps_ids_and_unplug_does_not_alias() {
+        let mut ids = HotplugIds::new();
+        let first = ids
+            .assign(&[keyed(b"A", 0, 100, 100), keyed(b"B", 100, 80, 100)])
+            .unwrap();
+        let (id_a, id_b) = (first[0].id, first[1].id);
+        let flipped = ids
+            .assign(&[keyed(b"B", 100, 80, 100), keyed(b"A", 0, 100, 100)])
+            .unwrap();
+        assert_eq!(flipped[0].id, id_b);
+        assert_eq!(flipped[1].id, id_a);
+        // B is now the only output and would be index 0. It must
+        // keep id_b, not inherit A's retired number.
+        let only_b = ids.assign(&[keyed(b"B", 100, 80, 100)]).unwrap();
+        assert_eq!(only_b[0].id, id_b);
+        assert_ne!(only_b[0].id, id_a);
+        let back = ids
+            .assign(&[keyed(b"B", 100, 80, 100), keyed(b"A", 0, 100, 100)])
+            .unwrap();
+        assert_eq!(back[0].id, id_b);
+        assert_ne!(back[1].id, id_a);
+        assert_ne!(back[1].id, id_b);
+    }
+
+    #[test]
+    fn resolution_change_keeps_id_replug_mints_new() {
+        let mut ids = HotplugIds::new();
+        let first = ids
+            .assign(&[keyed(b"P", 0, 100, 100), keyed(b"S", 100, 80, 100)])
+            .unwrap();
+        let resized = ids
+            .assign(&[keyed(b"P", 0, 100, 100), keyed(b"S", 100, 120, 100)])
+            .unwrap();
+        assert_eq!(resized[1].id, first[1].id);
+        assert_eq!(resized[1].width_px, 120);
+        let _gone = ids.assign(&[keyed(b"P", 0, 100, 100)]).unwrap();
+        let back = ids
+            .assign(&[keyed(b"P", 0, 100, 100), keyed(b"S", 100, 80, 100)])
+            .unwrap();
+        assert_eq!(back[0].id, first[0].id);
+        assert_ne!(back[1].id, first[1].id);
+    }
+
+    #[test]
+    fn empty_key_matches_only_unique_geometry() {
+        let mut ids = HotplugIds::new();
+        let first = ids
+            .assign(&[keyed(b"", 0, 10, 10), keyed(b"", 10, 10, 10)])
+            .unwrap();
+        let again = ids
+            .assign(&[keyed(b"", 0, 10, 10), keyed(b"", 10, 10, 10)])
+            .unwrap();
+        assert_eq!(again[0].id, first[0].id);
+        assert_eq!(again[1].id, first[1].id);
+
+        let mut ambiguous = HotplugIds::new();
+        let first = ambiguous
+            .assign(&[keyed(b"", 0, 10, 10), keyed(b"", 0, 10, 10)])
+            .unwrap();
+        let again = ambiguous
+            .assign(&[keyed(b"", 0, 10, 10), keyed(b"", 0, 10, 10)])
+            .unwrap();
+        assert_ne!(again[0].id, first[0].id);
+        assert_ne!(again[1].id, first[1].id);
+        assert_ne!(again[0].id, again[1].id);
+    }
+
+    #[test]
+    fn exhaustion_does_not_drop_the_live_set() {
+        let mut ids = HotplugIds::new_at(u32::MAX - 1);
+        let first = ids.assign(&[keyed(b"P", 0, 10, 10)]).unwrap();
+        assert_eq!(first[0].id, DisplayId(u32::MAX - 1));
+        let err = ids.assign(&[keyed(b"P", 0, 10, 10), keyed(b"S", 10, 10, 10)]);
+        assert_eq!(err, Err(HotplugIdError::Exhausted));
+        let still = ids.assign(&[keyed(b"P", 0, 10, 10)]).unwrap();
+        assert_eq!(still[0].id, DisplayId(u32::MAX - 1));
+    }
+
+    #[test]
+    fn utf16_name_stops_at_nul() {
+        assert!(continuity_key_from_utf16(&[0, 0x41]).is_empty());
+        assert_eq!(
+            continuity_key_from_utf16(&[0x41, 0, 0x42]),
+            vec![0x41, 0x00]
+        );
     }
 }

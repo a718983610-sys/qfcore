@@ -377,6 +377,20 @@ impl DisplaySet {
         })
     }
 
+    /// 保留显示器列表，把代次改成对端宣布的值。
+    ///
+    /// [`DisplaySet::new`] 的代次固定为 1。热插拔通知已经带了代次，
+    /// 控制端要原样记下，不能再从 1 另起。`0` 拒绝（代次从 1 起），
+    /// 不改列表。
+    pub fn with_generation(mut self, generation: u64) -> Option<Self> {
+        if generation == 0 {
+            None
+        } else {
+            self.generation = generation;
+            Some(self)
+        }
+    }
+
     /// 本快照的代次（从 1 开始）。
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -893,6 +907,13 @@ mod tests {
             set.replacing(vec![]).expect("generation has room"),
             Err(DisplaySetError::Empty)
         );
+        let stamped = next
+            .clone()
+            .with_generation(9)
+            .expect("non-zero generation");
+        assert_eq!(stamped.generation(), 9);
+        assert_eq!(stamped.displays(), next.displays());
+        assert!(next.with_generation(0).is_none());
     }
 
     #[test]

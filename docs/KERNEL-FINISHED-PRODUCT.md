@@ -104,6 +104,8 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
 - **Windows 后端未验证**：DXGI 截屏、SendInput、熄屏原始 FFI，
   `#[cfg(windows)]` 隔离；CI 已加 windows-latest 编译+测试 job，
   但真机截屏/输入/DPI/锁屏行为仍未验证，CI 绿前连编译都不算过。
+  多屏物理热插拔未执行（见 `docs/DISPLAY-HOTPLUG-LAB.md`）；模拟拔插
+  与 OS 拓扑回执都不能记成物理热插拔通过。
 - **TLS/ALPN**：ALPN 已全仓冻结值 qfcore/1，证书钉扎与发放接口已落地；生产 CA 真证书、PEM 加载、客户端证书策略待产品侧定 CA。
 - **密钥 provisioning**：agent/controller 通过 `--provision-file`
   拿到 issuer 公钥和服务器证书钉扎后可以不带 `--test-keys` 运行；

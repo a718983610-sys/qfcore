@@ -22,7 +22,7 @@
 
 ## 未验证项（重要）
 
-- **Windows 后端未在真机验收**：`src/windows.rs` 由 CI 的 windows-latest job 编译并跑测试；DXGI 截屏、SendInput、WASAPI loopback、物理熄屏仍须站长真机核对，CI 编译通过不等于真机通过。
+- **Windows 后端未在真机验收**：`src/windows.rs` 由 CI 的 windows-latest job 编译并跑测试；DXGI 截屏、SendInput、WASAPI loopback、物理熄屏仍须站长真机核对，CI 编译通过不等于真机通过。多屏物理热插拔未执行：模拟枚举和 OS 拓扑回执都不能记成物理拔插通过，见 `docs/DISPLAY-HOTPLUG-LAB.md`。
 - **TLS**：ALPN 已是冻结值 `qfcore/1`，证书钉扎与发放接口在 transport。生产 CA 未定版，无 `--test-keys` 时拒绝用测试钥匙冒充生产。租约已实现：每 10 秒续租，单次不超过 30 秒，到期即停。
 - **隐私锁六态模型**在 protocol，agent 使用它。engage 失败砖化与漂移监测（A-04/A-05）本次未改。物理熄屏未验收。
 - **文件白名单已接**：`AllowlistPathPolicy` 默认拒绝，`--allow-read/--allow-write` 配置根。撤销走 `files.revoke_all`（停传输并收回读写授权），不是只在测试里调用。
