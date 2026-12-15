@@ -23,7 +23,9 @@
 //! for presence/registration/file service, not a session-0 bypass.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Default registered service name (Windows) / unit base name (Linux).
 pub const DEFAULT_SERVICE_NAME: &str = "QFCoreAgent";
@@ -139,6 +141,12 @@ pub enum ServiceError {
     Unsupported(&'static str),
     CommandFailed { program: String, status: String },
     Io(String),
+    InvalidVersion(String),
+    EmptyArtifact,
+    AlreadyInstalled,
+    NotInstalled,
+    NotNewer,
+    NoPrevious,
 }
 
 impl fmt::Display for ServiceError {
@@ -153,6 +161,14 @@ impl fmt::Display for ServiceError {
                 write!(f, "{program} failed: {status}")
             }
             ServiceError::Io(message) => write!(f, "io error: {message}"),
+            ServiceError::InvalidVersion(version) => {
+                write!(f, "invalid release version {version:?}")
+            }
+            ServiceError::EmptyArtifact => write!(f, "release artifact is empty"),
+            ServiceError::AlreadyInstalled => write!(f, "a release is already installed"),
+            ServiceError::NotInstalled => write!(f, "no release is installed"),
+            ServiceError::NotNewer => write!(f, "release version is not newer"),
+            ServiceError::NoPrevious => write!(f, "no previous release to roll back to"),
         }
     }
 }
@@ -535,6 +551,163 @@ pub fn status(spec: &ServiceSpec) -> ServiceResult<()> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Local release directory: install / upgrade / rollback / uninstall
+// of the agent binary without touching SCM or systemd. Real service
+// registration stays in [`install`] / [`uninstall`] and is still
+// unverified against a live service manager. This layout is what
+// those managers point at: `current/` is the running release,
+// `previous/` is the one rollback restores.
+// ---------------------------------------------------------------------------
+
+/// On-disk release layout rooted at a directory the caller chooses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalServiceLayout {
+    root: PathBuf,
+}
+
+impl LocalServiceLayout {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn current_version(&self) -> ServiceResult<Option<String>> {
+        read_version(&self.root.join("current").join("version"))
+    }
+
+    pub fn previous_version(&self) -> ServiceResult<Option<String>> {
+        read_version(&self.root.join("previous").join("version"))
+    }
+
+    /// Install the first release. Refuses to overwrite.
+    pub fn install(&self, version: &str, bytes: &[u8]) -> ServiceResult<()> {
+        validate_version(version)?;
+        if self.current_version()?.is_some() {
+            return Err(ServiceError::AlreadyInstalled);
+        }
+        write_release(&self.root.join("current"), version, bytes)
+    }
+
+    /// Keep the current release as `previous` and install `bytes`.
+    /// A failed final rename puts the previous release back.
+    pub fn upgrade(&self, version: &str, bytes: &[u8]) -> ServiceResult<()> {
+        validate_version(version)?;
+        let current = self.current_version()?.ok_or(ServiceError::NotInstalled)?;
+        if current == version {
+            return Err(ServiceError::NotNewer);
+        }
+        let staging = self.root.join("staging");
+        if staging.exists() {
+            fs::remove_dir_all(&staging).map_err(io_err)?;
+        }
+        write_release(&staging, version, bytes)?;
+        let previous = self.root.join("previous");
+        if previous.exists() {
+            fs::remove_dir_all(&previous).map_err(io_err)?;
+        }
+        let current_dir = self.root.join("current");
+        fs::rename(&current_dir, &previous).map_err(io_err)?;
+        if let Err(error) = fs::rename(&staging, &current_dir) {
+            let _ = fs::rename(&previous, &current_dir);
+            return Err(io_err(error));
+        }
+        Ok(())
+    }
+
+    /// Swap current and previous. Returns the version now current.
+    pub fn rollback(&self) -> ServiceResult<String> {
+        let previous_version = self.previous_version()?.ok_or(ServiceError::NoPrevious)?;
+        let current = self.root.join("current");
+        let previous = self.root.join("previous");
+        let tmp = self.root.join("rollback-tmp");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).map_err(io_err)?;
+        }
+        fs::rename(&current, &tmp).map_err(io_err)?;
+        if let Err(error) = fs::rename(&previous, &current) {
+            let _ = fs::rename(&tmp, &current);
+            return Err(io_err(error));
+        }
+        if let Err(error) = fs::rename(&tmp, &previous) {
+            return Err(ServiceError::Io(format!(
+                "rolled back to {previous_version} but failed to retain the other release: {error}"
+            )));
+        }
+        Ok(previous_version)
+    }
+
+    /// Remove current, previous and any leftover staging dirs.
+    /// Idempotent. Returns the versions that were present.
+    pub fn uninstall(&self) -> ServiceResult<Vec<String>> {
+        let mut removed = Vec::new();
+        for name in ["current", "previous", "staging", "rollback-tmp"] {
+            let dir = self.root.join(name);
+            if let Some(version) = read_version(&dir.join("version"))? {
+                removed.push(version);
+            }
+            if dir.exists() {
+                fs::remove_dir_all(&dir).map_err(io_err)?;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn validate_version(version: &str) -> ServiceResult<()> {
+    if version.is_empty()
+        || version.len() > 64
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err(ServiceError::InvalidVersion(version.to_string()));
+    }
+    Ok(())
+}
+
+fn io_err(error: std::io::Error) -> ServiceError {
+    ServiceError::Io(error.to_string())
+}
+
+fn read_version(path: &Path) -> ServiceResult<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let version = text.trim();
+            if version.is_empty() {
+                return Err(ServiceError::InvalidVersion(text));
+            }
+            Ok(Some(version.to_string()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_err(error)),
+    }
+}
+
+fn write_release(dir: &Path, version: &str, bytes: &[u8]) -> ServiceResult<()> {
+    if bytes.is_empty() {
+        return Err(ServiceError::EmptyArtifact);
+    }
+    fs::create_dir_all(dir).map_err(io_err)?;
+    atomic_write(&dir.join("qfcore-agent"), bytes)?;
+    atomic_write(&dir.join("version"), version.as_bytes())?;
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> ServiceResult<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = fs::File::create(&tmp).map_err(io_err)?;
+        file.write_all(bytes).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+    }
+    fs::rename(&tmp, path).map_err(io_err)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,5 +877,54 @@ mod tests {
         let args = spec().command_line_args();
         assert_eq!(args[0], "--service");
         assert_eq!(&args[1..], spec().agent_args.as_slice());
+    }
+
+    #[test]
+    fn local_release_install_upgrade_rollback_uninstall() {
+        let root = std::env::temp_dir().join(format!(
+            "qfcore-svc-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let layout = LocalServiceLayout::new(&root);
+        assert!(layout.rollback().is_err());
+        layout.install("1.0.0", b"release-one").unwrap();
+        assert!(matches!(
+            layout.install("1.0.1", b"other"),
+            Err(ServiceError::AlreadyInstalled)
+        ));
+        assert!(matches!(
+            layout.upgrade("1.0.0", b"same"),
+            Err(ServiceError::NotNewer)
+        ));
+        assert!(layout.upgrade("bad version", b"nope").is_err());
+        assert!(layout.upgrade("1.1.0", b"").is_err());
+        layout.upgrade("1.1.0", b"release-two").unwrap();
+        assert_eq!(layout.current_version().unwrap().as_deref(), Some("1.1.0"));
+        assert_eq!(
+            fs::read(root.join("current/qfcore-agent")).unwrap(),
+            b"release-two"
+        );
+        assert_eq!(
+            fs::read(root.join("previous/qfcore-agent")).unwrap(),
+            b"release-one"
+        );
+        assert!(!root.join("current/qfcore-agent.tmp").exists());
+        assert_eq!(layout.rollback().unwrap(), "1.0.0");
+        assert_eq!(
+            fs::read(root.join("current/qfcore-agent")).unwrap(),
+            b"release-one"
+        );
+        assert_eq!(layout.rollback().unwrap(), "1.1.0");
+        let removed = layout.uninstall().unwrap();
+        assert!(removed.contains(&"1.1.0".to_string()));
+        assert!(removed.contains(&"1.0.0".to_string()));
+        assert!(layout.current_version().unwrap().is_none());
+        assert!(layout.uninstall().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

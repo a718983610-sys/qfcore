@@ -204,6 +204,55 @@ impl MockCaptureBackend {
     }
 }
 
+/// Pick a display from a snapshot. `None` is the primary (origin
+/// 0,0). An id that is not in the snapshot is an error, not a
+/// silent fallback to another screen.
+pub fn select_display(
+    displays: &[DisplayInfo],
+    requested: Option<DisplayId>,
+) -> AgentResult<DisplayId> {
+    if displays.is_empty() {
+        return Err(AgentError::Capture("no displays to select".into()));
+    }
+    let set = qfcore_protocol::display_compat::DisplaySet::new(displays.to_vec())
+        .map_err(|e| AgentError::Capture(format!("display set: {e}")))?;
+    match requested {
+        None => Ok(set.primary().id),
+        Some(id) => {
+            if set.display(id).is_some() {
+                Ok(id)
+            } else {
+                Err(AgentError::Capture(format!(
+                    "{id} is not in the current snapshot"
+                )))
+            }
+        }
+    }
+}
+
+/// DRM connectors whose `status` file says `connected`. Names
+/// only. Empty means this host enumerated no connected output;
+/// that is not a passed multi-monitor acceptance.
+pub fn probe_connected_drm() -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(status) = std::fs::read_to_string(path.join("status")) else {
+            continue;
+        };
+        if status.trim() == "connected" {
+            if let Some(name) = path.file_name() {
+                names.push(name.to_string_lossy().into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 impl CaptureBackend for MockCaptureBackend {
     fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>> {
         Ok(self.displays.lock().expect("capture lock").clone())

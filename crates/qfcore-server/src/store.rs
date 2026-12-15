@@ -16,13 +16,15 @@
 //! device <id> <name> <platform> <caps-csv-u8> <kid-hex> <pubkey-hex>
 //! revoked-device <id>
 //! revoked-account <id>
+//! rotation-nonce <id> <16-byte-hex>
+//! retired-kid <id> <32-byte-hex>
 //! ```
 //! Displays are not persisted (relearned at the next session offer;
 //! they carry no authorization weight). TODO(multi-node): this is
 //! single-node file storage; shared revocation across nodes needs
 //! the account-authority store (P0-01/P0-10 remainder).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +48,11 @@ pub struct StoredState {
     pub devices: HashMap<String, StoredDevice>,
     pub revoked_devices: HashSet<String>,
     pub revoked_accounts: HashSet<String>,
+    /// Nonces already accepted for a device-key rotation. Replay
+    /// of one of these must fail after a restart.
+    pub rotation_nonces: BTreeMap<String, BTreeSet<[u8; 16]>>,
+    /// Device key ids that must not become current again.
+    pub retired_kids: BTreeMap<String, BTreeSet<[u8; 32]>>,
 }
 
 fn encode_field(value: &str) -> String {
@@ -90,6 +97,13 @@ fn from_hex(value: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&value[i..i + 2], 16).map_err(|_| corrupt("bad hex")))
         .collect()
+}
+
+fn hex_array<const N: usize>(value: &str) -> Result<[u8; N]> {
+    let bytes = from_hex(value)?;
+    bytes
+        .try_into()
+        .map_err(|_| corrupt("hex length does not match field"))
 }
 
 fn corrupt(detail: &str) -> ServerError {
@@ -163,7 +177,45 @@ pub fn load(path: &Path) -> Result<StoredState> {
             ["revoked-account", id] => {
                 state.revoked_accounts.insert(decode_field(id)?);
             }
+            ["rotation-nonce", id, hex] => {
+                let id = decode_field(id)?;
+                let nonce = hex_array::<16>(hex)?;
+                let set = state.rotation_nonces.entry(id).or_default();
+                if !set.insert(nonce) {
+                    return Err(corrupt("duplicate rotation nonce"));
+                }
+                if set.len() > qfcore_protocol::key_rotation::MAX_ROTATION_NONCES {
+                    return Err(corrupt("rotation nonce log over cap"));
+                }
+            }
+            ["retired-kid", id, hex] => {
+                let id = decode_field(id)?;
+                let kid = hex_array::<32>(hex)?;
+                let set = state.retired_kids.entry(id).or_default();
+                if !set.insert(kid) {
+                    return Err(corrupt("duplicate retired kid"));
+                }
+                if set.len() > qfcore_protocol::key_rotation::MAX_RETIRED_KIDS {
+                    return Err(corrupt("retired key log over cap"));
+                }
+            }
             _ => return Err(corrupt("unknown record")),
+        }
+    }
+    for (id, nonces) in &state.rotation_nonces {
+        if !state.devices.contains_key(id) {
+            return Err(corrupt("rotation nonce for unknown device"));
+        }
+        if nonces.is_empty() {
+            return Err(corrupt("empty rotation nonce set"));
+        }
+    }
+    for (id, kids) in &state.retired_kids {
+        let Some(device) = state.devices.get(id) else {
+            return Err(corrupt("retired kid for unknown device"));
+        };
+        if kids.contains(&device.kid) {
+            return Err(corrupt("current device key is listed as retired"));
         }
     }
     Ok(state)
@@ -199,6 +251,24 @@ pub fn save(path: &Path, state: &StoredState) -> Result<()> {
     revoked_accounts.sort();
     for id in revoked_accounts {
         text.push_str(&format!("revoked-account {}\n", encode_field(id)));
+    }
+    for (id, nonces) in &state.rotation_nonces {
+        for nonce in nonces {
+            text.push_str(&format!(
+                "rotation-nonce {} {}\n",
+                encode_field(id),
+                to_hex(nonce)
+            ));
+        }
+    }
+    for (id, kids) in &state.retired_kids {
+        for kid in kids {
+            text.push_str(&format!(
+                "retired-kid {} {}\n",
+                encode_field(id),
+                to_hex(kid)
+            ));
+        }
     }
 
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -284,6 +354,62 @@ mod tests {
             load(&path).is_err(),
             "non-grantable capability must fail closed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_history_round_trips_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("qfcore-store-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.txt");
+        let mut state = StoredState::default();
+        state.devices.insert(
+            "dev-1".into(),
+            StoredDevice {
+                device_id: "dev-1".into(),
+                name: "lab".into(),
+                platform: "linux".into(),
+                capabilities: vec![],
+                kid: [1; 32],
+                public_key: vec![4, 9],
+            },
+        );
+        state
+            .rotation_nonces
+            .entry("dev-1".into())
+            .or_default()
+            .insert([9u8; 16]);
+        state
+            .retired_kids
+            .entry("dev-1".into())
+            .or_default()
+            .insert([2u8; 32]);
+        save(&path, &state).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.rotation_nonces["dev-1"].contains(&[9u8; 16]));
+        assert!(loaded.retired_kids["dev-1"].contains(&[2u8; 32]));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{text}rotation-nonce dev-1 {}\n", "09".repeat(16)),
+        )
+        .unwrap();
+        assert!(load(&path).is_err(), "duplicate nonce");
+
+        std::fs::write(
+            &path,
+            format!("{text}retired-kid dev-1 {}\n", "01".repeat(32)),
+        )
+        .unwrap();
+        assert!(load(&path).is_err(), "current kid listed as retired");
+
+        std::fs::write(
+            &path,
+            format!("{text}rotation-nonce missing {}\n", "0a".repeat(16)),
+        )
+        .unwrap();
+        assert!(load(&path).is_err(), "nonce for unknown device");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,6 +46,54 @@ impl KeyCode {
     }
 }
 
+/// Windows extended-key flag (KEYEVENTF_EXTENDEDKEY). One definition
+/// shared with the Windows backend so the matrix and SendInput cannot
+/// drift. Arrows, navigation cluster, right-hand modifiers, numpad
+/// divide, and the Windows/app keys.
+pub const fn is_extended_vk(key: KeyCode) -> bool {
+    matches!(
+        key.0,
+        0x21..=0x28 | 0x2d | 0x2e | 0xa3 | 0xa5 | 0x6f | 0x5b | 0x5c | 0x5d
+    )
+}
+
+/// Every virtual key the remote desktop injects: letters, digits,
+/// function keys, navigation, numpad, modifiers and the OEM row.
+/// This is the wire matrix (Windows VK numbers). It is not proof
+/// that `SendInput` delivered them on a physical keyboard.
+pub fn key_matrix() -> Vec<KeyCode> {
+    let mut keys = Vec::with_capacity(128);
+    const SINGLES: &[u16] = &[
+        0x08, 0x09, 0x0d, 0x10, 0x11, 0x12, 0x13, 0x14, 0x1b, 0x20, 0x2c, 0x90, 0x91, 0xba, 0xbb,
+        0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde, 0xe2,
+    ];
+    keys.extend(SINGLES.iter().copied().map(KeyCode));
+    for vk in 0x21..=0x28 {
+        keys.push(KeyCode(vk));
+    }
+    keys.push(KeyCode(0x2d));
+    keys.push(KeyCode(0x2e));
+    for vk in 0x30..=0x39 {
+        keys.push(KeyCode(vk));
+    }
+    for vk in 0x41..=0x5a {
+        keys.push(KeyCode(vk));
+    }
+    for vk in 0x5b..=0x5d {
+        keys.push(KeyCode(vk));
+    }
+    for vk in 0x60..=0x6f {
+        keys.push(KeyCode(vk));
+    }
+    for vk in 0x70..=0x87 {
+        keys.push(KeyCode(vk));
+    }
+    for vk in 0xa0..=0xa5 {
+        keys.push(KeyCode(vk));
+    }
+    keys
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     /// Absolute move in virtual-screen physical pixels.

@@ -806,11 +806,7 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
 }
 
 fn is_extended_key(key: KeyCode) -> bool {
-    // Arrows, navigation cluster, right modifiers, numpad divide.
-    matches!(
-        key.0,
-        0x21..=0x28 | 0x2d | 0x2e | 0xa3 | 0xa5 | 0x6f | 0x5b | 0x5c | 0x5d
-    )
+    crate::input::is_extended_vk(key)
 }
 
 /// `SendInput` injection backend. Tracks pressed keys/buttons so
