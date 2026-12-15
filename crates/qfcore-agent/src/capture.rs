@@ -136,6 +136,14 @@ pub trait CaptureBackend {
     /// users of this backend.
     fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()>;
     fn frame_rate(&self) -> u32;
+
+    /// Whether this poll should re-enumerate. The default is every
+    /// call, which is the behavior when no OS display watch exists.
+    /// A backend that has a watch returns false until that watch
+    /// moves its epoch (or the watch failed and it falls back).
+    fn should_refresh_displays(&mut self) -> bool {
+        true
+    }
 }
 
 /// Synthetic backend: two displays, a gradient plus a moving block so
@@ -467,6 +475,56 @@ fn same_geometry(info: &DisplayInfo, output: &EnumeratedOutput) -> bool {
         && info.scale == output.scale
 }
 
+/// Poll gate for display enumeration.
+///
+/// The first [`DisplayEventGate::poll`] always refreshes. Later polls
+/// refresh only when `epoch` has changed. `always` means the OS watch
+/// did not start: every poll refreshes, which is the previous
+/// poll-every-tick behavior, not a claim that a hotplug event was
+/// observed. A physical plug or unplug is not evidenced by this type.
+#[derive(Debug)]
+pub struct DisplayEventGate {
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    seen: u64,
+    started: bool,
+    always: bool,
+}
+
+impl DisplayEventGate {
+    pub fn new(epoch: std::sync::Arc<std::sync::atomic::AtomicU64>, always: bool) -> Self {
+        Self {
+            epoch,
+            seen: 0,
+            started: false,
+            always,
+        }
+    }
+
+    pub fn epoch(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.epoch)
+    }
+
+    /// True when the caller should re-enumerate.
+    pub fn poll(&mut self) -> bool {
+        if self.always || !self.started {
+            self.started = true;
+            self.seen = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+            return true;
+        }
+        let now = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        if now != self.seen {
+            self.seen = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn bump(epoch: &std::sync::atomic::AtomicU64) {
+        epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// UTF-16 device name with the trailing NUL cut off, as little-endian
 /// bytes. An all-zero name is an empty key (no continuity).
 /// The Windows backend is the caller; Linux builds keep it for tests.
@@ -583,6 +641,25 @@ mod hotplug_id_tests {
         assert_eq!(
             continuity_key_from_utf16(&[0x41, 0, 0x42]),
             vec![0x41, 0x00]
+        );
+    }
+
+    #[test]
+    fn display_event_gate_refreshes_once_then_only_on_epoch() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut gate = DisplayEventGate::new(Arc::clone(&epoch), false);
+        assert!(gate.poll(), "first poll always enumerates");
+        assert!(!gate.poll(), "quiet epoch does not re-enumerate");
+        DisplayEventGate::bump(&epoch);
+        assert!(gate.poll(), "epoch move re-enumerates");
+        assert!(!gate.poll());
+        let mut fallback = DisplayEventGate::new(epoch, true);
+        assert!(fallback.poll());
+        assert!(
+            fallback.poll(),
+            "a failed OS watch falls back to polling every tick"
         );
     }
 }
