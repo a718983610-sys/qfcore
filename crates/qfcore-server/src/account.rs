@@ -269,3 +269,503 @@ mod tests {
         assert!(auth.authenticate("tok", 50).is_none());
     }
 }
+
+// ---------------------------------------------------------------------
+// Signed-token adapter to the QFRemote account system (P0-01 binding).
+//
+// Decision (2026-12-15): the account session token is verified
+// locally against pinned Ed25519 public keys issued by the QFRemote
+// account service; device bindings and capability ceilings travel
+// inside the signed claims; revocation is linked through explicit
+// revoke calls plus a hook the server wires to its session teardown.
+// With no pinned key provisioned the adapter refuses everything —
+// there is no fallback identity and no network call on this path.
+// ---------------------------------------------------------------------
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+/// Domain separator for the canonical token encoding.
+pub const ACCOUNT_TOKEN_DOMAIN: &[u8] = b"QFCORE-ACCOUNT-TOKEN-v1";
+/// Hard cap on token size; oversized tokens refuse before parsing.
+pub const ACCOUNT_TOKEN_MAX_BYTES: usize = 16 * 1024;
+/// Default tolerated clock skew for issued-at checks (seconds).
+pub const ACCOUNT_TOKEN_DEFAULT_SKEW_SECS: u64 = 60;
+/// Hard cap on device bindings inside one token.
+pub const ACCOUNT_TOKEN_MAX_BINDINGS: usize = 256;
+
+/// One device binding inside signed claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDeviceBinding {
+    pub device_id: String,
+    pub ceiling: Vec<Capability>,
+}
+
+/// Claims the QFRemote account service signs into a session token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountTokenClaims {
+    pub kid: String,
+    pub token_id: String,
+    pub account_id: String,
+    pub session_id: String,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub bindings: Vec<AccountDeviceBinding>,
+}
+
+fn put_field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn canonical_claims(claims: &AccountTokenClaims) -> Option<Vec<u8>> {
+    if claims.kid.is_empty()
+        || claims.token_id.is_empty()
+        || claims.account_id.is_empty()
+        || claims.session_id.is_empty()
+        || claims.expires_at_unix <= claims.issued_at_unix
+        || claims.bindings.len() > ACCOUNT_TOKEN_MAX_BINDINGS
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(ACCOUNT_TOKEN_DOMAIN);
+    put_field(&mut out, claims.kid.as_bytes());
+    put_field(&mut out, claims.token_id.as_bytes());
+    put_field(&mut out, claims.account_id.as_bytes());
+    put_field(&mut out, claims.session_id.as_bytes());
+    out.extend_from_slice(&claims.issued_at_unix.to_be_bytes());
+    out.extend_from_slice(&claims.expires_at_unix.to_be_bytes());
+    out.extend_from_slice(&(claims.bindings.len() as u32).to_be_bytes());
+    for binding in &claims.bindings {
+        if binding.device_id.is_empty() {
+            return None;
+        }
+        put_field(&mut out, binding.device_id.as_bytes());
+        out.extend_from_slice(&(binding.ceiling.len() as u32).to_be_bytes());
+        for cap in &binding.ceiling {
+            out.extend_from_slice(&cap.proto_number().to_be_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// Issue a signed token. This is the QFRemote account-service side
+/// of the format, provided for tests and the lab; production
+/// issuance stays in the account service, never in this server.
+/// Wire shape: `canonical_claims || ed25519_signature(64)`, hex.
+pub fn issue_account_token(
+    signing_key: &SigningKey,
+    claims: &AccountTokenClaims,
+) -> Option<String> {
+    let canonical = canonical_claims(claims)?;
+    let signature = signing_key.sign(&canonical);
+    let mut wire = canonical;
+    wire.extend_from_slice(&signature.to_bytes());
+    Some(wire.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn field(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        if len == 0 || len > 1024 {
+            return None;
+        }
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+}
+
+fn parse_claims(bytes: &[u8]) -> Option<AccountTokenClaims> {
+    let mut reader = Reader { bytes, pos: 0 };
+    if reader.take(ACCOUNT_TOKEN_DOMAIN.len())? != ACCOUNT_TOKEN_DOMAIN {
+        return None;
+    }
+    let kid = reader.field()?;
+    let token_id = reader.field()?;
+    let account_id = reader.field()?;
+    let session_id = reader.field()?;
+    let issued_at_unix = reader.u64()?;
+    let expires_at_unix = reader.u64()?;
+    if expires_at_unix <= issued_at_unix {
+        return None;
+    }
+    let count = reader.u32()? as usize;
+    if count > ACCOUNT_TOKEN_MAX_BINDINGS {
+        return None;
+    }
+    let mut bindings = Vec::with_capacity(count);
+    for _ in 0..count {
+        let device_id = reader.field()?;
+        let caps = reader.u32()? as usize;
+        if caps > 64 {
+            return None;
+        }
+        let mut ceiling = Vec::with_capacity(caps);
+        for _ in 0..caps {
+            let raw = u16::from_be_bytes(reader.take(2)?.try_into().ok()?);
+            ceiling.push(
+                Capability::ALL
+                    .iter()
+                    .copied()
+                    .find(|c| c.proto_number() == raw)?,
+            );
+        }
+        bindings.push(AccountDeviceBinding { device_id, ceiling });
+    }
+    if reader.pos != bytes.len() {
+        return None;
+    }
+    Some(AccountTokenClaims {
+        kid,
+        token_id,
+        account_id,
+        session_id,
+        issued_at_unix,
+        expires_at_unix,
+        bindings,
+    })
+}
+
+fn decode_hex(token: &str) -> Option<Vec<u8>> {
+    if token.len() % 2 != 0 || token.len() / 2 > ACCOUNT_TOKEN_MAX_BYTES {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    let mut out = Vec::with_capacity(token.len() / 2);
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Revocation linkage hook: invoked with the account id whenever
+/// an account/session/token revocation lands, so the server can
+/// tear down live sessions (`ServerHandle::revoke_account`).
+pub type AccountRevocationHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Signed-token account authority: the QFRemote binding adapter.
+/// Deny-by-default; no pinned key, unknown kid, bad signature,
+/// expiry, or revocation all refuse. Bindings are only honoured
+/// for sessions that authenticated through this adapter.
+#[derive(Default)]
+pub struct SignedTokenAccountAuthority {
+    keys: Mutex<HashMap<String, VerifyingKey>>,
+    sessions: Mutex<HashMap<String, AccountTokenClaims>>,
+    revoked_accounts: Mutex<HashSet<String>>,
+    revoked_sessions: Mutex<HashSet<String>>,
+    revoked_tokens: Mutex<HashSet<String>>,
+    hook: Mutex<Option<AccountRevocationHook>>,
+    skew_secs: u64,
+}
+
+impl SignedTokenAccountAuthority {
+    /// No keys provisioned: refuses everything (fail closed).
+    pub fn new() -> Self {
+        Self {
+            skew_secs: ACCOUNT_TOKEN_DEFAULT_SKEW_SECS,
+            ..Self::default()
+        }
+    }
+
+    /// Pin one QFRemote account-service verifying key by kid.
+    /// Empty kid refuses (`false`); re-pinning a kid replaces it
+    /// (key rotation), existing sessions keep their claims until
+    /// expiry or revocation.
+    pub fn pin_key(&self, kid: impl Into<String>, key: VerifyingKey) -> bool {
+        let kid = kid.into();
+        if kid.is_empty() {
+            return false;
+        }
+        self.keys.lock().unwrap().insert(kid, key);
+        true
+    }
+
+    pub fn unpin_key(&self, kid: &str) {
+        self.keys.lock().unwrap().remove(kid);
+    }
+
+    pub fn set_revocation_hook(&self, hook: AccountRevocationHook) {
+        *self.hook.lock().unwrap() = Some(hook);
+    }
+
+    fn fire_hook(&self, account_id: &str) {
+        if let Some(hook) = self.hook.lock().unwrap().clone() {
+            hook(account_id);
+        }
+    }
+
+    pub fn revoke_account(&self, account_id: &str) {
+        self.revoked_accounts
+            .lock()
+            .unwrap()
+            .insert(account_id.to_owned());
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|_, claims| claims.account_id != account_id);
+        self.fire_hook(account_id);
+    }
+
+    pub fn revoke_session(&self, account_id: &str, session_id: &str) {
+        self.revoked_sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned());
+        self.sessions.lock().unwrap().remove(session_id);
+        self.fire_hook(account_id);
+    }
+
+    pub fn revoke_token(&self, account_id: &str, token_id: &str) {
+        self.revoked_tokens
+            .lock()
+            .unwrap()
+            .insert(token_id.to_owned());
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|_, claims| claims.token_id != token_id);
+        self.fire_hook(account_id);
+    }
+
+    fn is_revoked(&self, claims: &AccountTokenClaims) -> bool {
+        self.revoked_accounts
+            .lock()
+            .unwrap()
+            .contains(&claims.account_id)
+            || self
+                .revoked_sessions
+                .lock()
+                .unwrap()
+                .contains(&claims.session_id)
+            || self
+                .revoked_tokens
+                .lock()
+                .unwrap()
+                .contains(&claims.token_id)
+    }
+}
+
+impl AccountAuthority for SignedTokenAccountAuthority {
+    fn authenticate(&self, session_token: &str, now_unix: u64) -> Option<AccountIdentity> {
+        let wire = decode_hex(session_token)?;
+        if wire.len() <= 64 {
+            return None;
+        }
+        let (canonical, sig_bytes) = wire.split_at(wire.len() - 64);
+        let claims = parse_claims(canonical)?;
+        // Canonical re-encoding must round-trip exactly; a token
+        // whose bytes are not the canonical form refuses.
+        if canonical_claims(&claims)?.as_slice() != canonical {
+            return None;
+        }
+        let key = *self.keys.lock().unwrap().get(&claims.kid)?;
+        let signature = Signature::from_slice(sig_bytes).ok()?;
+        key.verify(canonical, &signature).ok()?;
+        if now_unix.saturating_add(self.skew_secs) < claims.issued_at_unix
+            || now_unix >= claims.expires_at_unix
+        {
+            return None;
+        }
+        if self.is_revoked(&claims) {
+            return None;
+        }
+        let identity = AccountIdentity {
+            account_id: claims.account_id.clone(),
+            session_id: claims.session_id.clone(),
+            expires_at_unix: claims.expires_at_unix,
+        };
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(claims.session_id.clone(), claims);
+        Some(identity)
+    }
+
+    fn authorize_device(
+        &self,
+        identity: &AccountIdentity,
+        device_id: &str,
+    ) -> Option<Vec<Capability>> {
+        let sessions = self.sessions.lock().unwrap();
+        let claims = sessions.get(&identity.session_id)?;
+        if claims.account_id != identity.account_id || self.is_revoked(claims) {
+            return None;
+        }
+        let binding = claims.bindings.iter().find(|b| b.device_id == device_id)?;
+        Some(
+            binding
+                .ceiling
+                .iter()
+                .copied()
+                .filter(|cap| cap.is_grantable_in_v1())
+                .collect(),
+        )
+    }
+}
+
+/// Registry seam: only accounts with a live authenticated session
+/// authorize, and only up to that session's signed ceiling.
+impl SessionAuthorizer for SignedTokenAccountAuthority {
+    fn authorize(&self, account_id: &str, device_id: &str) -> Option<Vec<Capability>> {
+        let sessions = self.sessions.lock().unwrap();
+        let claims = sessions
+            .values()
+            .find(|c| c.account_id == account_id && !self.is_revoked(c))?;
+        let binding = claims.bindings.iter().find(|b| b.device_id == device_id)?;
+        Some(
+            binding
+                .ceiling
+                .iter()
+                .copied()
+                .filter(|cap| cap.is_grantable_in_v1())
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod signed_token_tests {
+    use super::*;
+
+    fn claims() -> AccountTokenClaims {
+        AccountTokenClaims {
+            kid: "qfremote-2026-01".into(),
+            token_id: "tok-1".into(),
+            account_id: "alice".into(),
+            session_id: "sess-1".into(),
+            issued_at_unix: 1_000,
+            expires_at_unix: 2_000,
+            bindings: vec![AccountDeviceBinding {
+                device_id: "dev-1".into(),
+                ceiling: vec![Capability::ViewDesktop, Capability::AutomationExecute],
+            }],
+        }
+    }
+
+    fn authority_with_key() -> (SignedTokenAccountAuthority, SigningKey) {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let auth = SignedTokenAccountAuthority::new();
+        assert!(auth.pin_key("qfremote-2026-01", signing.verifying_key()));
+        (auth, signing)
+    }
+
+    #[test]
+    fn no_pinned_key_refuses_everything() {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        let auth = SignedTokenAccountAuthority::new();
+        assert!(auth.authenticate(&token, 1_500).is_none());
+    }
+
+    #[test]
+    fn valid_token_authenticates_and_binds_device() {
+        let (auth, signing) = authority_with_key();
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        // Registry seam refuses before authentication.
+        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_none());
+        let id = auth.authenticate(&token, 1_500).expect("valid");
+        assert_eq!(id.account_id, "alice");
+        assert_eq!(
+            auth.authorize_device(&id, "dev-1"),
+            Some(vec![Capability::ViewDesktop]),
+            "automation ceiling dropped"
+        );
+        assert!(auth.authorize_device(&id, "dev-2").is_none());
+        assert_eq!(
+            SessionAuthorizer::authorize(&auth, "alice", "dev-1"),
+            Some(vec![Capability::ViewDesktop])
+        );
+    }
+
+    #[test]
+    fn tampered_unknown_kid_and_wrong_key_refuse() {
+        let (auth, signing) = authority_with_key();
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        let mut tampered = token.clone();
+        tampered.replace_range(40..42, "ff");
+        assert!(auth.authenticate(&tampered, 1_500).is_none());
+        let mut other_kid = claims();
+        other_kid.kid = "unknown".into();
+        let token2 = issue_account_token(&signing, &other_kid).unwrap();
+        assert!(auth.authenticate(&token2, 1_500).is_none());
+        let wrong = SigningKey::from_bytes(&[9u8; 32]);
+        let token3 = issue_account_token(&wrong, &claims()).unwrap();
+        assert!(auth.authenticate(&token3, 1_500).is_none());
+        assert!(auth.authenticate("not-hex", 1_500).is_none());
+        assert!(auth.authenticate("", 1_500).is_none());
+    }
+
+    #[test]
+    fn expiry_and_skew_fail_closed() {
+        let (auth, signing) = authority_with_key();
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        assert!(auth.authenticate(&token, 2_000).is_none(), "expired");
+        assert!(
+            auth.authenticate(&token, 900).is_none(),
+            "before skew window"
+        );
+        assert!(auth.authenticate(&token, 950).is_some(), "within skew");
+    }
+
+    #[test]
+    fn revocation_linkage_account_session_token_and_hook() {
+        let (auth, signing) = authority_with_key();
+        let fired = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = fired.clone();
+        auth.set_revocation_hook(std::sync::Arc::new(move |account: &str| {
+            sink.lock().unwrap().push(account.to_owned());
+        }));
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        let id = auth.authenticate(&token, 1_500).unwrap();
+        auth.revoke_token("alice", "tok-1");
+        assert!(auth.authorize_device(&id, "dev-1").is_none());
+        assert!(auth.authenticate(&token, 1_500).is_none(), "revoked token");
+
+        let mut c2 = claims();
+        c2.token_id = "tok-2".into();
+        c2.session_id = "sess-2".into();
+        let token2 = issue_account_token(&signing, &c2).unwrap();
+        assert!(auth.authenticate(&token2, 1_500).is_some());
+        auth.revoke_session("alice", "sess-2");
+        assert!(
+            auth.authenticate(&token2, 1_500).is_none(),
+            "revoked session"
+        );
+
+        let mut c3 = claims();
+        c3.token_id = "tok-3".into();
+        c3.session_id = "sess-3".into();
+        let token3 = issue_account_token(&signing, &c3).unwrap();
+        assert!(auth.authenticate(&token3, 1_500).is_some());
+        auth.revoke_account("alice");
+        assert!(
+            auth.authenticate(&token3, 1_500).is_none(),
+            "revoked account"
+        );
+        assert_eq!(fired.lock().unwrap().len(), 3, "hook fired per revocation");
+    }
+}
