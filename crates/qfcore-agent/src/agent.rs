@@ -1547,16 +1547,26 @@ async fn send_qfct(send: &ChannelSender, bytes: Vec<u8>) -> AgentResult<()> {
         .map_err(transport_err)
 }
 
-async fn send_error(send: &ChannelSender, session_id: Option<[u8; 16]>, code: &str, detail: &str) {
+async fn send_error(
+    send: &ChannelSender,
+    binding: Option<([u8; 16], Option<u64>)>,
+    code: &str,
+    detail: &str,
+) {
     // B-03/B-11/B-13/B-16: registry retryable, contained code,
     // sanitized detail, fresh trace_id on every ERROR frame.
     // B-16 session correlation: fill the real session id
     // whenever the caller knows it (None only pre-session).
-    let bytes = qfcore_session::wire::error_message_with_correlation(
+    let (session_id, generation) = match binding {
+        Some((sid, gen)) => (Some(sid), gen),
+        None => (None, None),
+    };
+    let bytes = qfcore_session::wire::error_message_with_binding(
         code,
         detail,
         Some(&qfcore_session::wire::next_error_trace_id()),
         session_id,
+        generation,
     );
     let _ = send_qfct(send, bytes).await;
 }
@@ -1942,7 +1952,7 @@ where
             for _ in pending_file.drain(..) {
                 send_error(
                     &file_send,
-                    active.as_ref().map(|s| s.session_id),
+                    active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                     "AUTH_REQUIRED",
                     "handshake not authorized",
                 )
@@ -2052,7 +2062,7 @@ where
             for _ in 0..failed {
                 send_error(
                     &file_send,
-                    active.as_ref().map(|s| s.session_id),
+                    active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                     "AUTH_REQUIRED",
                     "handshake not authorized",
                 )
@@ -2111,7 +2121,7 @@ where
                     pending_audio = None;
                     send_error(
                         &desktop_send,
-                        active.as_ref().map(|s| s.session_id),
+                        active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                         "AUTH_REQUIRED",
                         "handshake not authorized",
                     )
@@ -2180,9 +2190,9 @@ where
                 // terminal protocol violation — end the session
                 // and the agent connection, never silently
                 // continue as if nothing arrived.
-                let Ok((kind, reader)) = Reader::new(&message.payload) else {
+                let Ok((kind, mut reader)) = Reader::new(&message.payload) else {
                     send_error(
-                        &control_send, active.as_ref().map(|s| s.session_id),
+                        &control_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                         "MALFORMED_FRAME",
                         "malformed control frame; connection terminated",
                     )
@@ -2207,7 +2217,7 @@ where
                             || reader.finish().is_err()
                         {
                             send_error(
-                                &control_send, active.as_ref().map(|s| s.session_id),
+                                &control_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                                 "MALFORMED_FRAME",
                                 "malformed LEASE_RENEW_OK; connection terminated",
                             )
@@ -2263,13 +2273,24 @@ where
                     msg::ERROR => {
                         // Lease renewal refused / revoked: deny at
                         // the gate at once, then stop; do not wait
-                        // for the deadline.
-                        agent.revoke_authorization();
-                        pending_file.clear();
-                        pending_audio = None;
-                        session_epoch += 1;
-                        if active.is_some() {
-                            end_active(agent, &mut active).await;
+                        // for the deadline. A-10: an ERROR bound
+                        // to a dead session/generation must not
+                        // revoke the current session.
+                        let stale = qfcore_session::wire::read_error_frame(&mut reader)
+                            .map(|f| {
+                                f.bound_elsewhere(
+                                    active.as_ref().map(|s| (s.session_id, s.generation)),
+                                )
+                            })
+                            .unwrap_or(false);
+                        if !stale {
+                            agent.revoke_authorization();
+                            pending_file.clear();
+                            pending_audio = None;
+                            session_epoch += 1;
+                            if active.is_some() {
+                                end_active(agent, &mut active).await;
+                            }
                         }
                     }
                     msg::SESSION_TRANSPORT_LOST => {
@@ -2281,7 +2302,7 @@ where
                         let parsed = (reader.fixed::<16>(), reader.u64());
                         if !matches!(parsed, (Ok(_), Ok(_))) || reader.finish().is_err() {
                             send_error(
-                                &control_send, active.as_ref().map(|s| s.session_id),
+                                &control_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                                 "MALFORMED_FRAME",
                                 "malformed SESSION_TRANSPORT_LOST; connection terminated",
                             )
@@ -2364,7 +2385,7 @@ where
                         .await
                         {
                             send_error(
-                                &control_send, active.as_ref().map(|s| s.session_id),
+                                &control_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                                 "MALFORMED_FRAME",
                                 "malformed SESSION_OFFER; connection terminated",
                             )
@@ -2377,7 +2398,26 @@ where
                             ));
                         }
                     }
-                    msg::SESSION_CLOSED | msg::SESSION_CLOSE => {
+                    msg::SESSION_CLOSED => {
+                        // A-10: a bound notice for a dead
+                        // session/generation queued ahead of the
+                        // current session must not kill it.
+                        // Legacy unbound notices still apply.
+                        let stale = qfcore_session::wire::read_session_closed(&mut reader)
+                            .map(|n| {
+                                n.bound_elsewhere(
+                                    active.as_ref().map(|s| (s.session_id, s.generation)),
+                                )
+                            })
+                            .unwrap_or(false);
+                        if !stale {
+                            end_active(agent, &mut active).await;
+                            session_epoch = session_epoch.saturating_add(1);
+                            pending_file.clear();
+                            pending_audio = None;
+                        }
+                    }
+                    msg::SESSION_CLOSE => {
                         end_active(agent, &mut active).await;
                         session_epoch = session_epoch.saturating_add(1);
                         pending_file.clear();
@@ -2389,7 +2429,7 @@ where
                         // a terminal protocol violation, not a
                         // silent no-op.
                         send_error(
-                            &control_send, active.as_ref().map(|s| s.session_id),
+                            &control_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))),
                             "MALFORMED_FRAME",
                             "unexpected control message type; connection terminated",
                         )
@@ -2653,7 +2693,7 @@ where
                                 queued_at: std::time::Instant::now(),
                             });
                         } else {
-                            send_error(&file_send, active.as_ref().map(|s| s.session_id), "AUTH_REQUIRED", "handshake not authorized").await;
+                            send_error(&file_send, active.as_ref().map(|s| (s.session_id, Some(s.generation))), "AUTH_REQUIRED", "handshake not authorized").await;
                         }
                     }
                     _ => {
@@ -2903,7 +2943,13 @@ async fn handle_audio_start<C, I, E, S, P, B>(
             let _ = send_qfct(desktop_send, w.finish()).await;
         }
         Err(code) => {
-            send_error(desktop_send, Some(session_id), code, "audio start refused").await;
+            send_error(
+                desktop_send,
+                Some((session_id, Some(generation))),
+                code,
+                "audio start refused",
+            )
+            .await;
         }
     }
 }
@@ -3431,7 +3477,7 @@ async fn end_session_protocol_violation<C, I, E, S, P, B>(
 {
     send_error(
         channel_send,
-        active.as_ref().map(|s| s.session_id),
+        active.as_ref().map(|s| (s.session_id, Some(s.generation))),
         "MALFORMED_FRAME",
         detail,
     )
@@ -3777,7 +3823,7 @@ where
                 Ok(_) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "MALFORMED_FRAME",
                         "unexpected response",
                     )
@@ -3786,7 +3832,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -3808,7 +3854,7 @@ where
                 Ok(_) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "MALFORMED_FRAME",
                         "unexpected response",
                     )
@@ -3818,7 +3864,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -3839,7 +3885,7 @@ where
                             Err(e) => {
                                 send_error(
                                     file_send,
-                                    Some(session_id),
+                                    Some((session_id, Some(generation))),
                                     "MALFORMED_FRAME",
                                     &e.to_string(),
                                 )
@@ -3855,7 +3901,7 @@ where
                         Err(e) => {
                             send_error(
                                 file_send,
-                                Some(session_id),
+                                Some((session_id, Some(generation))),
                                 "MALFORMED_FRAME",
                                 &e.to_string(),
                             )
@@ -3869,7 +3915,7 @@ where
                         Err(e) => {
                             send_error(
                                 file_send,
-                                Some(session_id),
+                                Some((session_id, Some(generation))),
                                 e.protocol_code(),
                                 &e.to_string(),
                             )
@@ -3883,7 +3929,7 @@ where
                 _ => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "MALFORMED_FRAME",
                         "download resume needs both manifest and bitmap",
                     )
@@ -3914,7 +3960,7 @@ where
                 ) {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -3951,7 +3997,7 @@ where
                     Err(e) => {
                         send_error(
                             file_send,
-                            Some(session_id),
+                            Some((session_id, Some(generation))),
                             e.protocol_code(),
                             &e.to_string(),
                         )
@@ -3976,7 +4022,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "MALFORMED_FRAME",
                         &e.to_string(),
                     )
@@ -4015,7 +4061,7 @@ where
                         Err(e) => {
                             send_error(
                                 file_send,
-                                Some(session_id),
+                                Some((session_id, Some(generation))),
                                 e.protocol_code(),
                                 &e.to_string(),
                             )
@@ -4026,7 +4072,7 @@ where
                 Ok(_) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "MALFORMED_FRAME",
                         "unexpected response",
                     )
@@ -4035,7 +4081,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -4055,7 +4101,7 @@ where
             else {
                 send_error(
                     file_send,
-                    Some(session_id),
+                    Some((session_id, Some(generation))),
                     "MALFORMED_FRAME",
                     "bad chunk frame",
                 )
@@ -4072,7 +4118,7 @@ where
                 if chunk_generation > generation {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "SEQUENCE_VIOLATION",
                         "chunk generation mismatch",
                     )
@@ -4083,7 +4129,7 @@ where
             let Some(upload) = session_state.upload.as_ref() else {
                 send_error(
                     file_send,
-                    Some(session_id),
+                    Some((session_id, Some(generation))),
                     "SESSION_EXPIRED",
                     "no upload in progress",
                 )
@@ -4120,7 +4166,7 @@ where
                                 Err(e) => {
                                     send_error(
                                         file_send,
-                                        Some(session_id),
+                                        Some((session_id, Some(generation))),
                                         e.protocol_code(),
                                         &e.to_string(),
                                     )
@@ -4133,7 +4179,7 @@ where
                 Ok(_) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         "MALFORMED_FRAME",
                         "unexpected response",
                     )
@@ -4142,7 +4188,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -4173,7 +4219,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -4196,7 +4242,7 @@ where
                 Err(e) => {
                     send_error(
                         file_send,
-                        Some(session_id),
+                        Some((session_id, Some(generation))),
                         e.protocol_code(),
                         &e.to_string(),
                     )
@@ -4237,7 +4283,7 @@ async fn finish_upload<C, I, E, S, P, B>(
         Ok(_) => {
             send_error(
                 file_send,
-                Some(session_state.session_id),
+                Some((session_state.session_id, Some(session_state.generation))),
                 "MALFORMED_FRAME",
                 "unexpected response",
             )
@@ -4246,7 +4292,7 @@ async fn finish_upload<C, I, E, S, P, B>(
         Err(e) => {
             send_error(
                 file_send,
-                Some(session_state.session_id),
+                Some((session_state.session_id, Some(session_state.generation))),
                 e.protocol_code(),
                 &e.to_string(),
             )
