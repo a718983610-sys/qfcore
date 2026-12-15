@@ -115,8 +115,8 @@ DEVICE_BUSY 319 次为恢复停放窗内重试的预期拒绝，非故障。
 
 仍登记未关：多小时（>30 分钟）墙钟 soak 仍须运维用
 QFCORE_WALLCLOCK_SECS 放大实跑（如 14400=4h），本次 30 分钟
-不冒充多小时证据；QUIC 真链路墙钟（本 harness 为内存会话）
-与透明模式墙钟未跑。
+不冒充多小时证据。QUIC 真链路墙钟见下节；透明模式墙钟
+不在本节。
 
 ## 放大迭代 soak2（2026-12-15，不是墙钟）
 
@@ -126,4 +126,31 @@ QFCORE_WALLCLOCK_SECS 放大实跑（如 14400=4h），本次 30 分钟
 测试体 200.52s（2026-12-15 08:52:31Z–08:56:15Z，机器上有并行编译）。
 这是迭代次数放大，不是多小时墙钟，不是 QUIC 真链路，也不改变默认中继。
 详见 `docs/RELAY-SWITCH-GATE-EVIDENCE-20261215.md` 第 3b 节。
+
+## QUIC 真链路墙钟 30 分钟（2026-12-15）
+
+`crates/qfcore-e2e/tests/wallclock_quic.rs`，不是内存 `start_detached`。
+`Server::start` 上两条 `run_client` 加上一条一直握着的
+`Controller::connect`。空闲超时仍是 15 秒，没有为了让测试过关而加大。
+churn 期间活连接基线是 3；保活控制端关闭后断言仍是 2（两条代理连接）；
+代理任务中止后断言回到 0。测试通过，所以这三步断言都成立。
+`connections_total` 是累计计数，不是活连接数。
+
+命令：
+
+```text
+QFCORE_REQUIRE_UDP=1 QFCORE_WALLCLOCK_SECS=1800 QFCORE_WALLCLOCK_CYCLE_MS=5000 \
+  cargo test -p qfcore-e2e --test wallclock_quic -- --ignored --nocapture --test-threads=1
+```
+
+2026-12-15 08:45:03Z–09:15:04Z，1 passed，1800.24s。收尾行：
+
+```text
+wallclock-quic done elapsed=1800s cycles=323 base_fd=Some(16) max_fd=Some(17)
+base_rss_kib=Some(19856) max_rss_kib=Some(36888)
+sessions_opened=324 sessions_closed=324 queue_dropped=0 DEVICE_BUSY=8
+```
+
+DEVICE_BUSY 8 次是恢复窗口里的预期拒绝。这是 30 分钟，不是多小时。
+更早的 20 秒冒烟不能代替这一次。
 
