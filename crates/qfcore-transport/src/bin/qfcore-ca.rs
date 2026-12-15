@@ -13,6 +13,8 @@
 //! qfcore-ca pins init|show|begin-rotation|complete-rotation --file pins.txt [--pin <hex>]
 //! qfcore-ca crl          --kind root|intermediate --cert issuing.der --key issuing.key.der \
 //!                        --out issuing.crl [--revoke-cert leaf.der ...] [--days 7]
+//! qfcore-ca ocsp         --kind root|intermediate --cert issuing.der --key issuing.key.der \
+//!                        --subject leaf.der --status good|revoked|unknown --out leaf.ocsp [--days 7]
 //! ```
 //!
 //! Custody rules enforced by the tool, not just documented:
@@ -27,7 +29,7 @@ use qfcore_transport::ca::{
     CaAuthority, CaKind, PinSet, RevokedCertificate, INTERMEDIATE_MAX_VALIDITY_DAYS,
     LEAF_DEFAULT_VALIDITY_DAYS, ROOT_MAX_VALIDITY_DAYS,
 };
-use qfcore_transport::CertificatePin;
+use qfcore_transport::{CertificatePin, OcspCertStatus};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,7 +45,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), String> {
     let (command, rest) = args
         .split_first()
-        .ok_or("usage: qfcore-ca <root|intermediate|leaf|pin|pins|crl> [options]")?;
+        .ok_or("usage: qfcore-ca <root|intermediate|leaf|pin|pins|crl|ocsp> [options]")?;
     let opts = Options::parse(rest)?;
     match command.as_str() {
         "root" => {
@@ -119,6 +121,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "pins" => pins(&opts),
         "crl" => issue_crl(&opts),
+        "ocsp" => issue_ocsp(&opts),
         other => Err(format!("unknown command: {other}")),
     }
 }
@@ -163,6 +166,45 @@ fn kind_name(kind: CaKind) -> &'static str {
         CaKind::Root => "root",
         CaKind::Intermediate => "intermediate",
     }
+}
+
+fn issue_ocsp(opts: &Options) -> Result<(), String> {
+    let kind = match opts.require("kind")? {
+        "root" => CaKind::Root,
+        "intermediate" => CaKind::Intermediate,
+        other => return Err(format!("--kind must be root or intermediate, not {other}")),
+    };
+    let authority = load_authority(kind, opts.require_path("cert")?, opts.require_path("key")?)?;
+    let subject = read_file(opts.require_path("subject")?)?;
+    let status = match opts.require("status")? {
+        "good" => OcspCertStatus::Good,
+        "unknown" => OcspCertStatus::Unknown,
+        "revoked" => OcspCertStatus::Revoked {
+            revoked_at_unix: now_unix()?,
+        },
+        other => {
+            return Err(format!(
+                "--status must be good, revoked, or unknown, not {other}"
+            ))
+        }
+    };
+    let days = opts.days("days", 7)?;
+    let now = now_unix()?;
+    let next = now
+        .checked_add(
+            i64::from(days)
+                .checked_mul(86_400)
+                .ok_or_else(|| "--days is out of range".to_owned())?,
+        )
+        .ok_or_else(|| "--days is out of range".to_owned())?;
+    let response = qfcore_transport::issue_ocsp_response(&authority, &subject, status, now, next)
+        .map_err(|error| error.to_string())?;
+    write_public(opts.require_path("out")?, &response)?;
+    println!(
+        "ocsp response signed by {}; clients that configure OCSP must receive it with the CRLs. rustls does not validate a handshake staple",
+        kind_name(kind)
+    );
+    Ok(())
 }
 
 fn pins(opts: &Options) -> Result<(), String> {

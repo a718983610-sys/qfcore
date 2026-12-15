@@ -23,8 +23,10 @@
 //!   intermediates; the intermediate CRL covers leaves. CA-anchored
 //!   clients require those CRLs and reject revoked certificates,
 //!   unknown revocation status, and expired CRLs (see
-//!   [`crate::production`]). Handshake code does not fetch CRLs
-//!   and does not treat an unvalidated OCSP staple as a decision.
+//!   [`crate::production`]). Optional OCSP responses
+//!   ([`crate::ocsp`]) are signed here and checked by the same
+//!   client when configured. Handshake code does not fetch either,
+//!   and does not treat a rustls OCSP staple as a decision.
 //!
 //! Enforcement in this module, not just convention:
 //!
@@ -933,12 +935,95 @@ mod tests {
                 pins: vec![pin],
                 roots_der: vec![root_der],
                 crls_der: vec![root_crl, issuing_crl],
+                ocsp_der: Vec::new(),
             },
         )
         .expect("production tls");
         assert_eq!(tls.leaf_pin(), pin);
         assert!(tls.rustls_server_config().is_ok());
         assert!(tls.rustls_client_config().is_ok());
+    }
+
+    #[test]
+    fn ocsp_good_leaf_accepted_and_revoked_leaf_refused() {
+        let (root, intermediate) = hierarchy();
+        let (this_update, next_update) = (NOW, NOW + 7 * 86_400);
+        let root_crl = root.issue_crl(&[], this_update, next_update).unwrap();
+        let issuing_crl = intermediate
+            .issue_crl(&[], this_update, next_update)
+            .unwrap();
+        let leaf = intermediate
+            .issue_leaf(&["relay.example.invalid"], 90, NOW)
+            .unwrap();
+        let leaf_good = crate::ocsp::issue_ocsp_response(
+            &intermediate,
+            &leaf.chain_der[0],
+            crate::ocsp::OcspCertStatus::Good,
+            this_update,
+            next_update,
+        )
+        .unwrap();
+        let issuing_good = crate::ocsp::issue_ocsp_response(
+            &root,
+            intermediate.cert_der(),
+            crate::ocsp::OcspCertStatus::Good,
+            this_update,
+            next_update,
+        )
+        .unwrap();
+        let pin = CertificatePin::from_cert_der(&leaf.chain_der[0]);
+        let issuer = StaticIssuer::new(leaf.chain_der.clone(), leaf.key_der.clone()).unwrap();
+        let tls = ProductionTls::from_issuer(
+            &issuer,
+            ProductionTlsConfig {
+                server_name: "relay.example.invalid".into(),
+                pins: vec![pin],
+                roots_der: vec![root.cert_der().to_vec()],
+                crls_der: vec![root_crl.clone(), issuing_crl.clone()],
+                ocsp_der: vec![leaf_good.clone(), issuing_good.clone()],
+            },
+        )
+        .unwrap();
+        tls.verify_server_certificate(
+            &leaf.chain_der[0],
+            &[intermediate.cert_der()],
+            "relay.example.invalid",
+            NOW + 60,
+        )
+        .expect("good OCSP plus empty-of-this-serial CRL accepts");
+
+        let revoked = crate::ocsp::issue_ocsp_response(
+            &intermediate,
+            &leaf.chain_der[0],
+            crate::ocsp::OcspCertStatus::Revoked {
+                revoked_at_unix: NOW,
+            },
+            this_update,
+            next_update,
+        )
+        .unwrap();
+        let refused = ProductionTls::from_issuer(
+            &issuer,
+            ProductionTlsConfig {
+                server_name: "relay.example.invalid".into(),
+                pins: vec![pin],
+                roots_der: vec![root.cert_der().to_vec()],
+                crls_der: vec![root_crl, issuing_crl],
+                ocsp_der: vec![revoked, issuing_good, leaf_good],
+            },
+        )
+        .unwrap();
+        assert!(
+            refused
+                .verify_server_certificate(
+                    &leaf.chain_der[0],
+                    &[intermediate.cert_der()],
+                    "relay.example.invalid",
+                    NOW + 60,
+                )
+                .is_err(),
+            "a revoked OCSP response must not lose to a good one or to a CRL that omits the serial"
+        );
     }
 
     #[test]
@@ -1010,6 +1095,7 @@ mod tests {
                 pins,
                 roots_der: vec![root_der.to_vec()],
                 crls_der: crls,
+                ocsp_der: Vec::new(),
             },
         )
         .expect("production tls")
@@ -1150,6 +1236,7 @@ mod tests {
                 pins: vec![pin],
                 roots_der: vec![root.cert_der().to_vec()],
                 crls_der: Vec::new(),
+                ocsp_der: Vec::new(),
             },
         )
         .expect("identity loads");

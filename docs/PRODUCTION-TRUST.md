@@ -125,17 +125,18 @@ qfcore-release-sign show --provisioning release-keys.txt
 - 二进制接线未切换：三二进制仍走 TestTls / `--test-keys`
   开发门控；`CaIssuer` 与配给清单的二进制接线随部署形态
   一起做，属正式资格剩余项。
-- 吊销以 CRL 执行，不以 OCSP。CA 锚定的生产客户端必须配置
-  CRL（`ProductionTlsConfig.crls_der`），由握手所用的 rustls
-  WebPKI 校验器检查信任锚以下整链：列入即拒绝，未列入且链与
-  钉扎通过即接受；未知吊销状态拒绝；过期 CRL 拒绝。根 CRL
+- 吊销以 CRL 为底，OCSP 为同一离线通道上的第二份名单。CA 锚定的
+  生产客户端必须配置 CRL（`ProductionTlsConfig.crls_der`），由握手
+  所用的 rustls WebPKI 校验器检查信任锚以下整链：列入即拒绝，未列入
+  且链与钉扎通过即接受；未知吊销状态拒绝；过期 CRL 拒绝。根 CRL
   覆盖中间，中间 CRL 覆盖叶子，由 `CaAuthority::issue_crl` /
-  `qfcore-ca crl` 签发，随根证书与钉扎下发，握手不联网抓取。
-  仅钉扎、尚未配置 CA 根的预仪式路径没有 CRL 签发者，不宣称
-  做了吊销检查，也不接受一份无处可验的 CRL。OCSP 装订不是
-  结论：rustls 0.23 只记录装订、不核验签名与状态，本路径不把
-  未核验的 OCSP 当成通过或当成可以跳过 CRL 的理由。短命叶子
-  与钉扎轮换仍然保留，CRL 是即时吊销，不替代它们。
+  `qfcore-ca crl` 签发。`ocsp_der` 非空时再验 `qfcore-ca ocsp` 的
+  响应：叶子由中间签名、中间由根签名，窗口内 good 才通过，revoked
+  或 unknown 失败关闭，过期不算当前决定，good 不能压过 revoked。
+  两份名单都随根证书与钉扎下发，握手不联网抓取。仅钉扎、尚未配置
+  CA 根的预仪式路径没有签发者，不宣称做了吊销检查。rustls 0.23
+  仍只记录握手装订、不核验，本路径不把装订当成通过或跳过 CRL 的
+  理由；`ocsp_der` 为空只表示没配置 OCSP。短命叶子与钉扎轮换仍然保留。
 - 客户端证书（mTLS）策略与账号权威衔接仍属账号线。
 - PEM 加载未做：材料为 DER（与既有 `--cert-der` 路径一致）。
 

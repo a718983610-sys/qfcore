@@ -203,6 +203,13 @@ pub struct ProductionTlsConfig {
     /// DER-encoded CRLs. Required when [`Self::roots_der`] is
     /// non-empty; forbidden when it is empty.
     pub crls_der: Vec<Vec<u8>>,
+    /// Offline OCSP responses (RFC 6960, [`crate::ocsp`]). Optional.
+    /// When non-empty, a CA-anchored client requires an in-window
+    /// `good` response for the leaf (signed by the intermediate) and
+    /// for that intermediate (signed by a configured root). A
+    /// `revoked` or `unknown` status fails closed. Forbidden when
+    /// [`Self::roots_der`] is empty. Not fetched during the handshake.
+    pub ocsp_der: Vec<Vec<u8>>,
 }
 
 /// Production TLS identity + trust policy, built from an issuer and
@@ -290,10 +297,11 @@ impl ProductionTls {
     /// verification time, explicit so tests do not depend on the
     /// wall clock.
     ///
-    /// The OCSP staple is not an input: rustls 0.23 records a
-    /// staple and does not validate it, so passing one here would
-    /// not change the decision. Revocation, when this client is
-    /// CA-anchored, is the configured CRL set.
+    /// The handshake OCSP staple is not an input: rustls 0.23 records
+    /// a staple and does not validate it. When [`ProductionTlsConfig::ocsp_der`]
+    /// is non-empty, revocation uses those configured responses
+    /// ([`crate::ocsp`]) in addition to the CRLs. An empty OCSP set
+    /// does not mean OCSP passed.
     pub fn verify_server_certificate(
         &self,
         end_entity_der: &[u8],
@@ -355,6 +363,18 @@ impl ProductionTls {
                 "CRLs require CA roots; pin-only clients have no CRL issuer",
             ));
         }
+        if !ca_anchored && !self.config.ocsp_der.is_empty() {
+            return Err(Error::InvalidValue(
+                "OCSP responses require CA roots; pin-only clients have no OCSP issuer",
+            ));
+        }
+        for response in &self.config.ocsp_der {
+            if response.is_empty() || response.len() > crate::ocsp::OCSP_RESPONSE_MAX_BYTES {
+                return Err(Error::InvalidValue(
+                    "OCSP response is empty or exceeds the size cap",
+                ));
+            }
+        }
         let mut roots = rustls::RootCertStore::empty();
         if !ca_anchored {
             // No CA yet: the presented leaf is its own anchor, and
@@ -385,6 +405,8 @@ impl ProductionTls {
         Ok(Arc::new(PinnedVerifier {
             inner,
             pins: self.config.pins.clone(),
+            ocsp_der: self.config.ocsp_der.clone(),
+            roots_der: self.config.roots_der.clone(),
         }))
     }
 
@@ -419,13 +441,46 @@ impl ProductionTls {
 
 /// Delegating verifier: WebPKI chain validation (and CRL
 /// revocation, when the inner verifier was built with CRLs)
-/// **plus** a mandatory leaf pin. Either failing rejects the
-/// handshake. The pin check does not override a revocation
-/// failure: a pinned leaf that the CRL lists is still revoked.
+/// **plus** a mandatory leaf pin. When `ocsp_der` is non-empty, the
+/// leaf and its intermediate also need an in-window OCSP `good`
+/// response. The pin does not override CRL or OCSP revocation.
 #[derive(Debug)]
 struct PinnedVerifier {
     inner: Arc<dyn ServerCertVerifier>,
     pins: Vec<CertificatePin>,
+    ocsp_der: Vec<Vec<u8>>,
+    roots_der: Vec<Vec<u8>>,
+}
+
+fn check_ocsp(
+    responses: &[Vec<u8>],
+    roots_der: &[Vec<u8>],
+    end_entity: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    now_unix: i64,
+) -> Result<(), Error> {
+    let Some(intermediate) = intermediates.first() else {
+        return Err(Error::InvalidValue(
+            "OCSP requires the issuing intermediate in the presented chain",
+        ));
+    };
+    crate::ocsp::require_good_ocsp(responses, &[intermediate.as_ref()], end_entity, now_unix)?;
+    let roots: Vec<&[u8]> = roots_der.iter().map(Vec::as_slice).collect();
+    crate::ocsp::require_good_ocsp(responses, &roots, intermediate.as_ref(), now_unix)
+}
+
+fn ocsp_to_rustls(error: Error) -> rustls::Error {
+    let text = error.to_string();
+    let kind = if text.contains("revoked") {
+        rustls::CertificateError::Revoked
+    } else if text.contains("window") || text.contains("expired") {
+        rustls::CertificateError::Expired
+    } else {
+        rustls::CertificateError::Other(rustls::OtherError(std::sync::Arc::new(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, text),
+        )))
+    };
+    rustls::Error::InvalidCertificate(kind)
 }
 
 impl ServerCertVerifier for PinnedVerifier {
@@ -443,7 +498,25 @@ impl ServerCertVerifier for PinnedVerifier {
             ));
         }
         self.inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .verify_server_cert(end_entity, intermediates, server_name, &[], now)?;
+        // The staple argument is intentionally discarded. rustls does
+        // not validate it; configured responses are the OCSP decision.
+        let _ = ocsp_response;
+        if self.ocsp_der.is_empty() {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let now_unix = i64::try_from(now.as_secs())
+            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))?;
+        if let Err(error) = check_ocsp(
+            &self.ocsp_der,
+            &self.roots_der,
+            end_entity.as_ref(),
+            intermediates,
+            now_unix,
+        ) {
+            return Err(ocsp_to_rustls(error));
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -486,6 +559,7 @@ mod tests {
                 pins: vec![pin],
                 roots_der: Vec::new(),
                 crls_der: Vec::new(),
+                ocsp_der: Vec::new(),
             },
         )
         .expect("production tls from static material");
@@ -528,6 +602,7 @@ mod tests {
                 pins: Vec::new(),
                 roots_der: Vec::new(),
                 crls_der: Vec::new(),
+                ocsp_der: Vec::new(),
             },
         );
         assert!(matches!(result, Err(Error::CaNotProvisioned)));
@@ -545,6 +620,7 @@ mod tests {
                 pins: Vec::new(),
                 roots_der: Vec::new(),
                 crls_der: Vec::new(),
+                ocsp_der: Vec::new(),
             },
         )
         .expect("identity loads");

@@ -28,8 +28,11 @@
 //!   and [`ca`] is the decided production trust root (2026-12-15):
 //!   offline root -> intermediate -> leaf, with pin rotation and
 //!   CRL revocation on the CA-anchored client path (unknown status
-//!   and expired CRLs fail closed; OCSP staples are not a
-//!   decision). No root has been provisioned into a deployment yet,
+//!   and expired CRLs fail closed). OCSP is a second offline list:
+//!   [`ocsp`] checks responses signed by this CA. A rustls 0.23
+//!   staple is still not a decision — that crate does not validate
+//!   it — and an empty OCSP set means OCSP was not configured, not
+//!   that it passed. No root has been provisioned into a deployment yet,
 //!   so until the operator runs the `qfcore-ca` ceremony issuance
 //!   still fails closed instead of faking credentials. TEST-ONLY self-signed
 //!   identities ([`tls::TestTls`]) remain for the loopback
@@ -98,6 +101,7 @@ pub mod ca;
 mod connection;
 mod endpoint;
 mod error;
+mod ocsp;
 pub mod production;
 mod stream;
 mod tls;
@@ -110,6 +114,10 @@ pub use ca::{
 pub use connection::QuicConnection;
 pub use endpoint::{QuicConnecting, QuicEndpoint, ZeroRttOutcome};
 pub use error::TransportError;
+pub use ocsp::{
+    classify_ocsp_response, issue_ocsp_response, require_good_ocsp, OcspCertStatus,
+    OCSP_RESPONSE_MAX_BYTES,
+};
 pub use production::{
     CertificateIssuer, CertificatePin, IssuedCertificate, ProductionTls, ProductionTlsConfig,
     StaticIssuer, UnprovisionedIssuer, PRODUCTION_ALPN,

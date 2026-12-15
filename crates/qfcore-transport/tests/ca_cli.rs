@@ -292,6 +292,7 @@ fn crl_rejects_revoked_leaf_and_accepts_valid_leaf() {
             ],
             roots_der: vec![root],
             crls_der: vec![read(&dir, "root.crl"), read(&dir, "issuing.crl")],
+            ocsp_der: Vec::new(),
         },
     )
     .expect("production tls");
@@ -309,6 +310,192 @@ fn crl_rejects_revoked_leaf_and_accepts_valid_leaf() {
     assert!(
         rendered.contains("invalid peer certificate: Revoked"),
         "expected a revocation rejection, got {rejected}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `ocsp` subcommand writes a response the production verifier
+/// accepts when the status is good, and refuses when a revoked
+/// response for the same serial is also configured. Empty of this
+/// serial is not enough: both the leaf and the intermediate need
+/// an in-window good response. This is not a handshake staple and
+/// not a network fetch.
+#[test]
+fn ocsp_cli_good_leaf_accepted_and_revoked_leaf_refused() {
+    let dir = temp_dir("ocsp");
+    run_ok(&[
+        "root",
+        "--cn",
+        "QFRemote Root CA",
+        "--out-cert",
+        &path(&dir, "root.der"),
+        "--out-key",
+        &path(&dir, "root.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "intermediate",
+        "--root-cert",
+        &path(&dir, "root.der"),
+        "--root-key",
+        &path(&dir, "root.key.der"),
+        "--cn",
+        "QFRemote Issuing CA",
+        "--out-cert",
+        &path(&dir, "issuing.der"),
+        "--out-key",
+        &path(&dir, "issuing.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "leaf",
+        "--intermediate-cert",
+        &path(&dir, "issuing.der"),
+        "--intermediate-key",
+        &path(&dir, "issuing.key.der"),
+        "--name",
+        "relay.example.invalid",
+        "--out-cert",
+        &path(&dir, "good.der"),
+        "--out-key",
+        &path(&dir, "good.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "crl",
+        "--kind",
+        "root",
+        "--cert",
+        &path(&dir, "root.der"),
+        "--key",
+        &path(&dir, "root.key.der"),
+        "--out",
+        &path(&dir, "root.crl"),
+    ]);
+    run_ok(&[
+        "crl",
+        "--kind",
+        "intermediate",
+        "--cert",
+        &path(&dir, "issuing.der"),
+        "--key",
+        &path(&dir, "issuing.key.der"),
+        "--out",
+        &path(&dir, "issuing.crl"),
+    ]);
+    let ocsp_out = run_ok(&[
+        "ocsp",
+        "--kind",
+        "intermediate",
+        "--cert",
+        &path(&dir, "issuing.der"),
+        "--key",
+        &path(&dir, "issuing.key.der"),
+        "--subject",
+        &path(&dir, "good.der"),
+        "--status",
+        "good",
+        "--out",
+        &path(&dir, "good.ocsp"),
+    ]);
+    assert!(
+        ocsp_out.contains("rustls does not validate a handshake staple"),
+        "{ocsp_out}"
+    );
+    run_ok(&[
+        "ocsp",
+        "--kind",
+        "root",
+        "--cert",
+        &path(&dir, "root.der"),
+        "--key",
+        &path(&dir, "root.key.der"),
+        "--subject",
+        &path(&dir, "issuing.der"),
+        "--status",
+        "good",
+        "--out",
+        &path(&dir, "issuing.ocsp"),
+    ]);
+    run_ok(&[
+        "ocsp",
+        "--kind",
+        "intermediate",
+        "--cert",
+        &path(&dir, "issuing.der"),
+        "--key",
+        &path(&dir, "issuing.key.der"),
+        "--subject",
+        &path(&dir, "good.der"),
+        "--status",
+        "revoked",
+        "--out",
+        &path(&dir, "revoked.ocsp"),
+    ]);
+    let again = run(&[
+        "ocsp",
+        "--kind",
+        "intermediate",
+        "--cert",
+        &path(&dir, "issuing.der"),
+        "--key",
+        &path(&dir, "issuing.key.der"),
+        "--subject",
+        &path(&dir, "good.der"),
+        "--status",
+        "good",
+        "--out",
+        &path(&dir, "good.ocsp"),
+    ]);
+    assert!(
+        !again.status.success(),
+        "OCSP output must not be overwritten"
+    );
+
+    let good = read(&dir, "good.der");
+    let issuing = read(&dir, "issuing.der");
+    let root = read(&dir, "root.der");
+    let good_key = read(&dir, "good.key.der");
+    let issuer = StaticIssuer::new(vec![good.clone(), issuing.clone()], good_key).expect("issuer");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let now = i64::try_from(now).expect("clock");
+    let tls = ProductionTls::from_issuer(
+        &issuer,
+        ProductionTlsConfig {
+            server_name: "relay.example.invalid".to_owned(),
+            pins: vec![CertificatePin::from_cert_der(&good)],
+            roots_der: vec![root],
+            crls_der: vec![read(&dir, "root.crl"), read(&dir, "issuing.crl")],
+            ocsp_der: vec![read(&dir, "good.ocsp"), read(&dir, "issuing.ocsp")],
+        },
+    )
+    .expect("production tls");
+    tls.verify_server_certificate(&good, &[&issuing], "relay.example.invalid", now)
+        .expect("good OCSP accepts");
+    let refused = ProductionTls::from_issuer(
+        &issuer,
+        ProductionTlsConfig {
+            server_name: "relay.example.invalid".to_owned(),
+            pins: vec![CertificatePin::from_cert_der(&good)],
+            roots_der: vec![read(&dir, "root.der")],
+            crls_der: vec![read(&dir, "root.crl"), read(&dir, "issuing.crl")],
+            ocsp_der: vec![
+                read(&dir, "revoked.ocsp"),
+                read(&dir, "issuing.ocsp"),
+                read(&dir, "good.ocsp"),
+            ],
+        },
+    )
+    .expect("production tls");
+    let rejected = refused
+        .verify_server_certificate(&good, &[&issuing], "relay.example.invalid", now)
+        .expect_err("revoked OCSP must not lose to a good response");
+    assert!(
+        rejected.to_string().contains("Revoked"),
+        "expected revocation, got {rejected}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
