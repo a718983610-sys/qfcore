@@ -298,6 +298,7 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
                 "audio running: format={} rate={} channels={}",
                 running.format, running.sample_rate, running.channels
             );
+            let mut frames = Vec::new();
             for _ in 0..a.frames {
                 let frame = session
                     .next_audio_frame()
@@ -309,6 +310,11 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
                     frame.timestamp_ms,
                     frame.pcm.len()
                 );
+                frames.push(frame);
+            }
+            match qfcore_controller::audio::play_received_frames(&frames) {
+                Ok(written) => println!("played {written} frames on the render sink"),
+                Err(error) => println!("audio sink did not open: {error}"),
             }
             session.stop_audio().await.map_err(|e| e.to_string())?;
         }
