@@ -11,6 +11,8 @@
 //!                        --out-cert leaf.der --out-key leaf.key.der [--days 90]
 //! qfcore-ca pin          --cert leaf.der
 //! qfcore-ca pins init|show|begin-rotation|complete-rotation --file pins.txt [--pin <hex>]
+//! qfcore-ca crl          --kind root|intermediate --cert issuing.der --key issuing.key.der \
+//!                        --out issuing.crl [--revoke-cert leaf.der ...] [--days 7]
 //! ```
 //!
 //! Custody rules enforced by the tool, not just documented:
@@ -22,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use qfcore_transport::ca::{
-    CaAuthority, CaKind, PinSet, INTERMEDIATE_MAX_VALIDITY_DAYS, LEAF_DEFAULT_VALIDITY_DAYS,
-    ROOT_MAX_VALIDITY_DAYS,
+    CaAuthority, CaKind, PinSet, RevokedCertificate, INTERMEDIATE_MAX_VALIDITY_DAYS,
+    LEAF_DEFAULT_VALIDITY_DAYS, ROOT_MAX_VALIDITY_DAYS,
 };
 use qfcore_transport::CertificatePin;
 
@@ -41,7 +43,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), String> {
     let (command, rest) = args
         .split_first()
-        .ok_or("usage: qfcore-ca <root|intermediate|leaf|pin|pins> [options]")?;
+        .ok_or("usage: qfcore-ca <root|intermediate|leaf|pin|pins|crl> [options]")?;
     let opts = Options::parse(rest)?;
     match command.as_str() {
         "root" => {
@@ -116,7 +118,50 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "pins" => pins(&opts),
+        "crl" => issue_crl(&opts),
         other => Err(format!("unknown command: {other}")),
+    }
+}
+
+fn issue_crl(opts: &Options) -> Result<(), String> {
+    let kind = match opts.require("kind")? {
+        "root" => CaKind::Root,
+        "intermediate" => CaKind::Intermediate,
+        other => return Err(format!("--kind must be root or intermediate, not {other}")),
+    };
+    let authority = load_authority(kind, opts.require_path("cert")?, opts.require_path("key")?)?;
+    let days = opts.days("days", 7)?;
+    let now = now_unix()?;
+    let next = now
+        .checked_add(
+            i64::from(days)
+                .checked_mul(86_400)
+                .ok_or_else(|| "--days is out of range".to_owned())?,
+        )
+        .ok_or_else(|| "--days is out of range".to_owned())?;
+    let mut revoked = Vec::new();
+    for path in opts.all("revoke-cert") {
+        let der = read_file(Path::new(&path))?;
+        revoked.push(
+            RevokedCertificate::from_certificate(&der, now).map_err(|error| error.to_string())?,
+        );
+    }
+    let crl = authority
+        .issue_crl(&revoked, now, next)
+        .map_err(|error| error.to_string())?;
+    write_public(opts.require_path("out")?, &crl)?;
+    println!(
+        "crl signed by {} with {} revoked serial(s); clients must receive this list with the CA root",
+        kind_name(kind),
+        revoked.len()
+    );
+    Ok(())
+}
+
+fn kind_name(kind: CaKind) -> &'static str {
+    match kind {
+        CaKind::Root => "root",
+        CaKind::Intermediate => "intermediate",
     }
 }
 

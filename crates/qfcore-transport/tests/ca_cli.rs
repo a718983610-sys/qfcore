@@ -1,9 +1,11 @@
 //! `qfcore-ca` ceremony CLI: root -> intermediate -> leaf -> pin
-//! rotation, plus the private-key custody guards (no overwrite,
-//! refused inside a git worktree).
+//! rotation, CRL revocation, plus the private-key custody guards
+//! (no overwrite, refused inside a git worktree).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use qfcore_transport::{CertificatePin, ProductionTls, ProductionTlsConfig, StaticIssuer};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("qfcore-ca-cli-{tag}-{}", std::process::id()));
@@ -169,5 +171,144 @@ fn private_key_refused_inside_git_worktree() {
         "refusal explains itself"
     );
     assert!(!dir.join("root.key.der").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read(dir: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(dir.join(name)).expect(name)
+}
+
+/// CLI-issued CRLs feed the production verifier: a leaf the CRL
+/// lists is rejected, a leaf it does not list is accepted. The
+/// check is the same WebPKI verifier the handshake installs.
+#[test]
+fn crl_rejects_revoked_leaf_and_accepts_valid_leaf() {
+    let dir = temp_dir("crl");
+    run_ok(&[
+        "root",
+        "--cn",
+        "QFRemote Root CA",
+        "--out-cert",
+        &path(&dir, "root.der"),
+        "--out-key",
+        &path(&dir, "root.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "intermediate",
+        "--root-cert",
+        &path(&dir, "root.der"),
+        "--root-key",
+        &path(&dir, "root.key.der"),
+        "--cn",
+        "QFRemote Issuing CA",
+        "--out-cert",
+        &path(&dir, "issuing.der"),
+        "--out-key",
+        &path(&dir, "issuing.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "leaf",
+        "--intermediate-cert",
+        &path(&dir, "issuing.der"),
+        "--intermediate-key",
+        &path(&dir, "issuing.key.der"),
+        "--name",
+        "relay.example.invalid",
+        "--out-cert",
+        &path(&dir, "good.der"),
+        "--out-key",
+        &path(&dir, "good.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "leaf",
+        "--intermediate-cert",
+        &path(&dir, "issuing.der"),
+        "--intermediate-key",
+        &path(&dir, "issuing.key.der"),
+        "--name",
+        "relay.example.invalid",
+        "--out-cert",
+        &path(&dir, "revoked.der"),
+        "--out-key",
+        &path(&dir, "revoked.key.der"),
+        "--allow-in-repo",
+    ]);
+    run_ok(&[
+        "crl",
+        "--kind",
+        "root",
+        "--cert",
+        &path(&dir, "root.der"),
+        "--key",
+        &path(&dir, "root.key.der"),
+        "--out",
+        &path(&dir, "root.crl"),
+    ]);
+    run_ok(&[
+        "crl",
+        "--kind",
+        "intermediate",
+        "--cert",
+        &path(&dir, "issuing.der"),
+        "--key",
+        &path(&dir, "issuing.key.der"),
+        "--revoke-cert",
+        &path(&dir, "revoked.der"),
+        "--out",
+        &path(&dir, "issuing.crl"),
+    ]);
+    let again = run(&[
+        "crl",
+        "--kind",
+        "intermediate",
+        "--cert",
+        &path(&dir, "issuing.der"),
+        "--key",
+        &path(&dir, "issuing.key.der"),
+        "--out",
+        &path(&dir, "issuing.crl"),
+    ]);
+    assert!(
+        !again.status.success(),
+        "CRL output must not be overwritten"
+    );
+
+    let good = read(&dir, "good.der");
+    let revoked = read(&dir, "revoked.der");
+    let issuing = read(&dir, "issuing.der");
+    let root = read(&dir, "root.der");
+    let good_key = read(&dir, "good.key.der");
+    let issuer = StaticIssuer::new(vec![good.clone(), issuing.clone()], good_key).expect("issuer");
+    let tls = ProductionTls::from_issuer(
+        &issuer,
+        ProductionTlsConfig {
+            server_name: "relay.example.invalid".to_owned(),
+            pins: vec![
+                CertificatePin::from_cert_der(&good),
+                CertificatePin::from_cert_der(&revoked),
+            ],
+            roots_der: vec![root],
+            crls_der: vec![read(&dir, "root.crl"), read(&dir, "issuing.crl")],
+        },
+    )
+    .expect("production tls");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let now = i64::try_from(now).expect("clock");
+    tls.verify_server_certificate(&good, &[&issuing], "relay.example.invalid", now)
+        .expect("valid leaf accepted");
+    let rejected = tls
+        .verify_server_certificate(&revoked, &[&issuing], "relay.example.invalid", now)
+        .expect_err("revoked leaf rejected");
+    let rendered = rejected.to_string();
+    assert!(
+        rendered.contains("invalid peer certificate: Revoked"),
+        "expected a revocation rejection, got {rejected}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
