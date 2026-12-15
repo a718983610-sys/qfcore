@@ -8,11 +8,11 @@
 //!   `device.key` under the config directory with `0600` permissions
 //!   (write-then-rename, never world-readable), and every in-memory
 //!   copy of the secret bytes is zeroized on drop.
-//! - **Windows**: the key lives in the system key service (CNG) through
-//!   raw FFI declarations, never in a plaintext file. This backend is
-//!   compile-only here: a real machine must prove the CNG
-//!   non-exportable path before it is trusted (gap registered in
-//!   `docs/LEGACY-MAPPING.md` G-3).
+//! - **Windows**: the 32-byte secret scalar is sealed with DPAPI
+//!   (`CryptProtectData`, current-user scope, UI forbidden) and stored
+//!   as ciphertext in `device.key.dpapi`; plaintext never touches disk.
+//!   Only the same Windows user on the same machine can unseal it.
+//!   In-memory copies are zeroized on drop, same as Unix.
 //!
 //! A platform with neither backend fails closed with
 //! [`DeviceKeyError::NotAvailable`]; there is no fallback that would
@@ -23,7 +23,7 @@ use std::io;
 use std::path::Path;
 
 use p256::ecdsa::SigningKey;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use qfcore_protocol::nonce::Nonce128;
 
 /// Device identity key storage failure.
@@ -56,10 +56,10 @@ impl From<io::Error> for DeviceKeyError {
 /// in-memory copy of the device-key secret scalar (P0-03 memory
 /// hygiene): the file-read buffer and the freshly generated seed never
 /// survive past the call that used them.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SecretBytes(Vec<u8>);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         self.0.fill(0);
@@ -78,7 +78,7 @@ pub fn load_or_create_device_key(config_dir: &Path) -> Result<SigningKey, Device
     }
     #[cfg(windows)]
     {
-        windows::load(config_dir)
+        windows::load_or_create(config_dir)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -87,6 +87,14 @@ pub fn load_or_create_device_key(config_dir: &Path) -> Result<SigningKey, Device
             "no non-exportable key backend for this platform".into(),
         ))
     }
+}
+
+#[cfg(any(unix, windows))]
+fn key_from_scalar(scalar: &[u8]) -> Result<SigningKey, DeviceKeyError> {
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(scalar);
+    SigningKey::from_bytes(&arr.into())
+        .map_err(|_| DeviceKeyError::InvalidKey("secret scalar is not a valid P-256 key".into()))
 }
 
 #[cfg(unix)]
@@ -150,46 +158,179 @@ mod unix {
         std::fs::rename(&tmp, path).map_err(DeviceKeyError::Io)?;
         Ok(key)
     }
-
-    fn key_from_scalar(scalar: &[u8]) -> Result<SigningKey, DeviceKeyError> {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(scalar);
-        SigningKey::from_bytes(&arr.into()).map_err(|_| {
-            DeviceKeyError::InvalidKey("secret scalar is not a valid P-256 key".into())
-        })
-    }
 }
 
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use std::ffi::c_void;
+    use std::io::Write;
 
-    // CNG non-exportable key via the system key service. These FFI
-    // declarations keep the crate free of a `windows` dependency (same
-    // rule as `src/windows.rs`), but this backend is COMPILE-ONLY: a
-    // real Windows machine must prove the NCrypt non-exportable path
-    // before the agent trusts it. Until then it fails closed.
-    #[link(name = "ncrypt")]
-    extern "system" {
-        #[allow(dead_code)]
-        fn NCryptOpenStorageProvider(provider: *mut usize, name: *const u16, flags: u32) -> u32;
+    const KEY_FILE: &str = "device.key.dpapi";
+    // Application entropy: binds the blob to QFCore so another app
+    // running as the same user cannot unseal it by accident.
+    const ENTROPY: &[u8] = b"qfcore-device-key-v1";
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
     }
 
-    pub fn load(_dir: &Path) -> Result<SigningKey, DeviceKeyError> {
-        Err(DeviceKeyError::NotAvailable(
-            "Windows system key service backend is compile-only; \
-             real-machine proof pending (P0-03/G-3)"
-                .into(),
-        ))
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn entropy_blob() -> DataBlob {
+        DataBlob {
+            cb_data: ENTROPY.len() as u32,
+            pb_data: ENTROPY.as_ptr() as *mut u8,
+        }
+    }
+
+    fn seal(plain: &[u8]) -> Result<Vec<u8>, DeviceKeyError> {
+        let input = DataBlob {
+            cb_data: plain.len() as u32,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let entropy = entropy_blob();
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                &entropy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return Err(DeviceKeyError::NotAvailable(format!(
+                "DPAPI CryptProtectData failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let sealed =
+            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
+        unsafe { LocalFree(out.pb_data as *mut c_void) };
+        Ok(sealed)
+    }
+
+    fn unseal(sealed: &[u8]) -> Result<SecretBytes, DeviceKeyError> {
+        let input = DataBlob {
+            cb_data: sealed.len() as u32,
+            pb_data: sealed.as_ptr() as *mut u8,
+        };
+        let entropy = entropy_blob();
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                &entropy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return Err(DeviceKeyError::InvalidKey(format!(
+                "DPAPI unseal failed (wrong user/machine or corrupt): {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let plain =
+            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
+        // Zero the DPAPI buffer before freeing it.
+        unsafe {
+            std::ptr::write_bytes(out.pb_data, 0, out.cb_data as usize);
+            LocalFree(out.pb_data as *mut c_void);
+        }
+        Ok(SecretBytes(plain))
+    }
+
+    pub fn load_or_create(dir: &Path) -> Result<SigningKey, DeviceKeyError> {
+        let path = dir.join(KEY_FILE);
+        match std::fs::read(&path) {
+            Ok(sealed) => {
+                let secret = unseal(&sealed)?;
+                if secret.0.len() != 32 {
+                    return Err(DeviceKeyError::InvalidKey(format!(
+                        "unsealed device key must be 32 bytes, got {}",
+                        secret.0.len()
+                    )));
+                }
+                key_from_scalar(&secret.0)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => create(dir, &path),
+            Err(e) => Err(DeviceKeyError::Io(e)),
+        }
+    }
+
+    fn create(dir: &Path, path: &Path) -> Result<SigningKey, DeviceKeyError> {
+        std::fs::create_dir_all(dir).map_err(DeviceKeyError::Io)?;
+        let mut scalar = [0u8; 32];
+        scalar[..16].copy_from_slice(&Nonce128::try_random()?.0);
+        scalar[16..].copy_from_slice(&Nonce128::try_random()?.0);
+        let secret = SecretBytes(scalar.to_vec());
+        scalar.fill(0);
+        let key = key_from_scalar(&secret.0)?;
+        let sealed = seal(&secret.0)?;
+        // Write-then-rename so a crash cannot leave a half-written blob.
+        let tmp = dir.join(format!("{KEY_FILE}.tmp"));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(DeviceKeyError::Io)?;
+            file.write_all(&sealed).map_err(DeviceKeyError::Io)?;
+            file.sync_all().map_err(DeviceKeyError::Io)?;
+        }
+        std::fs::rename(&tmp, path).map_err(DeviceKeyError::Io)?;
+        Ok(key)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn temp_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "qfcore-agent-keystore-{}-{}",
@@ -237,6 +378,31 @@ mod tests {
             load_or_create_device_key(&dir),
             Err(DeviceKeyError::InvalidKey(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dpapi_creates_reuses_and_never_stores_plaintext() {
+        let dir = temp_dir();
+        let first = load_or_create_device_key(&dir).expect("create device key");
+        let second = load_or_create_device_key(&dir).expect("reuse device key");
+        assert_eq!(first.to_bytes(), second.to_bytes());
+        let sealed = std::fs::read(dir.join("device.key.dpapi")).expect("sealed file");
+        assert!(
+            !sealed.windows(32).any(|w| w == first.to_bytes().as_slice()),
+            "plaintext scalar must never be on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dpapi_corrupt_blob_fails_closed() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("device.key.dpapi"), b"not-a-dpapi-blob").expect("write bad");
+        assert!(load_or_create_device_key(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
