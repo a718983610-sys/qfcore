@@ -214,6 +214,25 @@ fn parse_mix(fmt: &[u8]) -> Result<Mix, String> {
             "WASAPI mix {bits}-bit x{channels} is not a supported render format"
         ));
     }
+    // C1-1: the block align must be exactly one sample frame.
+    // A larger block would make `bytes.len() / block` under-count
+    // the frames GetBuffer is asked for while the copy still
+    // wrote every byte — an out-of-bounds write into the render
+    // buffer. A smaller block is not a frame at all.
+    let expected_block = u32::from(channels) * u32::from(bits) / 8;
+    if u32::from(block) != expected_block {
+        return Err(format!(
+            "WASAPI mix block align {block} != {channels} channels x {bits} bits              ({expected_block} bytes/frame); sink did not open"
+        ));
+    }
+    // C1-1: a zero or implausible sample rate is not a render
+    // format; refuse before Initialize rather than matching no
+    // frame (or every frame) by accident.
+    if !(8_000..=384_000).contains(&rate) {
+        return Err(format!(
+            "WASAPI mix sample rate {rate} Hz is implausible; sink did not open"
+        ));
+    }
     Ok(Mix {
         float,
         channels,
@@ -231,18 +250,39 @@ fn device_bytes(frame: &AudioFrame, mix: &Mix) -> Result<Vec<u8>, String> {
             frame.config.sample_rate, frame.config.channels, mix.rate, mix.channels
         ));
     }
-    if mix.float {
+    // C1-1: the source PCM must hold whole sample frames. A
+    // trailing partial frame (e.g. 3 s16 samples for stereo)
+    // converts to a byte count that is not a block multiple;
+    // copying it into a buffer sized by whole frames would
+    // write past the end of the WASAPI render buffer.
+    let source_frame_bytes = usize::from(mix.channels) * 2;
+    if frame.pcm.is_empty() || !frame.pcm.len().is_multiple_of(source_frame_bytes) {
+        return Err(format!(
+            "s16le frame of {} bytes is not a whole number of {}-channel frames",
+            frame.pcm.len(),
+            mix.channels
+        ));
+    }
+    let bytes = if mix.float {
         let samples = s16le_interleaved_to_f32(&frame.pcm)?;
         let mut bytes = Vec::with_capacity(samples.len() * 4);
         for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        Ok(bytes)
-    } else if frame.pcm.len().is_multiple_of(2) {
-        Ok(frame.pcm.clone())
+        bytes
     } else {
-        Err("s16le frame length is odd".into())
+        frame.pcm.clone()
+    };
+    // Belt and braces: whatever the conversion produced must be
+    // a non-empty block multiple before it is copied anywhere.
+    if bytes.is_empty() || !bytes.len().is_multiple_of(usize::from(mix.block)) {
+        return Err(format!(
+            "converted frame of {} bytes is not a multiple of the {}-byte block align",
+            bytes.len(),
+            mix.block
+        ));
     }
+    Ok(bytes)
 }
 
 /// Open the default render endpoint and write `frames`.
@@ -381,7 +421,18 @@ unsafe fn play_started(frames: &[AudioFrame]) -> Result<u64, String> {
                 break;
             }
         };
-        let frame_samples = (bytes.len() / usize::from(mix.block)) as u32;
+        // C1-1: device_bytes guarantees a block multiple; the
+        // checked conversion refuses a frame count that would
+        // truncate in u32 instead of sizing the buffer short.
+        let frame_samples = u32::try_from(bytes.len() / usize::from(mix.block))
+            .map_err(|_| "converted frame exceeds the WASAPI frame-count range".to_string());
+        let frame_samples = match frame_samples {
+            Ok(samples) => samples,
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        };
         let mut padding = 0u32;
         if let Err(error) = hr(
             ((*client_vt).GetCurrentPadding)(client, &mut padding),
@@ -405,7 +456,15 @@ unsafe fn play_started(frames: &[AudioFrame]) -> Result<u64, String> {
             failed = Some(error);
             break;
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+        if dest.is_null() {
+            failed = Some("IAudioRenderClient::GetBuffer returned a null buffer".into());
+            break;
+        }
+        // C1-1: copy exactly the bytes the buffer was sized for
+        // (frame_samples * block), never a longer source length.
+        let copy_len = frame_samples as usize * usize::from(mix.block);
+        debug_assert_eq!(copy_len, bytes.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, copy_len.min(bytes.len()));
         if let Err(error) = hr(
             ((*render_vt).ReleaseBuffer)(render, frame_samples, 0),
             "IAudioRenderClient::ReleaseBuffer",
@@ -422,5 +481,73 @@ unsafe fn play_started(frames: &[AudioFrame]) -> Result<u64, String> {
         Some(error) if written == 0 => Err(error),
         Some(error) => Err(format!("{written} frames released, then {error}")),
         None => Ok(written),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qfcore_session::wire::{audio_format, AudioConfig};
+
+    fn wave(tag: u16, channels: u16, rate: u32, bits: u16, block: u16) -> Vec<u8> {
+        let mut fmt = vec![0u8; 18];
+        fmt[0..2].copy_from_slice(&tag.to_le_bytes());
+        fmt[2..4].copy_from_slice(&channels.to_le_bytes());
+        fmt[4..8].copy_from_slice(&rate.to_le_bytes());
+        fmt[12..14].copy_from_slice(&block.to_le_bytes());
+        fmt[14..16].copy_from_slice(&bits.to_le_bytes());
+        fmt
+    }
+
+    fn frame(channels: u8, pcm: Vec<u8>) -> AudioFrame {
+        AudioFrame {
+            seq: 0,
+            timestamp_ms: 0,
+            config: AudioConfig {
+                format: audio_format::PCM_S16LE,
+                sample_rate: 48_000,
+                channels,
+            },
+            pcm,
+        }
+    }
+
+    #[test]
+    fn parse_mix_validates_block_and_rate_c1_1() {
+        // Stereo f32: block must be 8, rate plausible.
+        assert!(parse_mix(&wave(3, 2, 48_000, 32, 8)).is_ok());
+        assert!(parse_mix(&wave(1, 2, 48_000, 16, 4)).is_ok());
+        // Oversized block: the out-of-bounds-write shape.
+        assert!(parse_mix(&wave(3, 2, 48_000, 32, 16)).is_err());
+        assert!(parse_mix(&wave(1, 2, 48_000, 16, 8)).is_err());
+        // Undersized / zero block.
+        assert!(parse_mix(&wave(3, 2, 48_000, 32, 4)).is_err());
+        assert!(parse_mix(&wave(3, 2, 48_000, 32, 0)).is_err());
+        // Zero / implausible rate.
+        assert!(parse_mix(&wave(3, 2, 0, 32, 8)).is_err());
+        assert!(parse_mix(&wave(3, 2, 4_000_000, 32, 8)).is_err());
+    }
+
+    #[test]
+    fn device_bytes_rejects_partial_frames_c1_1() {
+        let float_mix = parse_mix(&wave(3, 2, 48_000, 32, 8)).unwrap();
+        // 3 s16 samples for stereo: converts to 12 bytes, not a
+        // multiple of the 8-byte block — must refuse, not copy.
+        assert!(device_bytes(&frame(2, vec![0u8; 6]), &float_mix).is_err());
+        assert!(device_bytes(&frame(2, vec![0u8; 2]), &float_mix).is_err());
+        assert!(device_bytes(&frame(2, Vec::new()), &float_mix).is_err());
+        let whole = device_bytes(&frame(2, vec![0u8; 8]), &float_mix).unwrap();
+        assert_eq!(whole.len(), 16);
+        assert_eq!(whole.len() % usize::from(float_mix.block), 0);
+
+        let pcm_mix = parse_mix(&wave(1, 2, 48_000, 16, 4)).unwrap();
+        assert!(device_bytes(&frame(2, vec![0u8; 6]), &pcm_mix).is_err());
+        assert!(device_bytes(&frame(2, vec![0u8; 3]), &pcm_mix).is_err());
+        assert_eq!(
+            device_bytes(&frame(2, vec![0u8; 4]), &pcm_mix)
+                .unwrap()
+                .len(),
+            4
+        );
     }
 }
