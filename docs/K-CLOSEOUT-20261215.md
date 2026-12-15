@@ -37,3 +37,12 @@ H.264、WASAPI、多屏热插拔、CRL/OCSP、恢复幂等、透明中继阈值�
 - 物理屏幕熄灭、DXGI 截屏、`SendInput`、WASAPI 采集回环与 WASAPI 渲染播放（渲染代码已接线，本机不是 Windows，没有扬声器实测）
 - 真网卡丢包。仓内 `s04_quic_weaknet` 是 UDP 环回上的丢包注入，默认 `#[ignore]`；本记录不把「没跑」写成通过
 - 多屏热插拔、H.264、CRL/OCSP、多小时浸泡、把 token 接进 `AUTH_REQ`
+
+
+## 当前状态注记（QFR-A04，基线 b5c6869 后）
+
+上文「token 接入 AUTH_REQ 本轮未做」是该分支时点记录；
+当前集成线已合入 authtoken（令牌进 AUTH_REQ、服务端验签）
+与 issuance（发行侧），见 docs/ACCOUNT-AUTHORITY.md。真实
+账号服务发行/撤销推送联调仍未关（P0-01），不因适配接线
+关闭。历史段落保留不覆盖。

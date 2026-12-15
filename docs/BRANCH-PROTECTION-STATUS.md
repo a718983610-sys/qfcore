@@ -147,3 +147,16 @@ Rulesets 查询（`gh api repos/a718983610-sys/qfcore/rulesets`）：
   - `git ls-remote origin` / `git ls-remote --symref origin HEAD` / `git fetch --dry-run origin`
   - `gh api repos/a718983610-sys/qfcore` / `.../branches/main` / `.../branches/main/protection` / `.../rulesets` / `.../branches/main/protection/required_status_checks`
 - CI 工作流：`.github/workflows/ci.yml`（`QFCore Lab CI`，作业 `foundation`）
+
+
+## 当前核对（QFR-A05，2026-12-15，基线 b5c6869）
+
+仓库已公开（2026-12-13 起，免费 Actions）。实查：
+`gh api repos/a718983610-sys/qfcore/branches/feat/k-integration`
+返回 `protected: false`，`required_status_checks`
+enforcement `off`；`gh api .../rulesets` 无规则集；提交
+unsigned。传统分支保护与 ruleset 均未启用——现在公开库
+可免费启用，不再受私有免费限制。建议父线/站长定政策后
+启用：集成线要求同 SHA CI 七项全绿才可合入 main、禁止
+强推；启用前不得声称分支受保护。本线只核对登记，未擅自
+改仓库治理设置（会改变合入流程，须站长点头）。

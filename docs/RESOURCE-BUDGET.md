@@ -105,7 +105,9 @@ passed, ~200 s test body; iteration amplification, not
 wall-clock). Wall-clock: `wallclock.rs` ran 30 minutes
 (1800 s, 305 churn rounds, fd 10->10, RSS 14928->18252 KiB,
 baseline assertions green) and `wallclock_quic.rs` ran
-30 minutes over real QUIC. Still open, not claimed: a
+30 minutes over real QUIC, and `wallclock_transparent.rs`
+ran 30 minutes in transparent relay mode (QFR-A04; detail
+in `docs/SOAK-AUDIT.md`). Still open, not claimed: a
 multi-hour (>30 min) wall-clock soak remains an operator run
 (`QFCORE_WALLCLOCK_SECS` amplification, e.g. 14400 = 4 h);
 the 30-minute runs do not substitute for it.
