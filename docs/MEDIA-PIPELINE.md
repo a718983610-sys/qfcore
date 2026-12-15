@@ -71,3 +71,9 @@ Mock 访问单元仍然不是 H.264 码流，只供管线单测。
 系统 FFmpeg 路径供交叉检查。它不修改 Rust 桌面环的选择结果。生产链是否
 用上 H.264，只看上一节的 ffmpeg 探针回执。硬件支持按指定后端的实跑回执
 判断，不以枚举代替。
+
+## Adaptive bitrate tuning (2026-12-15 takeover)
+AIMD with anti-oscillation hold-down: after a decrease, three
+clean samples must pass before probing up, and the probe is
++5% (was +10%). Still interface-policy values, not measured on
+a real network; freeze only after real-network measurement.
