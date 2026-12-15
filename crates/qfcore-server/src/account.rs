@@ -443,7 +443,7 @@ fn parse_claims(bytes: &[u8]) -> Option<AccountTokenClaims> {
 }
 
 fn decode_hex(token: &str) -> Option<Vec<u8>> {
-    if token.len() % 2 != 0 || token.len() / 2 > ACCOUNT_TOKEN_MAX_BYTES {
+    if !token.len().is_multiple_of(2) || token.len() / 2 > ACCOUNT_TOKEN_MAX_BYTES {
         return None;
     }
     let bytes = token.as_bytes();
@@ -456,7 +456,7 @@ fn decode_hex(token: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     Some(out)

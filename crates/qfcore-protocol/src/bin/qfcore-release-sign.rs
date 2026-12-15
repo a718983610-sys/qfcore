@@ -168,6 +168,8 @@ fn write_private(path: &Path, bytes: &[u8], allow_in_repo: bool) -> Result<(), S
 fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
+    #[cfg(not(unix))]
+    let _ = private;
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
