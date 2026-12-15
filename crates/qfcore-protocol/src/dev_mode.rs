@@ -16,9 +16,10 @@
 //! provisioning paths (e.g. an issuer seed file containing
 //! `TEST_ISSUER_SEED`): see [`reject_test_issuer_seed`].
 //!
-//! TODO(ksp): production keys come from the platform key store /
-//! provisioning (P0-03 software-KSP item); until then binaries
-//! without test keys refuse to run rather than inventing identity.
+//! TODO(ksp): production device keys come from the platform key
+//! store. Issuer pinning and the server-certificate pin come from
+//! `--provision-file` (see `provisioning`). Test keys stay refused
+//! outside the three gates above.
 
 use crate::credential::TEST_ISSUER_SEED;
 

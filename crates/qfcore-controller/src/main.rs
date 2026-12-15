@@ -1,9 +1,11 @@
-//! qfcore-controller CLI: list-devices / connect / get / put.
+//! qfcore-controller CLI: list-devices / connect / get / put /
+//! clip-get / clip-set / audio.
 //!
-//! Credential provisioning is not defined yet (TODO server-line), so
-//! the CLI refuses to run without `--test-keys`, which issues
-//! TEST-ONLY credentials and uses the TEST-ONLY device key, exactly
-//! like the protocol examples. Never point it at production.
+//! Production runs take `--provision-file` (issuer pin, server cert
+//! pin, optional account id). `--test-keys` is development-only and
+//! mutually exclusive with `--provision-file`. The account session
+//! token in the file is shape-checked only; AUTH_REQ still carries
+//! no account-authority proof (see `docs/PROVISIONING.md`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,6 +29,9 @@ struct Args {
     server_cert_der: Option<PathBuf>,
     test_keys: bool,
     provision_file: Option<PathBuf>,
+    /// Set only when `--account` was passed on the CLI. A value that
+    /// disagrees with the provisioning file is refused.
+    account_cli: Option<String>,
     transparent_relay: bool,
 }
 
@@ -53,6 +58,7 @@ fn parse_args() -> Result<Args, String> {
         server_cert_der: None,
         test_keys: false,
         provision_file: None,
+        account_cli: None,
         transparent_relay: false,
     };
     let mut i = 1;
@@ -97,6 +103,10 @@ fn parse_args() -> Result<Args, String> {
     a.server_cert_der = config.server_cert_der;
     a.test_keys = config.test_keys;
     a.transparent_relay = config.transparent_relay;
+    a.account_cli = overrides.account_id;
+    if a.test_keys && a.provision_file.is_some() {
+        return Err("--test-keys and --provision-file are mutually exclusive; refusing".into());
+    }
     if a.test_keys {
         // P0-03: test keys only in explicit development mode.
         qfcore_protocol::dev_mode::test_keys_allowed(true)?;
@@ -109,9 +119,10 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn usage() -> String {
-    "usage: qfcore-controller <list-devices|connect|get|put|clip-get|clip-set> --test-keys \
+    "usage: qfcore-controller <list-devices|connect|get|put|clip-get|clip-set|audio> \
+     (--test-keys | --provision-file PATH) \
      [--config PATH] [--server IP:PORT] [--account ID] [--device ID] [--frames N] \
-     [--remote PATH] [--local PATH] [--text TEXT] [--server-cert-der PATH] [--provision-file PATH] [--transparent-relay]"
+     [--remote PATH] [--local PATH] [--text TEXT] [--server-cert-der PATH] [--transparent-relay]"
         .into()
 }
 
@@ -140,11 +151,29 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => TestTls::generate().map_err(|e| format!("test TLS: {e}"))?,
     };
+    let auth_account = if let Some(id) = provisioning.as_ref().and_then(|p| p.account_id.clone()) {
+        if let Some(cli) = &a.account_cli {
+            if cli != &id {
+                return Err(format!(
+                    "--account {cli} does not match provisioning account_id {id}; refusing"
+                )
+                .into());
+            }
+        } else if a.account != id
+            && a.account != qfcore_protocol::product::ProductConfig::default().account_id
+        {
+            return Err(format!(
+                "configured account_id {} does not match provisioning account_id {id}; refusing",
+                a.account
+            )
+            .into());
+        }
+        id
+    } else {
+        a.account.clone()
+    };
     let auth = ServerAuth {
-        account_id: provisioning
-            .as_ref()
-            .and_then(|p| p.account_id.clone())
-            .unwrap_or_else(|| a.account.clone()),
+        account_id: auth_account,
         credential: None,
     };
     let mut controller = Controller::connect(a.server, &tls, auth).await?;

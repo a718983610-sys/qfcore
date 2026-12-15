@@ -43,6 +43,7 @@ struct Args {
     bandwidth: Option<u64>,
     transparent_relay: bool,
     print_issuer_pubkey: bool,
+    print_cert_pin: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,6 +58,7 @@ fn parse_args() -> Result<Args, String> {
     let mut transparent_relay = false;
     let mut state_file = None;
     let mut print_issuer_pubkey = false;
+    let mut print_cert_pin = None;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| {
@@ -82,6 +84,7 @@ fn parse_args() -> Result<Args, String> {
             // Explicit opt-in only; default stays terminating relay.
             "--transparent-relay" => transparent_relay = true,
             "--print-issuer-pubkey" => print_issuer_pubkey = true,
+            "--print-cert-pin" => print_cert_pin = Some(PathBuf::from(value("--print-cert-pin")?)),
             "--state-file" => state_file = Some(PathBuf::from(value("--state-file")?)),
             "--bandwidth-bytes-per-sec" => {
                 bandwidth = Some(
@@ -94,23 +97,35 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                     "usage: qfcore-server --listen <addr> --cert-der <path> --key-der <path> \
                      --issuer-seed-file <path> [--allow account=device:view,input,file] \
-                     [--bandwidth-bytes-per-sec <n>] [--transparent-relay]"
+                     [--state-file <path>] [--bandwidth-bytes-per-sec <n>] [--transparent-relay]\n\
+                     qfcore-server --print-issuer-pubkey --issuer-seed-file <path>\n\
+                     qfcore-server --print-cert-pin <cert.der>\n\
+                     development: --test-keys --listen <addr> [--cert-out <path>]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    let helper = print_issuer_pubkey || print_cert_pin.is_some();
+    if print_issuer_pubkey && print_cert_pin.is_some() {
+        return Err("pass only one of --print-issuer-pubkey or --print-cert-pin".into());
+    }
     if !test_keys
-        && !print_issuer_pubkey
+        && !helper
         && (cert_der.is_none() || key_der.is_none() || issuer_seed_file.is_none())
     {
         return Err(
             "--cert-der, --key-der and --issuer-seed-file are required (or use --test-keys)".into(),
         );
     }
+    let listen = if helper {
+        listen.unwrap_or_else(|| "127.0.0.1:0".parse().expect("loopback"))
+    } else {
+        listen.ok_or("--listen is required")?
+    };
     Ok(Args {
-        listen: listen.ok_or("--listen is required")?,
+        listen,
         cert_der,
         key_der,
         issuer_seed_file,
@@ -121,6 +136,7 @@ fn parse_args() -> Result<Args, String> {
         bandwidth,
         transparent_relay,
         print_issuer_pubkey,
+        print_cert_pin,
     })
 }
 
@@ -176,6 +192,15 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let args = parse_args()?;
+    if let Some(path) = &args.print_cert_pin {
+        let cert =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if cert.is_empty() {
+            return Err(format!("certificate DER {} is empty", path.display()));
+        }
+        println!("{}", qfcore_protocol::provisioning::cert_sha256_hex(&cert));
+        return Ok(());
+    }
     if args.print_issuer_pubkey {
         // Operator helper: derive the provisioning issuer_pubkey
         // from the seed file, print hex, exit (no server start).

@@ -24,15 +24,27 @@ account_token=<hex>        # optional, account-authority token
   Agent/controller require `--server-cert-der` alongside
   `--provision-file` and refuse on pin mismatch before connecting.
 - `account_token`: hex token in the account-authority format
-  (`docs/ACCOUNT-AUTHORITY.md`); carried in the bundle for the
-  account wiring, shape-validated at load.
+  (`docs/ACCOUNT-AUTHORITY.md`): decoded bytes are canonical
+  claims followed by a 64-byte Ed25519 signature, at most 16 KiB,
+  and never a bare signature. Requires `account_id`. Shape-checked
+  at load only — the controller does not put it on `AUTH_REQ`
+  yet, so a server still treats the account id as self-asserted.
+- `--test-keys` and `--provision-file` together are refused. A
+  provisioning `account_id` that disagrees with `--account`,
+  `QFCORE_ACCOUNT_ID`, or a non-default config `account_id` is
+  refused. When those are unset, the file's `account_id` wins.
 
 ## Operator flow
 
 1. Server: `--cert-der/--key-der/--issuer-seed-file` (seed = 32 raw
    bytes, not the test seed), `--allow acct-1=dev-1:view,input,file`.
-2. Derive `issuer_pubkey` from the seed and `server_cert_sha256`
-   from the cert DER; write the provisioning file.
+2. Derive the two pins with the server binary (no `--listen`
+   required) and write the provisioning file:
+
+   ```text
+   qfcore-server --print-issuer-pubkey --issuer-seed-file issuer-seed.bin
+   qfcore-server --print-cert-pin server-cert.der
+   ```
 3. Agent: `--provision-file provision.txt --server-cert-der
    server-cert.der --server <ip:port> --device-name <name> --mock`
    (device key from the platform key store, DPAPI on Windows).

@@ -62,9 +62,12 @@ cargo run -p qfcore-controller -- connect \
   --server-cert-der /tmp/qfcore-server-cert.der
 ```
 
-生产形状（未接通，见限制）：server 用 `--cert-der/--key-der/
---issuer-seed-file`；agent/controller 无 `--test-keys` 时拒绝运行，
-等密钥 provisioning 落地。
+生产形状：server 用 `--cert-der` / `--key-der` / `--issuer-seed-file`
+（`--print-issuer-pubkey` 打印发放用公钥，`--print-cert-pin` 打印证书
+SHA-256）。agent/controller 用 `--provision-file` 加 `--server-cert-der`
+即可不带 `--test-keys` 运行，见 [PROVISIONING.md](PROVISIONING.md)。
+`--test-keys` 与 `--provision-file` 互斥。这不代替真实 CA 仪式，也不
+把账号令牌接进 `AUTH_REQ`。
 
 ## 端到端证据
 
@@ -102,8 +105,11 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
   `#[cfg(windows)]` 隔离；CI 已加 windows-latest 编译+测试 job，
   但真机截屏/输入/DPI/锁屏行为仍未验证，CI 绿前连编译都不算过。
 - **TLS/ALPN**：ALPN 已全仓冻结值 qfcore/1，证书钉扎与发放接口已落地；生产 CA 真证书、PEM 加载、客户端证书策略待产品侧定 CA。
-- **密钥 provisioning 未定**：agent/controller 无 `--test-keys`
-  拒绝运行；设备钥匙平台钥匙库 + issuer 钉扎待定。
+- **密钥 provisioning**：agent/controller 通过 `--provision-file`
+  拿到 issuer 公钥和服务器证书钉扎后可以不带 `--test-keys` 运行；
+  设备钥匙走平台钥匙库（Windows DPAPI，机器范围）。真实 CA 发证
+  仍未完成。`account_token` 只做形态校验（claims 非空 + 64 字节
+  签名、必须带 `account_id`），还没有进入 `AUTH_REQ`，账号仍是自报。
 - **账号鉴别未绑定真实账号会话**：AUTH_REQ 带凭据则验签，无凭据
   时 account_id 为自报、靠 authorizer 把关；生产须绑定。
 - **注册表**：未设 `ServerConfig::state_path` 时只在内存，重启丢

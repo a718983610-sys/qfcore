@@ -11,12 +11,14 @@
 //! controllers. With no roots, every file operation is refused.
 //!
 //! Identity: `--test-keys` uses the protocol test device/issuer keys
-//! (development only). Without it the binary refuses to run until
-//! device-key provisioning lands (TODO(key-provisioning): platform
-//! key store + issuer pinning); it never invents production keys.
-//! `--server-cert-der` pins the server certificate; without it a
-//! fresh test identity is generated, which only matches a server
-//! sharing it (in-process tests).
+//! (development only; mutually exclusive with `--provision-file`).
+//! Without it the binary loads the platform device key and requires
+//! `--provision-file` for the issuer verifying key and the server
+//! certificate pin (see `docs/PROVISIONING.md`). It never invents
+//! production keys. `--server-cert-der` pins the server certificate;
+//! without it a fresh test identity is generated, which only matches
+//! a server sharing it (in-process tests). A provisioning file
+//! without that certificate is refused.
 //!
 //! On Windows the real backends are used (DXGI / SendInput / monitor
 //! power — unverified, see lib docs). Elsewhere there is no native
@@ -116,6 +118,9 @@ fn parse_args() -> Result<Args, String> {
     // P1-15 unified configuration: CLI > environment > config file.
     let config = ProductConfig::resolve_from_process(config_path.as_deref(), &overrides)
         .map_err(|e| e.to_string())?;
+    if config.test_keys && provision_file.is_some() {
+        return Err("--test-keys and --provision-file are mutually exclusive; refusing".into());
+    }
     Ok(Args {
         server: config.server.ok_or("--server is required")?,
         device_name: config.device_name.ok_or("--device-name is required")?,

@@ -27,7 +27,11 @@ use crate::credential::test_only_issuer_verifying_key;
 
 pub const PROVISIONING_SCHEMA: &str = "qfcore.provisioning.v1";
 const MAX_FILE_BYTES: usize = 64 * 1024;
-const MAX_ACCOUNT_TOKEN_HEX: usize = 32 * 1024;
+/// Account-authority tokens are `canonical claims || ed25519 signature`.
+/// A blob of exactly 64 bytes is a bare signature and can never verify.
+const ACCOUNT_TOKEN_SIG_LEN: usize = 64;
+/// Same cap as `ACCOUNT_TOKEN_MAX_BYTES` in the account-authority adapter.
+const ACCOUNT_TOKEN_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provisioning {
@@ -47,6 +51,13 @@ fn hex32(value: &str, name: &str) -> Result<[u8; 32], String> {
             .map_err(|_| format!("provisioning: {name} bad hex"))?;
     }
     Ok(out)
+}
+
+/// Lowercase hex SHA-256 of a server certificate DER. This is the
+/// `server_cert_sha256` value an operator writes into the file.
+pub fn cert_sha256_hex(cert_der: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(cert_der).into();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Provisioning {
@@ -91,12 +102,15 @@ impl Provisioning {
                     account_id = Some(value.to_string());
                 }
                 "account_token" => {
-                    if value.len() < 128
-                        || value.len() > MAX_ACCOUNT_TOKEN_HEX
+                    let decoded_len = value.len() / 2;
+                    if decoded_len <= ACCOUNT_TOKEN_SIG_LEN
+                        || decoded_len > ACCOUNT_TOKEN_MAX_BYTES
                         || !value.len().is_multiple_of(2)
                         || !value.bytes().all(|b| b.is_ascii_hexdigit())
                     {
-                        return Err("provisioning: account_token must be hex".into());
+                        return Err(
+                            "provisioning: account_token must be hex claims||signature".into()
+                        );
                     }
                     account_token = Some(value.to_string());
                 }
@@ -114,6 +128,9 @@ impl Provisioning {
         if issuer_verifying_key == test_only_issuer_verifying_key() {
             return Err("provisioning: test issuer key refused in production path".into());
         }
+        if account_token.is_some() && account_id.is_none() {
+            return Err("provisioning: account_token requires account_id".into());
+        }
         Ok(Self {
             issuer_verifying_key,
             server_cert_sha256: pin.ok_or("provisioning: server_cert_sha256 required")?,
@@ -123,8 +140,19 @@ impl Provisioning {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
+        use std::io::Read;
+        let file = std::fs::File::open(path)
             .map_err(|e| format!("provisioning: cannot read {}: {e}", path.display()))?;
+        // Stop one byte past the cap so an oversized file is refused
+        // without reading it all into memory first.
+        let mut limited = file.take(MAX_FILE_BYTES as u64 + 1);
+        let mut text = String::new();
+        limited
+            .read_to_string(&mut text)
+            .map_err(|e| format!("provisioning: cannot read {}: {e}", path.display()))?;
+        if text.len() > MAX_FILE_BYTES {
+            return Err("provisioning: file too large".into());
+        }
         Self::parse(&text)
     }
 
@@ -174,5 +202,65 @@ mod tests {
         assert!(Provisioning::parse(&test).is_err());
         assert!(Provisioning::parse("schema=x\n").is_err());
         assert!(Provisioning::parse(&format!("{}bogus=1\n", sample())).is_err());
+    }
+
+    #[test]
+    fn rejects_loose_account_token_shape() {
+        let base = sample();
+        let bare_sig = "ab".repeat(64);
+        assert!(
+            Provisioning::parse(&format!("{base}account_token={bare_sig}\n"))
+                .unwrap_err()
+                .contains("claims||signature")
+        );
+        let no_account = format!(
+            "schema={PROVISIONING_SCHEMA}\nissuer_pubkey={}\nserver_cert_sha256={}\naccount_token={}\n",
+            {
+                let issuer = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+                issuer
+                    .as_bytes()
+                    .iter()
+                    .map(|x| format!("{x:02x}"))
+                    .collect::<String>()
+            },
+            "11".repeat(32),
+            "cd".repeat(65)
+        );
+        assert!(Provisioning::parse(&no_account)
+            .unwrap_err()
+            .contains("requires account_id"));
+        assert!(Provisioning::parse(&format!("{base}account_token={}\n", "cd".repeat(65))).is_ok());
+        let swapped = format!(
+            "schema={PROVISIONING_SCHEMA}\nserver_cert_sha256={}\nissuer_pubkey={}\n",
+            "00".repeat(32),
+            "11".repeat(32)
+        );
+        assert!(Provisioning::parse(&swapped).is_err());
+        let duplicated = format!("{base}account_id=other\n");
+        assert!(Provisioning::parse(&duplicated).is_err());
+    }
+
+    #[test]
+    fn load_refuses_oversized_file_without_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "qfcore-provision-oversize-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b'a'; 64 * 1024 + 1]).unwrap();
+        let err = Provisioning::load(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn cert_pin_hex_matches_check() {
+        let p = Provisioning::parse(&sample()).unwrap();
+        let got = p
+            .server_cert_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(got, cert_sha256_hex(b"cert"));
+        assert!(p.check_server_cert_der(b"cert").is_ok());
     }
 }
