@@ -1484,8 +1484,10 @@ impl ChannelReceiver {
             match opened {
                 None => {
                     if self.validate_tags {
-                        if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
-                            return Err(self.violate("MALFORMED_FRAME", d));
+                        if let Err((code, detail)) =
+                            wire::validate_tag_payload(message.tag, &message.payload)
+                        {
+                            return Err(self.violate(code, detail));
                         }
                     }
                     return Ok(Some(message));

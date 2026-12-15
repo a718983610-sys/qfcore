@@ -4415,9 +4415,8 @@ mod tests {
         // is the sole teardown verdict.
         let handle = test_handle(0);
         let (session_id, ..) = insert_session(&handle, true);
-        let phase = |handle: &ServerHandle| {
-            handle.shared.inner.lock_recover().sessions[&session_id].phase
-        };
+        let phase =
+            |handle: &ServerHandle| handle.shared.inner.lock_recover().sessions[&session_id].phase;
         // Unknown id, foreign device, stale generation: refused,
         // session untouched.
         assert_eq!(
@@ -4504,9 +4503,7 @@ mod tests {
             !handle.shared.claim_relay(session_id),
             "authorizer narrowed"
         );
-        assert!(
-            !handle.shared.inner.lock_recover().sessions[&session_id].relay_started
-        );
+        assert!(!handle.shared.inner.lock_recover().sessions[&session_id].relay_started);
         // Coverage restored but lease expired during setup.
         {
             let mut inner = handle.shared.inner.lock_recover();
