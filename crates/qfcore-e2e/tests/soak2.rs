@@ -338,11 +338,23 @@ async fn exercise(session: &mut qfcore_controller::Session, tag: &str) {
 /// shapes, generations advance exactly once per recovery).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
+    mixed_cycles("mixed", false).await;
+}
+
+/// Same shape as the terminating soak, with server and both
+/// endpoints opted into the transparent relay. Default scale
+/// only — not an amplified or multi-hour run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transparent_soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
+    mixed_cycles("mixed-t", true).await;
+}
+
+async fn mixed_cycles(tag: &str, transparent: bool) {
     let cycles = env_usize("QFCORE_SOAK2_CYCLES", 12);
     let env = start_env(
-        "mixed",
+        tag,
         &["dev-1"],
-        false,
+        transparent,
         Duration::from_secs(30),
         Duration::from_secs(10),
     )
@@ -350,7 +362,7 @@ async fn soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
     wait_baseline(&env.handle, &["dev-1"], "initial").await;
 
     for cycle in 0..cycles {
-        let mut controller = connect(&env.handle, false).await;
+        let mut controller = connect(&env.handle, transparent).await;
         let mut session = open(&mut controller, "dev-1").await;
         assert_eq!(session.generation, 1, "cycle {cycle}");
         exercise(&mut session, &format!("cycle-{cycle}")).await;
@@ -364,13 +376,14 @@ async fn soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
                 // again; shape 2 vanishes and recovers twice.
                 let (id, token) = session.into_recovery();
                 controller.close();
-                let (controller, mut session) = recover(&env.handle, false, id, token).await;
+                let (controller, mut session) = recover(&env.handle, transparent, id, token).await;
                 assert_eq!(session.generation, 2, "cycle {cycle} first recovery");
                 exercise(&mut session, &format!("cycle-{cycle}-r1")).await;
                 if shape == 2 {
                     let (id, token) = session.into_recovery();
                     controller.close();
-                    let (controller2, mut session2) = recover(&env.handle, false, id, token).await;
+                    let (controller2, mut session2) =
+                        recover(&env.handle, transparent, id, token).await;
                     assert_eq!(session2.generation, 3, "cycle {cycle} second recovery");
                     exercise(&mut session2, &format!("cycle-{cycle}-r2")).await;
                     session2.close().await.expect("close after recoveries");
@@ -398,6 +411,19 @@ async fn soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
 /// no per-IP charge, no device residue, metrics untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn soak2_abandon_flood_mixed_returns_to_baseline() {
+    abandon_flood(false).await;
+}
+
+/// Connect-and-vanish flood against a transparent-mode server.
+/// This shape never opens a data session, so it does not exercise
+/// seal/open; it only checks the transparent server returns to
+/// baseline. Default count, not an amplified run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transparent_soak2_abandon_flood_mixed_returns_to_baseline() {
+    abandon_flood(true).await;
+}
+
+async fn abandon_flood(transparent: bool) {
     let abandoned = env_usize("QFCORE_SOAK2_ABANDONED", 300);
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
@@ -408,12 +434,15 @@ async fn soak2_abandon_flood_mixed_returns_to_baseline() {
         Arc::new(authorizer),
     );
     config.channel_timeout = Duration::from_millis(50);
+    if transparent {
+        config.relay_mode = RelayMode::Transparent;
+    }
     let handle = Server::start_detached(config).expect("detached server");
 
     for i in 0..abandoned {
         if i % 10 == 9 {
             // Authenticated, then vanish.
-            let controller = connect(&handle, false).await;
+            let controller = connect(&handle, transparent).await;
             controller.close();
         } else {
             let (client, server_side) = Session::pair_memory(SessionConfig::default());
@@ -439,14 +468,25 @@ async fn soak2_abandon_flood_mixed_returns_to_baseline() {
 /// the frame sink trait object is not Send (as in longrun.rs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn soak2_concurrent_vanish_recover_return_to_baseline() {
+    concurrent_vanish("concurrent", false).await;
+}
+
+/// Concurrent vanish/recover/load with the transparent relay
+/// opted in. Default device and round counts, not amplified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transparent_soak2_concurrent_vanish_recover_return_to_baseline() {
+    concurrent_vanish("concurrent-t", true).await;
+}
+
+async fn concurrent_vanish(tag: &str, transparent: bool) {
     let devices_n = env_usize("QFCORE_SOAK2_DEVICES", 4);
     let rounds = env_usize("QFCORE_SOAK2_ROUNDS", 2);
     let device_names: Vec<String> = (0..devices_n).map(|i| format!("dev-{i}")).collect();
     let device_refs: Vec<&str> = device_names.iter().map(String::as_str).collect();
     let env = start_env(
-        "concurrent",
+        tag,
         &device_refs,
-        false,
+        transparent,
         Duration::from_secs(30),
         Duration::from_secs(10),
     )
@@ -466,7 +506,7 @@ async fn soak2_concurrent_vanish_recover_return_to_baseline() {
                     let handle = Arc::clone(&handle_ref);
                     let device = device.clone();
                     tasks.push(tokio::task::spawn_local(async move {
-                        let mut controller = connect(&handle, false).await;
+                        let mut controller = connect(&handle, transparent).await;
                         let mut session = open(&mut controller, &device).await;
                         exercise(&mut session, &format!("{device}-{round}")).await;
                         // Vanish: hand back only the recovery pair.
@@ -490,7 +530,7 @@ async fn soak2_concurrent_vanish_recover_return_to_baseline() {
                     let handle = Arc::clone(&handle_ref);
                     tasks.push(tokio::task::spawn_local(async move {
                         let (controller, mut session) =
-                            recover(&handle, false, pair.0, pair.1).await;
+                            recover(&handle, transparent, pair.0, pair.1).await;
                         assert_eq!(session.generation, 2);
                         exercise(&mut session, &format!("recovered-{round}")).await;
                         session.close().await.expect("close recovered");

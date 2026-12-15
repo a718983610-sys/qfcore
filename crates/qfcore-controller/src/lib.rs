@@ -1144,6 +1144,40 @@ impl Session {
         Ok(())
     }
 
+    /// Read the next `SESSION_CLOSED` notice on this session's
+    /// control channel and return its reason string. Does not send
+    /// `SESSION_CLOSE`. Request helpers skip this notice so a
+    /// finished session cannot poison the next call; this read is
+    /// how a caller observes the reason the server already sent.
+    pub async fn recv_closed_notice(&self, timeout: Duration) -> Result<String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut recv = self.control_recv.lock().await;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ControllerError::remote(
+                    "FRAME_TIMEOUT",
+                    "no SESSION_CLOSED notice",
+                ));
+            }
+            match tokio::time::timeout(remaining, recv_msg(&mut recv)).await {
+                Ok(Err(ControllerError::Remote { code, detail, .. }))
+                    if code == "SESSION_CLOSED" =>
+                {
+                    return Ok(detail);
+                }
+                Ok(Err(err)) => return Err(err),
+                Ok(Ok(_)) => {}
+                Err(_) => {
+                    return Err(ControllerError::remote(
+                        "FRAME_TIMEOUT",
+                        "no SESSION_CLOSED notice",
+                    ));
+                }
+            }
+        }
+    }
+
     /// Release logical keys, close the handshake and tell the server
     /// to tear the relay down.
     pub async fn close(mut self) -> Result<()> {
