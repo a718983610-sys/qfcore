@@ -355,6 +355,74 @@ impl ProductConfig {
 }
 
 // ---------------------------------------------------------------------
+// Configuration wizard answers (takeover 2026-12-15): the pure,
+// testable core an interactive front-end drives. Answers are
+// validated as a whole; nothing is persisted here (run_first_run
+// owns persistence), and development switches cannot be turned
+// on through the wizard at all.
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WizardAnswers {
+    pub server: String,
+    pub account_id: String,
+    pub device_name: String,
+    pub fps: u32,
+    pub allow_read: Vec<PathBuf>,
+    pub allow_write: Vec<PathBuf>,
+    pub server_cert_der: Option<PathBuf>,
+}
+
+impl WizardAnswers {
+    /// Validate and convert to CLI-layer overrides for
+    /// `run_first_run`. Empty server/device_name, bad address,
+    /// fps outside 1..=240, and relative allowlist roots are
+    /// refused with the field named.
+    pub fn into_overrides(self) -> ProductResult<ConfigOverrides> {
+        if self.server.trim().is_empty() {
+            return Err(config_error("wizard: server is required"));
+        }
+        let server: SocketAddr =
+            self.server.trim().parse().map_err(|_| {
+                config_error(format!("wizard: server bad address {:?}", self.server))
+            })?;
+        if self.account_id.trim().is_empty() {
+            return Err(config_error("wizard: account_id is required"));
+        }
+        if self.device_name.trim().is_empty() {
+            return Err(config_error("wizard: device_name is required"));
+        }
+        if !(1..=240).contains(&self.fps) {
+            return Err(config_error(format!(
+                "wizard: fps {} outside 1..=240",
+                self.fps
+            )));
+        }
+        for root in self.allow_read.iter().chain(self.allow_write.iter()) {
+            if !root.is_absolute() {
+                return Err(config_error(format!(
+                    "wizard: allowlist root must be absolute: {}",
+                    root.display()
+                )));
+            }
+        }
+        Ok(ConfigOverrides {
+            server: Some(server),
+            account_id: Some(self.account_id.trim().to_string()),
+            device_name: Some(self.device_name.trim().to_string()),
+            fps: Some(self.fps),
+            allow_read: Some(self.allow_read),
+            allow_write: Some(self.allow_write),
+            server_cert_der: self.server_cert_der,
+            // Wizard never enables development switches.
+            test_keys: Some(false),
+            mock: Some(false),
+            ..Default::default()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
 // Capability and error-code catalogs (product-facing, stable).
 // ---------------------------------------------------------------------
 
