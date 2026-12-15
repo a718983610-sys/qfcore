@@ -400,8 +400,13 @@ struct SessionRecord {
     recovery_token: [u8; 16],
     /// The token consumed by the last successful recovery, kept so
     /// a duplicate presentation is recognized and never advances
-    /// the generation a second time.
+    /// the generation a second time. A resend on the connection
+    /// that consumed it replays [`SessionRecord::recovery_receipt`].
     consumed_token: Option<[u8; 16]>,
+    /// RECOVER_OK body for `consumed_token`, stored once that
+    /// recovery has been assembled. A lost ack is answered from
+    /// here; it is not a second recovery.
+    recovery_receipt: Option<RecoveryReceipt>,
     /// Set when the relay is being torn down because the
     /// controller transport was lost (recoverable), as opposed to
     /// a close decision (terminal). The supervisor parks the
@@ -410,6 +415,41 @@ struct SessionRecord {
     /// Relay supervisor spawned: it owns draining and calls
     /// `release_session`. Before that, teardown releases directly.
     relay_started: bool,
+}
+
+/// Cached successful recovery, so the connection that just
+/// consumed a token can be given the same RECOVER_OK again.
+/// Generation and the rotated token live on the session record
+/// and are read together with this under the state lock.
+#[derive(Clone)]
+struct RecoveryReceipt {
+    credential: IssuedAuthorization,
+    device_public_key: Vec<u8>,
+    displays: Vec<DisplayInfo>,
+}
+
+/// One new recovery, after the state lock has been released.
+struct FreshRecovery {
+    agent_conn: Arc<ConnState>,
+    device_id: String,
+    granted: Vec<Capability>,
+    generation: u64,
+    credential: IssuedAuthorization,
+    device_public_key: Vec<u8>,
+    cancel_rx: watch::Receiver<Option<String>>,
+    new_token: [u8; 16],
+}
+
+/// What `recover_session` decided while holding the state lock.
+/// The replay arm is only bytes: sending it must not keep the
+/// mutex guard alive across an await.
+enum RecoveryPrep {
+    Replay {
+        frame: Vec<u8>,
+        device_id: String,
+        generation: u64,
+    },
+    Fresh(Box<FreshRecovery>),
 }
 
 struct OfferReply {
@@ -2271,6 +2311,7 @@ async fn open_session(
                 granted: granted.clone(),
                 recovery_token,
                 consumed_token: None,
+                recovery_receipt: None,
                 recoverable: false,
                 relay_started: false,
             },
@@ -2431,6 +2472,26 @@ async fn open_session(
     Ok(())
 }
 
+fn recover_ok_message(
+    device_id: &str,
+    session_id: &[u8; 16],
+    generation: u64,
+    credential: &IssuedAuthorization,
+    device_public_key: &[u8],
+    displays: &[DisplayInfo],
+    recovery_token: &[u8; 16],
+) -> Vec<u8> {
+    let mut w = Writer::new(msg::RECOVER_OK);
+    w.str(device_id);
+    w.fixed(session_id);
+    w.u64(generation);
+    wire::write_credential(&mut w, credential);
+    w.bytes(device_public_key);
+    w.displays(displays);
+    w.fixed(recovery_token);
+    w.finish()
+}
+
 /// Recover a transport-lost session (P0-11). The controller has
 /// re-authenticated on a fresh connection; the recovery token
 /// proves it held the session. On success the SAME session_id
@@ -2442,9 +2503,13 @@ async fn open_session(
 /// generation and must re-authenticate via the protocol handshake
 /// before any traffic flows; unconfirmed operations from the old
 /// generation were dropped at transport loss and are never
-/// replayed. A Closed (tombstoned) or unknown session id is
-/// refused SESSION_EXPIRED: recovery after close must open a new
-/// session.
+/// replayed. Re-presenting the just-consumed token on the
+/// connection that completed that recovery replays the same
+/// RECOVER_OK and does not offer, rotate, or advance again. Any
+/// other connection is refused: that presentation must not open
+/// a second recovery. A Closed (tombstoned) or unknown session
+/// id is refused SESSION_EXPIRED: recovery after close must open
+/// a new session.
 async fn recover_session(
     shared: &Arc<Shared>,
     controller_conn: &Arc<ConnState>,
@@ -2452,13 +2517,15 @@ async fn recover_session(
     session_id: [u8; 16],
     token: [u8; 16],
 ) -> Result<()> {
-    if controller_conn
-        .active_session
-        .lock()
-        .expect("conn mutex")
-        .is_some()
-    {
-        return Err(ServerError::DeviceBusy);
+    if let Some(active_id) = *controller_conn.active_session.lock().expect("conn mutex") {
+        // This connection already hosts a session. Recovering a
+        // different id would bind two sessions to one connection.
+        // The same id may be a lost-ack resend of the recovery
+        // that bound it; that case is decided under the state
+        // lock (idempotent RECOVER_OK, no second recovery).
+        if active_id != session_id {
+            return Err(ServerError::DeviceBusy);
+        }
     }
     if controller_conn.pool_broken() {
         return Err(ServerError::Transport(
@@ -2472,17 +2539,11 @@ async fn recover_session(
         || ServerError::RecoveryDenied("session is closed or unknown; open a new session".into());
 
     // Validate and advance atomically: exactly one generation step
-    // per consumed token.
-    let (
-        agent_conn,
-        device_id,
-        granted,
-        generation,
-        credential,
-        device_public_key,
-        cancel_rx,
-        new_token,
-    ) = {
+    // per consumed token. The lock ends before any await. This is
+    // a single-pass block: `loop` exists only so a replay can
+    // `break` with the frame while every other path returns.
+    #[allow(clippy::never_loop)]
+    let prep = loop {
         let mut inner = shared.inner.lock().expect("state mutex");
         if inner.closed_sessions.contains(&session_id) {
             return Err(expired());
@@ -2495,12 +2556,44 @@ async fn recover_session(
                 "session belongs to a different account".into(),
             ));
         }
-        if session.phase == SessionPhase::Active && session.consumed_token == Some(token) {
-            // Duplicate presentation of the just-consumed
-            // token: the generation already advanced exactly
-            // once; never advance it again. B-09: this was
-            // DEVICE_BUSY (retryable) although retrying the same
-            // consumed token can never succeed — terminal denial.
+        if session.consumed_token == Some(token) {
+            let same_conn = Arc::ptr_eq(&session.controller_conn, controller_conn);
+            if session.phase == SessionPhase::Active && same_conn {
+                if let Some(receipt) = session.recovery_receipt.clone() {
+                    // Lost-ack resend: the generation already
+                    // advanced exactly once. Replay that RECOVER_OK.
+                    // Do not offer the agent, rotate the token, or
+                    // take the channel receivers again. The frame
+                    // is built here so the mutex is gone before
+                    // the send awaits.
+                    let device_id = session.device_id.clone();
+                    let generation = session.generation;
+                    let new_token = session.recovery_token;
+                    let frame = recover_ok_message(
+                        &device_id,
+                        &session_id,
+                        generation,
+                        &receipt.credential,
+                        &receipt.device_public_key,
+                        &receipt.displays,
+                        &new_token,
+                    );
+                    break RecoveryPrep::Replay {
+                        frame,
+                        device_id,
+                        generation,
+                    };
+                }
+                // Consumed, but RECOVER_OK is not assembled yet
+                // (the offer is still in flight on this
+                // connection). Retryable: that in-flight attempt
+                // is the one recovery, not a terminal denial.
+                return Err(ServerError::DeviceBusy);
+            }
+            // Any other connection, or a session that is no
+            // longer the active recovery: do not open a second
+            // recovery and do not advance generation again.
+            // B-09: this is terminal, not a retryable busy.
             return Err(ServerError::RecoveryDenied(
                 "recovery token already consumed; session already recovered".into(),
             ));
@@ -2624,16 +2717,59 @@ async fn recover_session(
         let (cancel_tx, cancel_rx) = watch::channel(None);
         session.cancel = cancel_tx;
         *controller_conn.active_session.lock().expect("conn mutex") = Some(session_id);
-        (
+        break RecoveryPrep::Fresh(Box::new(FreshRecovery {
             agent_conn,
             device_id,
             granted,
             generation,
-            issued,
+            credential: issued,
             device_public_key,
             cancel_rx,
             new_token,
-        )
+        }));
+    };
+    let (
+        agent_conn,
+        device_id,
+        granted,
+        generation,
+        credential,
+        device_public_key,
+        cancel_rx,
+        new_token,
+    ) = match prep {
+        RecoveryPrep::Replay {
+            frame,
+            device_id,
+            generation,
+        } => {
+            if send_qfct(&controller_conn.control_send, frame)
+                .await
+                .is_err()
+            {
+                // The live recovery stays up. A failed extra
+                // send means this connection is dying; the
+                // control loop parks the session. Tearing it
+                // down here would turn a lost ack into a
+                // permanent close.
+                return Err(ServerError::Transport("controller control closed".into()));
+            }
+            shared.log(
+                "session_recovery_replayed",
+                &format!("account={account_id} device={device_id} generation={generation}"),
+            );
+            return Ok(());
+        }
+        RecoveryPrep::Fresh(fresh) => (
+            fresh.agent_conn,
+            fresh.device_id,
+            fresh.granted,
+            fresh.generation,
+            fresh.credential,
+            fresh.device_public_key,
+            fresh.cancel_rx,
+            fresh.new_token,
+        ),
     };
 
     // Re-offer to the agent at the new generation; it must accept
@@ -2755,15 +2891,37 @@ async fn recover_session(
         cancel_rx,
     );
 
-    let mut w = Writer::new(msg::RECOVER_OK);
-    w.str(&device_id);
-    w.fixed(&session_id);
-    w.u64(generation);
-    wire::write_credential(&mut w, &credential);
-    w.bytes(&device_public_key);
-    w.displays(&displays);
-    w.fixed(&new_token);
-    if send_qfct(&controller_conn.control_send, w.finish())
+    // Remember the OK before sending it, so a resend of this
+    // token on the same connection can replay it without
+    // applying the recovery again. A session that disappeared
+    // or moved on is not remembered; the OK for this attempt
+    // is still delivered.
+    {
+        let mut inner = shared.inner.lock().expect("state mutex");
+        if let Some(session) = inner.sessions.get_mut(&session_id) {
+            if session.phase == SessionPhase::Active
+                && Arc::ptr_eq(&session.controller_conn, controller_conn)
+                && session.generation == generation
+                && session.recovery_token == new_token
+            {
+                session.recovery_receipt = Some(RecoveryReceipt {
+                    credential: credential.clone(),
+                    device_public_key: device_public_key.clone(),
+                    displays: displays.clone(),
+                });
+            }
+        }
+    }
+    let frame = recover_ok_message(
+        &device_id,
+        &session_id,
+        generation,
+        &credential,
+        &device_public_key,
+        &displays,
+        &new_token,
+    );
+    if send_qfct(&controller_conn.control_send, frame)
         .await
         .is_err()
     {
@@ -3196,6 +3354,7 @@ mod tests {
                 granted: vec![Capability::ViewDesktop],
                 recovery_token: [3u8; 16],
                 consumed_token: None,
+                recovery_receipt: None,
                 recoverable: false,
                 relay_started,
             },
@@ -3446,6 +3605,7 @@ mod tests {
                     granted: vec![Capability::ViewDesktop],
                     recovery_token: [4u8; 16],
                     consumed_token: None,
+                    recovery_receipt: None,
                     recoverable: false,
                     relay_started: true,
                 },
@@ -3796,5 +3956,154 @@ mod tests {
         );
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn consumed_token_resend_replays_ok_without_second_recovery() {
+        use qfcore_protocol::display_compat::{DisplayId, Scale};
+        use qfcore_protocol::signature::AuthorizationPayloadV1;
+
+        let handle = test_handle(0);
+        let (session_id, _agent_conn, controller_conn, _agent_peer, controller_peer, _as, _cs) =
+            insert_session(&handle, true);
+        let now = now_unix_ms();
+        let credential = IssuedAuthorization::issue(
+            AuthorizationPayloadV1 {
+                issuer: "qfcore-coordinator".into(),
+                kid: "coordinator-key-1".into(),
+                account_id: "alice".into(),
+                device_id: "dev-1".into(),
+                session_id,
+                generation: 2,
+                capabilities: vec![Capability::ViewDesktop],
+                issued_at_ms: now,
+                not_before_ms: now,
+                expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
+                credential_id: [9u8; 16],
+                has_unknown_security_field: false,
+            },
+            &SigningKey::from_bytes(&[7u8; 32]),
+        )
+        .expect("credential");
+        let displays = vec![DisplayInfo {
+            id: DisplayId(1),
+            origin_x: 0,
+            origin_y: 0,
+            width_px: 640,
+            height_px: 480,
+            scale: Scale::unity(),
+        }];
+        let consumed = [3u8; 16];
+        let rotated = [5u8; 16];
+        {
+            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let session = inner.sessions.get_mut(&session_id).expect("session");
+            session.generation = 2;
+            session.recovery_token = rotated;
+            session.consumed_token = Some(consumed);
+            session.recovery_receipt = Some(RecoveryReceipt {
+                credential: credential.clone(),
+                device_public_key: vec![4u8; 65],
+                displays: displays.clone(),
+            });
+        }
+        let mut control = controller_peer
+            .take_receiver(ChannelKind::Control)
+            .expect("controller control");
+
+        recover_session(
+            &handle.shared,
+            &controller_conn,
+            "alice",
+            session_id,
+            consumed,
+        )
+        .await
+        .expect("owning connection replays");
+        let message = tokio::time::timeout(Duration::from_secs(1), control.recv())
+            .await
+            .expect("replay sent")
+            .expect("recv")
+            .expect("message");
+        assert_eq!(message.tag, u16::from(msg::RECOVER_OK));
+        let (kind, mut reader) = Reader::new(&message.payload).expect("frame");
+        assert_eq!(kind, msg::RECOVER_OK);
+        assert_eq!(reader.str().unwrap(), "dev-1");
+        assert_eq!(reader.fixed::<16>().unwrap(), session_id);
+        assert_eq!(reader.u64().unwrap(), 2);
+        let echoed = wire::read_credential(&mut reader).expect("credential");
+        assert_eq!(echoed.payload().credential_id, [9u8; 16]);
+        assert_eq!(echoed.payload().generation, 2);
+        assert_eq!(reader.bytes().unwrap(), vec![4u8; 65]);
+        assert_eq!(reader.displays().unwrap(), displays);
+        assert_eq!(reader.fixed::<16>().unwrap(), rotated);
+        reader.finish().unwrap();
+
+        // A second resend is the same OK and still does not apply.
+        recover_session(
+            &handle.shared,
+            &controller_conn,
+            "alice",
+            session_id,
+            consumed,
+        )
+        .await
+        .expect("second resend");
+        let again = tokio::time::timeout(Duration::from_secs(1), control.recv())
+            .await
+            .expect("second replay")
+            .expect("recv")
+            .expect("message");
+        assert_eq!(again.payload, message.payload);
+
+        {
+            let inner = handle.shared.inner.lock().expect("state mutex");
+            let session = &inner.sessions[&session_id];
+            assert_eq!(session.generation, 2);
+            assert_eq!(session.recovery_token, rotated);
+            assert_eq!(session.consumed_token, Some(consumed));
+            assert_eq!(session.phase, SessionPhase::Active);
+        }
+        assert_eq!(handle.active_sessions(), 1);
+
+        // Another connection must not start a second recovery.
+        let (other_peer, other_server) = Session::pair_memory(SessionConfig::default());
+        let (other_conn, _other_control) = conn_state(&other_server).expect("other conn");
+        let err = recover_session(&handle.shared, &other_conn, "alice", session_id, consumed)
+            .await
+            .expect_err("other connection");
+        assert_eq!(err.code(), "RECOVERY_DENIED");
+        drop(other_peer);
+        {
+            let inner = handle.shared.inner.lock().expect("state mutex");
+            let session = &inner.sessions[&session_id];
+            assert_eq!(session.generation, 2);
+            assert_eq!(session.recovery_token, rotated);
+            assert_eq!(session.phase, SessionPhase::Active);
+        }
+
+        // A token that is not the just-consumed one does not
+        // replay and does not disturb the live recovery.
+        let err = recover_session(
+            &handle.shared,
+            &controller_conn,
+            "alice",
+            session_id,
+            [0xab; 16],
+        )
+        .await
+        .expect_err("wrong token");
+        assert_eq!(err.code(), "RECOVERY_DENIED");
+        {
+            let inner = handle.shared.inner.lock().expect("state mutex");
+            assert_eq!(inner.sessions[&session_id].generation, 2);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), control.recv())
+                .await
+                .is_err(),
+            "a refusal must not emit another RECOVER_OK"
+        );
+        handle.shutdown();
     }
 }

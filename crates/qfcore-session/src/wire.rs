@@ -86,8 +86,11 @@
 //! 33 RECOVER_REQ     {session_id, recovery_token} (controller -> server:
 //!                      re-authenticated recovery of a transport-lost
 //!                      session; token is single-use, rotated per
-//!                      successful recovery, duplicate presentation
-//!                      of the just-consumed token is idempotent)
+//!                      successful recovery. Re-presenting the
+//!                      just-consumed token on the connection that
+//!                      recovered is idempotent: the same RECOVER_OK
+//!                      is returned and generation does not advance
+//!                      again. Any other connection is refused.)
 //! 34 RECOVER_OK      {device_id, session_id, generation, credential,
 //!                      device_public_key, displays[], recovery_token}
 //! 35 SESSION_TRANSPORT_LOST {session_id, generation} (server -> agent:
