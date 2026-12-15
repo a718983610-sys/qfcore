@@ -154,6 +154,7 @@ async fn connect_controller_mode(
         ServerAuth {
             account_id: account.into(),
             credential: None,
+            account_token: None,
         },
     )
     .await
@@ -771,6 +772,7 @@ async fn quic_flow(transparent_relay: bool) {
         ServerAuth {
             account_id: "alice".into(),
             credential: None,
+            account_token: None,
         },
     )
     .await
@@ -782,6 +784,7 @@ async fn quic_flow(transparent_relay: bool) {
         ServerAuth {
             account_id: "bob".into(),
             credential: None,
+            account_token: None,
         },
     )
     .await

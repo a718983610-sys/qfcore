@@ -127,6 +127,7 @@ async fn soak_repeated_sessions_return_to_baseline() {
             ServerAuth {
                 account_id: "alice".into(),
                 credential: None,
+                account_token: None,
             },
         )
         .await

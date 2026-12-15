@@ -378,10 +378,11 @@ impl ControllerClient {
         let mut control_recv = session
             .take_receiver(ChannelKind::Control)
             .ok_or_else(|| ServerError::protocol("control receiver taken"))?;
-        let mut w = Writer::new(msg::AUTH_REQ);
-        w.str(account_id);
-        w.opt_bytes(None);
-        send_qfct(&control_send, w.finish()).await?;
+        send_qfct(
+            &control_send,
+            qfcore_session::wire::write_auth_req(account_id, None, None),
+        )
+        .await?;
         let bytes = recv_qfct(&mut control_recv).await?;
         expect_ok(&bytes, msg::AUTH_OK)?;
         Ok((session, control_send, control_recv))

@@ -11,9 +11,10 @@
 //! mapping and file manifest/resume semantics are reused from
 //! `qfcore-protocol`.
 //!
-//! TODO(account-auth): production account authentication is not
-//! defined yet; `ServerAuth` carries the account id and an optional
-//! issued credential, and the server authorizer decides. TLS
+//! `ServerAuth` carries the account id, an optional issued
+//! credential, and an optional account-authority token. When the
+//! token is set it is sent on `AUTH_REQ` for the server to verify;
+//! the server authorizer still decides device admission. TLS
 //! currently uses the transport crate's pinned-certificate `TestTls`
 //! shape. Oversize desktop frames are chunked (P1-03); see
 //! `frame_codec`.
@@ -234,11 +235,17 @@ impl From<ResumeError> for ControllerError {
 }
 pub type Result<T> = std::result::Result<T, ControllerError>;
 
-/// Server authentication: account id plus an optional issued
-/// credential. TODO(account-auth): bind to a real account session.
+/// Server authentication.
+///
+/// `account_id` is what the client claims. `account_token`, when
+/// set, is sent on `AUTH_REQ`; the server verifies the signature
+/// and refuses the connection when the signed account disagrees
+/// with `account_id`. Without a token the development path still
+/// asserts `account_id`.
 pub struct ServerAuth {
     pub account_id: String,
     pub credential: Option<IssuedAuthorization>,
+    pub account_token: Option<String>,
 }
 
 async fn send_msg(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
@@ -427,17 +434,16 @@ impl Controller {
         let mut control_recv = session
             .take_receiver(ChannelKind::Control)
             .ok_or_else(|| ControllerError::decode("control receiver already taken"))?;
-        let mut w = Writer::new(msg::AUTH_REQ);
-        w.str(&auth.account_id);
-        match &auth.credential {
-            Some(credential) => {
-                w.opt_bytes(Some(&wire::credential_to_bytes(credential)));
-            }
-            None => {
-                w.opt_bytes(None);
-            }
-        }
-        send_msg(&control_send, w.finish()).await?;
+        let credential = auth.credential.as_ref().map(wire::credential_to_bytes);
+        send_msg(
+            &control_send,
+            wire::write_auth_req(
+                &auth.account_id,
+                credential.as_deref(),
+                auth.account_token.as_deref(),
+            ),
+        )
+        .await?;
         let bytes =
             recv_msg_timeout(&mut control_recv, CONTROL_RESPONSE_TIMEOUT, "auth response").await?;
         let (kind, mut r) = Reader::new(&bytes)?;
@@ -458,7 +464,7 @@ impl Controller {
             session,
             control_send,
             control_recv: Arc::new(Mutex::new(control_recv)),
-            account_id: auth.account_id,
+            account_id: account,
             transparent_relay: false,
         })
     }
