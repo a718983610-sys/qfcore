@@ -26,6 +26,7 @@ struct Args {
     local: Option<PathBuf>,
     server_cert_der: Option<PathBuf>,
     test_keys: bool,
+    provision_file: Option<PathBuf>,
     transparent_relay: bool,
 }
 
@@ -51,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
         local: None,
         server_cert_der: None,
         test_keys: false,
+        provision_file: None,
         transparent_relay: false,
     };
     let mut i = 1;
@@ -75,6 +77,7 @@ fn parse_args() -> Result<Args, String> {
             "--local" => a.local = Some(PathBuf::from(value()?)),
             "--server-cert-der" => overrides.server_cert_der = Some(PathBuf::from(value()?)),
             "--test-keys" => overrides.test_keys = Some(true),
+            "--provision-file" => a.provision_file = Some(PathBuf::from(value()?)),
             // Explicit opt-in only; default stays terminating relay.
             "--transparent-relay" => overrides.transparent_relay = Some(true),
             other => return Err(format!("unknown argument {other}\n{}", usage())),
@@ -94,20 +97,21 @@ fn parse_args() -> Result<Args, String> {
     a.server_cert_der = config.server_cert_der;
     a.test_keys = config.test_keys;
     a.transparent_relay = config.transparent_relay;
-    if !a.test_keys {
-        return Err("refusing to run: credential provisioning is undefined; \
-                    pass --test-keys for TEST-ONLY keys (loopback/mock only)"
+    if a.test_keys {
+        // P0-03: test keys only in explicit development mode.
+        qfcore_protocol::dev_mode::test_keys_allowed(true)?;
+    } else if a.provision_file.is_none() {
+        return Err("refusing to run: no --provision-file; pass one for the \
+                    production path or --test-keys for TEST-ONLY keys"
             .into());
     }
-    // P0-03: test keys only in explicit development mode.
-    qfcore_protocol::dev_mode::test_keys_allowed(true)?;
     Ok(a)
 }
 
 fn usage() -> String {
     "usage: qfcore-controller <list-devices|connect|get|put|clip-get|clip-set> --test-keys \
      [--config PATH] [--server IP:PORT] [--account ID] [--device ID] [--frames N] \
-     [--remote PATH] [--local PATH] [--text TEXT] [--server-cert-der PATH] [--transparent-relay]"
+     [--remote PATH] [--local PATH] [--text TEXT] [--server-cert-der PATH] [--provision-file PATH] [--transparent-relay]"
         .into()
 }
 
@@ -115,9 +119,21 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
     // Pin the server certificate when given; otherwise generate a
     // TEST-ONLY identity (only matches a server sharing it, e.g.
     // in-process tests).
+    let provisioning = match &a.provision_file {
+        Some(path) if !a.test_keys => {
+            Some(qfcore_protocol::provisioning::Provisioning::load(path)?)
+        }
+        _ => None,
+    };
+    if provisioning.is_some() && a.server_cert_der.is_none() {
+        return Err("--provision-file requires --server-cert-der (pin check)".into());
+    }
     let tls = match &a.server_cert_der {
         Some(path) => {
             let cert = std::fs::read(path)?;
+            if let Some(p) = &provisioning {
+                p.check_server_cert_der(&cert)?;
+            }
             let dummy = TestTls::generate().map_err(|e| format!("test TLS: {e}"))?;
             TestTls::from_parts(cert, dummy.to_parts().1)
                 .map_err(|e| format!("server cert: {e}"))?
@@ -125,7 +141,10 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
         None => TestTls::generate().map_err(|e| format!("test TLS: {e}"))?,
     };
     let auth = ServerAuth {
-        account_id: a.account.clone(),
+        account_id: provisioning
+            .as_ref()
+            .and_then(|p| p.account_id.clone())
+            .unwrap_or_else(|| a.account.clone()),
         credential: None,
     };
     let mut controller = Controller::connect(a.server, &tls, auth).await?;

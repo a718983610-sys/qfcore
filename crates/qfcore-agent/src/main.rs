@@ -47,6 +47,7 @@ struct Args {
     allow_write: Vec<PathBuf>,
     server_cert_der: Option<PathBuf>,
     test_keys: bool,
+    provision_file: Option<PathBuf>,
     mock: bool,
     transparent_relay: bool,
 }
@@ -55,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
     use qfcore_protocol::product::{ConfigOverrides, ProductConfig};
     let mut overrides = ConfigOverrides::default();
     let mut config_path: Option<PathBuf> = None;
+    let mut provision_file: Option<PathBuf> = None;
     let mut allow_read: Vec<PathBuf> = Vec::new();
     let mut allow_write: Vec<PathBuf> = Vec::new();
     let mut iter = std::env::args().skip(1);
@@ -86,6 +88,7 @@ fn parse_args() -> Result<Args, String> {
                 overrides.server_cert_der = Some(PathBuf::from(value("--server-cert-der")?))
             }
             "--test-keys" => overrides.test_keys = Some(true),
+            "--provision-file" => provision_file = Some(PathBuf::from(value("--provision-file")?)),
             "--mock" => overrides.mock = Some(true),
             // Explicit opt-in only; default stays terminating relay.
             "--transparent-relay" => overrides.transparent_relay = Some(true),
@@ -97,7 +100,7 @@ fn parse_args() -> Result<Args, String> {
                     "usage: qfcore-agent --server <ip:port> --device-name <name> \
                      [--device-id <id>] [--fps <1-240>] [--allow-read <dir>]... \
                      [--allow-write <dir>]... [--root <dir>] \
-                     [--server-cert-der <file>] [--test-keys] [--mock] [--transparent-relay]"
+                     [--server-cert-der <file>] [--provision-file <file>] [--test-keys] [--mock] [--transparent-relay]"
                         .into(),
                 );
             }
@@ -122,6 +125,7 @@ fn parse_args() -> Result<Args, String> {
         allow_write: config.allow_write,
         server_cert_der: config.server_cert_der,
         test_keys: config.test_keys,
+        provision_file,
         mock: config.mock,
         transparent_relay: config.transparent_relay,
     })
@@ -264,23 +268,38 @@ fn main() -> ExitCode {
             }
         }
     };
-    // The device key store is now implemented, but a full non-test run
-    // still needs issuer + TLS certificate provisioning (P0-01/P0-05),
-    // so refuse with the precise remaining blocker.
-    if !args.test_keys {
-        eprintln!(
-            "qfcore-agent: issuer + TLS certificate provisioning (P0-01/P0-05) \
-             is not implemented yet; refusing to run without --test-keys \
-             (development only)"
-        );
-        return ExitCode::from(2);
-    }
+    // Production path (P0-01/P0-05): a provisioning file supplies
+    // the issuer verifying key and the server cert pin. Without
+    // it (and without --test-keys) refuse, fail closed as before.
+    let provisioning = if args.test_keys {
+        None
+    } else {
+        match &args.provision_file {
+            Some(path) => match qfcore_protocol::provisioning::Provisioning::load(path) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("qfcore-agent: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => {
+                eprintln!(
+                    "qfcore-agent: no --provision-file; refusing to run \
+                     without provisioning (or --test-keys, development only)"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    };
     let identity = AgentIdentity {
         device_key,
-        issuer_verifying_key: ed25519_dalek::SigningKey::from_bytes(
-            &qfcore_protocol::credential::TEST_ISSUER_SEED,
-        )
-        .verifying_key(),
+        issuer_verifying_key: match &provisioning {
+            Some(p) => p.issuer_verifying_key,
+            None => ed25519_dalek::SigningKey::from_bytes(
+                &qfcore_protocol::credential::TEST_ISSUER_SEED,
+            )
+            .verifying_key(),
+        },
     };
     let tls = match &args.server_cert_der {
         Some(path) => {
@@ -291,6 +310,12 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if let Some(p) = &provisioning {
+                if let Err(e) = p.check_server_cert_der(&cert) {
+                    eprintln!("qfcore-agent: {e}");
+                    return ExitCode::from(2);
+                }
+            }
             let dummy = match TestTls::generate() {
                 Ok(dummy) => dummy,
                 Err(e) => {
@@ -305,6 +330,10 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+        }
+        None if provisioning.is_some() => {
+            eprintln!("qfcore-agent: --provision-file requires --server-cert-der (pin check)");
+            return ExitCode::from(2);
         }
         None => match TestTls::generate() {
             Ok(tls) => tls,
