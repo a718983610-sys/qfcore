@@ -180,12 +180,18 @@ impl TokenBucket {
     pub async fn acquire(&self, class: QosClass, bytes: usize) {
         // Charge the global aggregate first (C-13) so a session
         // cannot spend its own burst while the host link is
-        // already saturated by other sessions. Boxed: async
-        // recursion through Arc needs indirection.
+        // already saturated by other sessions. The parent is the
+        // global bucket (no parent of its own by construction),
+        // so this is a direct call — no boxed future allocation
+        // per relayed message.
         if let Some(parent) = &self.parent {
-            let parent = Arc::clone(parent);
-            Box::pin(async move { parent.acquire(class, bytes).await }).await;
+            debug_assert!(parent.parent.is_none(), "relay bucket chain deeper than 2");
+            parent.acquire_local(class, bytes).await;
         }
+        self.acquire_local(class, bytes).await;
+    }
+
+    async fn acquire_local(&self, class: QosClass, bytes: usize) {
         let index = if self.single_pool { 0 } else { class.index() };
         self.bytes[index].fetch_add(bytes as u64, Ordering::Relaxed);
         let rate = self.rates[index];
