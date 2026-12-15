@@ -515,7 +515,7 @@ pub fn s16le_interleaved_to_f32(pcm: &[u8]) -> Result<Vec<f32>, String> {
         return Err("s16le byte length is odd".to_owned());
     }
     let mut out = Vec::with_capacity(pcm.len() / 2);
-    for pair in pcm.chunks_exact(2) {
+    for pair in pcm.as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([pair[0], pair[1]]);
         out.push(sample as f32 / 32768.0);
     }

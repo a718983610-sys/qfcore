@@ -653,7 +653,7 @@ fn oid_ecdsa_sha256() -> Vec<u8> {
 }
 
 fn oid_basic_ocsp() -> Vec<u8> {
-    der_tlv(0x06, &oid_basic_body())
+    der_tlv(0x06, oid_basic_body())
 }
 
 fn oid_basic_body() -> &'static [u8] {
@@ -750,7 +750,13 @@ mod tests {
             NOW
         )
         .is_err());
-        assert!(require_good_ocsp(&[good.clone()], &[intermediate.cert_der()], &leaf, NOW).is_ok());
+        assert!(require_good_ocsp(
+            std::slice::from_ref(&good),
+            &[intermediate.cert_der()],
+            &leaf,
+            NOW
+        )
+        .is_ok());
         // Intermediate is covered by the root, not by itself.
         let issuing = issue_ocsp_response(
             &root,
