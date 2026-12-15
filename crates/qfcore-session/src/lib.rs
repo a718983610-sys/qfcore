@@ -74,6 +74,7 @@
 //! An open channel grants no capability: authorization, leases and
 //! revocation live above this layer, exactly as in `qfcore-transport`.
 
+use qfcore_protocol::sync::MutexExt as _;
 use std::{
     collections::VecDeque,
     fmt,
@@ -829,7 +830,7 @@ impl BoundedQueue {
     }
 
     fn len(&self) -> usize {
-        self.state.lock().expect("queue lock").items.len()
+        self.state.lock_recover().items.len()
     }
 
     /// Reliable enqueue: awaits space (backpressure to the caller).
@@ -839,7 +840,7 @@ impl BoundedQueue {
             let notified = self.not_full.notified();
             tokio::pin!(notified);
             {
-                let mut state = self.state.lock().expect("queue lock");
+                let mut state = self.state.lock_recover();
                 if state.closed || state.aborted {
                     return Err(());
                 }
@@ -866,7 +867,7 @@ impl BoundedQueue {
     /// Lossy enqueue (desktop): never blocks; drops the oldest queued
     /// item when full. Returns (sequence, items dropped).
     fn push_lossy(&self, mut item: Queued) -> Result<(u64, u64), ()> {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         if state.closed || state.aborted {
             return Err(());
         }
@@ -898,7 +899,7 @@ impl BoundedQueue {
             let notified = self.not_empty.notified();
             tokio::pin!(notified);
             {
-                let mut state = self.state.lock().expect("queue lock");
+                let mut state = self.state.lock_recover();
                 if let Some(item) = state.items.pop_front() {
                     state.queued_bytes -= item.payload.len();
                     drop(state);
@@ -916,7 +917,7 @@ impl BoundedQueue {
 
     /// Local half-close: no new sends; writer drains then FINs.
     fn close(&self) {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         state.closed = true;
         drop(state);
         self.not_empty.notify_waiters();
@@ -925,7 +926,7 @@ impl BoundedQueue {
 
     /// Transport lost: discard everything queued, fail waiting sends.
     fn abort(&self) {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         if !state.aborted {
             state.aborted = true;
             state.discarded += state.items.len() as u64;
@@ -943,7 +944,7 @@ impl BoundedQueue {
 
     /// Writer wrote `seq` to the stream: wake flush waiters.
     fn mark_written(&self, seq: u64) {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         state.written_seq = state.written_seq.max(seq);
         drop(state);
         self.written.notify_waiters();
@@ -951,7 +952,7 @@ impl BoundedQueue {
 
     /// `seq` will never be written (write failure): fail flush.
     fn mark_dropped(&self, seq: u64) {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         state.dropped_upto = state.dropped_upto.max(seq);
         drop(state);
         self.written.notify_waiters();
@@ -967,7 +968,7 @@ impl BoundedQueue {
             let notified = self.written.notified();
             tokio::pin!(notified);
             {
-                let state = self.state.lock().expect("queue lock");
+                let state = self.state.lock_recover();
                 if state.written_seq >= seq {
                     return Ok(());
                 }
@@ -981,11 +982,11 @@ impl BoundedQueue {
     }
 
     fn is_aborted(&self) -> bool {
-        self.state.lock().expect("queue lock").aborted
+        self.state.lock_recover().aborted
     }
 
     fn take_discarded(&self) -> u64 {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         std::mem::take(&mut state.discarded)
     }
 }
@@ -1019,7 +1020,7 @@ impl EventQueue {
 
     fn push(&self, event: SessionEvent) {
         {
-            let mut state = self.state.lock().expect("event queue lock");
+            let mut state = self.state.lock_recover();
             if state.items.len() < self.capacity {
                 state.items.push_back(event);
             } else if let Some(pos) = state.items.iter().position(|e| !e.is_critical()) {
@@ -1044,7 +1045,7 @@ impl EventQueue {
     }
 
     fn dropped(&self) -> u64 {
-        self.state.lock().expect("event queue lock").dropped
+        self.state.lock_recover().dropped
     }
 }
 
@@ -1056,7 +1057,7 @@ struct EventTx {
 
 impl EventTx {
     fn new(queue: Arc<EventQueue>) -> Self {
-        queue.state.lock().expect("event queue lock").senders += 1;
+        queue.state.lock_recover().senders += 1;
         Self { queue }
     }
 }
@@ -1070,7 +1071,7 @@ impl Clone for EventTx {
 impl Drop for EventTx {
     fn drop(&mut self) {
         let closed = {
-            let mut state = self.queue.state.lock().expect("event queue lock");
+            let mut state = self.queue.state.lock_recover();
             state.senders -= 1;
             if state.senders == 0 {
                 state.closed = true;
@@ -1103,7 +1104,7 @@ impl EventReceiver {
             let notified = self.queue.notify.notified();
             tokio::pin!(notified);
             {
-                let mut state = self.queue.state.lock().expect("event queue lock");
+                let mut state = self.queue.state.lock_recover();
                 if let Some(event) = state.items.pop_front() {
                     return Some(event);
                 }
@@ -1174,7 +1175,7 @@ impl ChannelSender {
     /// Drop queued-but-unsent messages (session teardown: stale
     /// frames must not leak into the next session on this channel).
     pub fn clear_pending(&self) {
-        let mut state = self.queue.state.lock().expect("queue lock");
+        let mut state = self.queue.state.lock_recover();
         if !self.kind.is_lossy() {
             // Only the queued tail is discarded. The writer may
             // already own an earlier item, whose sequence is kept.
@@ -1193,7 +1194,7 @@ impl ChannelSender {
 
     /// True after local half-close or transport abort.
     pub fn is_closed(&self) -> bool {
-        let state = self.queue.state.lock().expect("queue lock");
+        let state = self.queue.state.lock_recover();
         state.closed || state.aborted
     }
 
@@ -1206,7 +1207,7 @@ impl ChannelSender {
     /// exceeds the channel byte cap by more than one maximum
     /// item admitted into an empty queue).
     pub fn queued_bytes(&self) -> usize {
-        self.queue.state.lock().expect("queue lock").queued_bytes
+        self.queue.state.lock_recover().queued_bytes
     }
 
     pub fn stats(&self) -> ChannelStatsSnapshot {
@@ -1222,14 +1223,14 @@ impl ChannelSender {
     /// True while this channel seals payloads into transparent
     /// relay envelopes (stage 3; control is never sealed).
     pub fn transparent_enabled(&self) -> bool {
-        self.cipher.lock().expect("cipher lock").is_some()
+        self.cipher.lock_recover().is_some()
     }
 
     /// Drop the transparent cipher (session end / transport loss:
     /// keys are per session+generation and must never seal or open
     /// traffic for a later session on pooled channels).
     pub fn clear_transparent(&self) {
-        *self.cipher.lock().expect("cipher lock") = None;
+        *self.cipher.lock_recover() = None;
     }
 
     pub async fn send(&self, tag: u16, payload: Vec<u8>) -> Result<u64, SessionError> {
@@ -1242,7 +1243,7 @@ impl ChannelSender {
         let payload = if self.kind == ChannelKind::Control {
             payload
         } else {
-            let mut slot = self.cipher.lock().expect("cipher lock");
+            let mut slot = self.cipher.lock_recover();
             match slot.as_mut() {
                 Some(cipher) => {
                     if payload.len() + transparent::ENVELOPE_OVERHEAD > self.cap {
@@ -1397,7 +1398,7 @@ impl ChannelReceiver {
                 return Ok(Some(message));
             }
             let opened = {
-                let mut slot = self.cipher.lock().expect("cipher lock");
+                let mut slot = self.cipher.lock_recover();
                 match slot.as_mut() {
                     // Plaintext mode (default): payload as-is.
                     None => Ok(message.payload.clone()),
@@ -1793,7 +1794,7 @@ impl Session {
                     queue.abort();
                 }
                 {
-                    let mut state = lifecycle.lock().expect("lifecycle lock");
+                    let mut state = lifecycle.lock_recover();
                     *state = if was_graceful {
                         Lifecycle::Closed
                     } else {
@@ -1862,19 +1863,19 @@ impl Session {
     /// every kind before taking any, so a partial take can never
     /// strand the already-taken receivers).
     pub fn has_receiver(&self, kind: ChannelKind) -> bool {
-        self.receivers.lock().expect("receivers lock")[kind.index()].is_some()
+        self.receivers.lock_recover()[kind.index()].is_some()
     }
 
     /// Take the receiver for `kind`. Each receiver can be taken once;
     /// later calls return `None`.
     pub fn take_receiver(&self, kind: ChannelKind) -> Option<ChannelReceiver> {
-        self.receivers.lock().expect("receivers lock")[kind.index()].take()
+        self.receivers.lock_recover()[kind.index()].take()
     }
 
     /// Take the lifecycle event receiver (once). The queue behind it
     /// is bounded; see [`SessionEvent`] for the full-queue policy.
     pub fn take_event_receiver(&self) -> Option<EventReceiver> {
-        self.events_rx.lock().expect("events lock").take()
+        self.events_rx.lock_recover().take()
     }
 
     /// Lifecycle events evicted/dropped because the bounded event
@@ -1888,7 +1889,7 @@ impl Session {
     /// `Open` maps to `TransportReady`: authorization states
     /// (`Authorized`, `InputReady`, …) are owned above this layer.
     pub fn state(&self) -> SessionState {
-        match *self.lifecycle.lock().expect("lifecycle lock") {
+        match *self.lifecycle.lock_recover() {
             Lifecycle::Open => SessionState::TransportReady,
             Lifecycle::TransportLost => SessionState::TransportLost,
             Lifecycle::Recovering => SessionState::Recovering,
@@ -1908,7 +1909,7 @@ impl Session {
     /// protocol requires a fresh handshake and generation bump before
     /// input resumes, which this layer cannot perform on its own.
     pub fn mark_recovering(&self) {
-        let mut state = self.lifecycle.lock().expect("lifecycle lock");
+        let mut state = self.lifecycle.lock_recover();
         if *state == Lifecycle::TransportLost {
             *state = Lifecycle::Recovering;
             drop(state);

@@ -16,6 +16,7 @@
 //! development binary model; this module is the interface the
 //! production account authority will implement.
 
+use qfcore_protocol::sync::MutexExt as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -112,7 +113,7 @@ impl LabAccountAuthority {
         {
             return false;
         }
-        self.sessions.lock().unwrap().insert(
+        self.sessions.lock_recover().insert(
             session_token,
             LabSession {
                 identity,
@@ -149,13 +150,13 @@ impl LabAccountAuthority {
     }
 
     pub fn revoke_session(&self, session_token: &str) {
-        self.sessions.lock().unwrap().remove(session_token);
+        self.sessions.lock_recover().remove(session_token);
     }
 }
 
 impl AccountAuthority for LabAccountAuthority {
     fn authenticate(&self, session_token: &str, now_unix: u64) -> Option<AccountIdentity> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock_recover();
         let session = sessions.get(session_token)?;
         if now_unix < session.issued_at_unix || now_unix >= session.identity.expires_at_unix {
             return None;
@@ -529,20 +530,20 @@ impl SignedTokenAccountAuthority {
         if kid.is_empty() {
             return false;
         }
-        self.keys.lock().unwrap().insert(kid, key);
+        self.keys.lock_recover().insert(kid, key);
         true
     }
 
     pub fn unpin_key(&self, kid: &str) {
-        self.keys.lock().unwrap().remove(kid);
+        self.keys.lock_recover().remove(kid);
     }
 
     pub fn set_revocation_hook(&self, hook: AccountRevocationHook) {
-        *self.hook.lock().unwrap() = Some(hook);
+        *self.hook.lock_recover() = Some(hook);
     }
 
     fn fire_hook(&self, account_id: &str) {
-        if let Some(hook) = self.hook.lock().unwrap().clone() {
+        if let Some(hook) = self.hook.lock_recover().clone() {
             hook(account_id);
         }
     }
@@ -564,7 +565,7 @@ impl SignedTokenAccountAuthority {
             .lock()
             .unwrap()
             .insert(session_id.to_owned());
-        self.sessions.lock().unwrap().remove(session_id);
+        self.sessions.lock_recover().remove(session_id);
         self.fire_hook(account_id);
     }
 
@@ -611,7 +612,7 @@ impl SignedTokenAccountAuthority {
         if canonical_claims(&claims)?.as_slice() != canonical {
             return None;
         }
-        let key = *self.keys.lock().unwrap().get(&claims.kid)?;
+        let key = *self.keys.lock_recover().get(&claims.kid)?;
         let signature = Signature::from_slice(sig_bytes).ok()?;
         key.verify(canonical, &signature).ok()?;
         if now_unix.saturating_add(self.skew_secs) < claims.issued_at_unix
@@ -660,7 +661,7 @@ impl AccountAuthority for SignedTokenAccountAuthority {
         identity: &AccountIdentity,
         device_id: &str,
     ) -> Option<Vec<Capability>> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock_recover();
         let claims = sessions.get(&identity.session_id)?;
         if claims.account_id != identity.account_id || self.is_revoked(claims) {
             return None;
@@ -681,7 +682,7 @@ impl AccountAuthority for SignedTokenAccountAuthority {
 /// authorize, and only up to that session's signed ceiling.
 impl SessionAuthorizer for SignedTokenAccountAuthority {
     fn authorize(&self, account_id: &str, device_id: &str) -> Option<Vec<Capability>> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock_recover();
         let claims = sessions
             .values()
             .find(|c| c.account_id == account_id && !self.is_revoked(c))?;
@@ -787,7 +788,7 @@ mod signed_token_tests {
         let fired = std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = fired.clone();
         auth.set_revocation_hook(std::sync::Arc::new(move |account: &str| {
-            sink.lock().unwrap().push(account.to_owned());
+            sink.lock_recover().push(account.to_owned());
         }));
         let token = issue_account_token(&signing, &claims()).unwrap();
         let id = auth.authenticate(&token, 1_500).unwrap();
@@ -816,7 +817,7 @@ mod signed_token_tests {
             auth.authenticate(&token3, 1_500).is_none(),
             "revoked account"
         );
-        assert_eq!(fired.lock().unwrap().len(), 3, "hook fired per revocation");
+        assert_eq!(fired.lock_recover().len(), 3, "hook fired per revocation");
     }
 
     #[test]

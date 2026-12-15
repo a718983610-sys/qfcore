@@ -14,6 +14,7 @@
 //! sources. A source reports unavailability. It does not substitute
 //! the mock sine.
 
+use qfcore_protocol::sync::MutexExt as _;
 use qfcore_session::wire::{AudioConfig, AudioFrame, AUDIO_FRAME_MS};
 
 use crate::error::{AgentError, AgentResult};
@@ -46,11 +47,11 @@ impl MockAudioSource {
     }
 
     pub fn set_fail(&self, fail: bool) {
-        *self.fail.lock().expect("audio lock") = fail;
+        *self.fail.lock_recover() = fail;
     }
 
     fn check(&self) -> AgentResult<()> {
-        if *self.fail.lock().expect("audio lock") {
+        if *self.fail.lock_recover() {
             Err(AgentError::Audio("mock audio source unavailable".into()))
         } else {
             Ok(())

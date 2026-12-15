@@ -324,8 +324,12 @@ mod windows {
                 io::Error::last_os_error()
             )));
         }
+        // SAFETY: CryptProtectData succeeded and pb_data is non-null
+        // (checked above); cb_data is the exact allocation length.
+        // The slice is copied out before the single LocalFree.
         let sealed =
             unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
+        // SAFETY: pb_data came from DPAPI (LocalAlloc) and is freed once.
         unsafe { LocalFree(out.pb_data as *mut c_void) };
         Ok(sealed)
     }
@@ -357,6 +361,9 @@ mod windows {
                 io::Error::last_os_error()
             )));
         }
+        // SAFETY: CryptUnprotectData succeeded and pb_data is
+        // non-null (checked above); copied out, then zeroed and
+        // freed exactly once below.
         let plain =
             unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
         // Zero the DPAPI buffer before freeing it.

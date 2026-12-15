@@ -36,6 +36,7 @@
 //! bring-up implementation and is registered for the final ruling.
 //! It must not be described as end-to-end encrypted.
 
+use qfcore_protocol::sync::MutexExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -193,7 +194,7 @@ impl TokenBucket {
             return;
         }
         let wait = {
-            let mut state = self.state.lock().expect("bucket lock");
+            let mut state = self.state.lock_recover();
             let now = Instant::now();
             let elapsed = now.duration_since(state.last).as_secs_f64();
             state.last = now;
@@ -463,7 +464,7 @@ mod tests {
         // bandwidth wait, rather than racing cancellation with recv.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if bucket.state.lock().expect("bucket lock").tokens[QosClass::File.index()] < 0.0 {
+                if bucket.state.lock_recover().tokens[QosClass::File.index()] < 0.0 {
                     break;
                 }
                 tokio::task::yield_now().await;

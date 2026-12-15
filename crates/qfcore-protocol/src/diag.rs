@@ -10,6 +10,7 @@
 //! secret-shaped keys are replaced, and free text is scrubbed for
 //! `key=value` secret patterns before rendering.
 
+use crate::sync::MutexExt as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -295,7 +296,7 @@ impl Metrics {
         self.queue_dropped.fetch_add(n, Ordering::Relaxed);
     }
     pub fn inc_rejection(&self, error_code: &str) {
-        let mut map = self.rejections.lock().expect("metrics mutex");
+        let mut map = self.rejections.lock_recover();
         *map.entry(error_code.to_owned()).or_insert(0) += 1;
     }
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -304,7 +305,7 @@ impl Metrics {
             sessions_opened: self.sessions_opened.load(Ordering::Relaxed),
             sessions_closed: self.sessions_closed.load(Ordering::Relaxed),
             queue_dropped: self.queue_dropped.load(Ordering::Relaxed),
-            rejections_by_code: self.rejections.lock().expect("metrics mutex").clone(),
+            rejections_by_code: self.rejections.lock_recover().clone(),
         }
     }
 }

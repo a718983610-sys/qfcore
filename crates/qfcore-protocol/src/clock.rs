@@ -28,6 +28,7 @@
 //! are adjusted independently, so a wall-clock jump can be injected
 //! while the monotonic reading stands still (S-05-T1).
 
+use crate::sync::MutexExt as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -188,18 +189,18 @@ impl FakeClock {
     /// Move the monotonic reading forward by `delta`.
     /// Never moves the wall reading.
     pub fn advance(&self, delta: Duration) {
-        self.inner.lock().unwrap().elapsed += delta;
+        self.inner.lock_recover().elapsed += delta;
     }
 
     /// Set the monotonic reading directly (test convenience).
     pub fn set_elapsed(&self, elapsed: Duration) {
-        self.inner.lock().unwrap().elapsed = elapsed;
+        self.inner.lock_recover().elapsed = elapsed;
     }
 
     /// Shift the wall-clock reading by `delta` (forward jump).
     /// Never moves the monotonic reading.
     pub fn shift_wall_forward(&self, delta: Duration) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_recover();
         inner.wall_offset += delta;
         inner.wall_negative = false;
     }
@@ -207,7 +208,7 @@ impl FakeClock {
     /// Shift the wall-clock reading backward by `delta`.
     /// Never moves the monotonic reading.
     pub fn shift_wall_backward(&self, delta: Duration) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_recover();
         inner.wall_offset += delta;
         inner.wall_negative = true;
     }
@@ -221,11 +222,11 @@ impl Default for FakeClock {
 
 impl ClockSource for FakeClock {
     fn elapsed(&self) -> Duration {
-        self.inner.lock().unwrap().elapsed
+        self.inner.lock_recover().elapsed
     }
 
     fn wall_now(&self) -> SystemTime {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_recover();
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + inner.elapsed;
         if inner.wall_negative {
             base.checked_sub(inner.wall_offset)
