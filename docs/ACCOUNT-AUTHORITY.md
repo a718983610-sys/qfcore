@@ -22,6 +22,10 @@
   （服务器接线到 `ServerHandle::revoke_account` 拆活会话）。
 - 发行侧 `issue_account_token` 仅供测试/实验室与格式对齐；
   生产发行留在 QFRemote 账号服务，不在本服务器。
+  保管 CLI `qfcore-account`（`keygen` / `issue` / `show`）把同一
+  签名格式放到操作员手里：私钥 0600、不覆盖、默认拒绝写进 git
+  工作树；`show` 只解析、不验签；`automation.execute` 拒绝发行。
+  该工具不关闭 P0-01。
 
 ## 诚实边界（勿高估）
 

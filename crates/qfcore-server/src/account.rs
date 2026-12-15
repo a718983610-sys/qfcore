@@ -364,6 +364,35 @@ pub fn issue_account_token(
     Some(wire.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// A parsed token whose signature has not been checked.
+///
+/// [`inspect_account_token`] only splits the canonical body from
+/// the trailing 64 signature bytes. Callers that need to trust the
+/// token still use [`SignedTokenAccountAuthority::verify_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedAccountToken {
+    pub claims: AccountTokenClaims,
+    pub signature: [u8; 64],
+}
+
+/// Parse `token` without verifying the signature, the kid, or the
+/// clock. `None` means the blob is not this format. A `Some` is not
+/// an authentication decision and does not close P0-01.
+pub fn inspect_account_token(token: &str) -> Option<InspectedAccountToken> {
+    let wire = decode_hex(token)?;
+    if wire.len() <= 64 {
+        return None;
+    }
+    let (canonical, sig_bytes) = wire.split_at(wire.len() - 64);
+    let claims = parse_claims(canonical)?;
+    if canonical_claims(&claims)?.as_slice() != canonical {
+        return None;
+    }
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(sig_bytes);
+    Some(InspectedAccountToken { claims, signature })
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -815,5 +844,23 @@ mod signed_token_tests {
         assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_none());
         assert!(auth.authenticate(&token, 1_500).is_some());
         assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_some());
+    }
+
+    #[test]
+    fn inspect_parses_without_trusting_the_signature() {
+        let (_, signing) = authority_with_key();
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        let inspected = inspect_account_token(&token).expect("parse");
+        assert_eq!(inspected.claims, claims());
+        let mut bad = token.clone();
+        bad.replace_range(
+            bad.len() - 2..,
+            if bad.ends_with("00") { "ff" } else { "00" },
+        );
+        let still = inspect_account_token(&bad).expect("bad signature still parses");
+        assert_eq!(still.claims.account_id, "alice");
+        assert_ne!(still.signature, inspected.signature);
+        let (auth, _) = authority_with_key();
+        assert!(auth.verify_token(&bad, 1_500).is_none());
     }
 }
