@@ -27,6 +27,12 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "clipboard",
     "file_data",
     "payload",
+    "seed",
+    "authorization",
+    "cookie",
+    "bearer",
+    "signature",
+    "pin",
 ];
 
 pub fn is_secret_key(key: &str) -> bool {
@@ -34,21 +40,52 @@ pub fn is_secret_key(key: &str) -> bool {
     SECRET_KEY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Scrub `secret=value`-shaped fragments, `Bearer` tokens and PEM
-/// blocks from free text. A bearer token or a PEM block is not a
-/// `key=value` pair, so the first pass would have left it intact.
+/// Scrub secret fragments from free text. Covers `key=value`,
+/// `key: value`, JSON `"key":"value"`, `Bearer <token>`, URL
+/// query `?token=...`, and bare long credential-shaped blobs
+/// (>=32 chars). Heuristic by design: over-redacting a hash in
+/// a log is acceptable, leaking a credential is not.
 pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut redact_next = false;
     for token in text.split_inclusive(|c: char| c.is_whitespace() || c == ';' || c == ',') {
         let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || c == ';' || c == ',');
         let suffix = &token[trimmed.len()..];
-        if let Some((k, _)) = trimmed.split_once('=') {
-            if is_secret_key(k) {
-                out.push_str(k);
-                out.push_str("=[REDACTED]");
-                out.push_str(suffix);
-                continue;
+        if redact_next {
+            out.push_str("[REDACTED]");
+            out.push_str(suffix);
+            redact_next = false;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("bearer") {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        let mut handled = false;
+        for sep in ['=', ':'] {
+            if let Some((k, v)) = trimmed.split_once(sep) {
+                let key = k.trim_matches(|c| matches!(c, '"' | '\'' | '?' | '&' | '{'));
+                if is_secret_key(key) {
+                    out.push_str(k);
+                    out.push(sep);
+                    out.push_str("[REDACTED]");
+                    out.push_str(suffix);
+                    if v.trim_matches('"').is_empty() {
+                        redact_next = true;
+                    }
+                    handled = true;
+                    break;
+                }
             }
+        }
+        if handled {
+            continue;
+        }
+        if is_credential_shaped(trimmed) {
+            out.push_str("[REDACTED]");
+            out.push_str(suffix);
+            continue;
         }
         out.push_str(token);
     }
@@ -123,6 +160,15 @@ fn find_pem_end(chars: &[char]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+fn is_credential_shaped(token: &str) -> bool {
+    let t = token.trim_matches(|c| c == '"' || c == '\'');
+    t.len() >= 32
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+        && t.chars().any(|c| c.is_ascii_digit())
+        && t.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 fn json_escape(s: &str) -> String {
@@ -421,5 +467,26 @@ mod tests {
         assert!(bundle.contains("\"region\":\"lab\""));
         assert!(bundle.contains("\"component\":\"server\""));
         assert!(bundle.contains("\"sessions_active\":1"));
+    }
+}
+
+#[cfg(test)]
+mod redaction_takeover_tests {
+    use super::redact_text;
+    #[test]
+    fn redacts_colon_json_bearer_query_and_bare_blobs() {
+        for (input, leaked) in [
+            ("token: abc123secret", "abc123secret"),
+            ("{\"password\":\"hunter2secret\"}", "hunter2secret"),
+            ("Authorization Bearer abc123secret", "abc123secret"),
+            ("GET /cb?token=abc123secret&x=1", "abc123secret"),
+            ("seed=deadbeefcafe", "deadbeefcafe"),
+            ("blob a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6 end", "a1b2c3d4"),
+        ] {
+            let out = redact_text(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+        assert_eq!(redact_text("session opened ok"), "session opened ok");
     }
 }

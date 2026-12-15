@@ -28,3 +28,10 @@ Secret-shaped keys (secret/token/password/private/credential/
 key/content/clipboard/payload) are dropped entirely; remaining
 values are redacted. Bundles never contain keys, tokens, or
 file/clipboard content.
+
+## Redaction coverage (2026-12-15 takeover)
+`redact_text` covers `key=value`, `key: value`, JSON
+`"key":"value"`, `Bearer <token>`, URL query secrets, and bare
+credential-shaped blobs (>=32 chars). Secret-key markers also
+include seed/authorization/cookie/bearer/signature/pin.
+Heuristic: over-redaction is acceptable, leakage is not.

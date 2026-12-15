@@ -428,6 +428,9 @@ pub struct AdaptiveBitrate {
     target_bps: u32,
     min_bps: u32,
     max_bps: u32,
+    /// Samples to wait after a decrease before increasing again
+    /// (anti-oscillation hold-down, takeover tuning 2026-12-15).
+    hold_down: u32,
 }
 
 impl AdaptiveBitrate {
@@ -438,6 +441,7 @@ impl AdaptiveBitrate {
             target_bps: initial_bps.clamp(min_bps, max_bps),
             min_bps,
             max_bps,
+            hold_down: 0,
         }
     }
 
@@ -456,8 +460,16 @@ impl AdaptiveBitrate {
             let keep_ppm = 1_000_000 - severity_ppm.max(300_000);
             self.target_bps =
                 ((u64::from(self.target_bps) * u64::from(keep_ppm)) / 1_000_000) as u32;
+            self.hold_down = 3;
         } else if feedback.loss_ppm < LOSS_CLEAN_PPM && feedback.queue_delay_ms < 50 {
-            self.target_bps = self.target_bps.saturating_add(self.target_bps / 10 + 1);
+            if self.hold_down > 0 {
+                self.hold_down -= 1;
+            } else {
+                // +5% probe (was +10%: overshoot on thin links).
+                self.target_bps = self.target_bps.saturating_add(self.target_bps / 20 + 1);
+            }
+        } else if self.hold_down > 0 {
+            self.hold_down -= 1;
         }
         self.target_bps = self.target_bps.clamp(self.min_bps, self.max_bps);
         self.target_bps
@@ -943,6 +955,32 @@ mod tests {
             .map(|sample| controller.on_feedback(sample))
             .collect();
         assert_eq!(curve, vec![2_200_001, 1_540_000, 1_078_000, 1_078_000]);
+    }
+
+    #[test]
+    fn bitrate_hold_down_prevents_oscillation() {
+        let mut c = AdaptiveBitrate::new(2_000_000, 200_000, 20_000_000);
+        let clean = NetworkFeedback {
+            loss_ppm: 0,
+            rtt_ms: 30,
+            queue_delay_ms: 10,
+        };
+        let lossy = NetworkFeedback {
+            loss_ppm: 200_000,
+            rtt_ms: 120,
+            queue_delay_ms: 200,
+        };
+        let cut = c.on_feedback(lossy);
+        // Three clean samples after a cut must not raise (hold-down).
+        for _ in 0..3 {
+            assert_eq!(c.on_feedback(clean), cut);
+        }
+        // Fourth clean sample probes up by ~5%.
+        let probed = c.on_feedback(clean);
+        assert!(
+            probed > cut && probed <= cut + cut / 20 + 1,
+            "{probed} vs {cut}"
+        );
     }
 
     #[test]
