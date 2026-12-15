@@ -10,7 +10,7 @@
 //! paired controller and agent; desktop/input/file messages are
 //! relayed per channel while a session is active.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -442,6 +442,11 @@ struct Inner {
     /// is state order and a later snapshot includes every
     /// earlier change.
     persist_seq: u64,
+    /// Rotation nonces and retired key ids. Source of truth for
+    /// replay protection across restart; the in-memory ring is
+    /// rebuilt from these plus the current device key.
+    rotation_nonces: HashMap<String, BTreeSet<[u8; 16]>>,
+    retired_kids: HashMap<String, BTreeSet<[u8; 32]>>,
 }
 
 impl Inner {
@@ -558,6 +563,16 @@ impl Shared {
                 .collect(),
             revoked_devices: inner.revoked_devices.clone(),
             revoked_accounts: inner.revoked_accounts.clone(),
+            rotation_nonces: inner
+                .rotation_nonces
+                .iter()
+                .map(|(id, nonces)| (id.clone(), nonces.clone()))
+                .collect(),
+            retired_kids: inner
+                .retired_kids
+                .iter()
+                .map(|(id, kids)| (id.clone(), kids.clone()))
+                .collect(),
         };
         Some((seq, state))
     }
@@ -805,7 +820,7 @@ impl Shared {
             // Validate the marker against the record: a stale
             // marker must not close a session this connection no
             // longer owns (A-15).
-            if inner.sessions.get(&session_id).is_some_and(&side_matches) {
+            if inner.sessions.get(&session_id).is_some_and(side_matches) {
                 return Some(session_id);
             }
             return None;
@@ -1079,6 +1094,105 @@ impl ServerHandle {
             .len()
     }
 
+    /// Accept one device-key rotation. The current key must have
+    /// signed the statement. The device must already be durable,
+    /// offline, and not in a session: a live connection is still
+    /// authenticated as the old key, so the replacement waits
+    /// until that connection is gone. This is not a new QFCT
+    /// frame and it does not let `REGISTER_REQ` swap keys.
+    /// Nonces and retired key ids are persisted with the registry
+    /// so a restart cannot replay the statement or promote a
+    /// retired key.
+    pub fn rotate_device_key(
+        &self,
+        statement: &qfcore_protocol::key_rotation::RotationStatement,
+        signature: &[u8],
+    ) -> Result<[u8; 32]> {
+        use qfcore_protocol::key_rotation::DeviceKeyRing;
+
+        let (snapshot, rollback) = {
+            let mut inner = self.shared.inner.lock().expect("state mutex");
+            if inner.device_revoked(&statement.device_id) {
+                return Err(ServerError::Revoked);
+            }
+            let Some(device) = inner.devices.get(&statement.device_id) else {
+                return Err(ServerError::RegistrationDenied(
+                    "device is not enrolled".into(),
+                ));
+            };
+            if !device.durable {
+                return Err(ServerError::RegistrationDenied(
+                    "device binding is not durable".into(),
+                ));
+            }
+            if device.busy_session.is_some() || device.conn.is_some() {
+                return Err(ServerError::DeviceBusy);
+            }
+            if device.public_key.len() != 65 || device.kid != statement.old_kid {
+                return Err(ServerError::RegistrationDenied(
+                    "stored device key does not match the rotation".into(),
+                ));
+            }
+            let mut current = [0u8; 65];
+            current.copy_from_slice(&device.public_key);
+            let mut ring = DeviceKeyRing::new();
+            ring.enroll(&statement.device_id, &current)
+                .map_err(|e| ServerError::RegistrationDenied(e.reason().into()))?;
+            let retired = inner
+                .retired_kids
+                .get(&statement.device_id)
+                .cloned()
+                .unwrap_or_default();
+            let nonces = inner
+                .rotation_nonces
+                .get(&statement.device_id)
+                .cloned()
+                .unwrap_or_default();
+            ring.install_history(&statement.device_id, retired, nonces)
+                .map_err(|e| ServerError::RegistrationDenied(e.reason().into()))?;
+            let new_kid = ring
+                .rotate(statement, signature)
+                .map_err(|e| ServerError::RegistrationDenied(e.reason().into()))?;
+            let device = inner
+                .devices
+                .get_mut(&statement.device_id)
+                .expect("device checked above");
+            let old_kid = device.kid;
+            let old_public = device.public_key.clone();
+            device.kid = statement.new_kid;
+            device.public_key = statement.new_public.to_vec();
+            inner
+                .rotation_nonces
+                .entry(statement.device_id.clone())
+                .or_default()
+                .insert(statement.nonce);
+            inner
+                .retired_kids
+                .entry(statement.device_id.clone())
+                .or_default()
+                .insert(old_kid);
+            let snapshot = self.shared.snapshot_state(&mut inner);
+            (snapshot, (old_kid, old_public, new_kid))
+        };
+        if let Err(error) = self.shared.persist_snapshot(snapshot) {
+            let mut inner = self.shared.inner.lock().expect("state mutex");
+            if let Some(device) = inner.devices.get_mut(&statement.device_id) {
+                if device.kid == statement.new_kid {
+                    device.kid = rollback.0;
+                    device.public_key = rollback.1;
+                }
+            }
+            if let Some(nonces) = inner.rotation_nonces.get_mut(&statement.device_id) {
+                nonces.remove(&statement.nonce);
+            }
+            if let Some(kids) = inner.retired_kids.get_mut(&statement.device_id) {
+                kids.remove(&rollback.0);
+            }
+            return Err(error);
+        }
+        Ok(rollback.2)
+    }
+
     /// Revoke a device: refuse future registrations/sessions and tear
     /// down any live session immediately.
     pub fn revoke_device(&self, device_id: &str) {
@@ -1214,6 +1328,8 @@ impl Server {
             let stored = store::load(path)?;
             inner.revoked_devices = stored.revoked_devices;
             inner.revoked_accounts = stored.revoked_accounts;
+            inner.rotation_nonces = stored.rotation_nonces.into_iter().collect();
+            inner.retired_kids = stored.retired_kids.into_iter().collect();
             // Seed the protocol revocation registry from the
             // persisted set so restored revocations are enforced
             // through the same authority as live ones (A-26).
@@ -3794,6 +3910,157 @@ mod tests {
             text.contains("revoked-device dev-gone"),
             "regressed: {text}"
         );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn device_key_rotation_persists_and_rejects_replay_and_retired() {
+        use p256::ecdsa::SigningKey as DeviceKey;
+        use qfcore_protocol::key_rotation::{signing_public, RotationStatement};
+        use qfcore_protocol::signature::device_kid_from_uncompressed_point;
+
+        fn device_key(seed: u8) -> DeviceKey {
+            let mut scalar = [0x11u8; 32];
+            scalar[31] = seed;
+            DeviceKey::from_bytes(&scalar.into()).expect("scalar")
+        }
+        fn config_at(path: &std::path::Path) -> ServerConfig {
+            let mut config = ServerConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                TestTls::generate().expect("test tls"),
+                SigningKey::from_bytes(&[7u8; 32]),
+                Arc::new(AllowlistAuthorizer::new()),
+            );
+            config.state_path = Some(path.to_path_buf());
+            config
+        }
+
+        let old = device_key(1);
+        let new_key = device_key(2);
+        let old_public = signing_public(&old).unwrap();
+        let new_public = signing_public(&new_key).unwrap();
+        let old_kid = device_kid_from_uncompressed_point(&old_public).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "qfcore-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.txt");
+        let mut state = StoredState::default();
+        state.devices.insert(
+            "dev-1".into(),
+            StoredDevice {
+                device_id: "dev-1".into(),
+                name: "lab".into(),
+                platform: "linux".into(),
+                capabilities: vec![Capability::ViewDesktop],
+                kid: old_kid,
+                public_key: old_public.to_vec(),
+            },
+        );
+        store::save(&path, &state).unwrap();
+
+        let handle = Server::start_detached(config_at(&path)).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(
+                &RotationStatement {
+                    device_id: "missing".into(),
+                    old_kid,
+                    new_kid: old_kid,
+                    new_public: old_public,
+                    nonce: [1u8; 16],
+                },
+                &[0u8; 64],
+            ),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        handle.revoke_device("dev-1");
+        let (blocked, blocked_sig) =
+            RotationStatement::sign(&old, &new_public, "dev-1", [3u8; 16]).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(&blocked, &blocked_sig),
+            Err(ServerError::Revoked)
+        ));
+        handle.shutdown();
+
+        // Revocation stuck. Start from a clean registry that is not revoked.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        store::save(&path, &state).unwrap();
+        let handle = Server::start_detached(config_at(&path)).unwrap();
+        {
+            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let device = inner.devices.get_mut("dev-1").unwrap();
+            device.busy_session = Some([7u8; 16]);
+        }
+        let (busy_stmt, busy_sig) =
+            RotationStatement::sign(&old, &new_public, "dev-1", [4u8; 16]).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(&busy_stmt, &busy_sig),
+            Err(ServerError::DeviceBusy)
+        ));
+        {
+            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            let device = inner.devices.get_mut("dev-1").unwrap();
+            device.busy_session = None;
+            device.durable = false;
+        }
+        assert!(matches!(
+            handle.rotate_device_key(&busy_stmt, &busy_sig),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        {
+            let mut inner = handle.shared.inner.lock().expect("state mutex");
+            inner.devices.get_mut("dev-1").unwrap().durable = true;
+        }
+        let (statement, signature) =
+            RotationStatement::sign(&old, &new_public, "dev-1", [9u8; 16]).unwrap();
+        let kid = handle.rotate_device_key(&statement, &signature).unwrap();
+        assert_eq!(kid, statement.new_kid);
+        assert!(matches!(
+            handle.rotate_device_key(&statement, &signature),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        let (back, back_sig) =
+            RotationStatement::sign(&new_key, &old_public, "dev-1", [8u8; 16]).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(&back, &back_sig),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        handle.shutdown();
+
+        let third = device_key(3);
+        let third_public = signing_public(&third).unwrap();
+        let handle = Server::start_detached(config_at(&path)).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(&statement, &signature),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        let (nonce_again, nonce_again_sig) =
+            RotationStatement::sign(&new_key, &third_public, "dev-1", [9u8; 16]).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(&nonce_again, &nonce_again_sig),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        let (retired_again, retired_again_sig) =
+            RotationStatement::sign(&new_key, &old_public, "dev-1", [5u8; 16]).unwrap();
+        assert!(matches!(
+            handle.rotate_device_key(&retired_again, &retired_again_sig),
+            Err(ServerError::RegistrationDenied(_))
+        ));
+        let loaded = store::load(&path).unwrap();
+        assert_eq!(loaded.devices["dev-1"].kid, kid);
+        assert_eq!(loaded.devices["dev-1"].public_key, new_public.to_vec());
+        assert!(loaded.retired_kids["dev-1"].contains(&old_kid));
+        assert_eq!(loaded.retired_kids["dev-1"].len(), 1);
+        assert!(loaded.rotation_nonces["dev-1"].contains(&[9u8; 16]));
+        assert_eq!(loaded.rotation_nonces["dev-1"].len(), 1);
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

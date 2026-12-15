@@ -184,7 +184,7 @@ fn kid_of(public: &[u8; 65]) -> Result<[u8; 32], RotationError> {
 }
 
 /// Public-key binding for enrolled devices.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DeviceKeyRing {
     devices: BTreeMap<String, Binding>,
 }
@@ -225,6 +225,45 @@ impl DeviceKeyRing {
             },
         );
         Ok(kid)
+    }
+
+    /// Restore anti-replay state for an already enrolled device.
+    /// The current key must not appear in `retired`. Over-cap
+    /// history fails closed instead of dropping the oldest entry.
+    pub fn install_history(
+        &mut self,
+        device_id: &str,
+        retired: impl IntoIterator<Item = [u8; 32]>,
+        nonces: impl IntoIterator<Item = [u8; 16]>,
+    ) -> Result<(), RotationError> {
+        let Some(binding) = self.devices.get(device_id) else {
+            return Err(RotationError::UnknownDevice);
+        };
+        let current = binding.kid;
+        let mut retired_set = BTreeSet::new();
+        for kid in retired {
+            if kid == current {
+                return Err(RotationError::KidMismatch);
+            }
+            retired_set.insert(kid);
+        }
+        if retired_set.len() > MAX_RETIRED_KIDS {
+            return Err(RotationError::RetiredLogFull);
+        }
+        let mut nonce_set = BTreeSet::new();
+        for nonce in nonces {
+            nonce_set.insert(nonce);
+        }
+        if nonce_set.len() > MAX_ROTATION_NONCES {
+            return Err(RotationError::NonceLogFull);
+        }
+        let binding = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(RotationError::UnknownDevice)?;
+        binding.retired = retired_set;
+        binding.nonces = nonce_set;
+        Ok(())
     }
 
     pub fn current_kid(&self, device_id: &str) -> Option<[u8; 32]> {
@@ -392,5 +431,63 @@ mod tests {
             Err(RotationError::UnknownDevice)
         ));
         assert!(RotationStatement::parse("not-a-statement\n").is_err());
+    }
+
+    #[test]
+    fn install_history_restores_replay_and_rejects_over_cap() {
+        let old = key_from_seed(1);
+        let new_public = signing_public(&key_from_seed(2)).unwrap();
+        let mut ring = DeviceKeyRing::new();
+        let kid = ring
+            .enroll("dev-1", &signing_public(&old).unwrap())
+            .unwrap();
+        assert!(matches!(
+            ring.install_history("missing", [kid], [[1u8; 16]]),
+            Err(RotationError::UnknownDevice)
+        ));
+        assert!(matches!(
+            ring.install_history("dev-1", [kid], std::iter::empty()),
+            Err(RotationError::KidMismatch)
+        ));
+        assert_eq!(ring.current_kid("dev-1"), Some(kid));
+
+        let retired_over: Vec<[u8; 32]> = (0..=MAX_RETIRED_KIDS)
+            .map(|i| {
+                let mut kid = [0u8; 32];
+                kid[0] = (i % 256) as u8;
+                kid[1] = (i / 256) as u8;
+                kid
+            })
+            .collect();
+        assert!(matches!(
+            ring.install_history("dev-1", retired_over, [[9u8; 16]]),
+            Err(RotationError::RetiredLogFull)
+        ));
+        let nonces_over: Vec<[u8; 16]> = (0..=MAX_ROTATION_NONCES)
+            .map(|i| {
+                let mut nonce = [0u8; 16];
+                nonce[0] = (i % 256) as u8;
+                nonce[1] = (i / 256) as u8;
+                nonce
+            })
+            .collect();
+        assert!(matches!(
+            ring.install_history("dev-1", [[3u8; 32]], nonces_over),
+            Err(RotationError::NonceLogFull)
+        ));
+        assert_eq!(ring.current_kid("dev-1"), Some(kid));
+
+        ring.install_history("dev-1", [[4u8; 32]], [[9u8; 16]])
+            .unwrap();
+        let (replay, replay_sig) =
+            RotationStatement::sign(&old, &new_public, "dev-1", [9u8; 16]).unwrap();
+        assert!(matches!(
+            ring.rotate(&replay, &replay_sig),
+            Err(RotationError::NonceReplay)
+        ));
+        let (next, next_sig) =
+            RotationStatement::sign(&old, &new_public, "dev-1", [2u8; 16]).unwrap();
+        ring.rotate(&next, &next_sig).unwrap();
+        assert_eq!(ring.current_kid("dev-1"), Some(next.new_kid));
     }
 }

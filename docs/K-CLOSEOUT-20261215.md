@@ -28,7 +28,7 @@ H.264、WASAPI、多屏热插拔、CRL/OCSP、恢复幂等、透明中继阈值�
 | 错误码与文档对齐 | `error_code_registry` 5 项、`doc_alignment` 3 项通过。没有新增线上错误码 |
 | 帧解析变异 | 固定种子 8000 次，解析器没有 panic。不是 libFuzzer |
 | 权限矩阵 | 255 个可授予子集 × 9 个动作。`automation.execute` 不能进快照 |
-| 设备密钥轮换 | 环先接受签名声明，重放 / 退役 / 篡改拒绝；代理在环接受之后才把标量提交到 `device.key`，权限保持 `0600`。不是 Windows KSP/DPAPI 真机 |
+| 设备密钥轮换 | 环先接受签名声明，重放 / 退役 / 篡改拒绝；代理在环接受之后才把标量提交到 `device.key`（0600）。服务器 `rotate_device_key` 只接受已落盘、离线、无会话的设备，nonce 和退役 kid 写入状态文件，重启后重放和回退仍拒绝。不是新的 QFCT 帧，`REGISTER_REQ` 仍不能换钥匙。不是 Windows KSP/DPAPI 真机 |
 | 32 路内存会话 | `create_ms=2`，`VmRSS` 3688 → 4840 KiB（`delta_kib=1152`）。内存管道，不是 QUIC，不是中继容量 |
 
 ## 这次没跑，不能写成通过
