@@ -51,7 +51,8 @@
 - `CaIssuer` 实现既有 `CertificateIssuer` 接口：在线侧只持
   中间 + 根证书（公开锚），根私钥永不进在线进程。
   客户端 `ProductionTlsConfig.roots_der` 放根证书、`pins`
-  放叶子钉扎，链校验与钉扎任一失败握手拒绝。
+  放叶子钉扎、`crls_der` 放根 CRL 与中间 CRL。链校验、吊销
+  与钉扎任一失败握手拒绝。CA 锚定客户端不带 CRL 不能建配置。
 
 仪式命令（根在离线机执行）：
 
@@ -62,6 +63,9 @@ qfcore-ca intermediate --root-cert root.der --root-key root.key.der \
 qfcore-ca leaf --intermediate-cert issuing.der --intermediate-key issuing.key.der \
   --name <服务器名> --out-cert leaf.der --out-key leaf.key.der
 qfcore-ca pin --cert leaf.der
+qfcore-ca crl --kind intermediate --cert issuing.der --key issuing.key.der \
+  --out issuing.crl --revoke-cert leaf.der
+qfcore-ca crl --kind root --cert root.der --key root.key.der --out root.crl
 ```
 
 ## 3. 钉扎轮换
@@ -121,8 +125,17 @@ qfcore-release-sign show --provisioning release-keys.txt
 - 二进制接线未切换：三二进制仍走 TestTls / `--test-keys`
   开发门控；`CaIssuer` 与配给清单的二进制接线随部署形态
   一起做，属正式资格剩余项。
-- 吊销（CRL/OCSP）未实现：当前处置手段是短命叶子 + 钉扎
-  轮换 + 中间轮换；如需即时吊销另行决定。
+- 吊销以 CRL 执行，不以 OCSP。CA 锚定的生产客户端必须配置
+  CRL（`ProductionTlsConfig.crls_der`），由握手所用的 rustls
+  WebPKI 校验器检查信任锚以下整链：列入即拒绝，未列入且链与
+  钉扎通过即接受；未知吊销状态拒绝；过期 CRL 拒绝。根 CRL
+  覆盖中间，中间 CRL 覆盖叶子，由 `CaAuthority::issue_crl` /
+  `qfcore-ca crl` 签发，随根证书与钉扎下发，握手不联网抓取。
+  仅钉扎、尚未配置 CA 根的预仪式路径没有 CRL 签发者，不宣称
+  做了吊销检查，也不接受一份无处可验的 CRL。OCSP 装订不是
+  结论：rustls 0.23 只记录装订、不核验签名与状态，本路径不把
+  未核验的 OCSP 当成通过或当成可以跳过 CRL 的理由。短命叶子
+  与钉扎轮换仍然保留，CRL 是即时吊销，不替代它们。
 - 客户端证书（mTLS）策略与账号权威衔接仍属账号线。
 - PEM 加载未做：材料为 DER（与既有 `--cert-der` 路径一致）。
 
@@ -132,7 +145,9 @@ qfcore-release-sign show --provisioning release-keys.txt
   WebPKI 校验通过、过期/异根拒绝、层级不可交叉签发、有效期
   上限与子不超父、TEST-ONLY 标记拒绝、材料加载交叉校验
   （错层级/错钥/叶子冒充 CA/过期全拒）、`CaIssuer` 接入
-  `ProductionTls`、钉扎轮换重叠与退役、钉扎文件畸形拒绝。
+  `ProductionTls`、钉扎轮换重叠与退役、钉扎文件畸形拒绝、
+  CRL 吊销（列入的叶子拒绝、未列入的叶子接受、被吊销的中间
+  拒绝其叶子、缺 CRL / 非签发者 CRL / 过期 CRL 一律拒绝）。
 - `qfcore_protocol::release_signing` 单测：生成→签名→生产
   策略全包验签、测试钥三处拒绝、私钥文件往返与篡改拒绝、
   配给清单规范文本/摘要/轮换（重叠双接受、退役独立拒绝）、

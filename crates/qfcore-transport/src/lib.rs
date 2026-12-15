@@ -26,10 +26,12 @@
 //!   ALPN `qfcore/1` is negotiated everywhere; [`production`] carries
 //!   certificate pinning and the replaceable issuer configuration,
 //!   and [`ca`] is the decided production trust root (2026-12-15):
-//!   offline root -> intermediate -> leaf, with pin rotation. No
-//!   root has been provisioned into a deployment yet, so until the
-//!   operator runs the `qfcore-ca` ceremony issuance still fails
-//!   closed instead of faking credentials. TEST-ONLY self-signed
+//!   offline root -> intermediate -> leaf, with pin rotation and
+//!   CRL revocation on the CA-anchored client path (unknown status
+//!   and expired CRLs fail closed; OCSP staples are not a
+//!   decision). No root has been provisioned into a deployment yet,
+//!   so until the operator runs the `qfcore-ca` ceremony issuance
+//!   still fails closed instead of faking credentials. TEST-ONLY self-signed
 //!   identities ([`tls::TestTls`]) remain for the loopback
 //!   experiment only.
 //! - **Not 0-RTT.** The v1 control channel disables 0-RTT (hard line
@@ -101,8 +103,9 @@ mod stream;
 mod tls;
 
 pub use ca::{
-    CaAuthority, CaIssuer, CaKind, PinSet, INTERMEDIATE_MAX_VALIDITY_DAYS,
-    LEAF_DEFAULT_VALIDITY_DAYS, LEAF_MAX_VALIDITY_DAYS, PIN_SET_MAX_PINS, ROOT_MAX_VALIDITY_DAYS,
+    CaAuthority, CaIssuer, CaKind, PinSet, RevokedCertificate, CRL_MAX_VALIDITY_DAYS,
+    INTERMEDIATE_MAX_VALIDITY_DAYS, LEAF_DEFAULT_VALIDITY_DAYS, LEAF_MAX_VALIDITY_DAYS,
+    PIN_SET_MAX_PINS, ROOT_MAX_VALIDITY_DAYS,
 };
 pub use connection::QuicConnection;
 pub use endpoint::{QuicConnecting, QuicEndpoint, ZeroRttOutcome};

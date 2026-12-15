@@ -26,7 +26,8 @@
   - `UnprovisionedIssuer`：未配给时失败关闭报 `CaNotProvisioned`，绝不自签冒充生产证书。
   - `StaticIssuer`：运维提供的 DER 材料（现有 `--cert-der`/`--key-der` 路径），人工配置通道。
   - `ca::CaIssuer`（2026-12-15）：自建 CA 在线签发，只持中间 + 根证书锚；根证书经 `ProductionTlsConfig.roots_der` 注入，transport 代码不改。
-- **配置可替换**：`ProductionTlsConfig { server_name, pins, roots_der }`。`roots_der` 为空时以被钉扎叶子为锚、pin 决定信任；有 CA 根时链校验与 pin 双重把关。
+- **配置可替换**：`ProductionTlsConfig { server_name, pins, roots_der, crls_der }`。`roots_der` 为空时以被钉扎叶子为锚、pin 决定信任，且不得带 CRL（这条路径没有 CRL 签发者）。有 CA 根时链校验、CRL 吊销与 pin 三重把关：`crls_der` 至少一条，缺了直接拒绝建配置。
+- **吊销（CRL）**：根 CRL 覆盖中间、中间 CRL 覆盖叶子，由 `ca::CaAuthority::issue_crl` 与 `qfcore-ca crl` 签发，随根证书和钉扎同一配置通道下发，握手时不联网抓取。校验走生产客户端同一 rustls WebPKI 校验器：信任锚以下整链、未知吊销状态拒绝、过期 CRL 拒绝。被列入的证书拒绝，未列入且链与钉扎都通过的证书接受。钉扎不能豁免吊销。OCSP 装订不是结论：rustls 0.23 不核验 OCSP 响应，本路径不把装订当成通过或跳过。
 - **0-RTT**：生产配置与实验配置一致关闭（R-0）。
 - **无测试密钥拒绝运行**：不变。三二进制仍须 `--test-keys`（开发模式门控）或真实材料，无材料拒绝启动；本模块不 mint 任何生产外观证书。
 
@@ -44,4 +45,6 @@
 
 - 真实 CA 仪式与部署后链校验（仪式未执行）；库内根→中间→叶子链
   已由 rustls WebPKI 校验单测实测，pin 强制与配置拒绝已有单元
-  测试，QUIC 回环仍走实验身份但已协商正式 ALPN。
+  测试，CRL 吊销（列入拒绝、未列入接受、未知状态与过期 CRL
+  失败关闭）已有单元测试。QUIC 回环仍走实验身份但已协商正式
+  ALPN。OCSP 装订未核验（rustls 0.23 不校验该响应）。

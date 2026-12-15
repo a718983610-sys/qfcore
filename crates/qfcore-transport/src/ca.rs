@@ -18,6 +18,13 @@
 //!   name set, fresh key per issuance. Clients validate the chain
 //!   against the root **and** require a [`CertificatePin`] match
 //!   (see [`crate::production`]); pin rotation is [`PinSet`].
+//! - **CRL**: each authority publishes a certificate revocation
+//!   list ([`CaAuthority::issue_crl`]). The root CRL covers
+//!   intermediates; the intermediate CRL covers leaves. CA-anchored
+//!   clients require those CRLs and reject revoked certificates,
+//!   unknown revocation status, and expired CRLs (see
+//!   [`crate::production`]). Handshake code does not fetch CRLs
+//!   and does not treat an unvalidated OCSP staple as a decision.
 //!
 //! Enforcement in this module, not just convention:
 //!
@@ -42,8 +49,9 @@
 //! worktree by default.
 
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SerialNumber,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair,
+    KeyUsagePurpose, PublicKeyData, RevocationReason, RevokedCertParams, SerialNumber,
 };
 use rustls::pki_types::CertificateDer;
 use std::fmt;
@@ -61,10 +69,53 @@ pub const INTERMEDIATE_MAX_VALIDITY_DAYS: u32 = 1825;
 pub const LEAF_MAX_VALIDITY_DAYS: u32 = 397;
 /// Default leaf validity when the operator does not choose: 90 days.
 pub const LEAF_DEFAULT_VALIDITY_DAYS: u32 = 90;
+/// Hard cap on a published CRL's `nextUpdate - thisUpdate` window.
+///
+/// Short on purpose: a CRL the client cannot refresh must not stay
+/// authoritative for the life of the CA. The production verifier
+/// also rejects a CRL past `nextUpdate`.
+pub const CRL_MAX_VALIDITY_DAYS: u32 = 30;
 /// Maximum pins held at once during a rotation overlap.
 pub const PIN_SET_MAX_PINS: usize = 4;
 /// Clock-skew allowance baked into `not_before`.
 const NOT_BEFORE_SKEW_SECONDS: i64 = 3600;
+
+/// One revoked serial to place on a [`CaAuthority::issue_crl`] list.
+///
+/// `serial` is the certificate's raw INTEGER contents (no tag or
+/// length), 1..=20 bytes, not zero. Build it with
+/// [`Self::from_certificate`] so the bytes match what the TLS
+/// verifier compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedCertificate {
+    /// Raw certificate serial.
+    pub serial: Vec<u8>,
+    /// Unix time the CA processed the revocation.
+    pub revoked_at_unix: i64,
+}
+
+impl RevokedCertificate {
+    /// Revoke the certificate in `cert_der` as of `revoked_at_unix`.
+    pub fn from_certificate(cert_der: &[u8], revoked_at_unix: i64) -> Result<Self, Error> {
+        if revoked_at_unix < 0 {
+            return Err(Error::InvalidValue(
+                "revocation time is before the Unix epoch",
+            ));
+        }
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert_der)
+            .map_err(|_| Error::InvalidValue("certificate DER does not parse"))?;
+        let serial = parsed.raw_serial();
+        if serial.is_empty() || serial.len() > 20 || serial.iter().all(|byte| *byte == 0) {
+            return Err(Error::InvalidValue(
+                "certificate serial must be 1..=20 non-zero bytes",
+            ));
+        }
+        Ok(Self {
+            serial: serial.to_vec(),
+            revoked_at_unix,
+        })
+    }
+}
 
 /// Which tier of the hierarchy an authority belongs to. The kind
 /// decides what it may sign; there is no general-purpose issuer.
@@ -199,6 +250,55 @@ impl CaAuthority {
             chain_der: vec![leaf.der().to_vec(), self.cert_der.clone()],
             key_der: leaf_key.serialized_der().to_vec(),
         })
+    }
+
+    /// Publish a CRL signed by this authority.
+    ///
+    /// A root CRL is authoritative for intermediates; an
+    /// intermediate CRL is authoritative for leaves. `revoked` may
+    /// be empty: the list still proves "not revoked" for every
+    /// certificate this authority issued that is absent from it.
+    /// The window is capped at [`CRL_MAX_VALIDITY_DAYS`]. Serials
+    /// are the certificate's raw INTEGER contents
+    /// ([`RevokedCertificate::from_certificate`]).
+    pub fn issue_crl(
+        &self,
+        revoked: &[RevokedCertificate],
+        this_update_unix: i64,
+        next_update_unix: i64,
+    ) -> Result<Vec<u8>, Error> {
+        check_crl_window(this_update_unix, next_update_unix)?;
+        let mut seen = Vec::with_capacity(revoked.len());
+        let mut revoked_certs = Vec::with_capacity(revoked.len());
+        for entry in revoked {
+            if entry.revoked_at_unix > next_update_unix {
+                return Err(Error::InvalidValue(
+                    "revocation time is after the CRL next update",
+                ));
+            }
+            if seen.iter().any(|serial: &Vec<u8>| serial == &entry.serial) {
+                return Err(Error::InvalidValue(
+                    "CRL lists the same certificate serial twice",
+                ));
+            }
+            seen.push(entry.serial.clone());
+            revoked_certs.push(RevokedCertParams {
+                serial_number: SerialNumber::from_slice(&entry.serial),
+                revocation_time: unix_time(entry.revoked_at_unix)?,
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            });
+        }
+        let crl = CertificateRevocationListParams {
+            this_update: unix_time(this_update_unix)?,
+            next_update: unix_time(next_update_unix)?,
+            crl_number: random_serial()?,
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&self.issuer)?;
+        Ok(crl.der().to_vec())
     }
 
     /// Load operator-held material (certificate DER + PKCS#8 key
@@ -545,6 +645,27 @@ fn check_validity(validity_days: u32, cap_days: u32) -> Result<(), Error> {
     Ok(())
 }
 
+fn check_crl_window(this_update_unix: i64, next_update_unix: i64) -> Result<(), Error> {
+    if this_update_unix < 0 || next_update_unix <= this_update_unix {
+        return Err(Error::InvalidValue(
+            "CRL next update must be after this update",
+        ));
+    }
+    let span = next_update_unix - this_update_unix;
+    let cap = i64::from(CRL_MAX_VALIDITY_DAYS) * 86_400;
+    if span > cap {
+        return Err(Error::InvalidValue(
+            "CRL validity exceeds the allowed window for a published list",
+        ));
+    }
+    Ok(())
+}
+
+fn unix_time(unix: i64) -> Result<OffsetDateTime, Error> {
+    OffsetDateTime::from_unix_timestamp(unix)
+        .map_err(|_| Error::InvalidValue("CRL time is out of range"))
+}
+
 fn check_child_within_parent(
     validity_days: u32,
     now_unix: i64,
@@ -627,6 +748,7 @@ fn fill_os_random(bytes: &mut [u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::TransportError as Error;
     use crate::production::{ProductionTls, ProductionTlsConfig, StaticIssuer};
     use rustls::client::danger::ServerCertVerifier;
     use rustls::pki_types::{ServerName, UnixTime};
@@ -789,6 +911,13 @@ mod tests {
     fn ca_issuer_feeds_production_tls() {
         let (root, intermediate) = hierarchy();
         let root_der = root.cert_der().to_vec();
+        let (this_update, next_update) = (NOW, NOW + 7 * 86_400);
+        let root_crl = root
+            .issue_crl(&[], this_update, next_update)
+            .expect("root crl");
+        let issuing_crl = intermediate
+            .issue_crl(&[], this_update, next_update)
+            .expect("issuing crl");
         let issuer = CaIssuer::new(intermediate, root_der.clone(), 90).expect("ca issuer");
         assert_eq!(issuer.root_der(), root_der.as_slice());
         // ProductionTls loads identity through the CA issuer; the
@@ -803,6 +932,7 @@ mod tests {
                 server_name: "relay.example.invalid".to_owned(),
                 pins: vec![pin],
                 roots_der: vec![root_der],
+                crls_der: vec![root_crl, issuing_crl],
             },
         )
         .expect("production tls");
@@ -859,5 +989,231 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(PinSet::parse(&too_many).is_err());
+    }
+
+    fn crl_bounds() -> (i64, i64) {
+        (NOW, NOW + 7 * 86_400)
+    }
+
+    fn client_with_crls(
+        identity: &IssuedCertificate,
+        root_der: &[u8],
+        pins: Vec<CertificatePin>,
+        crls: Vec<Vec<u8>>,
+    ) -> ProductionTls {
+        let issuer = StaticIssuer::new(identity.chain_der.clone(), identity.key_der.clone())
+            .expect("issuer");
+        ProductionTls::from_issuer(
+            &issuer,
+            ProductionTlsConfig {
+                server_name: "relay.example.invalid".to_owned(),
+                pins,
+                roots_der: vec![root_der.to_vec()],
+                crls_der: crls,
+            },
+        )
+        .expect("production tls")
+    }
+
+    fn assert_cert_error(err: Error, expected: rustls::CertificateError) {
+        match err {
+            Error::Tls(rustls::Error::InvalidCertificate(got)) => {
+                assert_eq!(got, expected, "certificate error {got:?}")
+            }
+            other => panic!("expected a certificate error, got {other}"),
+        }
+    }
+
+    /// Revoked leaf is rejected by the production verifier; a leaf
+    /// the same CRLs do not list is accepted. Both leaves are
+    /// pinned, so the pin check is not what distinguishes them.
+    #[test]
+    fn revoked_certificate_rejected_and_valid_certificate_accepted() {
+        let (root, intermediate) = hierarchy();
+        let good = intermediate
+            .issue_leaf(&["relay.example.invalid"], 90, NOW)
+            .expect("good leaf");
+        let revoked_leaf = intermediate
+            .issue_leaf(&["relay.example.invalid"], 90, NOW)
+            .expect("revoked leaf");
+        let (this_update, next_update) = crl_bounds();
+        let revoked =
+            RevokedCertificate::from_certificate(&revoked_leaf.chain_der[0], NOW).expect("serial");
+        let root_crl = root
+            .issue_crl(&[], this_update, next_update)
+            .expect("root crl");
+        let issuing_crl = intermediate
+            .issue_crl(std::slice::from_ref(&revoked), this_update, next_update)
+            .expect("issuing crl");
+        let good_pin = CertificatePin::from_cert_der(&good.chain_der[0]);
+        let revoked_pin = CertificatePin::from_cert_der(&revoked_leaf.chain_der[0]);
+        let tls = client_with_crls(
+            &good,
+            root.cert_der(),
+            vec![good_pin, revoked_pin],
+            vec![root_crl, issuing_crl],
+        );
+        // The handshake config is the same verifier the direct check uses.
+        assert!(tls.rustls_client_config().is_ok());
+
+        let at = NOW + 60;
+        tls.verify_server_certificate(
+            &good.chain_der[0],
+            &[&good.chain_der[1]],
+            "relay.example.invalid",
+            at,
+        )
+        .expect("unlisted leaf must be accepted");
+        let rejected = tls
+            .verify_server_certificate(
+                &revoked_leaf.chain_der[0],
+                &[&revoked_leaf.chain_der[1]],
+                "relay.example.invalid",
+                at,
+            )
+            .expect_err("revoked leaf must be rejected");
+        assert_cert_error(rejected, rustls::CertificateError::Revoked);
+
+        // The same leaf is accepted when the CRL does not list it:
+        // rejection above is the revocation entry, not a second identity.
+        let clear_crl = intermediate
+            .issue_crl(&[], this_update, next_update)
+            .expect("clear issuing crl");
+        let root_crl = root
+            .issue_crl(&[], this_update, next_update)
+            .expect("root crl");
+        let accepting = client_with_crls(
+            &good,
+            root.cert_der(),
+            vec![good_pin, revoked_pin],
+            vec![root_crl, clear_crl],
+        );
+        accepting
+            .verify_server_certificate(
+                &revoked_leaf.chain_der[0],
+                &[&revoked_leaf.chain_der[1]],
+                "relay.example.invalid",
+                at,
+            )
+            .expect("leaf absent from the CRL must be accepted");
+    }
+
+    /// A revoked intermediate fails the chain check even when the
+    /// leaf itself is not on the intermediate CRL.
+    #[test]
+    fn revoked_intermediate_rejects_otherwise_valid_leaf() {
+        let (root, intermediate) = hierarchy();
+        let leaf = intermediate
+            .issue_leaf(&["relay.example.invalid"], 90, NOW)
+            .expect("leaf");
+        let (this_update, next_update) = crl_bounds();
+        let revoked_ca =
+            RevokedCertificate::from_certificate(intermediate.cert_der(), NOW).expect("serial");
+        let root_crl = root
+            .issue_crl(std::slice::from_ref(&revoked_ca), this_update, next_update)
+            .expect("root crl");
+        let issuing_crl = intermediate
+            .issue_crl(&[], this_update, next_update)
+            .expect("issuing crl");
+        let tls = client_with_crls(
+            &leaf,
+            root.cert_der(),
+            vec![CertificatePin::from_cert_der(&leaf.chain_der[0])],
+            vec![root_crl, issuing_crl],
+        );
+        let rejected = tls
+            .verify_server_certificate(
+                &leaf.chain_der[0],
+                &[&leaf.chain_der[1]],
+                "relay.example.invalid",
+                NOW + 60,
+            )
+            .expect_err("revoked intermediate must fail the chain");
+        assert_cert_error(rejected, rustls::CertificateError::Revoked);
+    }
+
+    /// Missing or non-authoritative CRLs fail closed. An expired
+    /// list does not become "not revoked".
+    #[test]
+    fn revocation_status_fails_closed() {
+        let (root, intermediate) = hierarchy();
+        let leaf = intermediate
+            .issue_leaf(&["relay.example.invalid"], 90, NOW)
+            .expect("leaf");
+        let pin = CertificatePin::from_cert_der(&leaf.chain_der[0]);
+        let issuer =
+            StaticIssuer::new(leaf.chain_der.clone(), leaf.key_der.clone()).expect("issuer");
+        let without_crl = ProductionTls::from_issuer(
+            &issuer,
+            ProductionTlsConfig {
+                server_name: "relay.example.invalid".to_owned(),
+                pins: vec![pin],
+                roots_der: vec![root.cert_der().to_vec()],
+                crls_der: Vec::new(),
+            },
+        )
+        .expect("identity loads");
+        assert!(
+            without_crl.rustls_client_config().is_err(),
+            "CA-anchored client must not skip revocation by omitting CRLs"
+        );
+
+        let (this_update, next_update) = crl_bounds();
+        // A different name, so the foreign CRL is not authoritative
+        // for our issuer (a same-name CRL would fail the signature
+        // instead, which is a different closed failure).
+        let other_root =
+            CaAuthority::generate_root("Other Root CA", 3650, NOW).expect("other root");
+        let other_intermediate = other_root
+            .issue_intermediate("Other Issuing CA", 1825, NOW)
+            .expect("other intermediate");
+        let foreign_crl = other_intermediate
+            .issue_crl(&[], this_update, next_update)
+            .expect("foreign crl");
+        let root_crl = root
+            .issue_crl(&[], this_update, next_update)
+            .expect("root crl");
+        let unknown = client_with_crls(
+            &leaf,
+            root.cert_der(),
+            vec![pin],
+            vec![root_crl, foreign_crl],
+        );
+        let rejected = unknown
+            .verify_server_certificate(
+                &leaf.chain_der[0],
+                &[&leaf.chain_der[1]],
+                "relay.example.invalid",
+                NOW + 60,
+            )
+            .expect_err("a CRL from another issuer is not a pass");
+        assert_cert_error(rejected, rustls::CertificateError::UnknownRevocationStatus);
+
+        let expired_root = root
+            .issue_crl(&[], NOW - 86_400, NOW)
+            .expect("expired root crl");
+        let expired_issuing = intermediate
+            .issue_crl(&[], NOW - 86_400, NOW)
+            .expect("expired issuing crl");
+        let stale = client_with_crls(
+            &leaf,
+            root.cert_der(),
+            vec![pin],
+            vec![expired_root, expired_issuing],
+        );
+        let rejected = stale
+            .verify_server_certificate(
+                &leaf.chain_der[0],
+                &[&leaf.chain_der[1]],
+                "relay.example.invalid",
+                NOW + 60,
+            )
+            .expect_err("expired CRL must not authorize the leaf");
+        match rejected {
+            Error::Tls(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ExpiredRevocationListContext { .. },
+            )) => {}
+            other => panic!("expected an expired CRL, got {other}"),
+        }
     }
 }

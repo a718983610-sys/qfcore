@@ -16,6 +16,14 @@
 //!   caller-supplied roots. No roots are bundled and no CA is faked:
 //!   after the ceremony the root is supplied through
 //!   [`ProductionTlsConfig`] without code changes.
+//! - CA-anchored clients also require CRLs
+//!   ([`ProductionTlsConfig::crls_der`]). Revocation is enforced by
+//!   the rustls WebPKI verifier used for the handshake: full chain
+//!   below the trust anchor, unknown status denied, expired CRLs
+//!   denied. A stapled OCSP response is not a decision — rustls
+//!   0.23 does not validate it — so this path does not treat OCSP
+//!   as a pass or a skip. Pin-only clients (no CA root yet) have
+//!   no CRL issuer and do not claim a revocation check.
 //! - Issuance goes through [`CertificateIssuer`]: [`crate::ca::CaIssuer`]
 //!   is the production path (online intermediate); until the
 //!   ceremony provisions it, [`UnprovisionedIssuer`] fails closed
@@ -33,7 +41,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 use sha2::{Digest, Sha256};
 
 use crate::error::TransportError as Error;
@@ -176,12 +186,23 @@ impl CertificateIssuer for StaticIssuer {
 /// alone decides (the pinned leaf itself is the anchor). `pins`
 /// must be non-empty for a client: an unpinned production client
 /// would trust any chain the roots accept, which is not the
-/// contract. Server side ignores `pins`/`roots_der`.
+/// contract. Server side ignores `pins`/`roots_der`/`crls_der`.
+///
+/// `crls_der` are DER certificate revocation lists. A client with
+/// CA roots must supply at least one; the handshake verifier
+/// checks the whole chain below the trust anchor and fails closed
+/// on unknown status or an expired CRL. CRLs are not fetched
+/// during the handshake — publish them with the roots and pins.
+/// Pin-only clients (empty `roots_der`) must not set `crls_der`:
+/// there is no CRL issuer on that path.
 #[derive(Clone, Default)]
 pub struct ProductionTlsConfig {
     pub server_name: String,
     pub pins: Vec<CertificatePin>,
     pub roots_der: Vec<Vec<u8>>,
+    /// DER-encoded CRLs. Required when [`Self::roots_der`] is
+    /// non-empty; forbidden when it is empty.
+    pub crls_der: Vec<Vec<u8>>,
 }
 
 /// Production TLS identity + trust policy, built from an issuer and
@@ -241,39 +262,16 @@ impl ProductionTls {
     }
 
     /// rustls client config: chain validation against configured
-    /// roots (or the pinned leaves when no CA roots exist yet)
-    /// **and** a mandatory leaf pin match. Production ALPN, 0-RTT
-    /// off. Empty `pins` is a configuration error, never a silent
-    /// fall-back to unpinned trust.
+    /// roots (or the pinned leaves when no CA roots exist yet),
+    /// CRL revocation when the client is CA-anchored, **and** a
+    /// mandatory leaf pin match. Production ALPN, 0-RTT off.
+    /// Empty `pins` is a configuration error, never a silent
+    /// fall-back to unpinned trust. Empty CRLs on a CA-anchored
+    /// client are a configuration error, never a silent skip of
+    /// revocation.
     pub fn rustls_client_config(&self) -> Result<rustls::ClientConfig, Error> {
-        if self.config.pins.is_empty() {
-            return Err(Error::InvalidValue(
-                "production client requires at least one certificate pin",
-            ));
-        }
-        let mut roots = rustls::RootCertStore::empty();
-        if self.config.roots_der.is_empty() {
-            // No CA yet: the presented leaf is its own anchor, and
-            // the pin check below is what actually decides trust.
-            roots.add(self.chain[0].clone()).map_err(Error::Tls)?;
-        } else {
-            for root in &self.config.roots_der {
-                roots
-                    .add(CertificateDer::from(root.clone()))
-                    .map_err(Error::Tls)?;
-            }
-        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            provider.clone(),
-        )
-        .build()
-        .map_err(|_| Error::InvalidValue("root store cannot build a verifier"))?;
-        let verifier = Arc::new(PinnedVerifier {
-            inner,
-            pins: self.config.pins.clone(),
-        });
+        let verifier = self.certificate_verifier(provider.clone())?;
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(Error::Tls)?
@@ -283,6 +281,111 @@ impl ProductionTls {
         config.enable_early_data = false; // R-0.
         config.alpn_protocols = vec![PRODUCTION_ALPN.to_vec()];
         Ok(config)
+    }
+
+    /// Check one presented server certificate with the same
+    /// verifier [`Self::rustls_client_config`] installs into the
+    /// handshake. `intermediate_ders` is the chain after the leaf
+    /// (the intermediate, not the trust anchor). `now_unix` is the
+    /// verification time, explicit so tests do not depend on the
+    /// wall clock.
+    ///
+    /// The OCSP staple is not an input: rustls 0.23 records a
+    /// staple and does not validate it, so passing one here would
+    /// not change the decision. Revocation, when this client is
+    /// CA-anchored, is the configured CRL set.
+    pub fn verify_server_certificate(
+        &self,
+        end_entity_der: &[u8],
+        intermediate_ders: &[&[u8]],
+        server_name: &str,
+        now_unix: i64,
+    ) -> Result<(), Error> {
+        if now_unix < 0 {
+            return Err(Error::InvalidValue(
+                "verification time is before the Unix epoch",
+            ));
+        }
+        let server_name = ServerName::try_from(server_name)
+            .map_err(|_| Error::InvalidValue("server name is not a valid DNS name or IP"))?;
+        let intermediates: Vec<CertificateDer<'static>> = intermediate_ders
+            .iter()
+            .map(|der| CertificateDer::from(der.to_vec()))
+            .collect();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = self.certificate_verifier(provider)?;
+        verifier
+            .verify_server_cert(
+                &CertificateDer::from(end_entity_der.to_vec()),
+                &intermediates,
+                &server_name,
+                &[],
+                UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_unix as u64)),
+            )
+            .map(|_| ())
+            .map_err(Error::Tls)
+    }
+
+    /// Verifier shared by the handshake config and
+    /// [`Self::verify_server_certificate`].
+    ///
+    /// CA-anchored clients use rustls's defaults for CRL scope:
+    /// every certificate below the trust anchor, and unknown
+    /// revocation status is an error. `allow_unknown_revocation_status`
+    /// and `only_check_end_entity_revocation` are deliberately not
+    /// called. CRL expiration is enforced (rustls's own default is
+    /// to ignore `nextUpdate`).
+    fn certificate_verifier(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Arc<dyn ServerCertVerifier>, Error> {
+        if self.config.pins.is_empty() {
+            return Err(Error::InvalidValue(
+                "production client requires at least one certificate pin",
+            ));
+        }
+        let ca_anchored = !self.config.roots_der.is_empty();
+        if ca_anchored && self.config.crls_der.is_empty() {
+            return Err(Error::InvalidValue(
+                "production client with CA roots requires at least one CRL",
+            ));
+        }
+        if !ca_anchored && !self.config.crls_der.is_empty() {
+            return Err(Error::InvalidValue(
+                "CRLs require CA roots; pin-only clients have no CRL issuer",
+            ));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        if !ca_anchored {
+            // No CA yet: the presented leaf is its own anchor, and
+            // the pin check below is what actually decides trust.
+            // There is no issuer CRL on this path.
+            roots.add(self.chain[0].clone()).map_err(Error::Tls)?;
+        } else {
+            for root in &self.config.roots_der {
+                roots
+                    .add(CertificateDer::from(root.clone()))
+                    .map_err(Error::Tls)?;
+            }
+        }
+        let mut builder =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider);
+        if ca_anchored {
+            let crls = self
+                .config
+                .crls_der
+                .iter()
+                .cloned()
+                .map(CertificateRevocationListDer::from);
+            builder = builder.with_crls(crls).enforce_revocation_expiration();
+        }
+        let inner = builder.build().map_err(|_| {
+            Error::InvalidValue("roots or CRLs cannot build a certificate verifier")
+        })?;
+        Ok(Arc::new(PinnedVerifier {
+            inner,
+            pins: self.config.pins.clone(),
+        }))
     }
 
     /// quinn server config derived from [`Self::rustls_server_config`].
@@ -314,8 +417,11 @@ impl ProductionTls {
     }
 }
 
-/// Delegating verifier: normal WebPKI chain validation **plus** a
-/// mandatory leaf pin. Either failing rejects the handshake.
+/// Delegating verifier: WebPKI chain validation (and CRL
+/// revocation, when the inner verifier was built with CRLs)
+/// **plus** a mandatory leaf pin. Either failing rejects the
+/// handshake. The pin check does not override a revocation
+/// failure: a pinned leaf that the CRL lists is still revoked.
 #[derive(Debug)]
 struct PinnedVerifier {
     inner: Arc<dyn ServerCertVerifier>,
@@ -379,6 +485,7 @@ mod tests {
                 server_name: "localhost".to_owned(),
                 pins: vec![pin],
                 roots_der: Vec::new(),
+                crls_der: Vec::new(),
             },
         )
         .expect("production tls from static material");
@@ -420,6 +527,7 @@ mod tests {
                 server_name: "example.invalid".to_owned(),
                 pins: Vec::new(),
                 roots_der: Vec::new(),
+                crls_der: Vec::new(),
             },
         );
         assert!(matches!(result, Err(Error::CaNotProvisioned)));
@@ -436,6 +544,7 @@ mod tests {
                 server_name: "localhost".to_owned(),
                 pins: Vec::new(),
                 roots_der: Vec::new(),
+                crls_der: Vec::new(),
             },
         )
         .expect("identity loads");
