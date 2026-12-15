@@ -1,0 +1,40 @@
+#!/bin/sh
+# Only qfcore_session and the fuzzer bin get sancov. Instrumenting
+# crates that a build script links (autocfg and similar) fails the
+# link, because those binaries do not pull in libFuzzer.
+# Cargo invokes the wrapper as: wrapper /path/to/rustc <args...>
+if [ "$#" -lt 1 ]; then
+    echo "sancov-rustc: missing rustc path" >&2
+    exit 1
+fi
+rustc=$1
+shift
+# Cargo's target probe and build scripts must link normally.
+for arg in "$@"; do
+    case "$arg" in
+        --print|--print=*)
+            exec "$rustc" "$@"
+            ;;
+    esac
+done
+crate_name=""
+crate_type=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--crate-name" ]; then
+        crate_name=$arg
+    fi
+    if [ "$prev" = "--crate-type" ]; then
+        crate_type=$arg
+    fi
+    prev=$arg
+done
+if [ "$crate_name" = "qfcore_session" ] || [ "$crate_name" = "wire_fuzz" ]; then
+    exec "$rustc" "$@" \
+        -Cpasses=sancov-module \
+        -Cllvm-args=-sanitizer-coverage-level=4 \
+        -Cllvm-args=-sanitizer-coverage-trace-compares \
+        -Cllvm-args=-sanitizer-coverage-inline-8bit-counters \
+        -Cllvm-args=-sanitizer-coverage-pc-table
+fi
+exec "$rustc" "$@"

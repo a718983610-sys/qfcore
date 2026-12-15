@@ -1,0 +1,32 @@
+[package]
+name = "qfcore-wire-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Separate workspace so the parent member list does not have to
+# include a fuzz package, and so `cargo test --workspace` does not
+# try to build libFuzzer.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qfcore-session = { path = "../crates/qfcore-session" }
+
+[[bin]]
+name = "wire_fuzz"
+path = "fuzz_targets/wire_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# libFuzzer requires abort-on-panic. debug = 1 keeps the input in
+# a crash dump. This profile does not make a run coverage-guided
+# by itself; the rustflags in .cargo/config.toml do that.
+[profile.release]
+debug = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

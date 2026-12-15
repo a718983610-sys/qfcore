@@ -1,5 +1,12 @@
 //! Deterministic seeded fuzzing of the QFCT v1 frame parser.
 //!
+//! This file is a fixed-seed xorshift64* oracle. It is not
+//! libFuzzer and it is not coverage-guided. The shared invariant
+//! function is [`qfcore_session::fuzz_oracle::exercise_wire`], which
+//! the `fuzz/` package calls from libFuzzer when that engine is
+//! actually built. A run of this file must not be recorded as a
+//! libFuzzer pass.
+//!
 //! No new dependency family: a fixed-seed xorshift64* drives
 //! (a) pure random buffers, (b) mutations of valid frames
 //! (bit flips, truncation, extension, length-field corruption),
@@ -12,7 +19,7 @@
 
 use qfcore_session::wire::{
     decode_clipboard_file_list, is_known_type, read_audio_config, validate_clipboard_payload,
-    validate_tag_payload, InputReceipt, Reader, Writer, MAGIC, VERSION,
+    InputReceipt, Reader, Writer, MAGIC, VERSION,
 };
 
 struct Rng(u64);
@@ -42,53 +49,8 @@ fn iters() -> usize {
         .unwrap_or(20_000)
 }
 
-/// Exercise every public decode surface on one candidate buffer.
-/// Returns true when the QFCT header itself parsed.
 fn exercise(buf: &[u8]) -> bool {
-    // Tag validation must agree with the header parse and never
-    // accept a QFCT payload under a mismatched tag.
-    for tag in [0u16, 1, 8, 47, 48, 100, 101, 200, u16::MAX] {
-        let _ = validate_tag_payload(tag, buf);
-    }
-    let Ok((kind, mut reader)) = Reader::new(buf) else {
-        // Rejected header: it must also be rejected under every
-        // QFCT type tag (reserved tags may carry non-QFCT data).
-        if buf.len() >= 6 && &buf[0..4] == MAGIC {
-            assert!(
-                validate_tag_payload(u16::from(buf[5]), buf).is_err(),
-                "header rejected by Reader but accepted by tag validation: {buf:02x?}"
-            );
-        }
-        return false;
-    };
-    assert!(is_known_type(kind), "unknown type {kind} parsed");
-    assert_eq!(buf[4], VERSION);
-    assert!(
-        validate_tag_payload(u16::from(kind), buf).is_ok(),
-        "parsed frame fails own-tag validation"
-    );
-    // Drain with a rotating mix of field readers; every read is
-    // bounded by the buffer, errors are fine, panics are not.
-    let mut step = 0usize;
-    loop {
-        let before = buf.len();
-        let result = match step % 8 {
-            0 => reader.u8().map(|_| ()),
-            1 => reader.bool().map(|_| ()),
-            2 => reader.u32().map(|_| ()),
-            3 => reader.u64().map(|_| ()),
-            4 => reader.bytes().map(|v| assert!(v.len() <= before)),
-            5 => reader.str().map(|s| assert!(s.len() <= before)),
-            6 => reader.capabilities().map(|c| assert!(c.len() <= 16)),
-            _ => reader.displays().map(|d| assert!(d.len() <= 64)),
-        };
-        step += 1;
-        if result.is_err() || step > 512 {
-            break;
-        }
-    }
-    let _ = reader.finish();
-    true
+    qfcore_session::fuzz_oracle::exercise_wire(buf)
 }
 
 fn valid_frames() -> Vec<Vec<u8>> {
