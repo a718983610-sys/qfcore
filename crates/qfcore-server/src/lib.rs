@@ -86,7 +86,9 @@ mod store;
 pub use qfcore_session::transparent;
 
 pub use account::{
-    AccountAuthority, AccountIdentity, LabAccountAuthority, UnprovisionedAccountAuthority,
+    issue_account_token, AccountAuthority, AccountDeviceBinding, AccountIdentity,
+    AccountRevocationHook, AccountTokenClaims, LabAccountAuthority, SignedTokenAccountAuthority,
+    UnprovisionedAccountAuthority,
 };
 pub use client::{
     AgentClient, AgentRegistration, Channel, ControllerClient, IncomingChannel, SessionChannels,
