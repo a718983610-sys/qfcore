@@ -29,19 +29,45 @@
 - **Mock**：`MockH264Encoder`（确定性假访问单元，带 MOCK 标记，
   可注入失败/空输出）、`MockBitrateSink`，仅供测试。
 
+## 生产接线（codec 2）
+
+桌面发送环把编码器写在帧上的 codec 字节原样放进 QFCT
+（`DESKTOP_CODEC_XOR_RLE = 1`，`DESKTOP_CODEC_H264 = 2`），不再写死
+codec 1。`probe_hardware_h264` / `probe_software_h264` 调用系统
+`ffmpeg`（可用 `QFCORE_FFMPEG` 指定可执行文件）：
+
+- 硬件候选按固定顺序实际打开并要求吐出 Annex-B IDR：
+  `h264_nvenc`、`h264_qsv`、`h264_amf`、`h264_mf`、
+  `h264_videotoolbox`、`h264_vaapi`（需 DRM 渲染节点）、
+  `h264_v4l2m2m`。第一个成功的留下，其余拒绝原因记在
+  `SelectionAttempt`。探针失败不会改用 libx264 冒充硬件。
+- 软件候选只接受 `libx264` 实际吐出的 IDR。
+- 两者都失败时链落到 DiffRle，`degraded=true`。
+- 控制端 codec 2 用同一 `ffmpeg` 解码。硬件解码器
+  （`h264_cuvid`、`h264_qsv`、`h264_v4l2m2m`）只在自生成的
+  libx264 IDR 探针解出完整 BGRA 后才选用；否则用软件 `h264`
+  解码器，并且该探针也必须成功。进程中途不更换解码器。
+
+Mock 访问单元仍然不是 H.264 码流，只供管线单测。
+
 ## 未验证项（登记，不冒充）
 
-- 无真硬件/软件 H.264 库链接：Media Foundation / NVENC / QSV /
-  软件编码器均未实现，`probe_hardware_h264` /
-  `probe_software_h264` 恒显式失败；默认链当前恒降级 DiffRle。
-- Mock 访问单元不是可解码的 H.264 码流；控制端无 H.264 解码器。
+- 本接线不证明某次运行使用了硬件。没有设备、驱动或允许的设备
+  节点时，硬件探针显式失败，日志写「hardware H.264 is not active」。
+  不得把 libx264 或 DiffRle 的结果写成硬件编码。
 - 码率默认值（初始 2 Mbps、[200 kbps, 20 Mbps]）与 AIMD 阈值是
   接口策略值，未经真机/真网测量，冻结参数前须实测（G3 U-01）。
+  桌面环没有把真实网络反馈送进 AIMD。
 - 丢帧策略已单测，未在真实弱网（丢包/抖动注入）下端到端验证。
+- 解码对当前 GOP 自关键帧起整段重解，取最后一帧。这不是低时延
+  硬件解码测量，也没有在 1080p 实况流上验收。
+- 奇数宽高的帧显式 `ENCODE_FAILED`，不裁剪、不补边后假装成功。
+- Windows Media Foundation / DXGI 纹理直进编码器仍未在真机验收。
 
-## 软件 H.264 离线实物验证（不改变默认桌面编码器）
+## 软件 H.264 离线实物验证（Python 实验，不代替生产探针）
 
 [合成媒体验证入口](../tools/media_h264_lab/README.md) 直接通过 PyAV/libavcodec
 调用 libx264，并将新产生的 Annex-B 字节交回 H.264 解码器逐帧比较；另有
-系统 FFmpeg 路径供交叉检查。这里证明真实库能处理合成视频，不代表上文的
-Rust 桌面探针已接线。硬件支持按指定后端的实跑回执判断，不以枚举代替。
+系统 FFmpeg 路径供交叉检查。它不修改 Rust 桌面环的选择结果。生产链是否
+用上 H.264，只看上一节的 ffmpeg 探针回执。硬件支持按指定后端的实跑回执
+判断，不以枚举代替。

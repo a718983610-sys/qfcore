@@ -7,7 +7,7 @@
 | 模块 | 内容 |
 |---|---|
 | `capture` | `CaptureBackend` trait（枚举显示器、抓 BGRA 帧、帧率控制）+ `MockCaptureBackend` 合成帧 + `FrameRateLimiter` |
-| `codec` | `FrameEncoder` trait；`DiffRleEncoder/Decoder`（XOR 差分 + RLE，纯 Rust 无损）；`H264Encoder` 接口（未接外部库） |
+| `codec` | `FrameEncoder` trait；`DiffRleEncoder/Decoder`（XOR 差分 + RLE，纯 Rust 无损，codec 1）；`H264Encoder` 由系统 ffmpeg 接生产链（codec 2，硬件仅在探针吐出 IDR 时） |
 | `input` | `InputBackend` trait（鼠标/按键/滚轮/组合键/文本）+ `MockInputBackend` 记录断言 + `InputGate`（代次+严格序号+未确认丢弃不重放） |
 | `files` | `FileService`：列目录/下载/上传（清单/分块/位图续传走 protocol `file_transfer`）；`AllowlistPathPolicy` 接 protocol `path_policy` 白名单（默认拒绝、读/写根分离） |
 | `privacy` | 六态机模型在 protocol（`qfcore_protocol::privacy`），本 crate re-export + Mock 后端 |
@@ -17,7 +17,7 @@
 
 ## 选型登记
 
-- **编码**：本轮纯 Rust XOR 差分 + RLE。理由：零新依赖（锁文件不新增压缩家族）、确定性无损可逐像素断言、桌面静止画面差分以零游程为主压缩足够。非最终方案：无运动补偿、无有损码率控制。H.264 硬编（Media Foundation）留 `H264Encoder` 接口，后续轮次接。
+- **编码**：默认链是硬件 H.264 → libx264 → XOR 差分 + RLE。H.264 走系统 `ffmpeg`，不把新的编解码库写进锁文件。硬件只在该编码器实际打开并吐出 Annex-B IDR 时入选；否则显式降级，不把软件或 DiffRle 说成硬件。DiffRle 仍用于无损单测和没有 ffmpeg 的环境。
 - **Windows FFI**：不用 `windows` crate，手写 COM vtable/Win32 声明，避免为只能在 Windows 编译的代码给工作区锁文件新增依赖家族。
 
 ## 未验证项（重要）

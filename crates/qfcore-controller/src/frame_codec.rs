@@ -1,11 +1,13 @@
-//! Desktop frame codec: XOR-delta + op-RLE over BGRA (codec 1).
+//! Desktop frame codec.
 //!
-//! The unified QFCT codec-1 payload, identical to the agent encoder
-//! (`qfcore-agent` codec): a sequence of ops
+//! Codec 1 is XOR-delta + op-RLE over BGRA, identical to the agent
+//! encoder (`qfcore-agent` codec): a sequence of ops
 //! `0x00 <len:u32 BE> <literal bytes>` or `0x01 <len:u32 BE> <byte>`
 //! (run). Keyframes encode the packed BGRA directly; delta frames
-//! encode `current XOR previous`. Correctness-first, lossless; not a
-//! video codec. Oversize encoded frames arrive as
+//! encode `current XOR previous`. Codec 2 is one H.264 Annex-B access
+//! unit; pictures come from the system ffmpeg decoder selected in
+//! `h264_decode` (hardware only when that decoder's probe returned a
+//! real picture). Oversize encoded frames arrive as
 //! DESKTOP_FRAME_CHUNK messages (P1-03) and are reassembled by
 //! [`FrameReassembler`] before decoding; a partial frame is never
 //! decoded or presented as a complete picture.
@@ -23,7 +25,8 @@ use qfcore_session::wire::{
 
 use crate::ControllerError;
 
-pub const CODEC_XOR_RLE: u8 = 1;
+pub const CODEC_XOR_RLE: u8 = qfcore_session::wire::DESKTOP_CODEC_XOR_RLE;
+pub const CODEC_H264: u8 = qfcore_session::wire::DESKTOP_CODEC_H264;
 /// Upper bound on decoded BGRA size, checked before allocation.
 /// Single source: the wire budget shared with the agent.
 pub const MAX_FRAME_BYTES: usize = MAX_DESKTOP_RAW_BYTES;
@@ -217,6 +220,10 @@ struct DisplayDecoder {
     height: u32,
     prev: Vec<u8>,
     needs_keyframe: bool,
+    /// Annex-B bytes since the last codec-2 keyframe.
+    h264_gop: Vec<u8>,
+    /// Pictures already produced from `h264_gop`.
+    h264_pictures: u32,
 }
 
 /// Stateful decoder with per-display sequence-gap detection
@@ -259,7 +266,7 @@ impl FrameDecoder {
     }
 
     pub fn decode(&mut self, frame: &EncodedFrame) -> Result<DecodedFrame, ControllerError> {
-        if frame.codec != CODEC_XOR_RLE {
+        if frame.codec != CODEC_XOR_RLE && frame.codec != CODEC_H264 {
             return Err(ControllerError::decode(format!(
                 "unknown frame codec {}",
                 frame.codec
@@ -279,6 +286,8 @@ impl FrameDecoder {
                 self.gaps_detected += 1;
                 if !frame.keyframe {
                     state.needs_keyframe = true;
+                    state.h264_gop.clear();
+                    state.h264_pictures = 0;
                     return Err(ControllerError::FrameGap {
                         expected: last + 1,
                         got: frame.seq,
@@ -287,23 +296,29 @@ impl FrameDecoder {
                 // Keyframe resynchronizes after a gap.
             }
         }
-        let xor = decompress(&frame.payload, n)?;
-        let bgra = if frame.keyframe {
-            xor
+        let bgra = if frame.codec == CODEC_H264 {
+            h264_picture(state, frame, n)?
         } else {
-            if state.needs_keyframe
-                || state.last_seq.is_none()
-                || frame.base_seq != state.last_seq
-                || frame.width != state.width
-                || frame.height != state.height
-            {
-                state.needs_keyframe = true;
-                return Err(ControllerError::FrameGap {
-                    expected: state.last_seq.map_or(0, |s| s + 1),
-                    got: frame.seq,
-                });
+            state.h264_gop.clear();
+            state.h264_pictures = 0;
+            let xor = decompress(&frame.payload, n)?;
+            if frame.keyframe {
+                xor
+            } else {
+                if state.needs_keyframe
+                    || state.last_seq.is_none()
+                    || frame.base_seq != state.last_seq
+                    || frame.width != state.width
+                    || frame.height != state.height
+                {
+                    state.needs_keyframe = true;
+                    return Err(ControllerError::FrameGap {
+                        expected: state.last_seq.map_or(0, |s| s + 1),
+                        got: frame.seq,
+                    });
+                }
+                state.prev.iter().zip(&xor).map(|(a, b)| a ^ b).collect()
             }
-            state.prev.iter().zip(&xor).map(|(a, b)| a ^ b).collect()
         };
         // C-04 global cap: storing this baseline must not push
         // retained baselines over budget, however many displays
@@ -343,6 +358,81 @@ impl FrameDecoder {
             bgra,
         })
     }
+}
+
+fn h264_picture(
+    state: &mut DisplayDecoder,
+    frame: &EncodedFrame,
+    expected: usize,
+) -> Result<Vec<u8>, ControllerError> {
+    if !frame.keyframe
+        && (state.needs_keyframe
+            || state.last_seq.is_none()
+            || state.h264_gop.is_empty()
+            || frame.width != state.width
+            || frame.height != state.height)
+    {
+        state.needs_keyframe = true;
+        state.h264_gop.clear();
+        state.h264_pictures = 0;
+        return Err(ControllerError::FrameGap {
+            expected: state.last_seq.map_or(0, |seq| seq + 1),
+            got: frame.seq,
+        });
+    }
+    let annex_b = frame.payload.as_slice();
+    if annex_b.len() < 4 || !(annex_b.starts_with(&[0, 0, 0, 1]) || annex_b.starts_with(&[0, 0, 1]))
+    {
+        state.needs_keyframe = true;
+        state.h264_gop.clear();
+        state.h264_pictures = 0;
+        return Err(ControllerError::decode(
+            "h264 decode failed: payload is not an Annex-B access unit",
+        ));
+    }
+    if frame.keyframe || state.width != frame.width || state.height != frame.height {
+        state.h264_gop.clear();
+        state.h264_pictures = 0;
+    }
+    if state.h264_gop.len().saturating_add(annex_b.len()) > MAX_DESKTOP_ENCODED_BYTES {
+        state.needs_keyframe = true;
+        state.h264_gop.clear();
+        state.h264_pictures = 0;
+        return Err(ControllerError::decode(
+            "h264 decode failed: GOP exceeds encoded frame budget",
+        ));
+    }
+    state.h264_gop.extend_from_slice(annex_b);
+    let frames =
+        match crate::h264_decode::decode_annex_b(&state.h264_gop, frame.width, frame.height) {
+            Ok(frames) => frames,
+            Err(detail) => {
+                state.needs_keyframe = true;
+                state.h264_gop.clear();
+                state.h264_pictures = 0;
+                return Err(ControllerError::decode(detail));
+            }
+        };
+    if frames.is_empty() || (frames.len() as u32) <= state.h264_pictures {
+        state.needs_keyframe = true;
+        state.h264_gop.clear();
+        state.h264_pictures = 0;
+        return Err(ControllerError::decode(
+            "h264 decode failed: decoder did not produce a new picture",
+        ));
+    }
+    let bgra = frames[frames.len() - 1].clone();
+    if bgra.len() != expected {
+        state.needs_keyframe = true;
+        state.h264_gop.clear();
+        state.h264_pictures = 0;
+        return Err(ControllerError::decode(format!(
+            "h264 decode failed: picture {} bytes, expected {expected}",
+            bgra.len()
+        )));
+    }
+    state.h264_pictures = frames.len() as u32;
+    Ok(bgra)
 }
 
 /// One DESKTOP_FRAME_CHUNK as parsed off the wire (P1-03).
@@ -850,5 +940,230 @@ mod tests {
         };
         assert!(re.push(chunk).is_err());
         assert!(!re.has_partial());
+    }
+
+    #[test]
+    fn h264_payload_that_is_not_annex_b_is_not_a_picture() {
+        let mut dec = FrameDecoder::new();
+        let err = dec
+            .decode(&EncodedFrame {
+                display: DisplayId(0),
+                seq: 0,
+                width: 16,
+                height: 16,
+                keyframe: true,
+                base_seq: None,
+                codec: CODEC_H264,
+                payload: b"not-an-access-unit".to_vec(),
+            })
+            .expect_err("garbage is not a picture");
+        let message = err.to_string();
+        assert!(message.contains("h264"), "{message}");
+        assert!(dec.needs_keyframe(DisplayId(0)));
+    }
+
+    #[test]
+    fn h264_roundtrip_or_explicit_decoder_absence() {
+        let width = 32u32;
+        let height = 24u32;
+        let red = [0u8, 0, 255, 255].repeat((width * height) as usize);
+        let green = [0u8, 255, 0, 255].repeat((width * height) as usize);
+        let encoded = encode_two_h264_frames(width, height, &red, &green);
+        let Ok((idr, delta)) = encoded else {
+            let message = encoded.expect_err("probe error");
+            assert!(
+                message.contains("ffmpeg executable not found")
+                    || message.contains("h264 decoder unavailable")
+                    || message.contains("cannot execute ffmpeg"),
+                "{message}"
+            );
+            return;
+        };
+        let mut dec = FrameDecoder::new();
+        let first = dec
+            .decode(&EncodedFrame {
+                display: DisplayId(0),
+                seq: 0,
+                width,
+                height,
+                keyframe: true,
+                base_seq: None,
+                codec: CODEC_H264,
+                payload: idr,
+            })
+            .expect("idr");
+        assert_eq!(first.bgra.len(), red.len());
+        assert!(channel_close(&first.bgra, &red, 8), "red picture drifted");
+        let second = dec
+            .decode(&EncodedFrame {
+                display: DisplayId(0),
+                seq: 1,
+                width,
+                height,
+                keyframe: false,
+                base_seq: Some(0),
+                codec: CODEC_H264,
+                payload: delta,
+            })
+            .expect("delta");
+        assert!(
+            channel_close(&second.bgra, &green, 8),
+            "green picture drifted"
+        );
+        assert!(
+            !channel_close(&second.bgra, &red, 8),
+            "delta decoded as the previous picture"
+        );
+        let decoder = crate::h264_decode::selected_decoder().expect("decoder selected");
+        if decoder != "h264" {
+            assert!(
+                matches!(decoder, "h264_cuvid" | "h264_qsv" | "h264_v4l2m2m"),
+                "unexpected decoder {decoder}"
+            );
+        }
+    }
+
+    fn channel_close(got: &[u8], want: &[u8], tol: u8) -> bool {
+        got.len() == want.len()
+            && got
+                .chunks(4)
+                .zip(want.chunks(4))
+                .all(|(g, w)| g.iter().zip(w).take(3).all(|(a, b)| a.abs_diff(*b) <= tol))
+    }
+
+    fn encode_two_h264_frames(
+        width: u32,
+        height: u32,
+        first: &[u8],
+        second: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+        let program = std::env::var("QFCORE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        let size = format!("{width}x{height}");
+        let mut child = Command::new(&program)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgra",
+                "-video_size",
+                &size,
+                "-framerate",
+                "30",
+                "-i",
+                "pipe:0",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-bf",
+                "0",
+                "-g",
+                "30",
+                "-x264-params",
+                "aud=1:repeat-headers=1:scenecut=0:keyint=30:min-keyint=30",
+                "-frames:v",
+                "2",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "ffmpeg executable not found".into()
+                } else {
+                    format!("cannot execute ffmpeg: {error}")
+                }
+            })?;
+        let mut stdin = child.stdin.take().ok_or("stdin")?;
+        let stdout = child.stdout.take().ok_or("stdout")?;
+        let stderr = child.stderr.take().ok_or("stderr")?;
+        let mut payload = Vec::with_capacity(first.len() + second.len());
+        payload.extend_from_slice(first);
+        payload.extend_from_slice(second);
+        let writer = thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        });
+        let reader = thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+        let err_reader = thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() > Duration::from_secs(4) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out waiting for ffmpeg".into());
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Err(error) => return Err(format!("wait failed: {error}")),
+            }
+        }
+        let _ = writer.join();
+        let collected = reader.join().map_err(|_| "reader panicked".to_string())?;
+        let err = err_reader.join().unwrap_or_default();
+        split_annex_b_frames(&collected).map_err(|detail| {
+            let note = String::from_utf8_lossy(&err);
+            format!("{detail} ({})", note.trim())
+        })
+    }
+
+    fn split_annex_b_frames(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 4 < data.len() {
+            if data[i..i + 4] == [0, 0, 0, 1] && data[i + 4] & 0x1f == 9 {
+                starts.push(i);
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        if starts.len() < 2 {
+            return Err(format!(
+                "expected two Annex-B access units, found {}",
+                starts.len()
+            ));
+        }
+        let first = data[starts[0]..starts[1]].to_vec();
+        let second = data[starts[1]..].to_vec();
+        Ok((first, second))
     }
 }

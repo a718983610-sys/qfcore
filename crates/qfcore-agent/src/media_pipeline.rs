@@ -3,10 +3,11 @@
 //! adaptation, and the weak-network frame-drop policy.
 //!
 //! Honesty rules enforced here:
-//! * Hardware H.264 is **not linked** in this build. Probing it
-//!   returns an explicit `ENCODER_UNAVAILABLE` error; selection then
-//!   degrades to the next candidate and *records* the degradation —
-//!   it never silently pretends hardware encoding is active.
+//! * Hardware H.264 is selected only when that encoder process emits
+//!   an Annex-B IDR. A missing binary, a missing device, or an
+//!   encoder that fails to open is an explicit `ENCODER_UNAVAILABLE`;
+//!   selection then degrades and *records* the degradation. It never
+//!   labels libx264 or DiffRle as hardware.
 //! * The lossless DiffRle codec has no rate control; asking it to
 //!   take a bitrate returns `BITRATE_UNSUPPORTED`, not a fake Ok.
 //! * A mid-stream encode failure surfaces an explicit error code,
@@ -15,13 +16,15 @@
 //!   invalidate the decoder baseline); re-selection happens only at
 //!   a session boundary.
 //!
-//! Unverified (see `docs/MEDIA-PIPELINE.md`): no Media Foundation /
-//! NVENC / QSV backend, no real H.264 bitstream produced or decoded,
-//! bitrate defaults are policy values, not hardware measurements.
+//! Unverified (see `docs/MEDIA-PIPELINE.md`): no claim is made that a
+//! hardware device was present in a given run. Bitrate defaults are
+//! policy values, not hardware measurements. The controller's decode
+//! path is separate and reports its own decoder id.
 
 use crate::capture::RawFrame;
 use crate::codec::{DiffRleEncoder, EncodedFrame, FrameEncoder, H264Encoder};
 use crate::error::{AgentError, AgentResult};
+use crate::h264_ffmpeg::{self, FfmpegH264Encoder};
 
 /// Explicit encode-failure codes. Carried as the prefix of
 /// `AgentError::Encode` messages (`"<CODE>: <detail>"`) so logs and
@@ -112,6 +115,9 @@ pub struct SelectionAttempt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderSelection {
     pub kind: CodecKind,
+    /// Concrete backend that won (`h264_nvenc`, `libx264`, `diff-rle`),
+    /// or `None` for a test double that has no real encoder id.
+    pub backend: Option<&'static str>,
     pub degraded: bool,
     pub attempts: Vec<SelectionAttempt>,
 }
@@ -120,7 +126,7 @@ pub struct EncoderSelection {
 /// encoder or the explicit reason it is unavailable.
 pub struct EncoderCandidate {
     pub kind: CodecKind,
-    pub encoder: AgentResult<Box<dyn FrameEncoder>>,
+    pub encoder: AgentResult<Box<dyn FrameEncoder + Send>>,
 }
 
 /// Walk the fallback chain in order; first usable candidate wins.
@@ -129,18 +135,20 @@ pub struct EncoderCandidate {
 /// substitute outside the chain the caller supplied.
 pub fn select_encoder(
     candidates: Vec<EncoderCandidate>,
-) -> AgentResult<(Box<dyn FrameEncoder>, EncoderSelection)> {
+) -> AgentResult<(Box<dyn FrameEncoder + Send>, EncoderSelection)> {
     let mut attempts = Vec::with_capacity(candidates.len());
     let mut first = true;
     for candidate in candidates {
         match candidate.encoder {
             Ok(encoder) => {
+                let backend = encoder.backend_name();
                 attempts.push(SelectionAttempt {
                     kind: candidate.kind,
                     outcome: Ok(()),
                 });
                 let selection = EncoderSelection {
                     kind: candidate.kind,
+                    backend,
                     degraded: !first,
                     attempts,
                 };
@@ -168,30 +176,35 @@ pub fn select_encoder(
     ))
 }
 
-/// Probe the platform hardware H.264 encoder.
-///
-/// No hardware backend is linked in this build (Media Foundation /
-/// NVENC / QSV are future work, unverified). This therefore always
-/// fails explicitly instead of returning a mock dressed as hardware.
-pub fn probe_hardware_h264() -> AgentResult<Box<dyn FrameEncoder>> {
-    Err(encode_error(
-        EncodeErrorCode::EncoderUnavailable,
-        "hardware H.264 backend not linked in this build (unverified, see docs/MEDIA-PIPELINE.md)",
-    ))
+/// Probe platform hardware H.264 encoders (NVENC, QSV, AMF,
+/// Media Foundation, VideoToolbox, VAAPI, V4L2). The first encoder
+/// that emits an Annex-B IDR wins. Failure of every candidate is
+/// `ENCODER_UNAVAILABLE` and names each refusal. libx264 is never
+/// returned from this function.
+pub fn probe_hardware_h264() -> AgentResult<Box<dyn FrameEncoder + Send>> {
+    match h264_ffmpeg::hardware_backend() {
+        Ok(name) => Ok(Box::new(H264FrameEncoder::new(open_ffmpeg(name)?))),
+        Err(reason) => Err(encode_error(EncodeErrorCode::EncoderUnavailable, reason)),
+    }
 }
 
-/// Probe a software H.264 encoder. Same honesty rule: no software
-/// H.264 library is linked, so this fails explicitly.
-pub fn probe_software_h264() -> AgentResult<Box<dyn FrameEncoder>> {
-    Err(encode_error(
-        EncodeErrorCode::EncoderUnavailable,
-        "software H.264 backend not linked in this build (unverified, see docs/MEDIA-PIPELINE.md)",
-    ))
+/// Probe libx264. Success means ffmpeg produced an Annex-B IDR with
+/// that encoder. Any other outcome is an explicit refusal.
+pub fn probe_software_h264() -> AgentResult<Box<dyn FrameEncoder + Send>> {
+    match h264_ffmpeg::software_backend() {
+        Ok(name) => Ok(Box::new(H264FrameEncoder::new(open_ffmpeg(name)?))),
+        Err(reason) => Err(encode_error(EncodeErrorCode::EncoderUnavailable, reason)),
+    }
+}
+
+fn open_ffmpeg(name: &'static str) -> AgentResult<FfmpegH264Encoder> {
+    FfmpegH264Encoder::new(name)
 }
 
 /// The default fallback chain: hardware H.264 → software H.264 →
-/// DiffRle. Today this always lands on DiffRle with
-/// `degraded == true` and both refusals recorded.
+/// DiffRle. The winner is whichever probe actually produced a
+/// usable encoder. Hardware that did not open is a recorded
+/// refusal, not a silent success.
 pub fn default_candidates() -> Vec<EncoderCandidate> {
     vec![
         EncoderCandidate {
@@ -245,7 +258,7 @@ impl<H: H264Encoder> FrameEncoder for H264FrameEncoder<H> {
     fn encode(&mut self, frame: &RawFrame) -> AgentResult<EncodedFrame> {
         frame.validate()?;
         let dims = (frame.width, frame.height);
-        let keyframe = self.force_keyframe || self.prev_dims != Some(dims);
+        let mut keyframe = self.force_keyframe || self.prev_dims != Some(dims);
         let packed = frame.packed_bgra();
         let payload = match self
             .inner
@@ -268,6 +281,12 @@ impl<H: H264Encoder> FrameEncoder for H264FrameEncoder<H> {
                 });
             }
         };
+        // An IDR is a keyframe on the wire even when a bitrate restart
+        // produced it without an explicit request. A test double that
+        // does not report IDR keeps the policy flag.
+        if self.inner.last_access_unit_is_idr() {
+            keyframe = true;
+        }
         let encoded = EncodedFrame {
             display: frame.display,
             frame_seq: self.next_seq,
@@ -275,6 +294,7 @@ impl<H: H264Encoder> FrameEncoder for H264FrameEncoder<H> {
             height: frame.height,
             keyframe,
             captured_at_ms: frame.captured_at_ms,
+            codec: qfcore_session::wire::DESKTOP_CODEC_H264,
             payload,
         };
         self.prev_dims = Some(dims);
@@ -294,6 +314,14 @@ impl<H: H264Encoder> FrameEncoder for H264FrameEncoder<H> {
         self.next_seq = 0;
         self.inner.request_keyframe();
     }
+
+    fn backend_name(&self) -> Option<&'static str> {
+        self.inner.backend_name()
+    }
+
+    fn set_bitrate_bps(&mut self, bps: u32) -> AgentResult<()> {
+        self.inner.set_bitrate_bps(bps)
+    }
 }
 
 /// Deterministic mock H.264 encoder for pipeline tests. Produces a
@@ -307,6 +335,7 @@ pub struct MockH264Encoder {
     empty_next: bool,
     keyframe_requests: u32,
     encoded: u64,
+    bitrate_bps: Option<u32>,
 }
 
 impl MockH264Encoder {
@@ -371,6 +400,11 @@ impl H264Encoder for MockH264Encoder {
 
     fn request_keyframe(&mut self) {
         self.keyframe_requests += 1;
+    }
+
+    fn set_bitrate_bps(&mut self, bps: u32) -> AgentResult<()> {
+        self.bitrate_bps = Some(bps);
+        Ok(())
     }
 }
 
@@ -549,7 +583,7 @@ pub struct PipelineStats {
 /// wherever a bare encoder fits, while `selection()` keeps the
 /// degradation visible instead of hiding it.
 pub struct MediaPipeline {
-    encoder: Box<dyn FrameEncoder>,
+    encoder: Box<dyn FrameEncoder + Send>,
     selection: EncoderSelection,
     pub drop_policy: FrameDropPolicy,
     pub bitrate: AdaptiveBitrate,
@@ -558,7 +592,7 @@ pub struct MediaPipeline {
 
 impl MediaPipeline {
     pub fn new(
-        encoder: Box<dyn FrameEncoder>,
+        encoder: Box<dyn FrameEncoder + Send>,
         selection: EncoderSelection,
         drop_policy: FrameDropPolicy,
         bitrate: AdaptiveBitrate,
@@ -580,7 +614,7 @@ impl MediaPipeline {
             encoder,
             selection,
             FrameDropPolicy::new(8, 4 * 1024 * 1024),
-            AdaptiveBitrate::new(2_000_000, 200_000, 20_000_000),
+            AdaptiveBitrate::new(h264_ffmpeg::DEFAULT_H264_BITRATE_BPS, 200_000, 20_000_000),
         ))
     }
 
@@ -593,8 +627,39 @@ impl MediaPipeline {
     }
 }
 
+impl Default for MediaPipeline {
+    fn default() -> Self {
+        match Self::with_default_chain() {
+            Ok(pipeline) => pipeline,
+            Err(_) => {
+                let (encoder, selection) = select_encoder(vec![EncoderCandidate {
+                    kind: CodecKind::DiffRle,
+                    encoder: Ok(Box::new(DiffRleEncoder::new())),
+                }])
+                .expect("diff-rle candidate is constructed usable");
+                Self::new(
+                    encoder,
+                    selection,
+                    FrameDropPolicy::new(8, 4 * 1024 * 1024),
+                    AdaptiveBitrate::new(
+                        h264_ffmpeg::DEFAULT_H264_BITRATE_BPS,
+                        200_000,
+                        20_000_000,
+                    ),
+                )
+            }
+        }
+    }
+}
+
 impl FrameEncoder for MediaPipeline {
     fn encode(&mut self, frame: &RawFrame) -> AgentResult<EncodedFrame> {
+        if matches!(
+            self.selection.kind,
+            CodecKind::HardwareH264 | CodecKind::SoftwareH264
+        ) {
+            self.encoder.set_bitrate_bps(self.bitrate.target_bps())?;
+        }
         match self.encoder.encode(frame) {
             Ok(encoded) => {
                 self.stats.encoded_frames += 1;
@@ -619,6 +684,21 @@ impl FrameEncoder for MediaPipeline {
         self.encoder.reset();
         self.stats = PipelineStats::default();
     }
+
+    fn backend_name(&self) -> Option<&'static str> {
+        self.selection.backend
+    }
+
+    fn set_bitrate_bps(&mut self, bps: u32) -> AgentResult<()> {
+        self.bitrate = AdaptiveBitrate::new(bps, 200_000, 20_000_000);
+        if matches!(
+            self.selection.kind,
+            CodecKind::HardwareH264 | CodecKind::SoftwareH264
+        ) {
+            self.encoder.set_bitrate_bps(self.bitrate.target_bps())?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -638,16 +718,57 @@ mod tests {
     }
 
     #[test]
-    fn default_chain_degrades_explicitly_to_diff_rle() {
-        let pipeline = MediaPipeline::with_default_chain().expect("diff-rle always available");
-        let selection = pipeline.selection();
-        assert_eq!(selection.kind, CodecKind::DiffRle);
-        assert!(selection.degraded, "degradation must be recorded");
-        assert_eq!(selection.attempts.len(), 3);
-        assert!(selection.attempts[0].outcome.is_err());
-        assert!(selection.attempts[1].outcome.is_err());
-        assert!(selection.attempts[2].outcome.is_ok());
-        assert!(!selection.kind.is_hardware());
+    fn default_chain_records_real_probe_and_never_fakes_hardware() {
+        let mut pipeline = MediaPipeline::with_default_chain().expect("diff-rle always available");
+        let selection = pipeline.selection().clone();
+        match selection.kind {
+            CodecKind::HardwareH264 => {
+                assert!(!selection.degraded, "hardware won the first slot");
+                let backend = selection.backend.expect("hardware backend id");
+                assert!(
+                    crate::h264_ffmpeg::hardware_backend().ok() == Some(backend),
+                    "selection backend {backend} was not the probe that emitted an IDR"
+                );
+                let frame = pipeline
+                    .encode(&raw(32, 24, 40, 0))
+                    .expect("hardware encode");
+                assert_eq!(frame.codec, qfcore_session::wire::DESKTOP_CODEC_H264);
+                assert!(frame.keyframe);
+                assert!(crate::h264_ffmpeg::access_unit_is_idr(&frame.payload));
+                assert!(!frame.payload.windows(4).any(|tag| tag == b"MOCK"));
+            }
+            CodecKind::SoftwareH264 => {
+                assert!(selection.degraded, "software is a recorded fallback");
+                assert!(selection.attempts[0].outcome.is_err());
+                assert_eq!(selection.backend, Some("libx264"));
+                assert!(!selection.kind.is_hardware());
+                let frame = pipeline
+                    .encode(&raw(32, 24, 40, 0))
+                    .expect("libx264 encode");
+                assert_eq!(frame.codec, qfcore_session::wire::DESKTOP_CODEC_H264);
+                assert!(frame.keyframe);
+                assert!(crate::h264_ffmpeg::access_unit_is_idr(&frame.payload));
+                assert!(!frame.payload.windows(4).any(|tag| tag == b"MOCK"));
+                let delta = pipeline.encode(&raw(32, 24, 200, 16)).expect("p-frame");
+                assert_eq!(delta.codec, qfcore_session::wire::DESKTOP_CODEC_H264);
+                assert!(
+                    !delta.keyframe,
+                    "second frame of a GOP is not labeled a keyframe"
+                );
+                assert!(!crate::h264_ffmpeg::access_unit_is_idr(&delta.payload));
+            }
+            CodecKind::DiffRle => {
+                assert!(selection.degraded);
+                assert_eq!(selection.attempts.len(), 3);
+                assert!(selection.attempts[0].outcome.is_err());
+                assert!(selection.attempts[1].outcome.is_err());
+                assert!(selection.attempts[2].outcome.is_ok());
+                assert_eq!(selection.backend, Some("diff-rle"));
+                assert!(!selection.kind.is_hardware());
+                let message = selection.attempts[0].outcome.as_ref().unwrap_err();
+                assert!(!message.contains("MOCK"), "{message}");
+            }
+        }
     }
 
     #[test]
@@ -683,11 +804,17 @@ mod tests {
         let result = select_encoder(vec![
             EncoderCandidate {
                 kind: CodecKind::HardwareH264,
-                encoder: probe_hardware_h264(),
+                encoder: Err(encode_error(
+                    EncodeErrorCode::EncoderUnavailable,
+                    "hardware probe refused",
+                )),
             },
             EncoderCandidate {
                 kind: CodecKind::SoftwareH264,
-                encoder: probe_software_h264(),
+                encoder: Err(encode_error(
+                    EncodeErrorCode::EncoderUnavailable,
+                    "software probe refused",
+                )),
             },
         ]);
         let Err(error) = result else {
@@ -785,9 +912,8 @@ mod tests {
     #[test]
     fn bitrate_sink_refuses_lossless_and_records_mock() {
         let mut diff = DiffRleEncoder::new();
-        let error = diff
-            .set_bitrate_bps(1_000_000)
-            .expect_err("no rate control");
+        let error =
+            BitrateSink::set_bitrate_bps(&mut diff, 1_000_000).expect_err("no rate control");
         assert_eq!(
             encode_error_code(&error),
             Some(EncodeErrorCode::BitrateUnsupported)
@@ -864,5 +990,43 @@ mod tests {
         assert_eq!(stats.last_error_code, Some(EncodeErrorCode::EncodeFailed));
         assert_eq!(stats.encoded_frames, 1);
         assert_eq!(stats.keyframes, 1);
+    }
+
+    #[test]
+    fn odd_h264_dimensions_fail_before_a_picture() {
+        let mut encoder =
+            H264FrameEncoder::new(FfmpegH264Encoder::new("libx264").expect("allowlisted id"));
+        let error = encoder.encode(&raw(3, 2, 1, 0)).expect_err("odd width");
+        assert_eq!(
+            encode_error_code(&error),
+            Some(EncodeErrorCode::EncodeFailed)
+        );
+        let message = error.to_string();
+        assert!(message.contains("even dimensions"), "{message}");
+        assert!(!message.contains("MOCK"), "{message}");
+    }
+
+    #[test]
+    fn hardware_probe_failure_names_real_encoders() {
+        match probe_hardware_h264() {
+            Ok(encoder) => {
+                let backend = encoder.backend_name().expect("hardware id");
+                assert_ne!(backend, "libx264");
+                assert_ne!(backend, "diff-rle");
+            }
+            Err(error) => {
+                assert_eq!(
+                    encode_error_code(&error),
+                    Some(EncodeErrorCode::EncoderUnavailable)
+                );
+                let message = error.to_string();
+                assert!(!message.contains("MOCK"), "{message}");
+                assert!(
+                    message.contains("h264_nvenc")
+                        || message.contains("ffmpeg executable not found"),
+                    "{message}"
+                );
+            }
+        }
     }
 }

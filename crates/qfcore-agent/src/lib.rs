@@ -17,6 +17,7 @@ pub mod clipboard;
 pub mod codec;
 pub mod error;
 pub mod files;
+mod h264_ffmpeg;
 pub mod input;
 pub mod key_store;
 pub mod media_pipeline;

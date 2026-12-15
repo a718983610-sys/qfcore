@@ -22,6 +22,7 @@
 pub use qfcore_protocol::display_compat;
 pub mod audio;
 pub mod frame_codec;
+mod h264_decode;
 pub mod product;
 /// QFCT v1 wire format (defined in the session crate, shared by all
 /// three ends).

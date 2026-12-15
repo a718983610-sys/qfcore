@@ -33,10 +33,10 @@ use std::process::ExitCode;
 
 use qfcore_agent::agent::{run_client, AgentIdentity};
 use qfcore_agent::capture::MockCaptureBackend;
-use qfcore_agent::codec::DiffRleEncoder;
 use qfcore_agent::files::{AllowlistPathPolicy, FileService};
 use qfcore_agent::input::MockInputBackend;
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock};
+use qfcore_agent::MediaPipeline;
 use qfcore_agent::{Agent, AgentConfig};
 use qfcore_transport::TestTls;
 
@@ -405,11 +405,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        let encoder = match production_encoder() {
+            Ok(encoder) => encoder,
+            Err(message) => {
+                eprintln!("qfcore-agent: {message}");
+                return ExitCode::from(1);
+            }
+        };
         let mut agent = match Agent::new(
             config,
             capture,
             WindowsInputBackend::new(),
-            DiffRleEncoder::new(),
+            encoder,
             PrivacyLock::new(WindowsScreenPower::new()),
             FileService::new(policy),
             WindowsClipboard::new(),
@@ -434,11 +441,18 @@ fn main() -> ExitCode {
 
     // Reached only with explicit --mock (the capability gate above
     // refused otherwise on platforms without native backends).
+    let encoder = match production_encoder() {
+        Ok(encoder) => encoder,
+        Err(message) => {
+            eprintln!("qfcore-agent: {message}");
+            return ExitCode::from(1);
+        }
+    };
     let mut agent = match Agent::new(
         config,
         MockCaptureBackend::new(),
         MockInputBackend::default(),
-        DiffRleEncoder::new(),
+        encoder,
         PrivacyLock::new(MockScreenPower::default()),
         FileService::new(policy),
         qfcore_agent::MockClipboard::new(),
@@ -458,6 +472,39 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Production desktop encoder: hardware H.264 when that encoder
+/// emits an Annex-B IDR, otherwise libx264, otherwise DiffRle.
+/// The refusal list is printed. Hardware is reported only when the
+/// probe's encoder id is a hardware backend.
+fn production_encoder() -> Result<MediaPipeline, String> {
+    let pipeline = MediaPipeline::with_default_chain().map_err(|error| error.to_string())?;
+    let selection = pipeline.selection();
+    eprintln!(
+        "qfcore-agent desktop encoder: {} backend={} degraded={}",
+        selection.kind.name(),
+        selection.backend.unwrap_or("none"),
+        selection.degraded
+    );
+    for attempt in &selection.attempts {
+        match &attempt.outcome {
+            Ok(()) => eprintln!("  {}: ok", attempt.kind.name()),
+            Err(why) => eprintln!("  {}: {why}", attempt.kind.name()),
+        }
+    }
+    if selection.kind.is_hardware() {
+        eprintln!(
+            "qfcore-agent: hardware H.264 encoder {} produced an Annex-B IDR during probe",
+            selection.backend.unwrap_or("unknown")
+        );
+    } else {
+        eprintln!(
+            "qfcore-agent: hardware H.264 is not active (using {})",
+            selection.kind.name()
+        );
+    }
+    Ok(pipeline)
 }
 
 /// `service <verb> [-- <agent args>...]` — see docs/SERVICE.md.

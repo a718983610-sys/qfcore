@@ -10,9 +10,10 @@
 //! zero runs and compresses well in practice.
 //!
 //! It is NOT the final codec: no inter-frame motion compensation, no
-//! lossy rate control. H.264 hardware encoding (Media Foundation on
-//! Windows, G3 design §2.3) plugs in behind [`H264Encoder`] /
-//! [`FrameEncoder`] in a later round; nothing here pretends to be it.
+//! lossy rate control. H.264 (hardware when an encoder actually opens,
+//! otherwise software libx264) plugs in behind [`H264Encoder`] /
+//! [`FrameEncoder`] and is selected by the media pipeline. This codec
+//! remains the explicit fallback and is never labeled H.264.
 //!
 //! Wire shape of one encoded payload: a sequence of ops —
 //! `0x00 <len:u32 BE> <literal bytes>` or
@@ -35,6 +36,9 @@ pub struct EncodedFrame {
     pub height: u32,
     pub keyframe: bool,
     pub captured_at_ms: u64,
+    /// QFCT desktop codec byte. Codec 1 is this XOR-diff + op-RLE
+    /// payload; codec 2 is one H.264 Annex-B access unit.
+    pub codec: u8,
     pub payload: Vec<u8>,
 }
 
@@ -46,6 +50,17 @@ pub trait FrameEncoder {
     fn request_keyframe(&mut self);
     /// Reset sequence + reference frame for a new session generation.
     fn reset(&mut self);
+    /// Encoder id for diagnostics (`libx264`, `h264_nvenc`, `diff-rle`).
+    /// `None` when the implementation is a test double.
+    fn backend_name(&self) -> Option<&'static str> {
+        None
+    }
+    /// Apply a bitrate target. Codecs without rate control refuse.
+    fn set_bitrate_bps(&mut self, _bps: u32) -> AgentResult<()> {
+        Err(AgentError::Encode(
+            "BITRATE_UNSUPPORTED: codec has no bitrate control".into(),
+        ))
+    }
 }
 
 /// H.264 encoder interface (interface only this round — no external
@@ -64,6 +79,20 @@ pub trait H264Encoder {
         force_keyframe: bool,
     ) -> AgentResult<Vec<u8>>;
     fn request_keyframe(&mut self);
+    /// Real encoder id, when this implementation has one.
+    fn backend_name(&self) -> Option<&'static str> {
+        None
+    }
+    /// True when the last successful access unit was an IDR.
+    /// Test doubles stay false so they do not impersonate an IDR.
+    fn last_access_unit_is_idr(&self) -> bool {
+        false
+    }
+    fn set_bitrate_bps(&mut self, _bps: u32) -> AgentResult<()> {
+        Err(AgentError::Encode(
+            "BITRATE_UNSUPPORTED: H.264 encoder has no bitrate control".into(),
+        ))
+    }
 }
 
 const OP_LITERAL: u8 = 0x00;
@@ -192,6 +221,7 @@ impl FrameEncoder for DiffRleEncoder {
             height: frame.height,
             keyframe,
             captured_at_ms: frame.captured_at_ms,
+            codec: qfcore_session::wire::DESKTOP_CODEC_XOR_RLE,
             payload,
         };
         // Advance state only after a successful encode: a failed
@@ -210,6 +240,10 @@ impl FrameEncoder for DiffRleEncoder {
 
     fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    fn backend_name(&self) -> Option<&'static str> {
+        Some("diff-rle")
     }
 }
 
