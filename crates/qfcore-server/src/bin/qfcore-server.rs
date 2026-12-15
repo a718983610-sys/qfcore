@@ -42,6 +42,7 @@ struct Args {
     allow: Vec<String>,
     bandwidth: Option<u64>,
     transparent_relay: bool,
+    print_issuer_pubkey: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -55,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
     let mut test_keys = false;
     let mut transparent_relay = false;
     let mut state_file = None;
+    let mut print_issuer_pubkey = false;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| {
@@ -79,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
             "--test-keys" => test_keys = true,
             // Explicit opt-in only; default stays terminating relay.
             "--transparent-relay" => transparent_relay = true,
+            "--print-issuer-pubkey" => print_issuer_pubkey = true,
             "--state-file" => state_file = Some(PathBuf::from(value("--state-file")?)),
             "--bandwidth-bytes-per-sec" => {
                 bandwidth = Some(
@@ -98,7 +101,10 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    if !test_keys && (cert_der.is_none() || key_der.is_none() || issuer_seed_file.is_none()) {
+    if !test_keys
+        && !print_issuer_pubkey
+        && (cert_der.is_none() || key_der.is_none() || issuer_seed_file.is_none())
+    {
         return Err(
             "--cert-der, --key-der and --issuer-seed-file are required (or use --test-keys)".into(),
         );
@@ -114,6 +120,7 @@ fn parse_args() -> Result<Args, String> {
         allow,
         bandwidth,
         transparent_relay,
+        print_issuer_pubkey,
     })
 }
 
@@ -169,6 +176,30 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let args = parse_args()?;
+    if args.print_issuer_pubkey {
+        // Operator helper: derive the provisioning issuer_pubkey
+        // from the seed file, print hex, exit (no server start).
+        let seed_path = args
+            .issuer_seed_file
+            .as_ref()
+            .ok_or("--print-issuer-pubkey requires --issuer-seed-file")?;
+        let seed = std::fs::read(seed_path)
+            .map_err(|e| format!("cannot read {}: {e}", seed_path.display()))?;
+        let seed: [u8; 32] = seed
+            .try_into()
+            .map_err(|_| "issuer seed file must be exactly 32 raw bytes".to_string())?;
+        qfcore_protocol::dev_mode::reject_test_issuer_seed(&seed)?;
+        let pubkey = SigningKey::from_bytes(&seed).verifying_key();
+        println!(
+            "{}",
+            pubkey
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        return Ok(());
+    }
     eprintln!(
         "{{{}}}",
         qfcore_protocol::build_identity::identity_json("qfcore-server", env!("CARGO_PKG_VERSION"))
