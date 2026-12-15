@@ -2,7 +2,9 @@
 //! streams and seq spaces, mixed-scale coordinate round-trips,
 //! negative-origin input landing, hotplug baseline rebuild.
 
-use qfcore_agent::capture::{DisplayId, DisplayInfo, MockCaptureBackend, Scale};
+use qfcore_agent::capture::{
+    DisplayId, DisplayInfo, EnumeratedOutput, HotplugIds, MockCaptureBackend, Scale,
+};
 use qfcore_agent::codec::{DiffRleDecoder, DiffRleEncoder};
 use qfcore_agent::files::{AllowlistPathPolicy, FileService};
 use qfcore_agent::input::{InputEvent, MockInputBackend, MouseButton, SequencedInput};
@@ -238,6 +240,60 @@ fn hotplug_rebuilds_baseline_and_falls_back_to_primary() {
     let frames = agent.pump_frames(99).unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].display, DisplayId(0));
+}
+
+fn enumerated(key: &[u8], x: i32, w: u32) -> EnumeratedOutput {
+    EnumeratedOutput {
+        continuity_key: key.to_vec(),
+        origin_x: x,
+        origin_y: 0,
+        width_px: w,
+        height_px: 200,
+        scale: Scale::unity(),
+    }
+}
+
+#[test]
+fn simulated_replug_retires_the_old_id_and_does_not_select_the_new_one() {
+    // Enumeration identity only. This does not plug or unplug a
+    // physical monitor and is not physical hotplug evidence.
+    let mut ids = HotplugIds::new();
+    let before = ids
+        .assign(&[
+            enumerated(b"primary", 0, 320),
+            enumerated(b"secondary", 320, 240),
+        ])
+        .unwrap();
+    assert_eq!(before[0].id, DisplayId(0));
+    assert_eq!(before[1].id, DisplayId(1));
+    let mut agent = make_agent();
+    agent.capture_mut().set_displays(before.clone());
+    agent.select_display(DisplayId(1), true, 0).unwrap();
+    assert_eq!(agent.selected_displays(), vec![DisplayId(0), DisplayId(1)]);
+
+    let removed = ids.assign(&[enumerated(b"primary", 0, 320)]).unwrap();
+    assert_eq!(removed[0].id, DisplayId(0));
+    agent.capture_mut().set_displays(removed);
+    let event = agent.refresh_displays().unwrap().expect("removal");
+    assert_eq!(event.removed, vec![DisplayId(1)]);
+    assert!(event.added.is_empty());
+    assert_eq!(agent.selected_displays(), vec![DisplayId(0)]);
+
+    let restored = ids
+        .assign(&[
+            enumerated(b"primary", 0, 320),
+            enumerated(b"secondary", 320, 240),
+        ])
+        .unwrap();
+    let new_id = restored.iter().find(|d| d.origin_x == 320).unwrap().id;
+    assert_ne!(new_id, DisplayId(1));
+    agent.capture_mut().set_displays(restored);
+    let event = agent.refresh_displays().unwrap().expect("return");
+    assert_eq!(event.added, vec![new_id]);
+    assert!(!event.removed.contains(&DisplayId(0)));
+    assert_eq!(agent.selected_displays(), vec![DisplayId(0)]);
+    assert!(!agent.selected_displays().contains(&new_id));
+    assert!(!agent.selected_displays().contains(&DisplayId(1)));
 }
 
 #[test]

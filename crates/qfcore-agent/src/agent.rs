@@ -562,7 +562,9 @@ where
     /// limiter (next frame is a fresh keyframe baseline), newly
     /// appearing displays are not auto-selected, and if every
     /// selected display vanished the primary takes over so the
-    /// session never streams nothing.
+    /// session never streams nothing. The backend must not recycle
+    /// a departed id onto another output or onto the same output
+    /// when it comes back; otherwise this match would alias.
     pub fn refresh_displays(&mut self) -> AgentResult<Option<DisplaysChanged>> {
         let fresh = self.capture.displays()?;
         let new_set = match &self.display_set {

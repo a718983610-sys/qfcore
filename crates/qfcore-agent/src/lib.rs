@@ -34,7 +34,8 @@ pub use agent::{
 pub use audio::{AudioSource, MockAudioSource};
 pub use authz::{authorize, AuthzDeny, ProtectedOp, SessionAuthorization};
 pub use capture::{
-    CaptureBackend, DisplayId, DisplayInfo, FrameRateLimiter, MockCaptureBackend, RawFrame, Scale,
+    CaptureBackend, DisplayId, DisplayInfo, EnumeratedOutput, FrameRateLimiter, HotplugIdError,
+    HotplugIds, MockCaptureBackend, RawFrame, Scale,
 };
 pub use clipboard::{ClipboardBackend, MockClipboard};
 pub use codec::{DiffRleDecoder, DiffRleEncoder, EncodedFrame, FrameEncoder, H264Encoder};

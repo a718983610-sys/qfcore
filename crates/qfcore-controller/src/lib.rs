@@ -1242,6 +1242,23 @@ fn push_displays_changed(queue: &mut Vec<DisplaySet>, set: DisplaySet) {
     queue.push(set);
 }
 
+/// Drop selections the new snapshot does not still contain.
+///
+/// A display that disappeared is invalidated and is not put back
+/// by a later call: this only retains ids present now. When the
+/// removal empties a non-empty selection, the primary is the
+/// explicit session fallback (same rule as the agent). An already
+/// empty selection stays empty, so a notice does not invent a
+/// selection the controller never made. Geometry changes keep the
+/// id selected; the decoder baseline is dropped separately.
+fn retain_live_selection(selected: &mut HashSet<DisplayId>, new_set: &DisplaySet) {
+    let had_selection = !selected.is_empty();
+    selected.retain(|id| new_set.display(*id).is_some());
+    if selected.is_empty() && had_selection {
+        selected.insert(new_set.primary().id);
+    }
+}
+
 /// One demuxed media-channel message.
 enum MediaEvent {
     Desktop(DecodedFrame),
@@ -1317,11 +1334,15 @@ impl DesktopChannel {
         expect_not_error(kind, &mut r)?;
         let encoded = match kind {
             msg::DISPLAYS_CHANGED => {
-                let _generation = r.u64()?;
+                let generation = r.u64()?;
                 let displays = r.displays()?;
                 r.finish()?;
                 let new_set = DisplaySet::new(displays)
-                    .map_err(|e| ControllerError::decode(format!("invalid display set: {e:?}")))?;
+                    .map_err(|e| ControllerError::decode(format!("invalid display set: {e:?}")))?
+                    .with_generation(generation)
+                    .ok_or_else(|| {
+                        ControllerError::decode("display generation must be non-zero")
+                    })?;
                 // Removed/geometry/scale-changed displays lose
                 // their baseline; next frame must be keyframe.
                 let mut guard = self.displays.write().expect("display lock");
@@ -1336,6 +1357,7 @@ impl DesktopChannel {
                 }
                 *guard = new_set.clone();
                 drop(guard);
+                retain_live_selection(&mut self.selected, &new_set);
                 push_displays_changed(&mut self.displays_changed, new_set);
                 return Ok(MediaEvent::Pending);
             }
@@ -2865,5 +2887,49 @@ mod upload_window_tests {
         // Coalesced to the latest snapshot (A-20), stricter
         // than the budget capacity cap.
         assert_eq!(queue.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hotplug_selection_tests {
+    use super::*;
+    use crate::display_compat::{DisplayInfo, Scale};
+
+    fn panel(id: u32, x: i32, w: u32) -> DisplayInfo {
+        DisplayInfo {
+            id: DisplayId(id),
+            origin_x: x,
+            origin_y: 0,
+            width_px: w,
+            height_px: 1080,
+            scale: Scale::unity(),
+        }
+    }
+
+    #[test]
+    fn removed_display_is_invalidated_and_not_reselected() {
+        let removed = DisplaySet::new(vec![panel(0, 0, 1920)])
+            .unwrap()
+            .with_generation(2)
+            .unwrap();
+        assert_eq!(removed.generation(), 2);
+        // Only the secondary was selected: it is invalidated, and
+        // the session falls back to the primary explicitly.
+        let mut selected = HashSet::from([DisplayId(1)]);
+        retain_live_selection(&mut selected, &removed);
+        assert_eq!(selected, HashSet::from([DisplayId(0)]));
+        // The replugged panel has a new id. The retired id is not
+        // restored, and the new id is not auto-selected.
+        let restored = DisplaySet::new(vec![panel(0, 0, 1920), panel(2, 1920, 1280)]).unwrap();
+        retain_live_selection(&mut selected, &restored);
+        assert_eq!(selected, HashSet::from([DisplayId(0)]));
+
+        let mut both = HashSet::from([DisplayId(0), DisplayId(1)]);
+        retain_live_selection(&mut both, &removed);
+        assert_eq!(both, HashSet::from([DisplayId(0)]));
+
+        let mut none = HashSet::new();
+        retain_live_selection(&mut none, &removed);
+        assert!(none.is_empty());
     }
 }

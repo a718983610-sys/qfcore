@@ -19,4 +19,18 @@
 5. **分两栏记录。** 工具只验证一次操作员标记的 OS 快照序列，不证明实物拔插、产品运行或硬件身份；另由实验员记录设备类型、操作顺序与同一候选产品实际结果，勿记录序列号、屏幕内容或账号。若没有已获准且可用的产品真机验收入口，产品项保持 NOT_RUN。WinForms 进程坐标不是逐屏真实 DPI 的证明；混合 DPI 单列实测，不能用该工具关闭。
 6. 产品验收至少区分三阶段列表和选择状态、在副屏移除时明确失效且不误选其他屏、重新插入后重新枚举而不盲复用旧编号。按 [显示兼容设计](DISPLAY-COMPAT-v1.md) 对照；OS 判定通过但任一产品项未观察到，不得写“热插拔全绿”。
 
-合成验证（无需接触真实显示器）：`python -m unittest discover -s tools/display-hotplug -p test_validate.py`。合成回归、真机 OS 拔插、同提交产品验收三个结果独立记分。
+合成验证（无需接触真实显示器）：`python -m unittest discover -s tools/display-hotplug -p 'test_*.py'`。合成回归、真机 OS 拔插、同提交产品验收、物理拔插四个结果独立记分。合成回归和 OS 拓扑回执都不是物理热插拔证据。
+
+## 产品观察（与 OS 回执分开）
+
+OS 脚本只记录 WinForms 边界。产品观察记录编号、几何、缩放、代次和选择，不含屏幕内容、设备名或序列号。三次阶段各一份 JSON。`physical_hotplug` 只有操作员真实拔过一台非主屏时才为 true；校验器看不见接口，不能把这个标志升级成实物证明。false 时物理热插拔记 **NOT_RUN**，拓扑检查通过也不算物理通过。
+
+模拟枚举（`HotplugIds` 单测、mock 换布局）只回归“编号不复用、选择不误挂”的规则，不是物理热插拔证据。
+
+```text
+python tools/display-hotplug/product_validate.py --candidate <SHA> before.json removed.json restored.json
+```
+
+要物理栏不为 NOT_RUN 时加 `--require-physical`；没有真实拔插会以状态 2 退出。
+
+产品记录要能看出：拔掉的非主屏编号从列表和选择里消失，且没有改挂到别的屏上；选择因此变空时只明确回退到原来的主屏，并带 `fallback_to_primary: true`。接回后该编号不得再次出现，新出现的屏使用新编号，并且在操作员重新选择之前不得进入选择集。主屏编号和边界在三阶段保持不变。选择原本为空则保持为空。

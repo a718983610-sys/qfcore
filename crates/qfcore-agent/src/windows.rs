@@ -21,7 +21,9 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
-use crate::capture::{DisplayId, DisplayInfo, Scale};
+use crate::capture::{
+    continuity_key_from_utf16, DisplayId, DisplayInfo, EnumeratedOutput, HotplugIds, Scale,
+};
 
 use crate::capture::{CaptureBackend, RawFrame};
 use crate::error::{AgentError, AgentResult};
@@ -359,6 +361,9 @@ pub struct WindowsCaptureBackend {
     outputs: Vec<*mut c_void>,
     duplications: Vec<Option<*mut c_void>>,
     infos: Vec<DisplayInfo>,
+    /// Ids survive enumeration order changes. A departed output's
+    /// number is not reused when that output comes back.
+    ids: HotplugIds,
     fps: u32,
 }
 
@@ -399,6 +404,7 @@ impl WindowsCaptureBackend {
                 outputs: Vec::new(),
                 duplications: Vec::new(),
                 infos: Vec::new(),
+                ids: HotplugIds::new(),
                 fps: 30,
             };
             backend.enumerate()?;
@@ -416,6 +422,9 @@ impl WindowsCaptureBackend {
         self.infos.clear();
         let adapter_vtbl = *(self.adapter as *const *const IDXGIAdapterVtbl);
         let mut index = 0u32;
+        // Output pointers live in `self.outputs` as soon as they are
+        // kept, so a later failure still releases them from Drop.
+        let mut enumerated: Vec<EnumeratedOutput> = Vec::new();
         loop {
             let mut output: *mut c_void = null_mut();
             let hr = ((*adapter_vtbl).EnumOutputs)(self.adapter, index, &mut output);
@@ -447,8 +456,8 @@ impl WindowsCaptureBackend {
                 // capture blocker.
                 let _ = GetDpiForMonitor(desc.monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
                 let scale = Scale::new(dpi_x.max(1), 96).unwrap_or_else(|_| Scale::unity());
-                self.infos.push(DisplayInfo {
-                    id: DisplayId(self.infos.len() as u32),
+                enumerated.push(EnumeratedOutput {
+                    continuity_key: continuity_key_from_utf16(&desc.device_name),
                     origin_x: desc.desktop_coordinates.left,
                     origin_y: desc.desktop_coordinates.top,
                     width_px: (desc.desktop_coordinates.right - desc.desktop_coordinates.left)
@@ -458,15 +467,20 @@ impl WindowsCaptureBackend {
                     scale,
                 });
                 self.outputs.push(output);
-                self.duplications.push(None);
             } else {
                 com_release(output);
             }
             index += 1;
         }
-        if self.infos.is_empty() {
+        if enumerated.is_empty() {
             return Err(AgentError::Capture("no attached DXGI outputs".into()));
         }
+        let infos = self
+            .ids
+            .assign(&enumerated)
+            .map_err(|_| AgentError::Capture("display id space exhausted".into()))?;
+        self.duplications = vec![None; self.outputs.len()];
+        self.infos = infos;
         Ok(())
     }
 
@@ -623,6 +637,8 @@ impl CaptureBackend for WindowsCaptureBackend {
     fn displays(&mut self) -> AgentResult<Vec<DisplayInfo>> {
         // Re-enumerate so hot-plug / mode changes are visible; this
         // drops duplication objects, recreated lazily on capture.
+        // Ids come from HotplugIds: enumeration index is not identity,
+        // and a departed output's number is not reused on return.
         unsafe { self.enumerate()? };
         Ok(self.infos.clone())
     }
