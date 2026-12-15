@@ -1390,8 +1390,10 @@ impl ChannelReceiver {
             };
             if self.kind == ChannelKind::Control {
                 if self.validate_tags {
-                    if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
-                        return Err(self.violate("MALFORMED_FRAME", d));
+                    if let Err((code, detail)) =
+                        wire::validate_tag_payload(message.tag, &message.payload)
+                    {
+                        return Err(self.violate(code, detail));
                     }
                 }
                 return Ok(Some(message));
@@ -1408,8 +1410,10 @@ impl ChannelReceiver {
                 Ok(plain) => {
                     message.payload = plain;
                     if self.validate_tags {
-                        if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
-                            return Err(self.violate("MALFORMED_FRAME", d));
+                        if let Err((code, detail)) =
+                            wire::validate_tag_payload(message.tag, &message.payload)
+                        {
+                            return Err(self.violate(code, detail));
                         }
                     }
                     return Ok(Some(message));
@@ -2405,6 +2409,12 @@ mod tests {
             (
                 encode_message(2, 7, &wire::Writer::new(2).finish()),
                 "SEQUENCE_VIOLATION",
+            ),
+            // B3-03: QFCT version mismatch is INCOMPATIBLE_VERSION,
+            // not MALFORMED_FRAME.
+            (
+                encode_message(1, 1, b"QFCT\x02\x01"),
+                "INCOMPATIBLE_VERSION",
             ),
         ] {
             let (tx, mut recv, _events) = raw_receiver(ChannelKind::Control, 1024);

@@ -2430,7 +2430,16 @@ async fn open_session(
     device_id: &str,
     requested: &[Capability],
 ) -> Result<()> {
-    if requested.is_empty() || requested.contains(&Capability::AutomationExecute) {
+    // B3-05: empty or duplicate requested capabilities are
+    // refused here too, so a duplicate grant never reaches the
+    // SESSION_OFFER (the agent refuses it as well).
+    if requested.is_empty()
+        || requested.contains(&Capability::AutomationExecute)
+        || requested
+            .iter()
+            .enumerate()
+            .any(|(i, cap)| requested[..i].contains(cap))
+    {
         return Err(ServerError::Unauthorized);
     }
     let already_active = controller_conn
