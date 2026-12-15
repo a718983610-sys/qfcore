@@ -52,7 +52,13 @@
 //!   refused. A token that only has the right shape does not
 //!   authenticate, and with no pinned key a presented token is
 //!   refused rather than falling back to the claimed account. No
-//!   token is the development self-assert. *Whether* the account may
+//!   token is refused as well (A1-1) unless the development
+//!   self-assert triple gate holds: explicit
+//!   [`ServerConfig::allow_dev_self_assert`] opt-in (the binary
+//!   sets it only from `--test-keys`, itself gated by flag +
+//!   debug build + `QFCORE_DEV_MODE=1`), a debug build, and no
+//!   pinned account-token key. Pinning a key therefore makes a
+//!   verified token mandatory. *Whether* the account may
 //!   use a device stays [`SessionAuthorizer`] — token device bindings
 //!   are not the admission gate. Issuance stays in the account service.
 //! - **TLS material**: ALPN is the frozen production `qfcore/1`

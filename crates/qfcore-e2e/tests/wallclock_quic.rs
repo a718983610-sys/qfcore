@@ -188,6 +188,7 @@ async fn start_env() -> (Env, std::net::SocketAddr, QuicMaterial) {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     let handle = Server::start(config).expect("quic server");
     let addr = handle.local_addr();

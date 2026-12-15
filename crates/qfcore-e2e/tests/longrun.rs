@@ -65,6 +65,7 @@ fn start_server(devices: &[String], bandwidth: u64) -> ServerHandle {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     config.session_bandwidth_bytes_per_sec = bandwidth;
     Server::start_detached(config).expect("detached server")

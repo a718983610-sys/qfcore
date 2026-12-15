@@ -149,6 +149,7 @@ async fn start_env() -> Env {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
     config.heartbeat_timeout = Duration::from_secs(10);
     config.relay_mode = RelayMode::Transparent;
     let handle = Server::start_detached(config).expect("detached server");

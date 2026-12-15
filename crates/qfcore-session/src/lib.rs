@@ -964,7 +964,7 @@ impl BoundedQueue {
     /// one) into `out` under a single lock acquisition, notifying
     /// blocked senders once. Returns how many were moved.
     fn try_pop_batch(&self, max_items: usize, max_bytes: usize, out: &mut Vec<Queued>) -> usize {
-        let mut state = self.state.lock().expect("queue lock");
+        let mut state = self.state.lock_recover();
         let mut bytes = 0usize;
         let mut moved = 0usize;
         while moved < max_items {
@@ -1463,8 +1463,10 @@ impl ChannelReceiver {
             };
             if self.kind == ChannelKind::Control {
                 if self.validate_tags {
-                    if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
-                        return Err(self.violate("MALFORMED_FRAME", d));
+                    if let Err((code, detail)) =
+                        wire::validate_tag_payload(message.tag, &message.payload)
+                    {
+                        return Err(self.violate(code, detail));
                     }
                 }
                 return Ok(Some(message));
@@ -1491,8 +1493,10 @@ impl ChannelReceiver {
                 Some(Ok(plain)) => {
                     message.payload = plain;
                     if self.validate_tags {
-                        if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
-                            return Err(self.violate("MALFORMED_FRAME", d));
+                        if let Err((code, detail)) =
+                            wire::validate_tag_payload(message.tag, &message.payload)
+                        {
+                            return Err(self.violate(code, detail));
                         }
                     }
                     return Ok(Some(message));
@@ -2524,6 +2528,12 @@ mod tests {
             (
                 encode_message(2, 7, &wire::Writer::new(2).finish()),
                 "SEQUENCE_VIOLATION",
+            ),
+            // B3-03: QFCT version mismatch is INCOMPATIBLE_VERSION,
+            // not MALFORMED_FRAME.
+            (
+                encode_message(1, 1, b"QFCT\x02\x01"),
+                "INCOMPATIBLE_VERSION",
             ),
         ] {
             let (tx, mut recv, _events) = raw_receiver(ChannelKind::Control, 1024);

@@ -46,10 +46,11 @@ pub const MEMORY_PIPE_CAPACITY: usize = 16;
 // --- Connections / sessions ---
 /// Server concurrent connection permits. Over: RefuseNew.
 /// C-03 (spider audit 2026-12-13): 1,024 permits x per-session
-/// queue worst case was ~139 GiB. 128 connections (agents +
+/// queue worst case was ~139 GiB. 64 connections (agents +
 /// controllers; this is a personal remote-control server, not a
-/// public edge) x [`SERVER_CONNECTION_BUDGET_BYTES`] bounds the
-/// server's connection-driven memory near 1.1 GiB worst case.
+/// public edge) x (11.25 MiB session queues + 4 MiB QUIC) bounds
+/// the server's connection-driven memory at 976 MiB worst case
+/// ([`SERVER_CONNECTION_BUDGET_BYTES`]).
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// Concurrent connections from one source IP (C-06): one hostile
 /// or NAT-shared source may hold at most 1/8 of all permits, so a
@@ -98,6 +99,15 @@ pub const CLIPBOARD_FILE_PATH_MAX_BYTES: usize = 4 * 1024;
 pub const AUDIO_FRAME_MAX_BYTES: usize = 64 * 1024;
 /// Controller audio jitter buffer, frames. Over: DropOldest.
 pub const AUDIO_JITTER_CAPACITY_FRAMES: usize = 25;
+/// Hard ceiling on a jitter buffer's configured capacity
+/// (C2-3): a caller-supplied capacity is clamped to this, so
+/// 250 frames x 64 KiB frame ceiling = 16 MiB worst case.
+/// Over: clamp (observable via `JitterBuffer::capacity`).
+pub const AUDIO_JITTER_MAX_CAPACITY_FRAMES: usize = 250;
+/// In-memory PCM sink ceiling (C2-3): the check sink retains at
+/// most this much PCM; a write that would exceed it is refused
+/// and counted, never grown without bound. Over: RefuseNew.
+pub const AUDIO_MEMORY_SINK_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 // --- Files ---
 /// Concurrent transfers per agent. Over: RefuseNew.
@@ -150,8 +160,12 @@ pub const FILE_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Largest single queued item (envelope cap minus header, rounded
 /// up to the 1 MiB wire cap): the empty-queue allowance above.
 pub const MAX_QUEUED_ITEM_BYTES: usize = 1024 * 1024;
-/// Worst-case sender-queue bytes for one session (all 4 channels,
-/// including the empty-queue single-item allowance on input).
+/// Worst-case sender-queue bytes for one session (all 4 channels):
+/// control 256 KiB + input's empty-queue single-item allowance
+/// 1 MiB (which replaces, not adds to, the 256 KiB input cap;
+/// control payloads are <= 64 KiB and the desktop/file caps
+/// already exceed one maximum item) + desktop 8 MiB + file
+/// 2 MiB = 11.25 MiB.
 pub const SESSION_QUEUE_BUDGET_BYTES: usize = CONTROL_QUEUE_MAX_BYTES
     + MAX_QUEUED_ITEM_BYTES
     + DESKTOP_QUEUE_MAX_BYTES
@@ -199,11 +213,13 @@ pub const CONTROLLER_PENDING_FRAME_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const CONTROLLER_MEDIA_BUDGET_BYTES: usize =
     DECODER_BASELINE_BUDGET_BYTES + REASSEMBLER_BUDGET_BYTES + CONTROLLER_PENDING_FRAME_MAX_BYTES;
 
-/// Worst-case queued-media bytes for one session: the desktop queue
-/// plus one frame being reassembled. Compile-time so the budget
-/// table and code agree by construction.
-pub const SESSION_MEDIA_BUDGET_BYTES: usize =
-    DESKTOP_QUEUE_CAPACITY * DESKTOP_CHUNK_DATA_MAX_BYTES + MAX_DESKTOP_ENCODED_BYTES;
+/// Worst-case queued-media bytes for one session: the desktop
+/// sender queue's byte cap (8 MiB, the binding limit — not the
+/// 8-item count times the 512 KiB chunk ceiling, which understated
+/// it at 4 MiB) plus one maximum encoded frame being reassembled
+/// (72 MiB) = 80 MiB. Compile-time so the budget table and code
+/// agree by construction.
+pub const SESSION_MEDIA_BUDGET_BYTES: usize = DESKTOP_QUEUE_MAX_BYTES + MAX_DESKTOP_ENCODED_BYTES;
 
 /// Observable budget-pressure counters. One instance per process
 /// component; all increments are relaxed atomics (metrics only).
@@ -249,8 +265,20 @@ mod tests {
         const { assert!(DESKTOP_CHUNK_DATA_MAX_BYTES < MAX_DESKTOP_ENCODED_BYTES) };
         assert_eq!(
             SESSION_MEDIA_BUDGET_BYTES,
-            DESKTOP_QUEUE_CAPACITY * DESKTOP_CHUNK_DATA_MAX_BYTES + MAX_DESKTOP_ENCODED_BYTES
+            DESKTOP_QUEUE_MAX_BYTES + MAX_DESKTOP_ENCODED_BYTES
         );
+        assert_eq!(SESSION_MEDIA_BUDGET_BYTES, 80 * 1024 * 1024);
+        assert_eq!(SESSION_QUEUE_BUDGET_BYTES, 11 * 1024 * 1024 + 256 * 1024);
+        assert_eq!(SERVER_CONNECTION_BUDGET_BYTES, 976 * 1024 * 1024);
+        // C2-3: audio retention ceilings are finite and the jitter
+        // clamp admits the default capacity.
+        const { assert!(AUDIO_JITTER_MAX_CAPACITY_FRAMES >= AUDIO_JITTER_CAPACITY_FRAMES) };
+        const {
+            assert!(
+                AUDIO_JITTER_MAX_CAPACITY_FRAMES * AUDIO_FRAME_MAX_BYTES
+                    <= AUDIO_MEMORY_SINK_MAX_BYTES
+            )
+        };
         // C-03: server worst case fits the documented <1 GiB bound
         // (was ~139 GiB: 1,024 conns x 64-item x 1 MiB queues).
         const { assert!(SERVER_CONNECTION_BUDGET_BYTES <= 1024 * 1024 * 1024) };

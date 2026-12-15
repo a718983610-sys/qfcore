@@ -18,6 +18,13 @@ use qfcore_session::wire::AudioFrame;
 
 /// Default capacity: 25 frames = 500 ms of audio.
 pub const JITTER_CAPACITY_FRAMES: usize = qfcore_protocol::budget::AUDIO_JITTER_CAPACITY_FRAMES;
+/// Hard ceiling on a configured jitter capacity (C2-3): larger
+/// requests are clamped, never honoured, so a hostile or buggy
+/// caller cannot size this buffer without bound.
+pub const JITTER_MAX_CAPACITY_FRAMES: usize =
+    qfcore_protocol::budget::AUDIO_JITTER_MAX_CAPACITY_FRAMES;
+/// Hard ceiling on PCM retained by [`MemorySink`] (C2-3).
+pub const MEMORY_SINK_MAX_BYTES: usize = qfcore_protocol::budget::AUDIO_MEMORY_SINK_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushOutcome {
@@ -47,7 +54,10 @@ pub struct JitterBuffer {
 impl JitterBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
+            // C2-3: clamp into [1, JITTER_MAX_CAPACITY_FRAMES];
+            // the effective capacity is observable via
+            // `capacity()` so a clamped request is not silent.
+            capacity: capacity.clamp(1, JITTER_MAX_CAPACITY_FRAMES),
             frames: BTreeMap::new(),
             next_seq: None,
             stats: JitterStats::default(),
@@ -56,6 +66,11 @@ impl JitterBuffer {
 
     pub fn stats(&self) -> JitterStats {
         self.stats
+    }
+
+    /// Effective capacity after the C2-3 clamp.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub fn len(&self) -> usize {
@@ -126,7 +141,8 @@ impl JitterBuffer {
         let (&oldest, _) = self.frames.iter().next()?;
         if let Some(next) = self.next_seq {
             if oldest > next {
-                self.stats.gap_frames_skipped += oldest - next;
+                self.stats.gap_frames_skipped =
+                    self.stats.gap_frames_skipped.saturating_add(oldest - next);
             }
         }
         self.next_seq = Some(oldest);
@@ -161,15 +177,29 @@ pub trait PcmSink {
 }
 
 /// In-memory sink used to check the playback clock. Not a speaker.
+/// Retention is capped at [`MEMORY_SINK_MAX_BYTES`] (C2-3): a
+/// write that would exceed the cap is refused whole (never
+/// partially stored, never grown past the cap) and counted in
+/// `refused_bytes`, so long playback cannot grow this without
+/// bound.
 #[derive(Debug, Default, Clone)]
 pub struct MemorySink {
     pub pcm: Vec<u8>,
     pub underruns: u64,
     pub underrun_bytes: u64,
+    pub refused_bytes: u64,
 }
 
 impl PcmSink for MemorySink {
     fn write_pcm(&mut self, pcm: &[u8]) -> Result<(), PlaybackError> {
+        if self.pcm.len().saturating_add(pcm.len()) > MEMORY_SINK_MAX_BYTES {
+            self.refused_bytes = self.refused_bytes.saturating_add(pcm.len() as u64);
+            return Err(PlaybackError(format!(
+                "memory sink cap {MEMORY_SINK_MAX_BYTES} bytes would be exceeded                  ({} retained + {} offered); write refused",
+                self.pcm.len(),
+                pcm.len()
+            )));
+        }
         self.pcm.extend_from_slice(pcm);
         Ok(())
     }
@@ -291,6 +321,45 @@ mod tests {
     }
 
     #[test]
+    fn jitter_capacity_is_clamped_and_counters_saturate_c2_3() {
+        assert_eq!(JitterBuffer::new(0).capacity(), 1);
+        assert_eq!(JitterBuffer::new(4).capacity(), 4);
+        assert_eq!(
+            JitterBuffer::new(usize::MAX).capacity(),
+            JITTER_MAX_CAPACITY_FRAMES
+        );
+        // Gap counter saturates instead of wrapping/panicking:
+        // play seq 0, then jump to u64::MAX.
+        let mut jb = JitterBuffer::new(4);
+        jb.push(frame(0));
+        assert_eq!(jb.pop().unwrap().seq, 0);
+        let mut last = frame(0);
+        last.seq = u64::MAX; // frame() would overflow timestamp_ms
+        jb.push(last);
+        assert_eq!(jb.pop_skip_gap().unwrap().seq, u64::MAX);
+        assert_eq!(jb.stats().gap_frames_skipped, u64::MAX - 1);
+        // Late frames after MAX saturate next_seq, counted not wrapped.
+        assert_eq!(jb.push(frame(0)), PushOutcome::DuplicateOrLate);
+    }
+
+    #[test]
+    fn memory_sink_refuses_past_cap_c2_3() {
+        let mut sink = MemorySink::default();
+        // One write larger than the whole cap is refused whole.
+        let oversize = vec![0u8; MEMORY_SINK_MAX_BYTES + 1];
+        assert!(sink.write_pcm(&oversize).is_err());
+        assert!(sink.pcm.is_empty());
+        assert_eq!(sink.refused_bytes, (MEMORY_SINK_MAX_BYTES + 1) as u64);
+        // Fill exactly to the cap, then one more byte is refused
+        // and the retained PCM is untouched.
+        sink.write_pcm(&vec![7u8; MEMORY_SINK_MAX_BYTES]).unwrap();
+        assert_eq!(sink.pcm.len(), MEMORY_SINK_MAX_BYTES);
+        assert!(sink.write_pcm(&[1]).is_err());
+        assert_eq!(sink.pcm.len(), MEMORY_SINK_MAX_BYTES);
+        assert_eq!(sink.refused_bytes, (MEMORY_SINK_MAX_BYTES + 2) as u64);
+    }
+
+    #[test]
     fn playback_writes_received_pcm_and_counts_underrun() {
         fn full(seq: u64) -> AudioFrame {
             let config = AudioConfig {
@@ -342,8 +411,8 @@ pub struct NullSink {
 }
 impl AudioSink for NullSink {
     fn write_frame(&mut self, frame: &AudioFrame) -> Result<(), String> {
-        self.written += 1;
-        self.bytes += frame.pcm.len() as u64;
+        self.written = self.written.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(frame.pcm.len() as u64);
         Ok(())
     }
     fn frames_written(&self) -> u64 {
@@ -434,7 +503,7 @@ impl AudioSink for WavFileSink {
             .data_bytes
             .checked_add(frame.pcm.len() as u32)
             .ok_or("wav sink: data exceeds WAV size limit")?;
-        self.written += 1;
+        self.written = self.written.saturating_add(1);
         Ok(())
     }
     fn frames_written(&self) -> u64 {
@@ -483,17 +552,17 @@ impl<S: AudioSink> AudioPlayer<S> {
     /// Play every currently playable frame (gap-skipping).
     /// Returns frames actually written to the sink.
     pub fn pump(&mut self) -> Result<usize, String> {
-        let mut played = 0;
+        let mut played: usize = 0;
         while let Some(mut frame) = self.buffer.pop_skip_gap() {
             if self.muted {
-                self.muted_frames += 1;
+                self.muted_frames = self.muted_frames.saturating_add(1);
                 continue;
             }
             if self.volume_percent != 100 {
                 scale_s16le(&mut frame.pcm, self.volume_percent);
             }
             self.sink.write_frame(&frame)?;
-            played += 1;
+            played = played.saturating_add(1);
         }
         Ok(played)
     }

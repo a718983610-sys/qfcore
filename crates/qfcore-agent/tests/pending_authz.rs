@@ -564,3 +564,58 @@ async fn displays_changed_not_leaked_before_authorization() {
         .expect("handshake completes");
     pump.abort();
 }
+
+impl Peer {
+    /// Offer with an explicit granted set; returns the
+    /// OFFER_RESPONSE (accepted, detail), skipping heartbeats.
+    async fn offer_caps(&mut self, session_id: [u8; 16], caps: &[Capability]) -> (bool, String) {
+        let mut w = Writer::new(msg::SESSION_OFFER);
+        w.fixed(&session_id);
+        w.str("alice");
+        w.u64(1);
+        w.capabilities(caps);
+        w.bool(false);
+        w.u64(30_000);
+        self.control_send
+            .send_qfct(w.finish())
+            .await
+            .expect("offer");
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), self.control_recv.recv())
+                .await
+                .expect("control recv timeout")
+                .expect("control recv")
+                .expect("control open");
+            let (kind, mut reader) = Reader::new(&message.payload).expect("qfct");
+            if kind == msg::HEARTBEAT {
+                continue;
+            }
+            assert_eq!(kind, msg::OFFER_RESPONSE);
+            let _ = reader.fixed::<16>().expect("session id");
+            let accepted = reader.bool().expect("accepted");
+            let _ = reader.displays().expect("displays");
+            let detail = reader.str().expect("detail");
+            return (accepted, detail);
+        }
+    }
+}
+
+#[tokio::test]
+async fn offer_with_empty_or_duplicate_granted_is_refused() {
+    // B3-05: empty granted set and duplicate capabilities are
+    // refused; the agent stays available for a well-formed offer.
+    let mut peer = start_agent("offer-caps").await;
+    let (accepted, detail) = peer.offer_caps([51u8; 16], &[]).await;
+    assert!(!accepted, "empty granted must be refused");
+    assert!(detail.contains("empty"), "{detail}");
+    let (accepted, detail) = peer
+        .offer_caps(
+            [52u8; 16],
+            &[Capability::ViewDesktop, Capability::ViewDesktop],
+        )
+        .await;
+    assert!(!accepted, "duplicate granted must be refused");
+    assert!(detail.contains("duplicate"), "{detail}");
+    // A well-formed offer afterwards is still accepted.
+    peer.offer([53u8; 16]).await;
+}

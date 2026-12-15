@@ -26,11 +26,11 @@ this table together (consistency tests pin the values).
 | Media | Raw desktop frame | 64 MiB | Refuse frame, request keyframe |
 | Media | Encoded desktop frame | 72 MiB | Drop frame, request keyframe |
 | Media | Desktop chunk payload | 512 KiB | Reject chunk |
-| Media | Session media worst case | queue×chunk + encoded (≈76 MiB) | as above |
+| Media | Session media worst case | desktop queue byte cap 8 MiB + one encoded frame 72 MiB = 80 MiB | as above |
 | Clipboard | Text, each direction | 256 KiB | Refuse (FRAME_TOO_LARGE) |
 | Clipboard | PNG image, each direction | 768 KiB | Refuse (FRAME_TOO_LARGE) |
 | Clipboard | File list encoded / entries / path | 256 KiB / 256 / 4 KiB | Refuse (FRAME_TOO_LARGE) |
-| Audio | One frame / jitter buffer | 64 KiB / 25 frames | Drop oldest |
+| Audio | One frame / jitter buffer | 64 KiB / 25 frames default, capacity clamped to 250 frames max (C2-3) | Drop oldest / clamp |
 | Files | Concurrent transfers / agent | 64 | Refuse new transfer |
 | Files | Transfer-id tombstones | 1,024 | Drop oldest tombstone |
 | Files | Upload window | 32 chunks | Throttle |
@@ -44,6 +44,9 @@ this table together (consistency tests pin the values).
 | Files | Aggregate in-flight declared transfer bytes (C-10) | 64 GiB across all concurrent transfers | Refuse new transfer |
 | Bandwidth | Global relay aggregate (C-13) | 100 MB/s default across all sessions (0 = operator opt-out) | Throttle |
 | Bandwidth | QoS accounting (C-13) | payload + 16 B wire overhead per message | Throttle |
+| Media | H.264 encoder stdout buffer (C1-2) | 72 MiB hard cap (= encoded frame ceiling) | Fail encode, kill ffmpeg |
+| Media | H.264 bitrate retune (C1-5) | ±10% deadband + 2 s minimum restart interval | Hold newest target as pending until due |
+| Audio | MemorySink retained PCM (C2-3) | 16 MiB | Refuse write whole, counted |
 
 Message-size ceilings (1 MiB envelope, 64 KiB control payload) live
 in `qfcore_protocol::contract`/`frame` and bound every queue item
@@ -89,8 +92,20 @@ capped above; revoked device/account sets grow only by
 operator action and are never evicted (eviction would silently
 un-revoke) — that growth is intentional and operator-bounded.
 Device records are capped and never evicted (key binding).
-Soak evidence (C-15): `qfcore-e2e/tests/soak.rs` session cycles
-+ abandoned-connection cycles assert baseline return
-(sessions, devices, per-IP charge); unit floods cover
-displays-changed (10k) and per-IP guard churn (10k). No
-multi-hour wall-clock soak exists yet; that remains open.
+Soak evidence (C-15), as of 2026-12-15 (detail and exact
+commands in `docs/SOAK-AUDIT.md`): `soak.rs` session +
+abandoned-connection cycles assert baseline return (sessions,
+devices, per-IP charge); unit floods cover displays-changed
+(10k) and per-IP guard churn (10k). `soak2.rs` adds mixed
+open/abandon/recover cycles, an abandon flood, and concurrent
+vanish/recover — in both terminating and transparent relay
+modes — at CI scale (12 cycles / 300 abandoned / 4 devices x
+2 rounds) and at amplified scale (48 / 1200 / 16 x 8, 10
+passed, ~200 s test body; iteration amplification, not
+wall-clock). Wall-clock: `wallclock.rs` ran 30 minutes
+(1800 s, 305 churn rounds, fd 10->10, RSS 14928->18252 KiB,
+baseline assertions green) and `wallclock_quic.rs` ran
+30 minutes over real QUIC. Still open, not claimed: a
+multi-hour (>30 min) wall-clock soak remains an operator run
+(`QFCORE_WALLCLOCK_SECS` amplification, e.g. 14400 = 4 h);
+the 30-minute runs do not substitute for it.

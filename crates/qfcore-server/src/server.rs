@@ -239,6 +239,15 @@ pub struct ServerConfig {
     /// Device admission stays on `authorizer`; pinning a key does
     /// not grant any device.
     pub account_token_authority: Arc<SignedTokenAccountAuthority>,
+    /// Explicit development opt-in for tokenless self-reported
+    /// account ids on `AUTH_REQ` (A1-1). Default `false`: no
+    /// token is refused. Even when `true`, self-assert is only
+    /// honoured in a debug build with no pinned account-token
+    /// key (see `dev_self_assert_allowed`); the binary sets this
+    /// only from `--test-keys`, which itself requires the
+    /// dev-mode triple gate (flag + debug build +
+    /// `QFCORE_DEV_MODE=1`, `qfcore_protocol::dev_mode`).
+    pub allow_dev_self_assert: bool,
 }
 
 impl ServerConfig {
@@ -270,6 +279,7 @@ impl ServerConfig {
             verbose_logs: false,
             relay_mode: RelayMode::TerminatingDevCandidate,
             account_token_authority: Arc::new(SignedTokenAccountAuthority::new()),
+            allow_dev_self_assert: false,
         }
     }
 }
@@ -522,6 +532,7 @@ struct Shared {
     lease_renewal_enabled: bool,
     verbose_logs: bool,
     account_token_authority: Arc<SignedTokenAccountAuthority>,
+    allow_dev_self_assert: bool,
     /// Bounds concurrent connection-handler tasks (P1-11): each
     /// accepted connection spawns a task, so an unbounded accept
     /// loop is a task/memory exhaustion vector.
@@ -551,6 +562,30 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = qfcore_protocol::budget::MAX_CONCU
 /// Max registered devices held (P1-11); re-registration of a
 /// known device id is always allowed.
 pub const MAX_REGISTERED_DEVICES: usize = qfcore_protocol::budget::MAX_REGISTERED_DEVICES;
+
+/// A1-1 triple gate for tokenless self-reported accounts: the
+/// operator/test explicitly opted in, this is a debug build,
+/// and no account-token key is pinned. Pinning a key (or a
+/// release build, or no opt-in) makes a presented, verified
+/// account token mandatory — omitting it can never downgrade
+/// to trusting the claimed account id.
+fn dev_self_assert_allowed(opt_in: bool, debug_build: bool, has_pinned_keys: bool) -> bool {
+    opt_in && debug_build && !has_pinned_keys
+}
+
+/// Verdict of one agent lease-renewal request (A1-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseRenewal {
+    Renewed(Duration),
+    /// Refuse with an error only; the session is untouched.
+    /// Stale generation, another device's session, a parked
+    /// (TransportLost) session, or an unknown id must never
+    /// tear down a live/recoverable session.
+    Refused,
+    /// Refuse and tear down: this device's own current
+    /// generation, still Active, but revoked or lease-expired.
+    RefusedTeardown,
+}
 
 impl Shared {
     fn log(&self, event: &str, detail: &str) {
@@ -693,21 +728,64 @@ impl Shared {
     /// Atomically claim relay start (A-01): only if the session
     /// is still Active and neither device nor account was
     /// revoked while the offer/channel setup was awaiting.
+    /// A2-5: the lease must also still be live and the
+    /// authorizer must still cover every granted capability —
+    /// offer/channel setup can await long enough for the lease
+    /// to expire or authorization to be narrowed/withdrawn
+    /// (including a signed-token authorizer expiring), and the
+    /// relay must not start on that stale verdict.
     fn claim_relay(&self, session_id: [u8; 16]) -> bool {
         let mut inner = self.inner.lock_recover();
-        let revoked = inner.sessions.get(&session_id).is_some_and(|s| {
-            inner.device_revoked(&s.device_id) || inner.revoked_accounts.contains(&s.account_id)
-        });
-        if revoked {
+        let Some(session) = inner.sessions.get(&session_id) else {
+            return false;
+        };
+        if session.phase != SessionPhase::Active
+            || Instant::now() >= session.lease_deadline
+            || inner.device_revoked(&session.device_id)
+            || inner.revoked_accounts.contains(&session.account_id)
+        {
             return false;
         }
-        match inner.sessions.get_mut(&session_id) {
-            Some(session) if session.phase == SessionPhase::Active => {
-                session.relay_started = true;
-                true
-            }
-            _ => false,
+        let covered = self
+            .authorizer
+            .authorize(&session.account_id, &session.device_id)
+            .is_some_and(|ceiling| session.granted.iter().all(|c| ceiling.contains(c)));
+        if !covered {
+            return false;
         }
+        let session = inner.sessions.get_mut(&session_id).expect("checked above");
+        session.relay_started = true;
+        true
+    }
+
+    /// Decide one `LEASE_RENEW_REQ` (A1-4). Renewal extends the
+    /// lease only for this device's current generation, Active
+    /// and unexpired. Teardown is reserved for that same
+    /// session when it is revoked or its lease already expired;
+    /// every other mismatch (stale generation, another device,
+    /// parked/closing phase, unknown id) is an error reply
+    /// only — a stray renewal must not kill a recoverable
+    /// session it does not own.
+    fn renew_lease(&self, device_id: &str, session_id: [u8; 16], generation: u64) -> LeaseRenewal {
+        let mut inner = self.inner.lock_recover();
+        let Some(session) = inner.sessions.get(&session_id) else {
+            return LeaseRenewal::Refused;
+        };
+        if session.device_id != device_id
+            || session.generation != generation
+            || session.phase != SessionPhase::Active
+        {
+            return LeaseRenewal::Refused;
+        }
+        if inner.device_revoked(device_id)
+            || inner.revoked_accounts.contains(&session.account_id)
+            || Instant::now() >= session.lease_deadline
+        {
+            return LeaseRenewal::RefusedTeardown;
+        }
+        let session = inner.sessions.get_mut(&session_id).expect("checked above");
+        session.lease_deadline = Instant::now() + self.lease_duration;
+        LeaseRenewal::Renewed(self.lease_duration)
     }
 
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
@@ -1427,6 +1505,7 @@ impl Server {
             lease_renewal_enabled: config.lease_renewal_enabled,
             verbose_logs: config.verbose_logs,
             account_token_authority: Arc::clone(&config.account_token_authority),
+            allow_dev_self_assert: config.allow_dev_self_assert,
             conn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             ip_connections: Arc::new(Mutex::new(HashMap::new())),
             rate_limits: Mutex::new(RateLimitStore::new()),
@@ -1773,34 +1852,8 @@ async fn handle_agent(
                     // the agent-side deadline is what stops it.
                     continue;
                 }
-                let renewed = {
-                    let mut inner = shared.inner.lock_recover();
-                    let account_revoked = inner
-                        .sessions
-                        .get(&session_id)
-                        .is_some_and(|s| inner.revoked_accounts.contains(&s.account_id));
-                    if inner.device_revoked(&device_id) || account_revoked {
-                        None
-                    } else if let Some(session) = inner.sessions.get_mut(&session_id) {
-                        if session.device_id == device_id
-                            && session.generation == generation
-                            && session.phase == SessionPhase::Active
-                            // An expired lease is never renewed
-                            // back to life (A-06); the agent's
-                            // own deadline stops it too.
-                            && Instant::now() < session.lease_deadline
-                        {
-                            session.lease_deadline = Instant::now() + shared.lease_duration;
-                            Some(shared.lease_duration)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                match renewed {
-                    Some(lease) => {
+                match shared.renew_lease(&device_id, session_id, generation) {
+                    LeaseRenewal::Renewed(lease) => {
                         let mut w = Writer::new(msg::LEASE_RENEW_OK);
                         w.fixed(&session_id);
                         w.u64(generation);
@@ -1810,17 +1863,22 @@ async fn handle_agent(
                             break;
                         }
                     }
-                    None => {
-                        // Unknown / revoked / mismatched lease:
-                        // refuse and tear the session down; the
-                        // agent also stops at its own deadline.
+                    verdict @ (LeaseRenewal::Refused | LeaseRenewal::RefusedTeardown) => {
+                        // A1-4: always answer the refusal, but
+                        // tear down only this device's own
+                        // current-generation Active session that
+                        // is revoked/expired. A stale, parked or
+                        // foreign renewal gets the error alone —
+                        // it must not kill a recoverable session.
                         send_error(
                             &conn.control_send,
                             Some((session_id, Some(generation))),
                             &ServerError::Revoked,
                         )
                         .await;
-                        shared.teardown_session(session_id, "lease_renewal_refused");
+                        if verdict == LeaseRenewal::RefusedTeardown {
+                            shared.teardown_session(session_id, "lease_renewal_refused");
+                        }
                     }
                 }
             }
@@ -2171,9 +2229,12 @@ async fn handle_controller(
     // A presented account token is verified here (signature, kid,
     // window, revocation). The account is the one inside the token;
     // a self-reported account_id that disagrees is refused, and a
-    // token that only has the right shape is refused. No token keeps
-    // the development self-assert (`--test-keys`). Device admission
-    // is unchanged: `open_session` still asks `authorizer`, and token
+    // token that only has the right shape is refused. No token is
+    // refused too (A1-1), except the development self-assert
+    // behind its triple gate (`dev_self_assert_allowed`: explicit
+    // opt-in + debug build + no pinned key; the binary's opt-in
+    // comes only from `--test-keys`). Device admission is
+    // unchanged: `open_session` still asks `authorizer`, and token
     // device bindings are not consulted.
     let account_id = if let Some(token) = auth_req.account_token.as_deref() {
         let Some(identity) = shared
@@ -2196,8 +2257,19 @@ async fn handle_controller(
             return Err(err);
         }
         identity.account_id
-    } else {
+    } else if dev_self_assert_allowed(
+        shared.allow_dev_self_assert,
+        cfg!(debug_assertions),
+        shared.account_token_authority.has_pinned_keys(),
+    ) {
         auth_req.account_id
+    } else {
+        let err = ServerError::Protocol {
+            code: "AUTH_REQUIRED",
+            detail: "account token required".into(),
+        };
+        send_auth_refusal(&conn, &err).await;
+        return Err(err);
     };
     if let Some(blob) = auth_req.credential.as_deref() {
         // A presented credential must verify (issuer signature,
@@ -2359,7 +2431,16 @@ async fn open_session(
     device_id: &str,
     requested: &[Capability],
 ) -> Result<()> {
-    if requested.is_empty() || requested.contains(&Capability::AutomationExecute) {
+    // B3-05: empty or duplicate requested capabilities are
+    // refused here too, so a duplicate grant never reaches the
+    // SESSION_OFFER (the agent refuses it as well).
+    if requested.is_empty()
+        || requested.contains(&Capability::AutomationExecute)
+        || requested
+            .iter()
+            .enumerate()
+            .any(|(i, cap)| requested[..i].contains(cap))
+    {
         return Err(ServerError::Unauthorized);
     }
     let already_active = controller_conn
@@ -2730,6 +2811,40 @@ async fn recover_session(
         if session.consumed_token == Some(token) {
             let same_conn = Arc::ptr_eq(&session.controller_conn, controller_conn);
             if session.phase == SessionPhase::Active && same_conn {
+                // A2-4: idempotent replay is not a free pass.
+                // Phase is checked above; revocation, lease and
+                // authorizer coverage are re-checked here, in
+                // the fresh-recovery order, before any cached
+                // RECOVER_OK is replayed. A session revoked,
+                // expired or de-authorized since the recovery
+                // completed must not be handed its credential
+                // and rotated token again.
+                if inner.revoked_accounts.contains(account_id)
+                    || inner.device_revoked(&session.device_id)
+                {
+                    drop(inner);
+                    shared.teardown_session(session_id, "revoked_before_recovery_replay");
+                    return Err(ServerError::Revoked);
+                }
+                if Instant::now() >= session.lease_deadline {
+                    drop(inner);
+                    shared.teardown_session(session_id, "recovery_replay_lease_expired");
+                    return Err(ServerError::Protocol {
+                        code: "LEASE_EXPIRED",
+                        detail: "session lease expired during recovery".into(),
+                    });
+                }
+                let covered = shared
+                    .authorizer
+                    .authorize(account_id, &session.device_id)
+                    .is_some_and(|ceiling| session.granted.iter().all(|c| ceiling.contains(c)));
+                if !covered {
+                    drop(inner);
+                    shared.teardown_session(session_id, "authorization_narrowed");
+                    return Err(ServerError::RecoveryDenied(
+                        "authorization no longer covers session".into(),
+                    ));
+                }
                 if let Some(receipt) = session.recovery_receipt.clone() {
                     // Lost-ack resend: the generation already
                     // advanced exactly once. Replay that RECOVER_OK.
@@ -3380,6 +3495,7 @@ mod tests {
             SigningKey::from_bytes(&[7u8; 32]),
             Arc::new(authorizer),
         );
+        config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
         config.session_bandwidth_bytes_per_sec = bandwidth;
         Server::start_detached(config).expect("detached server")
     }
@@ -4109,6 +4225,7 @@ mod tests {
             SigningKey::from_bytes(&[7u8; 32]),
             Arc::new(authorizer),
         );
+        config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
         config.state_path = Some(path.clone());
         let handle = Server::start_detached(config).expect("detached server");
         handle.revoke_device("dev-gone");
@@ -4278,6 +4395,280 @@ mod tests {
         handle.shutdown();
     }
 
+    #[test]
+    fn dev_self_assert_triple_gate() {
+        // A1-1: opt-in + debug + unpinned is the only tokenless path.
+        assert!(dev_self_assert_allowed(true, true, false));
+        assert!(!dev_self_assert_allowed(false, true, false), "no opt-in");
+        assert!(
+            !dev_self_assert_allowed(true, false, false),
+            "release build"
+        );
+        assert!(!dev_self_assert_allowed(true, true, true), "key pinned");
+        assert!(!dev_self_assert_allowed(false, false, true));
+    }
+
+    #[tokio::test]
+    async fn lease_renewal_refusal_tears_down_only_own_active_revoked_or_expired() {
+        // A1-4: stale/parked/foreign/unknown renewals are error
+        // only; own current-generation Active + revoked/expired
+        // is the sole teardown verdict.
+        let handle = test_handle(0);
+        let (session_id, ..) = insert_session(&handle, true);
+        let phase = |handle: &ServerHandle| {
+            handle.shared.inner.lock_recover().sessions[&session_id].phase
+        };
+        // Unknown id, foreign device, stale generation: refused,
+        // session untouched.
+        assert_eq!(
+            handle.shared.renew_lease("dev-1", [1u8; 16], 1),
+            LeaseRenewal::Refused
+        );
+        assert_eq!(
+            handle.shared.renew_lease("dev-2", session_id, 1),
+            LeaseRenewal::Refused
+        );
+        assert_eq!(
+            handle.shared.renew_lease("dev-1", session_id, 99),
+            LeaseRenewal::Refused
+        );
+        assert_eq!(phase(&handle), SessionPhase::Active);
+        // Valid renewal extends.
+        assert!(matches!(
+            handle.shared.renew_lease("dev-1", session_id, 1),
+            LeaseRenewal::Renewed(_)
+        ));
+        // Parked (recoverable): even revoked, error only — the
+        // parked session must survive for recovery handling.
+        {
+            let mut inner = handle.shared.inner.lock_recover();
+            inner.sessions.get_mut(&session_id).expect("session").phase =
+                SessionPhase::TransportLost;
+            inner.revoked_accounts.insert("alice".into());
+        }
+        assert_eq!(
+            handle.shared.renew_lease("dev-1", session_id, 1),
+            LeaseRenewal::Refused,
+            "parked session is never torn down by a renewal"
+        );
+        assert_eq!(phase(&handle), SessionPhase::TransportLost);
+        // Back to Active + revoked: teardown verdict.
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get_mut(&session_id)
+            .expect("session")
+            .phase = SessionPhase::Active;
+        assert_eq!(
+            handle.shared.renew_lease("dev-1", session_id, 1),
+            LeaseRenewal::RefusedTeardown
+        );
+        // Expired lease, revocation cleared: also teardown, and
+        // never renewed back to life.
+        {
+            let mut inner = handle.shared.inner.lock_recover();
+            inner.revoked_accounts.remove("alice");
+            inner
+                .sessions
+                .get_mut(&session_id)
+                .expect("session")
+                .lease_deadline = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            handle.shared.renew_lease("dev-1", session_id, 1),
+            LeaseRenewal::RefusedTeardown
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn claim_relay_rechecks_lease_expiry_and_authorizer() {
+        // A2-5: relay start re-validates lease + authorizer
+        // coverage, not just phase/revocation.
+        let handle = test_handle(0);
+        let (session_id, ..) = insert_session(&handle, false);
+        // Granted exceeds the alice/dev-1 ceiling (ViewDesktop).
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get_mut(&session_id)
+            .expect("session")
+            .granted = vec![Capability::ViewDesktop, Capability::InputKeyboard];
+        assert!(
+            !handle.shared.claim_relay(session_id),
+            "authorizer narrowed"
+        );
+        assert!(
+            !handle.shared.inner.lock_recover().sessions[&session_id].relay_started
+        );
+        // Coverage restored but lease expired during setup.
+        {
+            let mut inner = handle.shared.inner.lock_recover();
+            let session = inner.sessions.get_mut(&session_id).expect("session");
+            session.granted = vec![Capability::ViewDesktop];
+            session.lease_deadline = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(!handle.shared.claim_relay(session_id), "lease expired");
+        // Live lease + coverage: claim succeeds exactly here.
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get_mut(&session_id)
+            .expect("session")
+            .lease_deadline = Instant::now() + Duration::from_secs(30);
+        assert!(handle.shared.claim_relay(session_id));
+        handle.shutdown();
+    }
+
+    /// Arm `session_id` as just-recovered: consumed token [3;16],
+    /// rotated [5;16], receipt stored, generation 2.
+    fn arm_replay(handle: &ServerHandle, session_id: [u8; 16]) {
+        use qfcore_protocol::display_compat::{DisplayId, Scale};
+        let now = now_unix_ms();
+        let credential = IssuedAuthorization::issue(
+            AuthorizationPayloadV1 {
+                issuer: "qfcore-coordinator".into(),
+                kid: "coordinator-key-1".into(),
+                account_id: "alice".into(),
+                device_id: "dev-1".into(),
+                session_id,
+                generation: 2,
+                capabilities: vec![Capability::ViewDesktop],
+                issued_at_ms: now,
+                not_before_ms: now,
+                expires_at_ms: now + CONNECT_CREDENTIAL_MAX_MS,
+                credential_id: [9u8; 16],
+                has_unknown_security_field: false,
+            },
+            &SigningKey::from_bytes(&[7u8; 32]),
+        )
+        .expect("credential");
+        let mut inner = handle.shared.inner.lock_recover();
+        let session = inner.sessions.get_mut(&session_id).expect("session");
+        session.generation = 2;
+        session.recovery_token = [5u8; 16];
+        session.consumed_token = Some([3u8; 16]);
+        session.recovery_receipt = Some(RecoveryReceipt {
+            credential,
+            device_public_key: vec![4u8; 65],
+            displays: vec![DisplayInfo {
+                id: DisplayId(1),
+                origin_x: 0,
+                origin_y: 0,
+                width_px: 640,
+                height_px: 480,
+                scale: Scale::unity(),
+            }],
+        });
+    }
+
+    #[tokio::test]
+    async fn recovery_replay_rechecks_revocation_lease_and_authorizer() {
+        // A2-4: a cached RECOVER_OK is replayed only while the
+        // session is still Active, unrevoked, lease-live and
+        // authorizer-covered. Each failure refuses (no frame)
+        // and tears the session down.
+        // Revoked account.
+        let handle = test_handle(0);
+        let (session_id, _a, controller_conn, _ap, controller_peer, ..) =
+            insert_session(&handle, true);
+        arm_replay(&handle, session_id);
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .revoked_accounts
+            .insert("alice".into());
+        let mut control = controller_peer
+            .take_receiver(ChannelKind::Control)
+            .expect("control");
+        let err = recover_session(
+            &handle.shared,
+            &controller_conn,
+            "alice",
+            session_id,
+            [3u8; 16],
+        )
+        .await
+        .expect_err("revoked replay");
+        assert_eq!(err.code(), "REVOKED");
+        // No RECOVER_OK may be replayed (a teardown notice is fine).
+        if let Ok(Ok(Some(message))) =
+            tokio::time::timeout(Duration::from_millis(50), control.recv()).await
+        {
+            assert_ne!(
+                message.tag,
+                u16::from(msg::RECOVER_OK),
+                "no RECOVER_OK replayed to a revoked account"
+            );
+        }
+        assert_ne!(
+            handle.shared.inner.lock_recover().sessions[&session_id].phase,
+            SessionPhase::Active
+        );
+        handle.shutdown();
+
+        // Lease expired since recovery.
+        let handle = test_handle(0);
+        let (session_id, _a, controller_conn, ..) = insert_session(&handle, true);
+        arm_replay(&handle, session_id);
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get_mut(&session_id)
+            .expect("session")
+            .lease_deadline = Instant::now() - Duration::from_secs(1);
+        let err = recover_session(
+            &handle.shared,
+            &controller_conn,
+            "alice",
+            session_id,
+            [3u8; 16],
+        )
+        .await
+        .expect_err("expired replay");
+        assert_eq!(err.code(), "LEASE_EXPIRED");
+        handle.shutdown();
+
+        // Authorizer no longer covers the granted set.
+        let handle = test_handle(0);
+        let (session_id, _a, controller_conn, ..) = insert_session(&handle, true);
+        arm_replay(&handle, session_id);
+        handle
+            .shared
+            .inner
+            .lock()
+            .expect("state mutex")
+            .sessions
+            .get_mut(&session_id)
+            .expect("session")
+            .granted = vec![Capability::ViewDesktop, Capability::InputKeyboard];
+        let err = recover_session(
+            &handle.shared,
+            &controller_conn,
+            "alice",
+            session_id,
+            [3u8; 16],
+        )
+        .await
+        .expect_err("de-authorized replay");
+        assert_eq!(err.code(), "RECOVERY_DENIED");
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn device_key_rotation_persists_and_rejects_replay_and_retired() {
         use p256::ecdsa::SigningKey as DeviceKey;
@@ -4296,6 +4687,7 @@ mod tests {
                 SigningKey::from_bytes(&[7u8; 32]),
                 Arc::new(AllowlistAuthorizer::new()),
             );
+            config.allow_dev_self_assert = true; // A1-1 dev self-assert opt-in (debug, unpinned)
             config.state_path = Some(path.to_path_buf());
             config
         }

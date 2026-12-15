@@ -229,6 +229,46 @@ impl AgentError {
     }
 }
 
+impl AgentError {
+    /// Detail safe to put on the wire (spider audit B3-02): the
+    /// human detail without the internal `reason` prefix that
+    /// `Display` adds (`FILE_IO: ...`, `ENCODE: ...`) and without
+    /// a leading wire-code prefix duplicated from the error
+    /// frame's own code field (`ENCODER_UNAVAILABLE: ...`).
+    /// Callers sending an ERROR/receipt/offer-response detail
+    /// must use this, never `to_string()`.
+    pub fn wire_detail(&self) -> &str {
+        let detail = match self {
+            AgentError::Capture(d)
+            | AgentError::Encode(d)
+            | AgentError::Input(d)
+            | AgentError::InputSequence(d)
+            | AgentError::InputClosed(d)
+            | AgentError::Privacy(d)
+            | AgentError::Clipboard(d)
+            | AgentError::Audio(d)
+            | AgentError::Transport(d)
+            | AgentError::State(d)
+            | AgentError::Cleanup(d)
+            | AgentError::PlatformUnsupported(d) => d,
+            AgentError::Unauthorized(deny) | AgentError::RecoveryDenied(deny) => deny.reason(),
+            AgentError::File(failure) => failure.detail(),
+        };
+        let code = self.protocol_code();
+        let stripped = match detail.strip_prefix(code) {
+            Some("") => "",
+            Some(rest) if rest.starts_with(": ") => &rest[2..],
+            Some(rest) if rest.starts_with(' ') => &rest[1..],
+            _ => detail,
+        };
+        if stripped.is_empty() {
+            "request refused"
+        } else {
+            stripped
+        }
+    }
+}
+
 impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let detail = match self {
@@ -272,3 +312,28 @@ impl From<std::io::Error> for AgentError {
 }
 
 pub type AgentResult<T> = Result<T, AgentError>;
+
+#[cfg(test)]
+mod spider_b3_wire_detail_tests {
+    use super::{AgentError, FileFailure};
+
+    #[test]
+    fn wire_detail_strips_internal_reason_prefix() {
+        // B3-02: Display is `REASON: detail`; the wire detail
+        // must not carry the internal reason.
+        let err = AgentError::File(FileFailure::Io("disk full".into()));
+        assert_eq!(err.to_string(), "FILE_IO: disk full");
+        assert_eq!(err.wire_detail(), "disk full");
+        let err = AgentError::Transport("connection reset".into());
+        assert_eq!(err.wire_detail(), "connection reset");
+        // A leading wire-code prefix duplicates the code field.
+        let err = AgentError::Encode("ENCODER_UNAVAILABLE: ffmpeg missing".into());
+        assert_eq!(err.protocol_code(), "ENCODER_UNAVAILABLE");
+        assert_eq!(err.wire_detail(), "ffmpeg missing");
+        let err = AgentError::Clipboard("CLIPBOARD_FORMAT_UNSUPPORTED".into());
+        assert_eq!(err.wire_detail(), "request refused");
+        // Human deny reasons pass through unchanged.
+        let err = AgentError::Unauthorized(crate::authz::AuthzDeny::CapabilityMissing);
+        assert_eq!(err.wire_detail(), "capability not granted");
+    }
+}

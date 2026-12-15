@@ -1,9 +1,11 @@
 //! Account token on AUTH_REQ. The server must verify the signature.
 //! A token that only has the right shape, a signature from the wrong
 //! key, or a self-reported account that disagrees with the signed
-//! claims are all refused. These fail if AUTH_REQ only checks the
-//! token's shape or trusts the client's account id. Device admission
-//! (the allowlist) is not what these tests exercise.
+//! claims are all refused, and so is omitting the token entirely
+//! outside the dev self-assert triple gate (A1-1). These fail if
+//! AUTH_REQ only checks the token's shape or trusts the client's
+//! account id. Device admission (the allowlist) is not what
+//! these tests exercise.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,7 +41,7 @@ fn claims_for(account: &str) -> AccountTokenClaims {
     }
 }
 
-fn start(pin: bool, signing: &SigningKey) -> ServerHandle {
+fn start(pin: bool, signing: &SigningKey, dev_self_assert: bool) -> ServerHandle {
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", &[Capability::ViewDesktop]);
     authorizer.allow("bob", "dev-1", &[Capability::ViewDesktop]);
@@ -49,6 +51,7 @@ fn start(pin: bool, signing: &SigningKey) -> ServerHandle {
         SigningKey::from_bytes(&TEST_ISSUER_SEED),
         Arc::new(authorizer),
     );
+    config.allow_dev_self_assert = dev_self_assert;
     if pin {
         let authority = SignedTokenAccountAuthority::new();
         assert!(authority.pin_key("qfremote-test", signing.verifying_key()));
@@ -92,7 +95,7 @@ fn expect_refused(result: Result<Controller, ControllerError>, what: &str) -> Co
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_token_authenticates_as_the_token_account() {
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let handle = start(true, &signing);
+    let handle = start(true, &signing, false);
     let token = issue_account_token(&signing, &claims_for("alice")).unwrap();
     let mut controller = auth(&handle, "alice", Some(&token))
         .await
@@ -109,7 +112,7 @@ async fn signed_token_authenticates_as_the_token_account() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shape_only_token_is_rejected() {
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let handle = start(true, &signing);
+    let handle = start(true, &signing, false);
     let token = issue_account_token(&signing, &claims_for("alice")).unwrap();
     // Canonical claims stay (non-empty, account_id present) and the
     // 64-byte signature is replaced with zeros. A check of hex
@@ -134,7 +137,7 @@ async fn shape_only_token_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_signature_is_rejected() {
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let handle = start(true, &signing);
+    let handle = start(true, &signing, false);
     let other = SigningKey::from_bytes(&[8u8; 32]);
     let token = issue_account_token(&other, &claims_for("alice")).unwrap();
     let err = expect_refused(auth(&handle, "alice", Some(&token)).await, "wrong key");
@@ -149,7 +152,7 @@ async fn bad_signature_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mismatched_self_reported_account_is_rejected() {
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let handle = start(true, &signing);
+    let handle = start(true, &signing, false);
     let token = issue_account_token(&signing, &claims_for("alice")).unwrap();
     // bob is allowlisted. A server that trusts the self-reported
     // account would AUTH_OK as bob. A server that ignores the
@@ -164,7 +167,7 @@ async fn mismatched_self_reported_account_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presented_token_is_not_downgraded_to_self_report() {
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let handle = start(false, &signing);
+    let handle = start(false, &signing, false);
     let token = issue_account_token(&signing, &claims_for("alice")).unwrap();
     let err = expect_refused(auth(&handle, "alice", Some(&token)).await, "no pinned key");
     assert_eq!(err.code(), "AUTH_REQUIRED", "{err}");
@@ -176,10 +179,45 @@ async fn presented_token_is_not_downgraded_to_self_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn development_path_without_token_stays_self_asserted() {
+async fn missing_token_is_rejected_when_key_pinned() {
+    // A1-1: pinning an account key makes the token mandatory.
+    // Omitting it and self-reporting an allowlisted account
+    // must not authenticate, even with the dev opt-in set.
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let handle = start(true, &signing);
-    let controller = auth(&handle, "alice", None).await.expect("no token");
+    for dev_self_assert in [false, true] {
+        let handle = start(true, &signing, dev_self_assert);
+        let err = expect_refused(auth(&handle, "alice", None).await, "pinned key, no token");
+        assert_eq!(err.code(), "AUTH_REQUIRED", "{err}");
+        assert!(
+            remote_detail(&err).contains("account token required"),
+            "{err}"
+        );
+        handle.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_token_is_rejected_without_dev_opt_in() {
+    // A1-1: non-dev (no explicit opt-in) refuses tokenless
+    // self-report even when no key is pinned.
+    let signing = SigningKey::from_bytes(&[9u8; 32]);
+    let handle = start(false, &signing, false);
+    let err = expect_refused(auth(&handle, "alice", None).await, "no token, no dev");
+    assert_eq!(err.code(), "AUTH_REQUIRED", "{err}");
+    assert!(
+        remote_detail(&err).contains("account token required"),
+        "{err}"
+    );
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_self_assert_needs_opt_in_debug_and_no_pin() {
+    // The one surviving tokenless path: explicit dev opt-in,
+    // debug build (this test), and no pinned key.
+    let signing = SigningKey::from_bytes(&[9u8; 32]);
+    let handle = start(false, &signing, true);
+    let controller = auth(&handle, "alice", None).await.expect("dev self-assert");
     assert_eq!(controller.account_id, "alice");
     handle.shutdown();
 }

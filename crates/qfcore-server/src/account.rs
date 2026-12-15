@@ -136,16 +136,14 @@ impl LabAccountAuthority {
             .filter(|cap| cap.is_grantable_in_v1())
             .collect();
         self.bindings
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert((account_id.into(), device_id.into()), ceiling);
         self
     }
 
     pub fn revoke_account(&self, account_id: &str) {
         self.revoked_accounts
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert(account_id.to_owned());
     }
 
@@ -163,8 +161,7 @@ impl AccountAuthority for LabAccountAuthority {
         }
         if self
             .revoked_accounts
-            .lock()
-            .unwrap()
+            .lock_recover()
             .contains(&session.identity.account_id)
         {
             return None;
@@ -179,15 +176,13 @@ impl AccountAuthority for LabAccountAuthority {
     ) -> Option<Vec<Capability>> {
         if self
             .revoked_accounts
-            .lock()
-            .unwrap()
+            .lock_recover()
             .contains(&identity.account_id)
         {
             return None;
         }
         self.bindings
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get(&(identity.account_id.clone(), device_id.to_owned()))
             .cloned()
     }
@@ -522,20 +517,119 @@ impl SignedTokenAccountAuthority {
     }
 
     /// Pin one QFRemote account-service verifying key by kid.
-    /// Empty kid refuses (`false`); re-pinning a kid replaces it
-    /// (key rotation), existing sessions keep their claims until
-    /// expiry or revocation.
+    /// Empty kid refuses (`false`); re-pinning a kid with a
+    /// *different* key replaces it (key rotation) and drops
+    /// sessions authenticated under the old key — they must
+    /// re-authenticate against the new pin. Re-pinning the same
+    /// key is a no-op for live sessions.
     pub fn pin_key(&self, kid: impl Into<String>, key: VerifyingKey) -> bool {
         let kid = kid.into();
         if kid.is_empty() {
             return false;
         }
-        self.keys.lock_recover().insert(kid, key);
+        let replaced = {
+            let mut keys = self.keys.lock_recover();
+            match keys.insert(kid.clone(), key) {
+                Some(old) => old != key,
+                None => false,
+            }
+        };
+        if replaced {
+            self.sessions
+                .lock_recover()
+                .retain(|_, claims| claims.kid != kid);
+        }
         true
     }
 
+    /// Remove a pinned key and every session authenticated under
+    /// it (A2-2): unpinning must not leave live sessions that
+    /// `authorize` would keep honouring from cached claims.
     pub fn unpin_key(&self, kid: &str) {
-        self.keys.lock_recover().remove(kid);
+        {
+            self.keys.lock_recover().remove(kid);
+        }
+        self.sessions
+            .lock_recover()
+            .retain(|_, claims| claims.kid != kid);
+    }
+
+    /// Whether any account-token verifying key is pinned. The
+    /// server requires a presented token whenever this is true
+    /// (A1-1): a pinned authority must never be bypassed by
+    /// omitting the token and self-reporting the account.
+    pub fn has_pinned_keys(&self) -> bool {
+        !self.keys.lock_recover().is_empty()
+    }
+
+    fn kid_pinned(&self, kid: &str) -> bool {
+        self.keys.lock_recover().contains_key(kid)
+    }
+
+    /// Claims are still honourable at `now_unix`: kid still
+    /// pinned, inside the signed validity window, not revoked.
+    /// Checked on every authorize, not only at authenticate
+    /// time (A2-2), so expiry/unpinning bite live sessions.
+    fn claims_live_at(&self, claims: &AccountTokenClaims, now_unix: u64) -> bool {
+        now_unix >= claims.issued_at_unix.saturating_sub(self.skew_secs)
+            && now_unix < claims.expires_at_unix
+            && self.kid_pinned(&claims.kid)
+            && !self.is_revoked(claims)
+    }
+
+    /// `authorize_device` at an explicit clock (tests / callers
+    /// with their own time source).
+    pub fn authorize_device_at(
+        &self,
+        identity: &AccountIdentity,
+        device_id: &str,
+        now_unix: u64,
+    ) -> Option<Vec<Capability>> {
+        if now_unix >= identity.expires_at_unix {
+            return None;
+        }
+        let sessions = self.sessions.lock_recover();
+        let claims = sessions.get(&identity.session_id)?;
+        if claims.account_id != identity.account_id
+            || claims.expires_at_unix != identity.expires_at_unix
+            || !self.claims_live_at(claims, now_unix)
+        {
+            return None;
+        }
+        let binding = claims.bindings.iter().find(|b| b.device_id == device_id)?;
+        Some(
+            binding
+                .ceiling
+                .iter()
+                .copied()
+                .filter(|cap| cap.is_grantable_in_v1())
+                .collect(),
+        )
+    }
+
+    /// Registry-seam authorize at an explicit clock.
+    pub fn authorize_at(
+        &self,
+        account_id: &str,
+        device_id: &str,
+        now_unix: u64,
+    ) -> Option<Vec<Capability>> {
+        let sessions = self.sessions.lock_recover();
+        // Any live session for this account whose signed bindings
+        // cover the device authorizes; an unrelated live session
+        // (other device) must not shadow it.
+        sessions
+            .values()
+            .filter(|c| c.account_id == account_id && self.claims_live_at(c, now_unix))
+            .find_map(|claims| claims.bindings.iter().find(|b| b.device_id == device_id))
+            .map(|binding| {
+                binding
+                    .ceiling
+                    .iter()
+                    .copied()
+                    .filter(|cap| cap.is_grantable_in_v1())
+                    .collect()
+            })
     }
 
     pub fn set_revocation_hook(&self, hook: AccountRevocationHook) {
@@ -550,20 +644,17 @@ impl SignedTokenAccountAuthority {
 
     pub fn revoke_account(&self, account_id: &str) {
         self.revoked_accounts
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert(account_id.to_owned());
         self.sessions
-            .lock()
-            .unwrap()
+            .lock_recover()
             .retain(|_, claims| claims.account_id != account_id);
         self.fire_hook(account_id);
     }
 
     pub fn revoke_session(&self, account_id: &str, session_id: &str) {
         self.revoked_sessions
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert(session_id.to_owned());
         self.sessions.lock_recover().remove(session_id);
         self.fire_hook(account_id);
@@ -571,30 +662,25 @@ impl SignedTokenAccountAuthority {
 
     pub fn revoke_token(&self, account_id: &str, token_id: &str) {
         self.revoked_tokens
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert(token_id.to_owned());
         self.sessions
-            .lock()
-            .unwrap()
+            .lock_recover()
             .retain(|_, claims| claims.token_id != token_id);
         self.fire_hook(account_id);
     }
 
     fn is_revoked(&self, claims: &AccountTokenClaims) -> bool {
         self.revoked_accounts
-            .lock()
-            .unwrap()
+            .lock_recover()
             .contains(&claims.account_id)
             || self
                 .revoked_sessions
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .contains(&claims.session_id)
             || self
                 .revoked_tokens
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .contains(&claims.token_id)
     }
 
@@ -641,6 +727,13 @@ impl SignedTokenAccountAuthority {
     }
 }
 
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl AccountAuthority for SignedTokenAccountAuthority {
     fn authenticate(&self, session_token: &str, now_unix: u64) -> Option<AccountIdentity> {
         let claims = self.verify_claims(session_token, now_unix)?;
@@ -650,8 +743,7 @@ impl AccountAuthority for SignedTokenAccountAuthority {
             expires_at_unix: claims.expires_at_unix,
         };
         self.sessions
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert(claims.session_id.clone(), claims);
         Some(identity)
     }
@@ -661,20 +753,10 @@ impl AccountAuthority for SignedTokenAccountAuthority {
         identity: &AccountIdentity,
         device_id: &str,
     ) -> Option<Vec<Capability>> {
-        let sessions = self.sessions.lock_recover();
-        let claims = sessions.get(&identity.session_id)?;
-        if claims.account_id != identity.account_id || self.is_revoked(claims) {
-            return None;
-        }
-        let binding = claims.bindings.iter().find(|b| b.device_id == device_id)?;
-        Some(
-            binding
-                .ceiling
-                .iter()
-                .copied()
-                .filter(|cap| cap.is_grantable_in_v1())
-                .collect(),
-        )
+        // A2-2: expiry and kid pin are re-checked at authorize
+        // time against the wall clock, not trusted from the
+        // authenticate-time verdict cached in the session.
+        self.authorize_device_at(identity, device_id, now_unix_secs())
     }
 }
 
@@ -682,19 +764,8 @@ impl AccountAuthority for SignedTokenAccountAuthority {
 /// authorize, and only up to that session's signed ceiling.
 impl SessionAuthorizer for SignedTokenAccountAuthority {
     fn authorize(&self, account_id: &str, device_id: &str) -> Option<Vec<Capability>> {
-        let sessions = self.sessions.lock_recover();
-        let claims = sessions
-            .values()
-            .find(|c| c.account_id == account_id && !self.is_revoked(c))?;
-        let binding = claims.bindings.iter().find(|b| b.device_id == device_id)?;
-        Some(
-            binding
-                .ceiling
-                .iter()
-                .copied()
-                .filter(|cap| cap.is_grantable_in_v1())
-                .collect(),
-        )
+        // A2-2: same expiry + kid-pin re-check as authorize_device.
+        self.authorize_at(account_id, device_id, now_unix_secs())
     }
 }
 
@@ -737,17 +808,17 @@ mod signed_token_tests {
         let (auth, signing) = authority_with_key();
         let token = issue_account_token(&signing, &claims()).unwrap();
         // Registry seam refuses before authentication.
-        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_none());
+        assert!(auth.authorize_at("alice", "dev-1", 1_500).is_none());
         let id = auth.authenticate(&token, 1_500).expect("valid");
         assert_eq!(id.account_id, "alice");
         assert_eq!(
-            auth.authorize_device(&id, "dev-1"),
+            auth.authorize_device_at(&id, "dev-1", 1_500),
             Some(vec![Capability::ViewDesktop]),
             "automation ceiling dropped"
         );
-        assert!(auth.authorize_device(&id, "dev-2").is_none());
+        assert!(auth.authorize_device_at(&id, "dev-2", 1_500).is_none());
         assert_eq!(
-            SessionAuthorizer::authorize(&auth, "alice", "dev-1"),
+            auth.authorize_at("alice", "dev-1", 1_500),
             Some(vec![Capability::ViewDesktop])
         );
     }
@@ -793,7 +864,7 @@ mod signed_token_tests {
         let token = issue_account_token(&signing, &claims()).unwrap();
         let id = auth.authenticate(&token, 1_500).unwrap();
         auth.revoke_token("alice", "tok-1");
-        assert!(auth.authorize_device(&id, "dev-1").is_none());
+        assert!(auth.authorize_device_at(&id, "dev-1", 1_500).is_none());
         assert!(auth.authenticate(&token, 1_500).is_none(), "revoked token");
 
         let mut c2 = claims();
@@ -822,7 +893,6 @@ mod signed_token_tests {
 
     #[test]
     fn verify_token_checks_signature_without_granting_admission() {
-        use crate::registry::SessionAuthorizer;
         let (auth, signing) = authority_with_key();
         let token = issue_account_token(&signing, &claims()).unwrap();
         let id = auth
@@ -842,9 +912,9 @@ mod signed_token_tests {
         assert!(auth.verify_token(&bad, 1_500).is_none(), "wrong key");
         // Verifying must not install a session the admission seam
         // would honor. That stays authenticate + the authorizer.
-        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_none());
+        assert!(auth.authorize_at("alice", "dev-1", 1_500).is_none());
         assert!(auth.authenticate(&token, 1_500).is_some());
-        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_some());
+        assert!(auth.authorize_at("alice", "dev-1", 1_500).is_some());
     }
 
     #[test]
@@ -863,5 +933,74 @@ mod signed_token_tests {
         assert_ne!(still.signature, inspected.signature);
         let (auth, _) = authority_with_key();
         assert!(auth.verify_token(&bad, 1_500).is_none());
+    }
+
+    #[test]
+    fn authorize_rechecks_expiry_and_kid_pin_and_unpin_clears_sessions() {
+        // A2-2: authenticate-time success must not be cached
+        // forever. Expiry, unpinning, and re-pinning a different
+        // key under the same kid all revoke authorize at once.
+        let (auth, signing) = authority_with_key();
+        assert!(auth.has_pinned_keys());
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        let id = auth.authenticate(&token, 1_500).expect("valid");
+        assert!(auth.authorize_device_at(&id, "dev-1", 1_500).is_some());
+        assert!(auth.authorize_at("alice", "dev-1", 1_500).is_some());
+        // Expiry at authorize time (both seams), even though the
+        // session record is still stored.
+        assert!(
+            auth.authorize_device_at(&id, "dev-1", 2_000).is_none(),
+            "expired identity"
+        );
+        assert!(
+            auth.authorize_at("alice", "dev-1", 2_000).is_none(),
+            "expired claims"
+        );
+        // Wall-clock seams agree: these claims expired in 1970.
+        assert!(auth.authorize_device(&id, "dev-1").is_none());
+        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_none());
+
+        // Unpin clears the stored session, not just the key.
+        auth.unpin_key("qfremote-2026-01");
+        assert!(!auth.has_pinned_keys());
+        assert!(
+            auth.authorize_device_at(&id, "dev-1", 1_500).is_none(),
+            "unpinned"
+        );
+        assert!(
+            auth.authorize_at("alice", "dev-1", 1_500).is_none(),
+            "unpinned seam"
+        );
+        assert!(
+            auth.authenticate(&token, 1_500).is_none(),
+            "no pin, no auth"
+        );
+
+        // Re-pin the same key: old session stays cleared until
+        // the client re-authenticates.
+        assert!(auth.pin_key("qfremote-2026-01", signing.verifying_key()));
+        assert!(
+            auth.authorize_device_at(&id, "dev-1", 1_500).is_none(),
+            "session cleared"
+        );
+        let id = auth.authenticate(&token, 1_500).expect("re-auth");
+        assert!(auth.authorize_device_at(&id, "dev-1", 1_500).is_some());
+
+        // Re-pinning a different key under the same kid drops
+        // sessions minted under the old key.
+        let rotated = SigningKey::from_bytes(&[11u8; 32]);
+        assert!(auth.pin_key("qfremote-2026-01", rotated.verifying_key()));
+        assert!(
+            auth.authorize_device_at(&id, "dev-1", 1_500).is_none(),
+            "rotated pin"
+        );
+        assert!(
+            auth.authorize_at("alice", "dev-1", 1_500).is_none(),
+            "rotated seam"
+        );
+        assert!(
+            auth.authenticate(&token, 1_500).is_none(),
+            "old key refused"
+        );
     }
 }
