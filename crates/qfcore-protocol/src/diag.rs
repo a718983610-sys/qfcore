@@ -52,6 +52,10 @@ pub fn redact_text(text: &str) -> String {
         let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || c == ';' || c == ',');
         let suffix = &token[trimmed.len()..];
         if redact_next {
+            if trimmed.eq_ignore_ascii_case("bearer") {
+                out.push_str(token);
+                continue;
+            }
             out.push_str("[REDACTED]");
             out.push_str(suffix);
             redact_next = false;

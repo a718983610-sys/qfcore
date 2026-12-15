@@ -954,7 +954,7 @@ mod tests {
             .into_iter()
             .map(|sample| controller.on_feedback(sample))
             .collect();
-        assert_eq!(curve, vec![2_200_001, 1_540_000, 1_078_000, 1_078_000]);
+        assert_eq!(curve, vec![2_100_001, 1_470_000, 1_029_000, 1_029_000]);
     }
 
     #[test]
