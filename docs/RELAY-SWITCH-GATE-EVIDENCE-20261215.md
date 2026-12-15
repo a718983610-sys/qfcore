@@ -32,7 +32,7 @@ QFCORE_REQUIRE_UDP=1 cargo +1.100.0 test -p qfcore-e2e --test end_to_end -- --in
 
 原文：Fault-injection + soak suites green in transparent mode at amplified scale, plus one multi-hour wall-clock soak with resource baselines returning to zero.
 
-**默认规模：PASS。放大规模与多小时墙钟：NOT_RUN。**
+**默认规模：PASS。放大迭代：见 3b，PASS（不是多小时）。多小时墙钟：NOT_RUN。**
 
 命令（环境变量未设置，因此是源码里的默认规模）：
 
@@ -55,6 +55,35 @@ QFCORE_REQUIRE_UDP=1 cargo +1.100.0 test -p qfcore-e2e --test soak2 -- --include
 弃连洪泛只证明透明模式服务器在“连上即弃”之后回到基线，不证明密封数据面。混合轮次和并发恢复会走密封数据面，并在每轮断言会话、设备 busy、per-IP、opened==closed、health 回到基线。这是默认规模，不是放大。
 
 放大（把上述环境变量调大）和多小时墙钟 soak **没有跑**。`docs/SOAK-AUDIT.md` 写明 CI 默认规模不能代替多小时墙钟。本次 soak2 合计约 6 秒，不能记成多小时，也不能记成资源基线在多小时后回到零。
+
+### 3b. 放大迭代补跑（2026-12-15，本分支）
+
+父提交仍是集成头 `e3c5826ed6dc1d28d13168d4e1e49cb7f7ba3aa3` 之上的本分支改动。工具链：`rustc 1.99.0`，`cargo 1.99.0`，`libprotoc 29.3`，`Linux 6.12.8`。这是内存会话（`start_detached` / `Session::pair_memory`），不是 QUIC 真链路，也没有设 `QFCORE_REQUIRE_UDP`。没有把默认 `RelayMode` 改成透明。
+
+命令：
+
+```text
+QFCORE_SOAK2_CYCLES=48 QFCORE_SOAK2_ABANDONED=1200 QFCORE_SOAK2_DEVICES=16 QFCORE_SOAK2_ROUNDS=8 \
+  cargo test -p qfcore-e2e --test soak2 -- --test-threads=1 --nocapture
+```
+
+相对源码默认（12 / 300 / 4 / 2）大约是周期与弃连的 4 倍、并发设备的 4 倍、轮次的 4 倍。测试自己打印了解析后的规模（两套形状都吃到了环境变量，不是只跑了默认）：
+
+```text
+soak2-scale abandon transparent=false abandoned=1200
+soak2-scale concurrent transparent=false devices=16 rounds=8
+soak2-scale mixed transparent=false cycles=48
+soak2-scale abandon transparent=true abandoned=1200
+soak2-scale concurrent transparent=true devices=16 rounds=8
+soak2-scale mixed transparent=true cycles=48
+```
+
+结果：10 passed，0 failed，0 ignored，测试体 200.52s（2026-12-15 08:52:31Z–08:56:15Z）。同一命令在加上规模日志之前另跑过一次，10 passed、测试体 62.79s（08:48:31Z–08:51:33Z，当时机器没有这四路并行编译）。以打印了规模的这一次为准。200 秒是这次进程的墙钟，含并行编译争用，不是多小时 soak。
+
+弃连洪泛仍不开数据面。混合周期与并发恢复走了密封/终止两套形状，并在每轮回到基线（断言在测试里，本次没有失败）。
+
+仍是 **NOT_RUN**：多小时（>30 分钟）墙钟；Windows 真机；GitHub Actions；历史二进制混合版本；运行中热切换。30 分钟墙钟是另一条证据线，不由这次迭代放大代替。
+
 
 ## 4. P0-01 正式身份/权威资格
 

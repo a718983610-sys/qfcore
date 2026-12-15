@@ -117,3 +117,13 @@ DEVICE_BUSY 319 次为恢复停放窗内重试的预期拒绝，非故障。
 QFCORE_WALLCLOCK_SECS 放大实跑（如 14400=4h），本次 30 分钟
 不冒充多小时证据；QUIC 真链路墙钟（本 harness 为内存会话）
 与透明模式墙钟未跑。
+
+## 放大迭代 soak2（2026-12-15，不是墙钟）
+
+`QFCORE_SOAK2_CYCLES=48`、`ABANDONED=1200`、`DEVICES=16`、`ROUNDS=8`
+（相对默认 12/300/4/2）。终止式与透明式各三组都打印并跑到该规模，
+`cargo test -p qfcore-e2e --test soak2` 10 passed。带规模日志的一次
+测试体 200.52s（2026-12-15 08:52:31Z–08:56:15Z，机器上有并行编译）。
+这是迭代次数放大，不是多小时墙钟，不是 QUIC 真链路，也不改变默认中继。
+详见 `docs/RELAY-SWITCH-GATE-EVIDENCE-20261215.md` 第 3b 节。
+

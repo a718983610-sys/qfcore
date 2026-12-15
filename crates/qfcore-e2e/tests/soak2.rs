@@ -343,8 +343,9 @@ async fn soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
 }
 
 /// Same shape as the terminating soak, with server and both
-/// endpoints opted into the transparent relay. Default scale
-/// only — not an amplified or multi-hour run.
+/// endpoints opted into the transparent relay. Scale is
+/// `QFCORE_SOAK2_CYCLES` (default 12). The default is not an
+/// amplified run and is not a multi-hour wall-clock soak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transparent_soak2_mixed_open_abandon_recover_cycles_return_to_baseline() {
     mixed_cycles("mixed-t", true).await;
@@ -352,6 +353,7 @@ async fn transparent_soak2_mixed_open_abandon_recover_cycles_return_to_baseline(
 
 async fn mixed_cycles(tag: &str, transparent: bool) {
     let cycles = env_usize("QFCORE_SOAK2_CYCLES", 12);
+    eprintln!("soak2-scale mixed transparent={transparent} cycles={cycles}");
     let env = start_env(
         tag,
         &["dev-1"],
@@ -418,7 +420,8 @@ async fn soak2_abandon_flood_mixed_returns_to_baseline() {
 /// Connect-and-vanish flood against a transparent-mode server.
 /// This shape never opens a data session, so it does not exercise
 /// seal/open; it only checks the transparent server returns to
-/// baseline. Default count, not an amplified run.
+/// baseline. Count is `QFCORE_SOAK2_ABANDONED` (default 300),
+/// which is not a multi-hour wall-clock soak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transparent_soak2_abandon_flood_mixed_returns_to_baseline() {
     abandon_flood(true).await;
@@ -426,6 +429,7 @@ async fn transparent_soak2_abandon_flood_mixed_returns_to_baseline() {
 
 async fn abandon_flood(transparent: bool) {
     let abandoned = env_usize("QFCORE_SOAK2_ABANDONED", 300);
+    eprintln!("soak2-scale abandon transparent={transparent} abandoned={abandoned}");
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
     let mut config = ServerConfig::new(
@@ -473,7 +477,9 @@ async fn soak2_concurrent_vanish_recover_return_to_baseline() {
 }
 
 /// Concurrent vanish/recover/load with the transparent relay
-/// opted in. Default device and round counts, not amplified.
+/// opted in. Counts are `QFCORE_SOAK2_DEVICES` (default 4) and
+/// `QFCORE_SOAK2_ROUNDS` (default 2). The defaults are not an
+/// amplified run and are not a multi-hour wall-clock soak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transparent_soak2_concurrent_vanish_recover_return_to_baseline() {
     concurrent_vanish("concurrent-t", true).await;
@@ -482,6 +488,9 @@ async fn transparent_soak2_concurrent_vanish_recover_return_to_baseline() {
 async fn concurrent_vanish(tag: &str, transparent: bool) {
     let devices_n = env_usize("QFCORE_SOAK2_DEVICES", 4);
     let rounds = env_usize("QFCORE_SOAK2_ROUNDS", 2);
+    eprintln!(
+        "soak2-scale concurrent transparent={transparent} devices={devices_n} rounds={rounds}"
+    );
     let device_names: Vec<String> = (0..devices_n).map(|i| format!("dev-{i}")).collect();
     let device_refs: Vec<&str> = device_names.iter().map(String::as_str).collect();
     let env = start_env(
