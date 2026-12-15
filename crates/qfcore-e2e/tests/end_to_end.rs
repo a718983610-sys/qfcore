@@ -56,6 +56,18 @@ impl InputBackend for SharedInput {
     }
 }
 
+impl SharedInput {
+    fn key_downs(&self) -> usize {
+        self.0
+            .lock()
+            .expect("input lock")
+            .events
+            .iter()
+            .filter(|e| matches!(e, AgentInputEvent::Key { down: true, .. }))
+            .count()
+    }
+}
+
 fn temp_root(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("qfcore-e2e-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -640,24 +652,320 @@ async fn end_to_end_transparent_relay_in_process() {
 }
 
 /// Mismatch fails closed: server transparent + controller sealing
-/// but agent not opted in => key exchange never completes and
-/// session open is refused, never a plaintext fallback.
+/// but agent not opted in => the agent answers OFFER with
+/// REJECT/`REJECT_MODE_MISMATCH`. The refusal must arrive before
+/// the 10s exchange deadline (a timeout would be the silent
+/// black hole this gate forbids) and no input is injected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transparent_mismatch_fails_closed() {
     let root = temp_root("transparent-mismatch");
     seed_files(&root);
     let handle = start_server_mode(RelayMode::Transparent);
-    let (_input, _clipboard, agent_task) = start_agent_mode(&handle, root.clone(), false).await;
+    let (input, _clipboard, agent_task) = start_agent_mode(&handle, root.clone(), false).await;
     let mut controller = connect_controller_mode(&handle, "alice", true).await;
     let result = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(5),
         controller.open_session("dev-1", ALL_CAPS),
     )
     .await
-    .expect("open resolves within timeout");
-    assert!(result.is_err(), "mismatched transparent mode must refuse");
+    .expect("REJECT must arrive before the 10s exchange timeout");
+    let err = match result {
+        Ok(_) => panic!("mismatched transparent mode must refuse"),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    let reason = qfcore_session::transparent::key_exchange::REJECT_MODE_MISMATCH;
+    assert!(
+        text.contains(&format!("transparent key exchange rejected ({reason})")),
+        "expected explicit REJECT_MODE_MISMATCH, got {text}"
+    );
+    assert!(
+        !text.contains("timed out"),
+        "mismatch must not be a silent exchange timeout: {text}"
+    );
+    assert_eq!(input.key_downs(), 0, "plaintext must not be injected");
     agent_task.abort();
     handle.shutdown();
+}
+
+/// Old terminating controller against a transparent server.
+/// Plaintext input is not forwarded and the session closes with
+/// `relay_mode_mismatch` — not a hang, and not a plaintext session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminating_controller_plaintext_is_relay_mode_mismatch() {
+    let root = temp_root("terminating-controller");
+    let handle = start_server_mode(RelayMode::Transparent);
+    let (input, _clipboard, agent_task) = start_agent_mode(&handle, root, false).await;
+    let mut controller = connect_controller_mode(&handle, "alice", false).await;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open resolves")
+    .expect("terminating peers still complete matchmaking");
+    let sent = session
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x41,
+            down: true,
+        })
+        .await;
+    if let Ok(seq) = sent {
+        let receipt = session
+            .input
+            .await_receipt(seq, Duration::from_secs(2))
+            .await;
+        let executed = matches!(receipt, Ok(ref r) if r.executed);
+        assert!(
+            !executed,
+            "plaintext input must not be confirmed executed: {receipt:?}"
+        );
+    }
+    assert_eq!(input.key_downs(), 0, "relay must not forward plaintext");
+    let reason = session
+        .recv_closed_notice(Duration::from_secs(5))
+        .await
+        .expect("session must close with an explicit notice");
+    assert_eq!(reason, "relay_mode_mismatch");
+    assert_eq!(handle.active_sessions(), 0);
+    agent_task.abort();
+    handle.shutdown();
+}
+
+/// Sealing agent, terminating controller, transparent server:
+/// the old controller never offers a key, its plaintext is not
+/// delivered, and the close reason is still `relay_mode_mismatch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sealing_agent_rejects_terminating_controller_plaintext() {
+    let root = temp_root("sealing-agent-old-controller");
+    let handle = start_server_mode(RelayMode::Transparent);
+    let (input, _clipboard, agent_task) = start_agent_mode(&handle, root, true).await;
+    let mut controller = connect_controller_mode(&handle, "alice", false).await;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open resolves")
+    .expect("matchmaking completes before any data frame");
+    let sent = session
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x41,
+            down: true,
+        })
+        .await;
+    if let Ok(seq) = sent {
+        let receipt = session
+            .input
+            .await_receipt(seq, Duration::from_secs(2))
+            .await;
+        assert!(
+            !matches!(receipt, Ok(ref r) if r.executed),
+            "plaintext must not execute on the sealing agent: {receipt:?}"
+        );
+    }
+    assert_eq!(input.key_downs(), 0, "relay must not forward plaintext");
+    let reason = session
+        .recv_closed_notice(Duration::from_secs(5))
+        .await
+        .expect("session must close with an explicit notice");
+    assert_eq!(reason, "relay_mode_mismatch");
+    assert_eq!(handle.active_sessions(), 0);
+    agent_task.abort();
+    handle.shutdown();
+}
+
+/// Gate 8 rehearsal. The only switch is config: product key
+/// `transparent_relay` for the endpoints, and the server binary's
+/// `--transparent-relay` flag (mapped here the same way: true →
+/// `RelayMode::Transparent`, false → terminating). There is no
+/// live setter. Applying the flipped config means stopping the
+/// process and starting another. In-flight work must end on that
+/// stop and must not resume as plaintext on the new server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_config_restart_in_flight_fails_closed() {
+    let on = qfcore_protocol::product::ProductConfig::parse_file("transparent_relay = true\n")
+        .expect("opt-in config");
+    let off = qfcore_protocol::product::ProductConfig::parse_file("transparent_relay = false\n")
+        .expect("rollback config");
+    let absent = qfcore_protocol::product::ProductConfig::parse_file("fps = 30\n")
+        .expect("config without the key");
+    assert!(on.transparent_relay);
+    assert!(!off.transparent_relay);
+    assert!(!absent.transparent_relay, "absent key stays terminating");
+
+    let root = temp_root("rollback");
+    let handle = start_server_mode(relay_mode_from_opt_in(on.transparent_relay));
+    let (input, _clipboard, agent_task) =
+        start_agent_mode(&handle, root.clone(), on.transparent_relay).await;
+    let mut controller = connect_controller_mode(&handle, "alice", on.transparent_relay).await;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open resolves")
+    .expect("transparent session opens");
+    session
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x41,
+            down: true,
+        })
+        .await
+        .expect("sealed key enqueued");
+    for _ in 0..100 {
+        if input.key_downs() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(input.key_downs(), 1, "in-flight sealed input landed");
+    let old_session = session.session_id;
+    let old_token = session.recovery_token;
+
+    // Config file now says terminating. The running server does
+    // not re-read it; the operational apply step is process stop.
+    handle.shutdown();
+    let continued = session
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x42,
+            down: true,
+        })
+        .await;
+    if let Ok(seq) = continued {
+        let receipt = session
+            .input
+            .await_receipt(seq, Duration::from_secs(1))
+            .await;
+        assert!(
+            !matches!(receipt, Ok(ref r) if r.executed),
+            "in-flight session must not keep executing after stop: {receipt:?}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        input.key_downs(),
+        1,
+        "no further input after the transparent process stops"
+    );
+    assert_eq!(
+        handle.active_sessions(),
+        0,
+        "stopped server holds no session"
+    );
+    let closed = session
+        .recv_closed_notice(Duration::from_secs(5))
+        .await
+        .expect("in-flight session must receive a close notice");
+    assert_eq!(
+        closed, "server_shutdown",
+        "stop must fail the in-flight session closed, got {closed}"
+    );
+    agent_task.abort();
+
+    // New process, config flipped off. The old session is not a
+    // plaintext session on this server.
+    let handle2 = start_server_mode(relay_mode_from_opt_in(off.transparent_relay));
+    let mut recovered = connect_controller_mode(&handle2, "alice", off.transparent_relay).await;
+    let resume = recovered.recover_session(old_session, old_token).await;
+    let resume_err = match resume {
+        Ok(_) => panic!("old session must not resume"),
+        Err(err) => err,
+    };
+    let resume_text = resume_err.to_string();
+    assert_eq!(resume_err.code(), "RECOVERY_DENIED", "{resume_text}");
+    assert!(resume_text.contains("closed or unknown"), "{resume_text}");
+
+    let root2 = temp_root("rollback-after");
+    let (_input2, _clipboard, agent2) =
+        start_agent_mode(&handle2, root2, off.transparent_relay).await;
+    let mut still_sealing = connect_controller_mode(&handle2, "alice", true).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        still_sealing.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("REJECT before exchange timeout");
+    let refused = match refused {
+        Ok(_) => panic!("endpoint that stayed sealing must be refused"),
+        Err(err) => err,
+    };
+    let refused_text = refused.to_string();
+    let reason = qfcore_session::transparent::key_exchange::REJECT_MODE_MISMATCH;
+    assert!(
+        refused_text.contains(&format!("transparent key exchange rejected ({reason})")),
+        "{refused_text}"
+    );
+    for _ in 0..100 {
+        if handle2.active_sessions() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        handle2.active_sessions(),
+        0,
+        "rejected open must not leave a session"
+    );
+    agent2.abort();
+    handle2.shutdown();
+
+    // The flipped config is applied by starting a new process, not
+    // by reusing the connection that just refused a sealing peer.
+    let handle3 = start_server_mode(relay_mode_from_opt_in(off.transparent_relay));
+    let root3 = temp_root("rollback-terminating");
+    let (input3, _clipboard, agent3) =
+        start_agent_mode(&handle3, root3, off.transparent_relay).await;
+    let mut flipped = connect_controller_mode(&handle3, "alice", off.transparent_relay).await;
+    let mut fresh = tokio::time::timeout(
+        Duration::from_secs(5),
+        flipped.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open resolves")
+    .expect("terminating config opens a new session");
+    assert_ne!(fresh.session_id, old_session);
+    // Same order as `exercise_flow`: a desktop frame is the signal
+    // that the agent has finished authorizing the session. Input
+    // sent before that poll is refused AUTH_REQUIRED.
+    let mut frames: Vec<DecodedFrame> = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fresh
+            .desktop
+            .next_frame(&mut |frame: &DecodedFrame| frames.push(frame.clone())),
+    )
+    .await
+    .expect("frame within timeout")
+    .expect("first frame");
+    let seq = fresh
+        .input
+        .send_event(&InputEvent::Key {
+            code: 0x43,
+            down: true,
+        })
+        .await
+        .expect("terminating key enqueued");
+    let receipt = fresh.input.await_receipt(seq, Duration::from_secs(3)).await;
+    assert!(
+        matches!(receipt, Ok(ref r) if r.executed) && input3.key_downs() == 1,
+        "new session after the config flip is terminating and delivers input; receipt={receipt:?} keys={}",
+        input3.key_downs()
+    );
+    agent3.abort();
+    handle3.shutdown();
+}
+
+fn relay_mode_from_opt_in(enabled: bool) -> RelayMode {
+    if enabled {
+        RelayMode::Transparent
+    } else {
+        RelayMode::TerminatingDevCandidate
+    }
 }
 
 async fn udp_available() -> bool {

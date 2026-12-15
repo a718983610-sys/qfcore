@@ -170,3 +170,8 @@ below is evidenced (not merely implemented):
 
 Until then, claiming end-to-end encryption by default is
 prohibited; the terminating default is a development candidate.
+
+Evidence collected against these eight gates, including items
+that were not run, is recorded in
+`docs/RELAY-SWITCH-GATE-EVIDENCE-20261215.md`. That record does
+not change the gates above and does not flip the default.
