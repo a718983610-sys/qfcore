@@ -63,6 +63,12 @@ Mock 访问单元仍然不是 H.264 码流，只供管线单测。
   硬件解码测量，也没有在 1080p 实况流上验收。
 - 奇数宽高的帧显式 `ENCODE_FAILED`，不裁剪、不补边后假装成功。
 - Windows Media Foundation / DXGI 纹理直进编码器仍未在真机验收。
+- 硬件 argv 现在把 BGRA 转成 nv12（VAAPI 另加 `hwupload` 与
+  `-vaapi_device`），NVENC/QSV/AMF/VideoToolbox 带低时延参数，
+  VideoToolbox 带 `-allow_sw 0`。libx264 仍是 ultrafast/zerolatency，
+  不带 hwupload 或 allow_sw。`select_encoder` 拒绝把 `backend_name`
+  为 libx264 的候选记成硬件。这是参数与选择规则，本机没有 GPU，
+  没有跑通任何硬件编码器，不能写成硬件编码已验证。
 
 ## 软件 H.264 离线实物验证（Python 实验，不代替生产探针）
 
