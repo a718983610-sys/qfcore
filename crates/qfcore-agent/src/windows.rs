@@ -899,8 +899,10 @@ fn spawn_display_watch(
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> (Option<thread::JoinHandle<()>>, *mut c_void, bool) {
     let (tx, rx) = std::sync::mpsc::channel();
-    let leaked = std::sync::Arc::into_raw(std::sync::Arc::clone(&epoch));
     let thread = thread::spawn(move || unsafe {
+        // Raw pointers are not Send: leak the Arc inside the thread and
+        // report the HWND back as usize.
+        let leaked = std::sync::Arc::into_raw(epoch);
         let class = wide_z("QfcoreDisplayWatch");
         let title = wide_z("qfcore-display-watch");
         let instance = GetModuleHandleW(std::ptr::null());
@@ -918,7 +920,7 @@ fn spawn_display_watch(
         });
         if atom == 0 {
             drop(std::sync::Arc::from_raw(leaked));
-            let _ = tx.send(null_mut());
+            let _ = tx.send(0usize);
             return;
         }
         let hwnd = CreateWindowExW(
@@ -937,11 +939,11 @@ fn spawn_display_watch(
         );
         if hwnd.is_null() {
             drop(std::sync::Arc::from_raw(leaked));
-            let _ = tx.send(null_mut());
+            let _ = tx.send(0usize);
             return;
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
-        let _ = tx.send(hwnd);
+        let _ = tx.send(hwnd as usize);
         let mut msg = MSG {
             hwnd: null_mut(),
             message: 0,
@@ -959,7 +961,7 @@ fn spawn_display_watch(
         }
     });
     match rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(hwnd) if !hwnd.is_null() => (Some(thread), hwnd, true),
+        Ok(hwnd) if hwnd != 0 => (Some(thread), hwnd as *mut c_void, true),
         _ => {
             let _ = thread.join();
             (None, null_mut(), false)
