@@ -9,10 +9,29 @@
 //!   (write-then-rename, never world-readable), and every in-memory
 //!   copy of the secret bytes is zeroized on drop.
 //! - **Windows**: the 32-byte secret scalar is sealed with DPAPI
-//!   (`CryptProtectData`, current-user scope, UI forbidden) and stored
-//!   as ciphertext in `device.key.dpapi`; plaintext never touches disk.
-//!   Only the same Windows user on the same machine can unseal it.
-//!   In-memory copies are zeroized on drop, same as Unix.
+//!   (`CryptProtectData`, machine scope via
+//!   `CRYPTPROTECT_LOCAL_MACHINE`, UI forbidden) and stored as
+//!   ciphertext in `device.key.dpapi`; plaintext never touches disk.
+//!   Machine scope is required because the agent runs as a service /
+//!   in sessions without a loaded user profile (OrcaTerm, SCM), where
+//!   current-user DPAPI fails with access denied (os error 5, proven
+//!   on Tencent Cloud real machine 2026-12-15).
+//!
+//!   Security evaluation of machine scope (registered 2026-12-15):
+//!   any local process on the same machine that can read the blob and
+//!   knows the application entropy can unseal it -- the entropy is a
+//!   domain separator compiled into the binary, not a secret. The
+//!   effective boundary therefore shifts from "same Windows user" to
+//!   the filesystem ACL on the config directory / blob file, plus
+//!   machine possession. This is weaker than current-user scope
+//!   against other local users, and remains L3 in ADR-004 terms (no
+//!   non-exportable guarantee; plaintext enters process memory to
+//!   sign). Mitigations: keep the config directory ACL restricted to
+//!   SYSTEM/Administrators/the service account (installer duty), fail
+//!   closed on any DPAPI error, never fall back to plaintext or to
+//!   silently minting a replacement key. Blobs sealed under the old
+//!   current-user scope cannot be unsealed with the machine flag and
+//!   fail closed; such a device must re-register.
 //!
 //! A platform with neither backend fails closed with
 //! [`DeviceKeyError::NotAvailable`]; there is no fallback that would
@@ -171,6 +190,12 @@ mod windows {
     // running as the same user cannot unseal it by accident.
     const ENTROPY: &[u8] = b"qfcore-device-key-v1";
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    // Machine scope: service / no-profile sessions have no user DPAPI
+    // master key loaded; current-user scope fails there with
+    // ERROR_ACCESS_DENIED (os error 5). See module docs for the
+    // security evaluation of this scope.
+    const CRYPTPROTECT_LOCAL_MACHINE: u32 = 0x4;
+    const DPAPI_FLAGS: u32 = CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE;
 
     #[repr(C)]
     struct DataBlob {
@@ -229,7 +254,7 @@ mod windows {
                 &entropy,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                DPAPI_FLAGS,
                 &mut out,
             )
         };
@@ -262,13 +287,13 @@ mod windows {
                 &entropy,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                DPAPI_FLAGS,
                 &mut out,
             )
         };
         if ok == 0 || out.pb_data.is_null() {
             return Err(DeviceKeyError::InvalidKey(format!(
-                "DPAPI unseal failed (wrong user/machine or corrupt): {}",
+                "DPAPI unseal failed (wrong machine/scope or corrupt): {}",
                 io::Error::last_os_error()
             )));
         }

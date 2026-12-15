@@ -247,7 +247,8 @@ fn main() -> ExitCode {
     // P0-03: test keys only in explicit development mode. Non-test runs
     // load/create the non-exportable device key from the key store
     // (Linux 0600 file + memory zeroization; Windows DPAPI-sealed
-    // device.key.dpapi, current-user scope, plaintext never on disk).
+    // device.key.dpapi, machine scope so service/no-profile sessions
+    // work, plaintext never on disk; see key_store security notes).
     let device_key = if args.test_keys {
         if let Err(message) = qfcore_protocol::dev_mode::test_keys_allowed(true) {
             eprintln!("qfcore-agent: {message}");

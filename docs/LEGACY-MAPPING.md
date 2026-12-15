@@ -34,7 +34,7 @@ test: 后跟测试函数名，必须在 crates/ 源码中出现。
 | 撤销落盘、重启后仍拒、异钥匙不接管 | `impl:crates/qfcore-server/src/store.rs` `impl:crates/qfcore-server/src/registry.rs` | `test:revocation_is_terminal_and_not_recoverable` | 缺口 G-1：账号权威绑定未做（P0-01），多节点共享撤销登记未做 |
 | 断线期间撤权组合（T-11） | `impl:crates/qfcore-protocol/src/lib.rs` | `test:revocation_during_transport_lost_blocks_recovery` | 无 |
 | 共享用户越权（T-04）、伪造续期（T-13）、重启旧凭据（T-14） | `impl:crates/qfcore-protocol/src/credential.rs` `impl:crates/qfcore-protocol/src/revocation.rs` | `test:revoke_is_terminal` | 缺口 G-2：T-04/T-13/T-14 模型部分覆盖，真实组合未全测（与 AUTH-REV 矩阵一致） |
-| 设备密钥不可导出（KSP） | `impl:crates/qfcore-protocol/src/ksp_verify.rs` | `test:timer_boundaries` | 部分解决（2026-12-13）：新增 `qfcore-agent::key_store`（Linux 0600 文件 + 内存清零，Windows 走 DPAPI 密封（device.key.dpapi，当前用户域，明文不落盘）），见 `feat/k-key-nonexport`。原缺口 G-3（P0-03）Windows 后端已实现，待腾讯云真机复测证明 |
+| 设备密钥不可导出（KSP） | `impl:crates/qfcore-protocol/src/ksp_verify.rs` | `test:timer_boundaries` | 部分解决（2026-12-13）：新增 `qfcore-agent::key_store`（Linux 0600 文件 + 内存清零，Windows 走 DPAPI 密封（device.key.dpapi，机器域 CRYPTPROTECT_LOCAL_MACHINE——服务/无配置文件会话下当前用户域报拒绝访问 os error 5，2026-12-15 腾讯云真机实证；安全性评估：同机可读 blob 的本地进程凭应用熵即可解封，边界落在配置文件 ACL+机器持有，弱于当前用户域、仍属 ADR-004 L3，明文不落盘、失败关闭，详见 key_store 模块文档）），见 `feat/k-key-nonexport`。原缺口 G-3（P0-03）Windows 后端已实现，机器域修复后待腾讯云真机复测证明 |
 
 ## 帧与重放（PROTOCOL-v1 §2/§9、M-01/M-02/M-06/M-07）
 
