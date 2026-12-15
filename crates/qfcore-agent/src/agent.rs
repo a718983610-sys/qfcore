@@ -1536,6 +1536,26 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+fn desktop_base_seq(frame: &EncodedFrame) -> u64 {
+    if frame.keyframe {
+        frame.frame_seq
+    } else {
+        frame.frame_seq.saturating_sub(1)
+    }
+}
+
+/// Identity prefix shared by DESKTOP_FRAME and DESKTOP_FRAME_CHUNK.
+/// The codec byte is the encoder's, not a hardcoded codec 1.
+fn write_desktop_identity(w: &mut Writer, frame: &EncodedFrame) {
+    w.u32(frame.display.as_u32());
+    w.u64(frame.frame_seq);
+    w.u32(frame.width);
+    w.u32(frame.height);
+    w.bool(frame.keyframe);
+    w.u64(desktop_base_seq(frame));
+    w.u8(frame.codec);
+}
+
 fn transport_err(e: impl std::fmt::Display) -> AgentError {
     AgentError::Transport(e.to_string())
 }
@@ -2825,12 +2845,7 @@ where
                     }
                     match agent.pump_frames(now_ms) {
                         Ok(frames) => {
-                          for frame in frames {
-                            let base_seq = if frame.keyframe {
-                                frame.frame_seq
-                            } else {
-                                frame.frame_seq.saturating_sub(1)
-                            };
+                            for frame in frames {
                             if frame.payload.len() > MAX_DESKTOP_ENCODED_BYTES {
                                 // Over the unified encoded cap (P1-03):
                                 // drop whole, never truncate; next
@@ -2838,13 +2853,7 @@ where
                                 agent.request_keyframe_display(frame.display);
                             } else if frame.payload.len() <= DESKTOP_CHUNK_DATA_MAX_BYTES {
                                 let mut w = Writer::new(msg::DESKTOP_FRAME);
-                                w.u32(frame.display.as_u32());
-                                w.u64(frame.frame_seq);
-                                w.u32(frame.width);
-                                w.u32(frame.height);
-                                w.bool(frame.keyframe);
-                                w.u64(base_seq);
-                                w.u8(1); // codec 1: XOR-delta + op-RLE
+                                write_desktop_identity(&mut w, &frame);
                                 w.bytes(&frame.payload);
                                 let _ = send_qfct(&desktop_send, w.finish()).await;
                             } else {
@@ -2862,13 +2871,7 @@ where
                                     .enumerate()
                                 {
                                     let mut w = Writer::new(msg::DESKTOP_FRAME_CHUNK);
-                                    w.u32(frame.display.as_u32());
-                                    w.u64(frame.frame_seq);
-                                    w.u32(frame.width);
-                                    w.u32(frame.height);
-                                    w.bool(frame.keyframe);
-                                    w.u64(base_seq);
-                                    w.u8(1); // codec 1: XOR-delta + op-RLE
+                                    write_desktop_identity(&mut w, &frame);
                                     w.u32(index as u32);
                                     w.u32(count as u32);
                                     w.u32(total as u32);
@@ -4344,5 +4347,42 @@ mod handshake_cancel_tests {
                 .is_err(),
             "cancelled handshake frame must never reach the peer"
         );
+    }
+}
+
+#[cfg(test)]
+mod desktop_wire_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_wire_preserves_h264_codec_byte() {
+        let frame = EncodedFrame {
+            display: DisplayId(7),
+            frame_seq: 4,
+            width: 8,
+            height: 4,
+            keyframe: false,
+            captured_at_ms: 12,
+            codec: qfcore_session::wire::DESKTOP_CODEC_H264,
+            payload: vec![1, 2, 3, 4],
+        };
+        let mut w = Writer::new(msg::DESKTOP_FRAME);
+        write_desktop_identity(&mut w, &frame);
+        w.bytes(&frame.payload);
+        let bytes = w.finish();
+        let (kind, mut reader) = Reader::new(&bytes).expect("qfct");
+        assert_eq!(kind, msg::DESKTOP_FRAME);
+        assert_eq!(reader.u32().unwrap(), 7);
+        assert_eq!(reader.u64().unwrap(), 4);
+        assert_eq!(reader.u32().unwrap(), 8);
+        assert_eq!(reader.u32().unwrap(), 4);
+        assert!(!reader.bool().unwrap());
+        assert_eq!(reader.u64().unwrap(), 3);
+        assert_eq!(
+            reader.u8().unwrap(),
+            qfcore_session::wire::DESKTOP_CODEC_H264
+        );
+        assert_eq!(reader.bytes().unwrap(), vec![1, 2, 3, 4]);
+        reader.finish().unwrap();
     }
 }

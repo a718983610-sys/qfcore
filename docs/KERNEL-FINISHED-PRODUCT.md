@@ -137,8 +137,10 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
   断线即终态（临时文件清除、id 墓碑，恢复拒绝）；恢复时已确认
   块逐块复哈希。跨会话上传续传不支持（新会话须新 transfer id
   重传）；下载续传为控制端状态＋清单身份校验。
-- **桌面编码**：codec 1 为 XOR 差分 + op-RLE 无损编码；H.264 只
-  留 trait；大帧分块/瓦片编码 TODO。
+- **桌面编码**：codec 1 为 XOR 差分 + op-RLE 无损编码；codec 2 为
+  H.264 Annex-B（系统 ffmpeg：硬件编码器实际吐出 IDR 才选用，
+  否则 libx264，再否则 DiffRle，降级写入选择记录）。无 GPU 或
+  ffmpeg 时不得写成硬件编码。大帧分块/瓦片编码 TODO。
 - **控制面 wire schema**：QFCT v1 未入 proto，待 schema 线冻结。
 - **剪贴板（P1-06 已整改）**：QFCT 37–40 走文件通道（集成顺延：33–35 恢复、36 媒体分块），读写独立
   能力（`clipboard.read`/`clipboard.write` 分别授予、分别拒绝）；

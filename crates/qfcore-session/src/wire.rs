@@ -173,7 +173,10 @@
 //! agent file service). Desktop codec 1 payload is the agent's
 //! XOR-diff + op-RLE format (`0x00 <len:u32> <literal>` /
 //! `0x01 <len:u32> <byte>`); keyframes encode packed BGRA directly,
-//! deltas encode `current XOR previous`.
+//! deltas encode `current XOR previous`. Desktop codec 2 payload is
+//! one H.264 Annex-B access unit (hardware only when that encoder
+//! actually opened; otherwise software libx264, else the sender
+//! stays on codec 1).
 
 use qfcore_protocol::authorization::Capability;
 use qfcore_protocol::credential::IssuedAuthorization;
@@ -394,6 +397,11 @@ pub const DESKTOP_CHUNK_DATA_MAX_BYTES: usize =
     qfcore_protocol::budget::DESKTOP_CHUNK_DATA_MAX_BYTES;
 pub const MAX_DESKTOP_CHUNKS: usize =
     MAX_DESKTOP_ENCODED_BYTES.div_ceil(DESKTOP_CHUNK_DATA_MAX_BYTES);
+
+/// QFCT desktop codec byte. Codec 1 is lossless XOR-diff + op-RLE.
+/// Codec 2 is one H.264 Annex-B access unit per desktop frame.
+pub const DESKTOP_CODEC_XOR_RLE: u8 = 1;
+pub const DESKTOP_CODEC_H264: u8 = 2;
 
 /// Clipboard content formats: 1 UTF-8 text, 2 PNG image,
 /// 3 file list. Unknown values get an explicit
