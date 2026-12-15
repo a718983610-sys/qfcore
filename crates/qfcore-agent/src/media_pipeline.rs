@@ -142,6 +142,14 @@ pub fn select_encoder(
         match candidate.encoder {
             Ok(encoder) => {
                 let backend = encoder.backend_name();
+                if candidate.kind.is_hardware() && backend == Some("libx264") {
+                    attempts.push(SelectionAttempt {
+                        kind: candidate.kind,
+                        outcome: Err("refusing to record libx264 as a hardware encoder".into()),
+                    });
+                    first = false;
+                    continue;
+                }
                 attempts.push(SelectionAttempt {
                     kind: candidate.kind,
                     outcome: Ok(()),
@@ -1102,5 +1110,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn libx264_candidate_is_not_recorded_as_hardware() {
+        let error = match select_encoder(vec![EncoderCandidate {
+            kind: CodecKind::HardwareH264,
+            encoder: Ok(Box::new(H264FrameEncoder::new(
+                FfmpegH264Encoder::new("libx264").expect("allowlisted id"),
+            ))),
+        }]) {
+            Err(error) => error,
+            Ok(_) => panic!("libx264 must not win a hardware slot"),
+        };
+        let message = error.to_string();
+        assert!(message.contains("libx264"), "{message}");
+        assert!(message.contains("hardware"), "{message}");
+        assert_eq!(
+            encode_error_code(&error),
+            Some(EncodeErrorCode::EncoderUnavailable)
+        );
     }
 }

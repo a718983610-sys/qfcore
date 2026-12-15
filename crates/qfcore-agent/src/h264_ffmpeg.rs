@@ -171,40 +171,127 @@ fn ffmpeg_command(
     one_frame: bool,
 ) -> Command {
     let mut cmd = Command::new(ffmpeg_program());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if name == "h264_vaapi" {
-        if let Some(node) = drm_render_node() {
-            cmd.arg("-vaapi_device").arg(node);
-        }
-    }
-    cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "-video_size"])
-        .arg(format!("{width}x{height}"))
-        .args(["-framerate", "30", "-i", "pipe:0", "-an"]);
-    if name == "h264_vaapi" {
-        cmd.args(["-vf", "format=nv12,hwupload"]);
-    }
-    cmd.arg("-c:v")
-        .arg(name)
-        .args(["-bf", "0", "-g", "30", "-b:v"])
-        .arg(bitrate_bps.to_string());
-    if name == SOFTWARE_ENCODER {
-        cmd.args([
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-x264-params",
-            "aud=1:repeat-headers=1:scenecut=0:keyint=30:min-keyint=30",
-        ]);
-    }
-    if one_frame {
-        cmd.args(["-frames:v", "1"]);
-    }
-    cmd.args(["-flush_packets", "1", "-f", "h264", "pipe:1"]);
+    cmd.args(encoder_arguments(
+        name,
+        width,
+        height,
+        bitrate_bps,
+        one_frame,
+        if name == "h264_vaapi" {
+            drm_render_node()
+        } else {
+            None
+        },
+    ));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+/// argv after the ffmpeg program name. Hardware encoders convert
+/// BGRA to nv12 (VAAPI also uploads) and videotoolbox is forbidden
+/// from substituting a software encoder (`-allow_sw 0`). libx264 is
+/// never placed on a hardware argv. Building this list does not
+/// mean a GPU was present.
+pub(crate) fn encoder_arguments(
+    name: &str,
+    width: u32,
+    height: u32,
+    bitrate_bps: u32,
+    one_frame: bool,
+    vaapi_device: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-nostdin".to_string(),
+    ];
+    if name == "h264_vaapi" {
+        if let Some(node) = vaapi_device {
+            args.push("-vaapi_device".to_string());
+            args.push(node.to_string());
+        }
+    }
+    args.extend([
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        "bgra".to_string(),
+        "-video_size".to_string(),
+        format!("{width}x{height}"),
+        "-framerate".to_string(),
+        "30".to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-an".to_string(),
+    ]);
+    match name {
+        "h264_vaapi" => {
+            args.push("-vf".to_string());
+            args.push("format=nv12,hwupload".to_string());
+        }
+        "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_mf" | "h264_videotoolbox"
+        | "h264_v4l2m2m" => {
+            args.push("-vf".to_string());
+            args.push("format=nv12".to_string());
+        }
+        _ => {}
+    }
+    args.push("-c:v".to_string());
+    args.push(name.to_string());
+    args.extend([
+        "-bf".to_string(),
+        "0".to_string(),
+        "-g".to_string(),
+        "30".to_string(),
+        "-b:v".to_string(),
+        bitrate_bps.to_string(),
+    ]);
+    match name {
+        SOFTWARE_ENCODER => args.extend([
+            "-preset".to_string(),
+            "ultrafast".to_string(),
+            "-tune".to_string(),
+            "zerolatency".to_string(),
+            "-x264-params".to_string(),
+            "aud=1:repeat-headers=1:scenecut=0:keyint=30:min-keyint=30".to_string(),
+        ]),
+        "h264_nvenc" => args.extend([
+            "-preset".to_string(),
+            "p1".to_string(),
+            "-tune".to_string(),
+            "ull".to_string(),
+            "-delay".to_string(),
+            "0".to_string(),
+        ]),
+        "h264_qsv" => args.extend(["-look_ahead".to_string(), "0".to_string()]),
+        "h264_amf" => args.extend([
+            "-usage".to_string(),
+            "ultralowlatency".to_string(),
+            "-quality".to_string(),
+            "speed".to_string(),
+        ]),
+        "h264_videotoolbox" => args.extend([
+            "-allow_sw".to_string(),
+            "0".to_string(),
+            "-realtime".to_string(),
+            "1".to_string(),
+        ]),
+        _ => {}
+    }
+    if one_frame {
+        args.extend(["-frames:v".to_string(), "1".to_string()]);
+    }
+    args.extend([
+        "-flush_packets".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "h264".to_string(),
+        "pipe:1".to_string(),
+    ]);
+    args
 }
 
 fn oneshot_encode(
@@ -668,5 +755,34 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("ENCODER_UNAVAILABLE"), "{message}");
         assert!(message.contains("libx265"), "{message}");
+    }
+
+    #[test]
+    fn hardware_argv_converts_to_nv12_and_never_names_libx264() {
+        for name in HARDWARE_ENCODERS {
+            let args =
+                encoder_arguments(name, 64, 64, 1_000_000, true, Some("/dev/dri/renderD128"));
+            assert!(
+                !args.iter().any(|arg| arg == "libx264"),
+                "{name} argv names libx264: {args:?}"
+            );
+            let codec = args.iter().position(|arg| arg == "-c:v").expect("-c:v");
+            assert_eq!(args.get(codec + 1).map(String::as_str), Some(*name));
+            assert!(
+                args.iter().any(|arg| arg.contains("format=nv12")),
+                "{name} missing nv12 conversion: {args:?}"
+            );
+        }
+        let vt = encoder_arguments("h264_videotoolbox", 64, 64, 1, true, None);
+        let allow = vt
+            .iter()
+            .position(|arg| arg == "-allow_sw")
+            .expect("allow_sw");
+        assert_eq!(vt.get(allow + 1).map(String::as_str), Some("0"));
+        let software = encoder_arguments(SOFTWARE_ENCODER, 64, 64, 1, true, None);
+        assert!(software.iter().any(|arg| arg == "libx264"));
+        assert!(software.iter().any(|arg| arg == "ultrafast"));
+        assert!(!software.iter().any(|arg| arg.contains("hwupload")));
+        assert!(!software.iter().any(|arg| arg == "-allow_sw"));
     }
 }
