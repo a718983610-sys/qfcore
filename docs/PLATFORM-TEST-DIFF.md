@@ -1,5 +1,21 @@
 # Platform test-count reconciliation (Linux vs Windows)
 
+## 当前对账（基线 b5c6869，CI run 49523437027，2026-12-15）
+
+同 SHA 两平台原始日志（`cargo test --workspace --locked --
+--include-ignored`，`QFCORE_REQUIRE_UDP=1`）：Linux **923
+passed / 0 failed / 0 ignored**，Windows **921 / 0 / 0**，差 2。
+按测试名集合：Linux 独有 4 项（3 项 key_store、1 项非
+Windows 音频后端），Windows 独有 2 项（DPAPI key_store）；
+集合去重 907 / 905（同名跨测试目标合并，不代替 Cargo
+汇总行）。859 / 742 等数字是不同时点/口径（本地默认跑、
+含忽略项差异），不与本表混算。macOS 仅 `cargo check`，
+不计入运行对账。下文 667/658 为历史基线（9a44f0c）对账，
+保留不覆盖；其中「无 Windows 专属测试」在当前基线已不
+成立（DPAPI 2 项）。
+
+## 历史对账（基线 9a44f0c）
+
 复审裁决 -002 指出 CI 原始日志统计 Linux 667 passed、Windows
 658 passed，差 9 项未逐名对账。本文件逐项登记，结论：差额
 全部来自平台门控测试，无 Windows 专属测试，无遗漏/失败冒充。

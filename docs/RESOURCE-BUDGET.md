@@ -93,4 +93,4 @@ Soak evidence (C-15): `qfcore-e2e/tests/soak.rs` session cycles
 + abandoned-connection cycles assert baseline return
 (sessions, devices, per-IP charge); unit floods cover
 displays-changed (10k) and per-IP guard churn (10k). No
-multi-hour wall-clock soak exists yet; that remains open.
+multi-hour wall-clock soak exists yet; that remains open. Current evidence (QFR-A04): 30-minute wall-clock runs for memory, QUIC and transparent modes are registered in docs/SOAK-AUDIT.md; 30 minutes is not multi-hour and does not close C-15.

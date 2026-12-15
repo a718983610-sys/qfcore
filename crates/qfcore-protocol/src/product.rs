@@ -32,6 +32,9 @@ use crate::nonce::Nonce128;
 pub const PRODUCT_API_SURFACE: &[&str] = &[
     "ProductClient::list_devices",
     "ProductClient::open_session",
+    "ProductClient::close_session",
+    "ProductClient::disconnect_session",
+    "ProductClient::note_session_closed",
     "ProductClient::capabilities",
     "ProductClient::error_codes",
     "ProductClient::subscribe_state",
@@ -674,6 +677,7 @@ pub enum ProductState {
     },
     SessionClosed {
         device_id: String,
+        generation: u64,
     },
     SelfCheck {
         passed: usize,

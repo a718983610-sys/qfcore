@@ -101,10 +101,19 @@ staging，不连生产账号系统、不冒充生产鉴别。服务器侧同名�
 本地内部失败的载体码（proto UNSPECIFIED + detail 前缀，接收方还原），
 不可自动重试。
 
+## 会话关闭
+
+`ProductClient::close_session`（干净关闭）、
+`ProductClient::disconnect_session`（ 突然断开）与
+`ProductClient::note_session_closed`（服务端 SESSION_CLOSED
+通知/传输丢失/恢复取代旧代次时登记）三路统一发布终态
+`SessionClosed{device_id,generation}`，同代次恰好一次，
+重复通知抑制（QFR-A01）。
+
 ## 状态订阅
 
 `ProductState`：`DeviceList{online,total}`、`SessionOpened{device_id,
-generation}`、`SessionClosed{device_id}`、`SelfCheck{passed,warnings,
+generation}`、`SessionClosed{device_id,generation}`、`SelfCheck{passed,warnings,
 failed}`。载荷只有标识与计数，永不含凭据/令牌/文件内容。每订阅者
 有界队列 128，满时丢最旧并计数（`StateSubscription::dropped`），
 发布方永不被慢订阅者阻塞。
