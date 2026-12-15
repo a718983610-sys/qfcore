@@ -3,8 +3,8 @@
 //!
 //! Backends are traits with mock implementations for Linux tests and
 //! Windows implementations (`#[cfg(windows)]`, DXGI / SendInput /
-//! monitor power) that are **unverified** — never compiled or run on
-//! Windows yet. See README.md for the full unverified list and TODOs.
+//! WASAPI loopback / monitor power) that are **unverified** on a real
+//! device. See README.md for the full unverified list and TODOs.
 //! Wire format is QFCT v1 over the session channel layer; TLS
 //! identity is the transport crate's pinned self-signed shape (see
 //! `agent` module docs for TODOs).

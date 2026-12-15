@@ -8,8 +8,8 @@
 //! starts from an implementation, not a stub, but every claim here
 //! needs on-device verification before it counts as working:
 //! COM vtable layouts, GUIDs, struct packing, DXGI access-lost
-//! recovery, SendInput absolute-coordinate normalization, and
-//! monitor-power behaviour all included.
+//! recovery, SendInput absolute-coordinate normalization,
+//! monitor-power behaviour, and WASAPI loopback capture all included.
 //!
 //! TODO(agent-windows): compile with the windows target, run the
 //! G3 closed-loop on an isolated Windows machine, fix what breaks,
@@ -17,9 +17,18 @@
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use qfcore_session::wire::AudioConfig;
+
+use crate::audio::{parse_mix_format, PcmPipeline, PcmSourceFormat};
 
 use crate::capture::{DisplayId, DisplayInfo, Scale};
 
@@ -733,6 +742,20 @@ extern "system" {
     fn GlobalSize(mem: *mut c_void) -> usize;
 }
 
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HRESULT;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        clsid: *const GUID,
+        outer: *mut c_void,
+        clsctx: u32,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT;
+    fn CoTaskMemFree(ptr: *mut c_void);
+}
+
 fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
     INPUT {
         input_type: INPUT_MOUSE,
@@ -1242,23 +1265,603 @@ fn write_clipboard_bytes(format: u32, data: &[u8]) -> AgentResult<()> {
     }
 }
 
-/// Windows audio source (P1-07): WASAPI loopback capture of the
-/// default render endpoint, converted to the negotiated PCM
-/// s16le shape.
+/// Windows audio source (P1-07): WASAPI loopback of the default
+/// render endpoint, converted to the negotiated PCM s16le shape.
 ///
-/// **UNVERIFIED / NOT YET IMPLEMENTED （未验证登记）**: the COM
-/// activation sequence (MMDeviceEnumerator -> IMMDevice ->
-/// IAudioClient loopback -> IAudioCaptureClient) is designed but
-/// not written; until it lands and is verified on a Windows
-/// machine, `start` refuses explicitly with `AUDIO_UNAVAILABLE`
-/// — never a silent or fake stream. TODO(agent-windows-audio):
-/// implement WASAPI loopback + resample/downmix to the
-/// negotiated rate/channels, verify on device.
-pub struct WindowsWasapiSource;
+/// The capture thread is the only COM caller. It activates
+/// `MMDeviceEnumerator` → default render `IMMDevice` → `IAudioClient`
+/// in shared mode with `AUDCLNT_STREAMFLAGS_LOOPBACK` →
+/// `IAudioCaptureClient`. Packets are decoded by [`PcmPipeline`].
+/// A missing device, an unsupported mix format, or
+/// `AUDCLNT_E_DEVICE_INVALIDATED` stops this capture and returns
+/// `AUDIO_UNAVAILABLE`. The running stream does not open a different
+/// device and does not synthesize PCM.
+///
+/// **UNVERIFIED （未验证）**: this process cannot open a WASAPI
+/// endpoint. Vtable slots, GUIDs, and device behavior still need an
+/// on-device run before the capture can be called verified.
+/// TODO(agent-windows-audio): run on a Windows machine with a render
+/// endpoint and confirm real frames; do not treat a Linux test pass
+/// as that confirmation.
+pub struct WindowsWasapiSource {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<CaptureState>>,
+    worker: Option<thread::JoinHandle<()>>,
+    active: bool,
+}
+
+#[derive(Default)]
+struct CaptureState {
+    generation: u64,
+    frames: VecDeque<Vec<u8>>,
+    fatal: Option<String>,
+}
+
+const COINIT_MULTITHREADED: u32 = 0;
+const S_FALSE: HRESULT = 1;
+const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+const E_NOTFOUND: HRESULT = 0x8007_0490u32 as i32;
+const CLSCTX_ALL: u32 = 0x17;
+const E_RENDER: u32 = 0;
+const E_CONSOLE: u32 = 0;
+const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x1;
+const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+const AUDCLNT_E_DEVICE_INVALIDATED: HRESULT = 0x8889_0004u32 as i32;
+const AUDCLNT_E_SERVICE_NOT_RUNNING: HRESULT = 0x8889_0010u32 as i32;
+/// 100 ms, in 100-nanosecond units.
+const HNS_100MS: i64 = 1_000_000;
+const CAPTURE_POLL: Duration = Duration::from_millis(10);
+const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(3);
+/// 25 frames is 500 ms of negotiated audio. Older frames are dropped
+/// so a slow consumer cannot grow latency without bound.
+const MAX_QUEUED_FRAMES: usize = 25;
+const MAX_PACKETS_PER_DRAIN: usize = 64;
+
+// Canonical COM identities (mmdeviceapi.h / audioclient.h).
+const CLSID_MM_DEVICE_ENUMERATOR: GUID = guid(
+    0xbcde_0395,
+    0xe52f,
+    0x467c,
+    [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e],
+);
+const IID_IMM_DEVICE_ENUMERATOR: GUID = guid(
+    0xa956_64d2,
+    0x9614,
+    0x4f35,
+    [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6],
+);
+const IID_IAUDIO_CLIENT: GUID = guid(
+    0x1cb9_ad4c,
+    0xdbfa,
+    0x4c32,
+    [0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2],
+);
+const IID_IAUDIO_CAPTURE_CLIENT: GUID = guid(
+    0xc8ad_bd64,
+    0xe71e,
+    0x48a0,
+    [0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17],
+);
+
+// Prefix lengths are the real method counts through the last slot we
+// call. IAudioClient is the full 15-method interface. A mismatch calls
+// the wrong COM method (the DXGI DuplicateOutput bug was this class
+// of error). These asserts do not prove the capture works on a device.
+#[repr(C)]
+struct IMMDeviceEnumeratorVtbl {
+    base: IUnknownVtbl,
+    _enum_audio_endpoints: ComFn,
+    GetDefaultAudioEndpoint:
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IMMDeviceVtbl {
+    base: IUnknownVtbl,
+    Activate: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioClientVtbl {
+    base: IUnknownVtbl,
+    Initialize: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        u32,
+        i64,
+        i64,
+        *const u8,
+        *const GUID,
+    ) -> HRESULT,
+    _get_buffer_size: ComFn,
+    _get_stream_latency: ComFn,
+    _get_current_padding: ComFn,
+    _is_format_supported: ComFn,
+    GetMixFormat: unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> HRESULT,
+    _get_device_period: ComFn,
+    Start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    Stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    _reset: ComFn,
+    _set_event_handle: ComFn,
+    GetService: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioCaptureClientVtbl {
+    base: IUnknownVtbl,
+    GetBuffer: unsafe extern "system" fn(
+        *mut c_void,
+        *mut *mut u8,
+        *mut u32,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    ) -> HRESULT,
+    ReleaseBuffer: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    GetNextPacketSize: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<IMMDeviceEnumeratorVtbl>() / std::mem::size_of::<usize>() == 5);
+const _: () = assert!(std::mem::size_of::<IMMDeviceVtbl>() / std::mem::size_of::<usize>() == 4);
+const _: () = assert!(std::mem::size_of::<IAudioClientVtbl>() / std::mem::size_of::<usize>() == 15);
+const _: () =
+    assert!(std::mem::size_of::<IAudioCaptureClientVtbl>() / std::mem::size_of::<usize>() == 6);
+
+fn wasapi_error(hr: HRESULT, what: &str) -> AgentError {
+    let detail = match hr {
+        AUDCLNT_E_DEVICE_INVALIDATED => "WASAPI device invalidated; capture stopped",
+        AUDCLNT_E_SERVICE_NOT_RUNNING => "WASAPI audio service is not running",
+        E_NOTFOUND => "WASAPI default render endpoint was not found",
+        _ => "",
+    };
+    if detail.is_empty() {
+        AgentError::Audio(format!("{what} failed: HRESULT 0x{:08X}", hr as u32))
+    } else {
+        AgentError::Audio(format!("{detail}: {what}: HRESULT 0x{:08X}", hr as u32))
+    }
+}
+
+fn ensure_ok(hr: HRESULT, what: &str) -> AgentResult<()> {
+    if hr == S_OK {
+        Ok(())
+    } else {
+        Err(wasapi_error(hr, what))
+    }
+}
+
+fn ensure_succeeded(hr: HRESULT, what: &str) -> AgentResult<()> {
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(wasapi_error(hr, what))
+    }
+}
+
+fn audio_detail(err: AgentError) -> String {
+    match err {
+        AgentError::Audio(message) => message,
+        other => other.to_string(),
+    }
+}
+
+fn lock_state(state: &Mutex<CaptureState>) -> std::sync::MutexGuard<'_, CaptureState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct ComApartment {
+    uninit: bool,
+}
+
+impl ComApartment {
+    fn enter() -> AgentResult<Self> {
+        unsafe {
+            match CoInitializeEx(null_mut(), COINIT_MULTITHREADED) {
+                S_OK | S_FALSE => Ok(Self { uninit: true }),
+                RPC_E_CHANGED_MODE => Ok(Self { uninit: false }),
+                hr => Err(wasapi_error(hr, "CoInitializeEx")),
+            }
+        }
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.uninit {
+            unsafe { CoUninitialize() }
+        }
+    }
+}
+
+struct WasapiGraph {
+    enumerator: *mut c_void,
+    device: *mut c_void,
+    client: *mut c_void,
+    capture: *mut c_void,
+    mix: *mut u8,
+    started: bool,
+    format: PcmSourceFormat,
+}
+
+impl Default for WasapiGraph {
+    fn default() -> Self {
+        Self {
+            enumerator: null_mut(),
+            device: null_mut(),
+            client: null_mut(),
+            capture: null_mut(),
+            mix: null_mut(),
+            started: false,
+            format: PcmSourceFormat::empty(),
+        }
+    }
+}
+
+impl Drop for WasapiGraph {
+    fn drop(&mut self) {
+        unsafe {
+            if self.started && !self.client.is_null() {
+                let vtbl = *(self.client as *const *const IAudioClientVtbl);
+                let _ = ((*vtbl).Stop)(self.client);
+                self.started = false;
+            }
+            com_release(self.capture);
+            self.capture = null_mut();
+            com_release(self.client);
+            self.client = null_mut();
+            com_release(self.device);
+            self.device = null_mut();
+            com_release(self.enumerator);
+            self.enumerator = null_mut();
+            if !self.mix.is_null() {
+                CoTaskMemFree(self.mix as *mut c_void);
+                self.mix = null_mut();
+            }
+        }
+    }
+}
+
+impl WasapiGraph {
+    fn open() -> AgentResult<Self> {
+        let mut graph = Self::default();
+        graph.bind_enumerator()?;
+        graph.bind_default_render_device()?;
+        graph.activate_client()?;
+        graph.initialize_loopback()?;
+        graph.start_stream()?;
+        Ok(graph)
+    }
+
+    fn bind_enumerator(&mut self) -> AgentResult<()> {
+        unsafe {
+            let mut enumerator = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enumerator,
+            );
+            if hr != S_OK || enumerator.is_null() {
+                com_release(enumerator);
+                return Err(wasapi_error(hr, "CoCreateInstance(MMDeviceEnumerator)"));
+            }
+            self.enumerator = enumerator;
+            Ok(())
+        }
+    }
+
+    fn bind_default_render_device(&mut self) -> AgentResult<()> {
+        unsafe {
+            let vtbl = *(self.enumerator as *const *const IMMDeviceEnumeratorVtbl);
+            let mut device = null_mut();
+            let hr = ((*vtbl).GetDefaultAudioEndpoint)(
+                self.enumerator,
+                E_RENDER,
+                E_CONSOLE,
+                &mut device,
+            );
+            if hr != S_OK || device.is_null() {
+                com_release(device);
+                return Err(wasapi_error(
+                    hr,
+                    "IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eConsole)",
+                ));
+            }
+            self.device = device;
+            Ok(())
+        }
+    }
+
+    fn activate_client(&mut self) -> AgentResult<()> {
+        unsafe {
+            let vtbl = *(self.device as *const *const IMMDeviceVtbl);
+            let mut client = null_mut();
+            let hr = ((*vtbl).Activate)(
+                self.device,
+                &IID_IAUDIO_CLIENT,
+                CLSCTX_ALL,
+                null_mut(),
+                &mut client,
+            );
+            if hr != S_OK || client.is_null() {
+                com_release(client);
+                return Err(wasapi_error(hr, "IMMDevice::Activate(IAudioClient)"));
+            }
+            self.client = client;
+            Ok(())
+        }
+    }
+
+    fn initialize_loopback(&mut self) -> AgentResult<()> {
+        unsafe {
+            let client = self.client;
+            let vtbl = *(client as *const *const IAudioClientVtbl);
+            let mut mix: *mut u8 = null_mut();
+            let hr = ((*vtbl).GetMixFormat)(client, &mut mix);
+            if hr != S_OK || mix.is_null() {
+                if !mix.is_null() {
+                    CoTaskMemFree(mix as *mut c_void);
+                }
+                return Err(wasapi_error(hr, "IAudioClient::GetMixFormat"));
+            }
+            self.mix = mix;
+            self.format = read_mix_format(mix)?;
+            ensure_ok(
+                ((*vtbl).Initialize)(
+                    client,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    HNS_100MS,
+                    0,
+                    mix,
+                    null(),
+                ),
+                "IAudioClient::Initialize(loopback)",
+            )?;
+            let mut capture = null_mut();
+            let hr = ((*vtbl).GetService)(client, &IID_IAUDIO_CAPTURE_CLIENT, &mut capture);
+            if hr != S_OK || capture.is_null() {
+                com_release(capture);
+                return Err(wasapi_error(
+                    hr,
+                    "IAudioClient::GetService(IAudioCaptureClient)",
+                ));
+            }
+            self.capture = capture;
+            Ok(())
+        }
+    }
+
+    fn start_stream(&mut self) -> AgentResult<()> {
+        unsafe {
+            let vtbl = *(self.client as *const *const IAudioClientVtbl);
+            ensure_ok(((*vtbl).Start)(self.client), "IAudioClient::Start")?;
+            self.started = true;
+            Ok(())
+        }
+    }
+
+    fn drain(&mut self, pipeline: &mut PcmPipeline) -> AgentResult<usize> {
+        let capture = self.capture;
+        let format = self.format;
+        if capture.is_null() {
+            return Err(AgentError::Audio("WASAPI capture is not open".into()));
+        }
+        let mut consumed = 0usize;
+        loop {
+            if consumed >= MAX_PACKETS_PER_DRAIN {
+                return Ok(consumed);
+            }
+            let mut packet_frames = 0u32;
+            let hr = unsafe {
+                let vtbl = *(capture as *const *const IAudioCaptureClientVtbl);
+                ((*vtbl).GetNextPacketSize)(capture, &mut packet_frames)
+            };
+            ensure_succeeded(hr, "IAudioCaptureClient::GetNextPacketSize")?;
+            if packet_frames == 0 {
+                return Ok(consumed);
+            }
+            let mut data: *mut u8 = null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let hr = unsafe {
+                let vtbl = *(capture as *const *const IAudioCaptureClientVtbl);
+                ((*vtbl).GetBuffer)(
+                    capture,
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            ensure_succeeded(hr, "IAudioCaptureClient::GetBuffer")?;
+            let pushed = read_packet(format, data, frames, flags, pipeline);
+            let released = unsafe {
+                let vtbl = *(capture as *const *const IAudioCaptureClientVtbl);
+                ((*vtbl).ReleaseBuffer)(capture, frames)
+            };
+            if let Err(err) = pushed {
+                let _ = ensure_succeeded(released, "IAudioCaptureClient::ReleaseBuffer");
+                return Err(err);
+            }
+            ensure_succeeded(released, "IAudioCaptureClient::ReleaseBuffer")?;
+            consumed += 1;
+        }
+    }
+}
+
+fn read_mix_format(mix: *mut u8) -> AgentResult<PcmSourceFormat> {
+    if mix.is_null() {
+        return Err(AgentError::Audio("WASAPI mix format is null".into()));
+    }
+    unsafe {
+        let header = std::slice::from_raw_parts(mix, 18);
+        let extra_len = usize::from(u16::from_le_bytes([header[16], header[17]]));
+        if extra_len > 256 {
+            return Err(AgentError::Audio(
+                "WASAPI mix format extra data is too large".into(),
+            ));
+        }
+        let mut blob = Vec::with_capacity(18 + extra_len);
+        blob.extend_from_slice(header);
+        if extra_len > 0 {
+            blob.extend_from_slice(std::slice::from_raw_parts(mix.add(18), extra_len));
+        }
+        parse_mix_format(&blob).map_err(|message| AgentError::Audio(message.into()))
+    }
+}
+
+fn read_packet(
+    format: PcmSourceFormat,
+    data: *mut u8,
+    frames: u32,
+    flags: u32,
+    pipeline: &mut PcmPipeline,
+) -> AgentResult<()> {
+    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0;
+    let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY != 0;
+    let frame_count = usize::try_from(frames).unwrap_or(usize::MAX);
+    if frames == 0 {
+        return pipeline
+            .push(&[], 0, silent, discontinuity)
+            .map_err(|message| AgentError::Audio(message.into()));
+    }
+    if u64::from(frames) > u64::from(format.sample_rate()) {
+        return Err(AgentError::Audio("WASAPI packet exceeds one second".into()));
+    }
+    if silent {
+        return pipeline
+            .push(&[], frame_count, true, discontinuity)
+            .map_err(|message| AgentError::Audio(message.into()));
+    }
+    if data.is_null() {
+        return Err(AgentError::Audio("WASAPI capture buffer is null".into()));
+    }
+    let block = usize::from(format.block_align());
+    if block == 0 {
+        return Err(AgentError::Audio("WASAPI mix block align is zero".into()));
+    }
+    let byte_len = frame_count
+        .checked_mul(block)
+        .ok_or_else(|| AgentError::Audio("WASAPI packet size overflow".into()))?;
+    let packet = unsafe { std::slice::from_raw_parts(data, byte_len) };
+    pipeline
+        .push(packet, frame_count, false, discontinuity)
+        .map_err(|message| AgentError::Audio(message.into()))
+}
+
+fn generation_matches(state: &Mutex<CaptureState>, generation: u64) -> bool {
+    lock_state(state).generation == generation
+}
+
+fn publish(state: &Mutex<CaptureState>, generation: u64, frames: Vec<Vec<u8>>) {
+    let mut guard = lock_state(state);
+    if guard.generation != generation {
+        return;
+    }
+    guard.frames.extend(frames);
+    while guard.frames.len() > MAX_QUEUED_FRAMES {
+        guard.frames.pop_front();
+    }
+}
+
+fn publish_fatal(state: &Mutex<CaptureState>, generation: u64, message: String) {
+    let mut guard = lock_state(state);
+    if guard.generation != generation {
+        return;
+    }
+    if guard.fatal.is_none() {
+        guard.fatal = Some(message);
+    }
+}
+
+fn wasapi_thread(
+    config: AudioConfig,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<CaptureState>>,
+    generation: u64,
+    ready: Sender<Result<(), String>>,
+) {
+    // Apartment first so it drops after the graph releases COM.
+    let _apartment = match ComApartment::enter() {
+        Ok(apartment) => apartment,
+        Err(err) => {
+            let _ = ready.send(Err(audio_detail(err)));
+            return;
+        }
+    };
+    let mut graph = match WasapiGraph::open() {
+        Ok(graph) => graph,
+        Err(err) => {
+            let _ = ready.send(Err(audio_detail(err)));
+            return;
+        }
+    };
+    let mut pipeline = match PcmPipeline::new(graph.format, config) {
+        Ok(pipeline) => pipeline,
+        Err(message) => {
+            let _ = ready.send(Err(message.to_string()));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    while !stop.load(Ordering::Acquire) && generation_matches(&state, generation) {
+        match graph.drain(&mut pipeline) {
+            Ok(0) => thread::sleep(CAPTURE_POLL),
+            Ok(_) => {
+                let mut frames = Vec::new();
+                while let Some(frame) = pipeline.pop_frame() {
+                    frames.push(frame);
+                }
+                if !frames.is_empty() {
+                    publish(&state, generation, frames);
+                }
+            }
+            Err(err) => {
+                let message = audio_detail(err);
+                publish_fatal(&state, generation, message.clone());
+                eprintln!("qfcore-agent: WASAPI capture stopped: {message}");
+                break;
+            }
+        }
+    }
+}
 
 impl WindowsWasapiSource {
     pub fn new() -> Self {
-        Self
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(CaptureState::default())),
+            worker: None,
+            active: false,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.active = false;
+        self.stop.store(true, Ordering::Release);
+        {
+            let mut guard = lock_state(&self.state);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.frames.clear();
+            guard.fatal = None;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.stop.store(false, Ordering::Release);
     }
 }
 
@@ -1268,19 +1871,80 @@ impl Default for WindowsWasapiSource {
     }
 }
 
+impl Drop for WindowsWasapiSource {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl crate::audio::AudioSource for WindowsWasapiSource {
-    fn start(
-        &mut self,
-        _config: qfcore_session::wire::AudioConfig,
-    ) -> AgentResult<qfcore_session::wire::AudioConfig> {
-        Err(AgentError::Audio(
-            "WASAPI loopback not yet implemented (unverified, P1-07 TODO)".into(),
-        ))
+    fn start(&mut self, config: AudioConfig) -> AgentResult<AudioConfig> {
+        self.shutdown();
+        let generation = {
+            let mut guard = lock_state(&self.state);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.frames.clear();
+            guard.fatal = None;
+            guard.generation
+        };
+        self.stop.store(false, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::clone(&self.stop);
+        let state = Arc::clone(&self.state);
+        let worker = thread::Builder::new()
+            .name("qfcore-wasapi".into())
+            .spawn(move || wasapi_thread(config, stop, state, generation, tx))
+            .map_err(|err| {
+                AgentError::Audio(format!("WASAPI capture thread failed to start: {err}"))
+            })?;
+        self.worker = Some(worker);
+        match rx.recv_timeout(CAPTURE_START_TIMEOUT) {
+            Ok(Ok(())) => {
+                self.active = true;
+                Ok(config)
+            }
+            Ok(Err(message)) => {
+                self.shutdown();
+                Err(AgentError::Audio(message))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.shutdown();
+                Err(AgentError::Audio(
+                    "WASAPI capture thread did not become ready".into(),
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.shutdown();
+                Err(AgentError::Audio(
+                    "WASAPI capture thread stopped before it was ready".into(),
+                ))
+            }
+        }
     }
 
     fn next_pcm(&mut self) -> AgentResult<Option<Vec<u8>>> {
+        if !self.active {
+            return Ok(None);
+        }
+        let mut guard = lock_state(&self.state);
+        if let Some(message) = guard.fatal.clone() {
+            return Err(AgentError::Audio(message));
+        }
+        if let Some(frame) = guard.frames.pop_front() {
+            return Ok(Some(frame));
+        }
+        let finished = self
+            .worker
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished);
+        drop(guard);
+        if finished {
+            return Err(AgentError::Audio("WASAPI capture thread exited".into()));
+        }
         Ok(None)
     }
 
-    fn stop(&mut self) {}
+    fn stop(&mut self) {
+        self.shutdown();
+    }
 }
