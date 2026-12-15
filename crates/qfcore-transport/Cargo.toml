@@ -15,11 +15,22 @@ tokio = { version = "1", features = ["full"] }
 # TLS 1.3 for the QUIC handshake (quinn 0.11 uses rustls 0.23; this direct
 # dependency must stay on the same 0.23 line so the config types match).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-# TEST-ONLY self-signed certificate generation for the isolated loopback
-# experiment. Never a production certificate (see src/tls.rs).
-rcgen = "0.14"
+# Certificate generation: TEST-ONLY self-signed identities for the
+# isolated loopback experiment (src/tls.rs, never production) and
+# the self-built private CA toolchain (src/ca.rs, production trust
+# decision 2026-12-15).
+# x509-parser feature: Issuer::from_ca_cert_der for loading
+# operator-held CA material (src/ca.rs).
+rcgen = { version = "0.14", features = ["x509-parser"] }
 # SHA-256 certificate pins (production TLS pinning, src/production.rs).
 sha2 = "0.10"
+# Certificate validity windows for the self-built private CA
+# (src/ca.rs). Already in the lockfile via rcgen; direct use only.
+time = "0.3"
+# Parsing operator-loaded CA material back (basic constraints,
+# validity, SPKI match) in src/ca.rs. Already in the lockfile via
+# rcgen's x509-parser feature; direct use only.
+x509-parser = "0.18"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
