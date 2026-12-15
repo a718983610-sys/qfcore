@@ -88,3 +88,60 @@ fn legacy_mapping_gaps_current() {
         );
     }
 }
+
+/// Takeover 2026-12-15 (error-code consistency, reverse
+/// direction): every SCREAMING_SNAKE token in the mapping doc
+/// is either a catalogued error code or an explicitly listed
+/// non-code (message type, constant, sentinel, internal name).
+/// A new code documented but never registered fails here.
+#[test]
+fn mapping_doc_tokens_are_registered_or_listed() {
+    const NON_CODES: &[&str] = &[
+        "ERROR_CODE_UNSPECIFIED", // proto sentinel, documented as never on wire
+        "FILE_POLICY",            // internal reason() name, never on wire
+        "INPUT_RECEIPT",
+        "OFFER_RESPONSE",
+        "OPEN_REQ",
+        "RECOVER_OK",
+        "RECOVER_REQ",
+        "SESSION_CLOSE",
+        "MEMORY_PIPE_CAPACITY",
+        "PRODUCT_EXTENSION_ERROR_CODES",
+        "PROTOCOL_ERROR_CODES",
+        "REGISTERED_EXTENSION_ERROR_CODES",
+    ];
+    let catalog = qfcore_protocol::product::error_code_catalog();
+    let mapping = read_doc("ERROR-CODE-MAPPING.md");
+    for token in mapping
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|t| {
+            t.len() > 3
+                && t.contains('_')
+                && !t.ends_with('_')
+                && t.starts_with(|c: char| c.is_ascii_uppercase())
+        })
+    {
+        assert!(
+            catalog.contains(&token) || NON_CODES.contains(&token),
+            "docs/ERROR-CODE-MAPPING.md token {token} is neither a catalogued code nor a listed non-code"
+        );
+    }
+}
+
+/// Takeover 2026-12-15 (doc-code consistency): capability names
+/// from the catalog appear in PRODUCT-API, and the takeover
+/// honesty notes stay in their docs.
+#[test]
+fn capability_catalog_and_takeover_notes_in_docs() {
+    let product_api = read_doc("PRODUCT-API.md");
+    for info in qfcore_protocol::product::capability_catalog() {
+        assert!(
+            product_api.contains(info.name),
+            "docs/PRODUCT-API.md missing capability {}",
+            info.name
+        );
+    }
+    assert!(read_doc("DIAGNOSTICS.md").contains("Redaction coverage"));
+    assert!(read_doc("MEDIA-PIPELINE.md").contains("hold-down"));
+    assert!(read_doc("RELEASE.md").contains("Update crash recovery"));
+}
