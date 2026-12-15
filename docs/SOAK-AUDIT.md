@@ -115,8 +115,7 @@ DEVICE_BUSY 319 次为恢复停放窗内重试的预期拒绝，非故障。
 
 仍登记未关：多小时（>30 分钟）墙钟 soak 仍须运维用
 QFCORE_WALLCLOCK_SECS 放大实跑（如 14400=4h），本次 30 分钟
-不冒充多小时证据。QUIC 真链路墙钟见下节；透明模式墙钟
-不在本节。
+不冒充多小时证据。QUIC 与透明模式墙钟见下节。
 
 ## 放大迭代 soak2（2026-12-15，不是墙钟）
 
@@ -153,4 +152,30 @@ sessions_opened=324 sessions_closed=324 queue_dropped=0 DEVICE_BUSY=8
 
 DEVICE_BUSY 8 次是恢复窗口里的预期拒绝。这是 30 分钟，不是多小时。
 更早的 20 秒冒烟不能代替这一次。
+
+## 透明模式墙钟 30 分钟（2026-12-15）
+
+`crates/qfcore-e2e/tests/wallclock_transparent.rs`。服务器
+`RelayMode::Transparent`，代理 `transparent_relay=true`，控制端
+`set_transparent_relay(true)`。会话仍是内存管道，`ip_connection_count`
+不因这些会话增加。这不是 QUIC 真链路。
+
+命令：
+
+```text
+QFCORE_WALLCLOCK_SECS=1800 QFCORE_WALLCLOCK_CYCLE_MS=5000 \
+  cargo test -p qfcore-e2e --test wallclock_transparent -- --nocapture --test-threads=1
+```
+
+2026-12-15 08:45:10Z–09:15:11Z，1 passed，1800.13s。收尾行：
+
+```text
+wallclock-transparent done elapsed=1800s cycles=333 base_fd=Some(11) max_fd=Some(11)
+base_rss_kib=Some(18536) max_rss_kib=Some(21620)
+sessions_opened=334 sessions_closed=334 queue_dropped=0 DEVICE_BUSY=334
+```
+
+DEVICE_BUSY 334 次是恢复停放窗内重试的预期拒绝，与既有内存墙钟同一形状。
+fd 全程 11。这是 30 分钟，不是多小时。更早的 20 秒冒烟不能代替这一次。
+默认中继没有改成透明。
 
