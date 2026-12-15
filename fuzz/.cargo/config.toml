@@ -1,0 +1,5 @@
+# Do not put sancov rustflags here. They are applied to build
+# scripts, which then fail to link __sanitizer_cov_*. The wrapper
+# `sancov-rustc` adds those flags only for non-build-script,
+# non-proc-macro crates. libfuzzer-sys links its own runtime into
+# the fuzzer binary; do not also pass -fsanitize=fuzzer.

@@ -88,6 +88,7 @@ use qfcore_protocol::{frame::MAX_ENVELOPE_BYTES, SessionState, CONTROL_PAYLOAD_M
 use qfcore_transport::{QuicConnection, QuicRecvStream, QuicSendStream, TransportError};
 use tokio::sync::{mpsc, watch, Notify};
 
+pub mod fuzz_oracle;
 pub mod transparent;
 pub mod wire;
 
