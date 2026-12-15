@@ -235,6 +235,24 @@ pub fn decode_message(envelope: &[u8]) -> Result<Message, SessionError> {
     })
 }
 
+/// [`decode_message`] over an owned envelope: the payload reuses
+/// the envelope allocation (header drained in place) instead of
+/// allocating and copying a second buffer per received message.
+pub fn decode_message_owned(mut envelope: Vec<u8>) -> Result<Message, SessionError> {
+    if envelope.len() < MESSAGE_HEADER_BYTES {
+        return Err(SessionError::Malformed("message shorter than header"));
+    }
+    let tag = u16::from_be_bytes([envelope[0], envelope[1]]);
+    let mut seq_bytes = [0u8; 8];
+    seq_bytes.copy_from_slice(&envelope[2..MESSAGE_HEADER_BYTES]);
+    envelope.drain(..MESSAGE_HEADER_BYTES);
+    Ok(Message {
+        tag,
+        seq: u64::from_be_bytes(seq_bytes),
+        payload: envelope,
+    })
+}
+
 /// Incremental decoder for byte sources with arbitrary chunk
 /// boundaries (partial reads / coalesced writes). Wire shape is the
 /// transport LP4 frame around [`encode_message`] output. The QUIC path
@@ -338,8 +356,9 @@ impl MessageDecoder {
                 continue;
             }
             // Complete frame buffered: decode and deliver, or poison.
-            let frame: Vec<u8> = self.buf.drain(..).skip(4).collect();
-            match decode_message(&frame) {
+            let mut frame = std::mem::take(&mut self.buf);
+            frame.drain(..4);
+            match decode_message_owned(frame) {
                 Ok(message) => out.push(Ok(message)),
                 Err(_) => {
                     out.push(Err(self.poison("message shorter than header")));
@@ -475,6 +494,20 @@ impl From<TransportError> for SessionError {
 /// like `QuicSendStream::send_frame`.
 pub trait FrameSender: Send {
     fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()>;
+    /// Send one frame given as header + payload parts. The default
+    /// concatenates (in-memory pipe); the QUIC path writes the
+    /// parts straight to the stream, so the writer never copies
+    /// the payload into a fresh envelope buffer per message.
+    fn send_frame_parts<'a>(
+        &'a mut self,
+        header: &'a [u8],
+        payload: &'a [u8],
+    ) -> FrameFuture<'a, ()> {
+        let mut frame = Vec::with_capacity(header.len() + payload.len());
+        frame.extend_from_slice(header);
+        frame.extend_from_slice(payload);
+        Box::pin(async move { self.send_frame(&frame).await })
+    }
     /// Half-close: no more frames; the peer receiver sees EOF after
     /// the last queued frame.
     fn finish<'a>(&'a mut self) -> FrameFuture<'a, ()>;
@@ -497,6 +530,17 @@ impl FrameSender for QuicSendStream {
     fn send_frame<'a>(&'a mut self, frame: &'a [u8]) -> FrameFuture<'a, ()> {
         Box::pin(async move {
             QuicSendStream::send_frame(self, frame)
+                .await
+                .map_err(Into::into)
+        })
+    }
+    fn send_frame_parts<'a>(
+        &'a mut self,
+        header: &'a [u8],
+        payload: &'a [u8],
+    ) -> FrameFuture<'a, ()> {
+        Box::pin(async move {
+            QuicSendStream::send_frame_parts(self, header, payload)
                 .await
                 .map_err(Into::into)
         })
@@ -912,6 +956,34 @@ impl BoundedQueue {
             }
             notified.await;
         }
+    }
+
+    /// Writer batch drain: move up to `max_items` already-queued
+    /// items (and at most `max_bytes` payload, always at least
+    /// one) into `out` under a single lock acquisition, notifying
+    /// blocked senders once. Returns how many were moved.
+    fn try_pop_batch(&self, max_items: usize, max_bytes: usize, out: &mut Vec<Queued>) -> usize {
+        let mut state = self.state.lock().expect("queue lock");
+        let mut bytes = 0usize;
+        let mut moved = 0usize;
+        while moved < max_items {
+            let Some(front) = state.items.front() else {
+                break;
+            };
+            if moved > 0 && bytes.saturating_add(front.payload.len()) > max_bytes {
+                break;
+            }
+            let item = state.items.pop_front().expect("front checked");
+            state.queued_bytes -= item.payload.len();
+            bytes += item.payload.len();
+            out.push(item);
+            moved += 1;
+        }
+        if moved > 0 {
+            drop(state);
+            self.not_full.notify_waiters();
+        }
+        moved
     }
 
     /// Local half-close: no new sends; writer drains then FINs.
@@ -1396,16 +1468,26 @@ impl ChannelReceiver {
                 }
                 return Ok(Some(message));
             }
+            // Plaintext mode (default): payload moves through
+            // untouched — no per-message clone under the cipher
+            // lock. Only a sealed channel pays the open copy.
             let opened = {
                 let mut slot = self.cipher.lock().expect("cipher lock");
                 match slot.as_mut() {
-                    // Plaintext mode (default): payload as-is.
-                    None => Ok(message.payload.clone()),
-                    Some(cipher) => cipher.open(&message.payload),
+                    None => None,
+                    Some(cipher) => Some(cipher.open(&message.payload)),
                 }
             };
             match opened {
-                Ok(plain) => {
+                None => {
+                    if self.validate_tags {
+                        if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
+                            return Err(self.violate("MALFORMED_FRAME", d));
+                        }
+                    }
+                    return Ok(Some(message));
+                }
+                Some(Ok(plain)) => {
                     message.payload = plain;
                     if self.validate_tags {
                         if let Err(d) = wire::validate_tag_payload(message.tag, &message.payload) {
@@ -1419,10 +1501,10 @@ impl ChannelReceiver {
                 // exchange) is dropped like a lost frame; keyframe
                 // recovery above this layer heals the gap. Never
                 // delivered as plaintext.
-                Err(_) if self.kind.is_lossy() => continue,
+                Some(Err(_)) if self.kind.is_lossy() => continue,
                 // Reliable channels: envelope failure is terminal,
                 // same discipline as other illegal frames (P0-08).
-                Err(_) => {
+                Some(Err(_)) => {
                     return Err(
                         self.violate("MALFORMED_FRAME", "transparent envelope failed to open")
                     )
@@ -1472,7 +1554,7 @@ impl ChannelReceiver {
                 return Err(e);
             }
         };
-        let message = match decode_message(&envelope) {
+        let message = match decode_message_owned(envelope) {
             Ok(message) => message,
             Err(_) => return Err(self.violate("MALFORMED_FRAME", "message shorter than header")),
         };
@@ -1954,24 +2036,60 @@ async fn writer_task(
     events: EventTx,
     graceful_close: Arc<AtomicBool>,
 ) {
+    // Batch drain: one queue lock + one mark_written + one stats
+    // update per batch instead of per message, and header/payload
+    // parts written without an envelope copy. Flush semantics are
+    // unchanged (written_seq is a high-water mark; a failed write
+    // drops the rest of the batch plus the queued remainder via
+    // abort, exactly as the one-by-one loop accounted them).
+    const BATCH_MAX_ITEMS: usize = 16;
+    const BATCH_MAX_BYTES: usize = 256 * 1024;
     let mut graceful = true;
     let mut in_flight_failed: u64 = 0;
-    while let Some(item) = queue.pop().await {
-        let payload_len = item.payload.len() as u64;
-        let frame = encode_message(item.tag, item.seq, &item.payload);
-        match stream.send_frame(&frame).await {
-            Ok(()) => {
-                stats.bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
-                stats.messages_sent.fetch_add(1, Ordering::Relaxed);
-                queue.mark_written(item.seq);
+    let mut batch: Vec<Queued> = Vec::with_capacity(BATCH_MAX_ITEMS);
+    'outer: while let Some(first) = queue.pop().await {
+        batch.clear();
+        batch.push(first);
+        queue.try_pop_batch(BATCH_MAX_ITEMS - 1, BATCH_MAX_BYTES, &mut batch);
+        let mut written_bytes: u64 = 0;
+        let mut written_msgs: u64 = 0;
+        let mut last_written_seq: Option<u64> = None;
+        for (index, item) in batch.iter().enumerate() {
+            let mut header = [0u8; MESSAGE_HEADER_BYTES];
+            header[..2].copy_from_slice(&item.tag.to_be_bytes());
+            header[2..].copy_from_slice(&item.seq.to_be_bytes());
+            match stream.send_frame_parts(&header, &item.payload).await {
+                Ok(()) => {
+                    written_bytes += item.payload.len() as u64;
+                    written_msgs += 1;
+                    last_written_seq = Some(item.seq);
+                }
+                Err(_) => {
+                    graceful = false;
+                    // Failed item plus the unwritten batch rest;
+                    // abort() accounts the still-queued remainder.
+                    in_flight_failed = (batch.len() - index) as u64;
+                    if written_msgs > 0 {
+                        stats.bytes_sent.fetch_add(written_bytes, Ordering::Relaxed);
+                        stats
+                            .messages_sent
+                            .fetch_add(written_msgs, Ordering::Relaxed);
+                    }
+                    if let Some(seq) = last_written_seq {
+                        queue.mark_written(seq);
+                    }
+                    queue.mark_dropped(item.seq);
+                    queue.abort();
+                    break 'outer;
+                }
             }
-            Err(_) => {
-                graceful = false;
-                in_flight_failed = 1;
-                queue.mark_dropped(item.seq);
-                queue.abort();
-                break;
-            }
+        }
+        stats.bytes_sent.fetch_add(written_bytes, Ordering::Relaxed);
+        stats
+            .messages_sent
+            .fetch_add(written_msgs, Ordering::Relaxed);
+        if let Some(seq) = last_written_seq {
+            queue.mark_written(seq);
         }
     }
     if queue.is_aborted() {

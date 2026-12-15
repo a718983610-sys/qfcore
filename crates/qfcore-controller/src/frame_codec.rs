@@ -79,29 +79,61 @@ const OP_LITERAL: u8 = 0x00;
 const OP_RUN: u8 = 0x01;
 const MIN_RUN: usize = 8;
 
+/// Length of the run of `data[i]` starting at `i`, word-at-a-time:
+/// desktop deltas are mostly long zero runs, and a byte loop over a
+/// 1080p frame is the encoder's dominant cost.
+fn run_len(data: &[u8], i: usize) -> usize {
+    let byte = data[i];
+    let broadcast = u64::from_ne_bytes([byte; 8]);
+    let mut run = 0;
+    while i + run + 8 <= data.len() {
+        let word = u64::from_ne_bytes(data[i + run..i + run + 8].try_into().expect("8 bytes"));
+        if word != broadcast {
+            break;
+        }
+        run += 8;
+    }
+    while i + run < data.len() && data[i + run] == byte {
+        run += 1;
+    }
+    run
+}
+
+/// True when none of the 7 adjacent pairs in `data[i..i + 8]` are
+/// equal (SWAR zero-byte detection on `word ^ word >> 8`), so no
+/// run of >= 2 starts before `i + 7` and a literal scan may skip
+/// straight there. Caller guarantees `i + 8 <= data.len()`.
+fn no_adjacent_equal(data: &[u8], i: usize) -> bool {
+    let word = u64::from_ne_bytes(data[i..i + 8].try_into().expect("8 bytes"));
+    // Low 7 bytes: data[k] ^ data[k + 1]; force the top byte
+    // non-zero so it cannot masquerade as an equal pair.
+    let pairs = (word ^ (word >> 8)) | 0xFF00_0000_0000_0000;
+    (pairs.wrapping_sub(0x0101_0101_0101_0101) & !pairs & 0x8080_8080_8080_8080) == 0
+}
+
 fn compress(data: &[u8]) -> Vec<u8> {
+    // Identical op segmentation to the original byte loop (runs of
+    // >= MIN_RUN are run ops, everything else gathers into one
+    // literal up to the next such run); only the scanning is faster.
     let mut out = Vec::with_capacity(data.len() / 2 + 16);
     let mut i = 0;
     while i < data.len() {
-        let byte = data[i];
-        let mut run = 1;
-        while i + run < data.len() && data[i + run] == byte {
-            run += 1;
-        }
+        let run = run_len(data, i);
         if run >= MIN_RUN {
             out.push(OP_RUN);
             out.extend_from_slice(&(run as u32).to_be_bytes());
-            out.push(byte);
+            out.push(data[i]);
             i += run;
         } else {
+            // Gather literals until the next worthwhile run.
             let start = i;
             i += run;
             while i < data.len() {
-                let b = data[i];
-                let mut r = 1;
-                while i + r < data.len() && data[i + r] == b && r < MIN_RUN {
-                    r += 1;
+                if i + 8 <= data.len() && no_adjacent_equal(data, i) {
+                    i += 7;
+                    continue;
                 }
+                let r = run_len(data, i);
                 if r >= MIN_RUN {
                     break;
                 }
@@ -114,6 +146,115 @@ fn compress(data: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// XOR `a` and `b` into `out` (resized to `a.len()`), word-at-a-time.
+/// `out` is caller-owned scratch so the encoder reuses one buffer
+/// across frames instead of allocating a fresh diff per frame.
+fn xor_into(out: &mut Vec<u8>, a: &[u8], b: &[u8]) {
+    debug_assert_eq!(a.len(), b.len());
+    out.clear();
+    out.resize(a.len(), 0);
+    let (chunks_a, rem_a) = a.as_chunks::<8>();
+    let (chunks_b, rem_b) = b.as_chunks::<8>();
+    let (chunks_out, rem_out) = out.as_chunks_mut::<8>();
+    for ((ca, cb), co) in chunks_a.iter().zip(chunks_b).zip(chunks_out.iter_mut()) {
+        let x = u64::from_ne_bytes(*ca) ^ u64::from_ne_bytes(*cb);
+        co.copy_from_slice(&x.to_ne_bytes());
+    }
+    for ((ra, rb), ro) in rem_a.iter().zip(rem_b).zip(rem_out.iter_mut()) {
+        *ro = ra ^ rb;
+    }
+}
+
+/// Validate an RLE payload's op structure against `expected_len`
+/// without materialising it, so the delta decoder can apply ops
+/// in place onto its reference frame and still fail closed with
+/// the reference untouched on a corrupt stream.
+fn rle_validate(payload: &[u8], expected_len: usize) -> Result<(), ControllerError> {
+    let mut produced = 0usize;
+    let mut pos = 0;
+    while pos < payload.len() {
+        if pos + 5 > payload.len() {
+            return Err(ControllerError::decode("truncated codec op"));
+        }
+        let op = payload[pos];
+        let len =
+            u32::from_be_bytes(payload[pos + 1..pos + 5].try_into().expect("4 bytes")) as usize;
+        pos += 5;
+        if len > expected_len.saturating_sub(produced) {
+            return Err(ControllerError::decode("codec op overruns frame"));
+        }
+        match op {
+            OP_LITERAL => {
+                if pos + len > payload.len() {
+                    return Err(ControllerError::decode("truncated literal"));
+                }
+                pos += len;
+            }
+            OP_RUN => {
+                if pos >= payload.len() {
+                    return Err(ControllerError::decode("truncated run"));
+                }
+                pos += 1;
+            }
+            other => return Err(ControllerError::decode(format!("unknown codec op {other}"))),
+        }
+        produced += len;
+    }
+    if produced != expected_len {
+        return Err(ControllerError::decode(format!(
+            "decoded {produced} bytes, expected {expected_len}"
+        )));
+    }
+    Ok(())
+}
+
+/// Apply a validated RLE payload as XOR onto `dst` in place
+/// (delta decode without the intermediate diff buffer and the
+/// extra collect pass). Caller must `rle_validate` first with
+/// `dst.len()` as the expected length.
+fn rle_apply_xor(payload: &[u8], dst: &mut [u8]) {
+    let mut pos = 0;
+    let mut out = 0;
+    while pos < payload.len() {
+        let op = payload[pos];
+        let len =
+            u32::from_be_bytes(payload[pos + 1..pos + 5].try_into().expect("4 bytes")) as usize;
+        pos += 5;
+        match op {
+            OP_LITERAL => {
+                let src = &payload[pos..pos + len];
+                let target = &mut dst[out..out + len];
+                let (sc, srem) = src.as_chunks::<8>();
+                let (tc, trem) = target.as_chunks_mut::<8>();
+                for (s, t) in sc.iter().zip(tc.iter_mut()) {
+                    let x = u64::from_ne_bytes(*t) ^ u64::from_ne_bytes(*s);
+                    t.copy_from_slice(&x.to_ne_bytes());
+                }
+                for (s, t) in srem.iter().zip(trem.iter_mut()) {
+                    *t ^= s;
+                }
+                pos += len;
+            }
+            OP_RUN => {
+                let broadcast = u64::from_ne_bytes([payload[pos]; 8]);
+                let target = &mut dst[out..out + len];
+                let (tc, trem) = target.as_chunks_mut::<8>();
+                for t in tc.iter_mut() {
+                    let x = u64::from_ne_bytes(*t) ^ broadcast;
+                    t.copy_from_slice(&x.to_ne_bytes());
+                }
+                for t in trem.iter_mut() {
+                    *t ^= payload[pos];
+                }
+                pos += 1;
+            }
+            _ => unreachable!("payload validated before apply"),
+        }
+        out += len;
+    }
+    debug_assert_eq!(out, dst.len());
 }
 
 fn decompress(payload: &[u8], expected: usize) -> Result<Vec<u8>, ControllerError> {
@@ -197,7 +338,8 @@ pub fn encode_delta(
             "BGRA length does not match dimensions",
         ));
     }
-    let xor: Vec<u8> = prev.iter().zip(cur).map(|(a, b)| a ^ b).collect();
+    let mut xor = vec![0u8; n];
+    xor_into(&mut xor, cur, prev);
     Ok(EncodedFrame {
         display,
         seq,
@@ -301,10 +443,15 @@ impl FrameDecoder {
         } else {
             state.h264_gop.clear();
             state.h264_pictures = 0;
-            let xor = decompress(&frame.payload, n)?;
             if frame.keyframe {
-                xor
+                decompress(&frame.payload, n)?
             } else {
+                // Validate first (payload errors keep priority,
+                // baseline untouched), then apply the diff in
+                // place onto the taken baseline: one copy total
+                // (the new baseline) instead of diff buffer +
+                // collect + clone per frame.
+                rle_validate(&frame.payload, n)?;
                 if state.needs_keyframe
                     || state.last_seq.is_none()
                     || frame.base_seq != state.last_seq
@@ -317,7 +464,9 @@ impl FrameDecoder {
                         got: frame.seq,
                     });
                 }
-                state.prev.iter().zip(&xor).map(|(a, b)| a ^ b).collect()
+                let mut bgra = std::mem::take(&mut state.prev);
+                rle_apply_xor(&frame.payload, &mut bgra);
+                bgra
             }
         };
         // C-04 global cap: storing this baseline must not push

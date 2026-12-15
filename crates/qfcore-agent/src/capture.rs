@@ -62,16 +62,26 @@ impl RawFrame {
 
     /// Tightly packed BGRA (padding stripped), `width * height * 4`.
     pub fn packed_bgra(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.packed_into(&mut out);
+        out
+    }
+
+    /// [`Self::packed_bgra`] into caller-owned scratch: the desktop
+    /// loop reuses one buffer across frames instead of allocating
+    /// (and zeroing) a fresh packed frame every capture.
+    pub fn packed_into(&self, out: &mut Vec<u8>) {
         let row = self.width as usize * 4;
+        out.clear();
         if self.stride == row {
-            return self.bgra.clone();
+            out.extend_from_slice(&self.bgra);
+            return;
         }
-        let mut out = Vec::with_capacity(row * self.height as usize);
+        out.reserve(row * self.height as usize);
         for y in 0..self.height as usize {
             let start = y * self.stride;
             out.extend_from_slice(&self.bgra[start..start + row]);
         }
-        out
     }
 }
 

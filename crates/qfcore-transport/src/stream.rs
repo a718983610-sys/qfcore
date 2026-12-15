@@ -72,6 +72,9 @@ pub struct QuicSendStream(quinn::SendStream);
 pub struct QuicRecvStream {
     inner: quinn::RecvStream,
     buffer: FrameBuffer,
+    /// Reused read scratch: one allocation for the stream's
+    /// lifetime instead of a fresh zeroed 64 KiB vec per fill.
+    scratch: Vec<u8>,
 }
 
 /// Incremental LP4 frame buffer: feed bytes as they arrive, take
@@ -170,6 +173,31 @@ impl QuicSendStream {
         Ok(())
     }
 
+    /// [`Self::send_frame`] for a frame already split into header
+    /// and payload: same single LP4 prefix, written as three
+    /// parts so the caller never copies the payload into a fresh
+    /// envelope buffer.
+    pub async fn send_frame_parts(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let total = header.len() + payload.len();
+        if total == 0 {
+            return Err(TransportError::MalformedFrame("empty frame payload"));
+        }
+        if total > MAX_ENVELOPE_BYTES {
+            return Err(TransportError::FrameTooLarge { size: total });
+        }
+        let len = u32::try_from(total).map_err(|_| {
+            TransportError::InvalidValue("frame length does not fit in a u32 prefix")
+        })?;
+        self.0.write_all(&len.to_be_bytes()).await?;
+        self.0.write_all(header).await?;
+        self.0.write_all(payload).await?;
+        Ok(())
+    }
+
     /// Write raw bytes without framing (test helper: lets a test put an
     /// illegal length prefix on the wire to prove the receiver rejects it).
     pub async fn write_raw(&mut self, data: &[u8]) -> Result<(), TransportError> {
@@ -189,6 +217,7 @@ impl QuicRecvStream {
         Self {
             inner,
             buffer: FrameBuffer::default(),
+            scratch: Vec::new(),
         }
     }
 
@@ -241,10 +270,17 @@ impl QuicRecvStream {
     }
 
     async fn read_into_buffer(&mut self, want: usize) -> Result<(), TransportError> {
-        let mut chunk = vec![0u8; want.min(64 * 1024)];
-        match self.inner.read(&mut chunk).await {
+        let n_want = want.min(64 * 1024);
+        if self.scratch.len() < n_want {
+            self.scratch.resize(n_want, 0);
+        }
+        match self.inner.read(&mut self.scratch[..n_want]).await {
             Ok(Some(n)) => {
-                self.buffer.push(&chunk[..n]);
+                // Split borrow: copy out of scratch into the frame
+                // buffer (the one unavoidable copy; quinn owns the
+                // receive buffers upstream).
+                let (scratch, buffer) = (&self.scratch, &mut self.buffer);
+                buffer.push(&scratch[..n]);
                 Ok(())
             }
             // Stream finished (clean FIN) before the frame was
