@@ -44,18 +44,17 @@
 //!   transparent-relay contract must not be cited as its safety basis.
 //!   Consequence: the server can read relayed frames. Payload
 //!   confidentiality against the server is NOT provided here.
-//! - **Account authentication is injected, not invented.** There is no
-//!   account credential system in the protocol crate yet, so *who* the
-//!   controller is arrives as an `account_id` string and *whether* it
-//!   may use a device is decided by [`SessionAuthorizer`].
-//!   TODO(account-auth): bind `account_id` to a real authenticated
-//!   account session (and mTLS / account proof on the controller
-//!   connection) before production; until then the allowlist binary
-//!   mode is a development deployment shape only. The account
-//!   authority seam now exists ([`AccountAuthority`], lab
-//!   implementation [`LabAccountAuthority`], unprovisioned default
-//!   refuses all); wiring it into the controller handshake is the
-//!   remaining P0-01 step.
+//! - **Account authentication.** A controller `AUTH_REQ` may carry an
+//!   account-authority token. The server verifies it with
+//!   [`SignedTokenAccountAuthority`] (keys pinned on
+//!   [`ServerConfig::account_token_authority`]) and the account is the
+//!   one inside the token; a self-reported id that disagrees is
+//!   refused. A token that only has the right shape does not
+//!   authenticate, and with no pinned key a presented token is
+//!   refused rather than falling back to the claimed account. No
+//!   token is the development self-assert. *Whether* the account may
+//!   use a device stays [`SessionAuthorizer`] — token device bindings
+//!   are not the admission gate. Issuance stays in the account service.
 //! - **TLS material**: ALPN is the frozen production `qfcore/1`
 //!   everywhere; pinning + replaceable issuance live in
 //!   `qfcore_transport::production` (see `docs/PRODUCTION-TLS.md`).

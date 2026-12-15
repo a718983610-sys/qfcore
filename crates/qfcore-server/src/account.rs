@@ -567,10 +567,10 @@ impl SignedTokenAccountAuthority {
                 .unwrap()
                 .contains(&claims.token_id)
     }
-}
 
-impl AccountAuthority for SignedTokenAccountAuthority {
-    fn authenticate(&self, session_token: &str, now_unix: u64) -> Option<AccountIdentity> {
+    /// Signature, kid, window, canonical form, and revocation.
+    /// Does not record a session.
+    fn verify_claims(&self, session_token: &str, now_unix: u64) -> Option<AccountTokenClaims> {
         let wire = decode_hex(session_token)?;
         if wire.len() <= 64 {
             return None;
@@ -593,6 +593,27 @@ impl AccountAuthority for SignedTokenAccountAuthority {
         if self.is_revoked(&claims) {
             return None;
         }
+        Some(claims)
+    }
+
+    /// Verify a presented account token and return the account
+    /// inside it. Does not record a session, so device admission
+    /// stays on the registry authorizer. `None` refuses: bad
+    /// signature, unknown kid, expiry, revocation, or a blob that
+    /// only has the right length.
+    pub fn verify_token(&self, session_token: &str, now_unix: u64) -> Option<AccountIdentity> {
+        let claims = self.verify_claims(session_token, now_unix)?;
+        Some(AccountIdentity {
+            account_id: claims.account_id,
+            session_id: claims.session_id,
+            expires_at_unix: claims.expires_at_unix,
+        })
+    }
+}
+
+impl AccountAuthority for SignedTokenAccountAuthority {
+    fn authenticate(&self, session_token: &str, now_unix: u64) -> Option<AccountIdentity> {
+        let claims = self.verify_claims(session_token, now_unix)?;
         let identity = AccountIdentity {
             account_id: claims.account_id.clone(),
             session_id: claims.session_id.clone(),
@@ -767,5 +788,32 @@ mod signed_token_tests {
             "revoked account"
         );
         assert_eq!(fired.lock().unwrap().len(), 3, "hook fired per revocation");
+    }
+
+    #[test]
+    fn verify_token_checks_signature_without_granting_admission() {
+        use crate::registry::SessionAuthorizer;
+        let (auth, signing) = authority_with_key();
+        let token = issue_account_token(&signing, &claims()).unwrap();
+        let id = auth
+            .verify_token(&token, 1_500)
+            .expect("signature verifies");
+        assert_eq!(id.account_id, "alice");
+        // Same claims, zero signature: length and account_id parse,
+        // the signature does not.
+        let mut shape_only = token.clone();
+        shape_only.replace_range(shape_only.len() - 128.., &"00".repeat(64));
+        assert!(
+            auth.verify_token(&shape_only, 1_500).is_none(),
+            "shape is not a signature"
+        );
+        let wrong = SigningKey::from_bytes(&[8u8; 32]);
+        let bad = issue_account_token(&wrong, &claims()).unwrap();
+        assert!(auth.verify_token(&bad, 1_500).is_none(), "wrong key");
+        // Verifying must not install a session the admission seam
+        // would honor. That stays authenticate + the authorizer.
+        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_none());
+        assert!(auth.authenticate(&token, 1_500).is_some());
+        assert!(SessionAuthorizer::authorize(&auth, "alice", "dev-1").is_some());
     }
 }

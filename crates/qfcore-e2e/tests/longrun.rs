@@ -152,6 +152,7 @@ async fn open_controller(
         ServerAuth {
             account_id: "alice".into(),
             credential: None,
+            account_token: None,
         },
     )
     .await

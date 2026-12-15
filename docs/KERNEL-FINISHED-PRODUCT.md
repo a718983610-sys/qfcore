@@ -66,8 +66,8 @@ cargo run -p qfcore-controller -- connect \
 （`--print-issuer-pubkey` 打印发放用公钥，`--print-cert-pin` 打印证书
 SHA-256）。agent/controller 用 `--provision-file` 加 `--server-cert-der`
 即可不带 `--test-keys` 运行，见 [PROVISIONING.md](PROVISIONING.md)。
-`--test-keys` 与 `--provision-file` 互斥。这不代替真实 CA 仪式，也不
-把账号令牌接进 `AUTH_REQ`。
+`--test-keys` 与 `--provision-file` 互斥。这不代替真实 CA 仪式。
+带 `account_token` 时控制端把它放进 `AUTH_REQ`，由服务器验签。
 
 ## 端到端证据
 
@@ -108,10 +108,15 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
 - **密钥 provisioning**：agent/controller 通过 `--provision-file`
   拿到 issuer 公钥和服务器证书钉扎后可以不带 `--test-keys` 运行；
   设备钥匙走平台钥匙库（Windows DPAPI，机器范围）。真实 CA 发证
-  仍未完成。`account_token` 只做形态校验（claims 非空 + 64 字节
-  签名、必须带 `account_id`），还没有进入 `AUTH_REQ`，账号仍是自报。
-- **账号鉴别未绑定真实账号会话**：AUTH_REQ 带凭据则验签，无凭据
-  时 account_id 为自报、靠 authorizer 把关；生产须绑定。
+  仍未完成。控制端 provisioning 里的 `account_token` 进入
+  `AUTH_REQ`，服务器按钉扎公钥验签（kid、签名、有效期、撤销）；
+  自报 `account_id` 与令牌账号不一致即拒绝。文件加载时的形态校验
+  不再是唯一检查。`--test-keys` 不带令牌时账号仍是自报。
+- **账号鉴别**：出示账号令牌时身份来自验签结果，不再采信自报账号。
+  无令牌时 account_id 仍为自报、靠 authorizer 把关。设备准入
+  （门禁）仍是 `SessionAuthorizer`，令牌里的设备绑定不代替它。
+  真实 QFRemote 的发行与撤销推送仍在账号服务；服务器用
+  `--account-pubkey` 钉扎验签公钥，验签本身不发起网络调用。
 - **注册表**：未设 `ServerConfig::state_path` 时只在内存，重启丢
   注册；设了路径则注册与撤销落盘（坏文件启动失败关闭）。跨节点
   共享撤销仍未做（正式资格，未推进生产）。

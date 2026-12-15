@@ -159,6 +159,7 @@ async fn connect(handle: &ServerHandle) -> Controller {
         ServerAuth {
             account_id: "alice".into(),
             credential: None,
+            account_token: None,
         },
     )
     .await
@@ -624,6 +625,7 @@ async fn quic_transport_loss_recovery() {
     let auth = || ServerAuth {
         account_id: "alice".into(),
         credential: None,
+        account_token: None,
     };
     let mut controller = Controller::connect(addr, &tls, auth())
         .await

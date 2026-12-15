@@ -25,7 +25,10 @@
 //!
 //! Message table (type: fields):
 //! ```text
-//!  1 AUTH_REQ        {account_id, credential: opt<credential>}
+//!  1 AUTH_REQ        {account_id, credential: opt<credential>,
+//!                      account_token: opt<str>}
+//!                     account_token is appended. A frame that stops
+//!                     after credential still parses (no token).
 //!  2 AUTH_OK         {account_id}
 //!  3 ERROR           {code, detail, retryable, trace_id: opt<str>,
 //!                      session_id: opt<bytes16>,
@@ -124,6 +127,14 @@
 //!                      Renumbered from 41 at integration: 41-46 were
 //!                      taken by P1-07 audio and P1-08 displays.)
 //! ```
+//! `AUTH_REQ`'s `account_token` is the account-authority token (hex
+//! canonical claims || Ed25519 signature). When the field is present
+//! the server verifies the signature and the account is the one
+//! inside the token; a self-reported `account_id` that disagrees is
+//! refused. A frame with no token is the development path, where
+//! `account_id` is still asserted by the client. An explicit empty
+//! token is malformed, not "no token": it must not fall back to the
+//! self-reported account.
 //! Frames whose encoded payload fits one message keep the legacy
 //! DESKTOP_FRAME shape; larger frames (P1-03) are split into
 //! DESKTOP_FRAME_CHUNK messages of at most
@@ -981,6 +992,62 @@ pub fn credential_from_bytes(bytes: &[u8]) -> WireResult<IssuedAuthorization> {
     Ok(issued)
 }
 
+/// AUTH_REQ body. `account_token` is `None` on legacy frames that
+/// end after the credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthRequest {
+    pub account_id: String,
+    pub credential: Option<Vec<u8>>,
+    pub account_token: Option<String>,
+}
+
+/// Hex form of an account-authority token: at most 16 KiB of
+/// decoded claims||signature.
+const ACCOUNT_TOKEN_HEX_MAX: usize = 32 * 1024;
+
+/// Encode AUTH_REQ. `account_token: None` omits the extension so
+/// the bytes match the legacy `{account_id, credential}` shape.
+/// A present token is `true || utf-8 string`.
+pub fn write_auth_req(
+    account_id: &str,
+    credential: Option<&[u8]>,
+    account_token: Option<&str>,
+) -> Vec<u8> {
+    let mut w = Writer::new(msg::AUTH_REQ);
+    w.str(account_id);
+    w.opt_bytes(credential);
+    if let Some(token) = account_token {
+        w.bool(true);
+        w.str(token);
+    }
+    w.finish()
+}
+
+/// Decode AUTH_REQ. Legacy frames yield `account_token: None`.
+/// An explicit empty token, or one past [`ACCOUNT_TOKEN_HEX_MAX`],
+/// is malformed rather than treated as absent.
+pub fn read_auth_req(r: &mut Reader) -> WireResult<AuthRequest> {
+    let account_id = r.str()?;
+    let credential = r.opt_bytes()?;
+    let account_token = if r.pos == r.buf.len() {
+        None
+    } else if r.bool()? {
+        let token = r.str()?;
+        if token.is_empty() || token.len() > ACCOUNT_TOKEN_HEX_MAX {
+            return Err(WireError::new("account token length"));
+        }
+        Some(token)
+    } else {
+        None
+    };
+    r.finish_ref()?;
+    Ok(AuthRequest {
+        account_id,
+        credential,
+        account_token,
+    })
+}
+
 pub fn write_device(w: &mut Writer, d: &DeviceInfo) {
     w.str(&d.id);
     w.str(&d.name);
@@ -1488,5 +1555,38 @@ mod tests {
         let bytes = w.finish();
         let (_, mut r) = Reader::new(&bytes).unwrap();
         assert!(r.str().is_err());
+    }
+
+    #[test]
+    fn auth_req_token_round_trip_and_legacy_shape() {
+        let legacy = write_auth_req("alice", None, None);
+        let (kind, mut r) = Reader::new(&legacy).unwrap();
+        assert_eq!(kind, msg::AUTH_REQ);
+        let req = read_auth_req(&mut r).unwrap();
+        assert_eq!(req.account_id, "alice");
+        assert!(req.credential.is_none());
+        assert!(req.account_token.is_none());
+
+        let with_token = write_auth_req("alice", None, Some("abcd"));
+        let (kind, mut r) = Reader::new(&with_token).unwrap();
+        assert_eq!(kind, msg::AUTH_REQ);
+        let req = read_auth_req(&mut r).unwrap();
+        assert_eq!(req.account_token.as_deref(), Some("abcd"));
+
+        // Explicit empty token is not "absent" (that would fall
+        // back to a self-reported account).
+        let mut w = Writer::new(msg::AUTH_REQ);
+        w.str("alice");
+        w.opt_bytes(None);
+        w.bool(true);
+        w.str("");
+        let empty = w.finish();
+        let (_, mut r) = Reader::new(&empty).unwrap();
+        assert!(read_auth_req(&mut r).is_err());
+
+        let mut bytes = with_token;
+        bytes.push(0);
+        let (_, mut r) = Reader::new(&bytes).unwrap();
+        assert!(read_auth_req(&mut r).is_err());
     }
 }

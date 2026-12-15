@@ -128,6 +128,7 @@ async fn connect(handle: &ServerHandle) -> Controller {
         ServerAuth {
             account_id: "alice".into(),
             credential: None,
+            account_token: None,
         },
     )
     .await

@@ -21,14 +21,17 @@
 //! (default `qfcore-server-cert.der`) for agent/controller pinning,
 //! and use the protocol test issuer seed. Never for production.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use qfcore_protocol::Capability;
-use qfcore_server::{AllowlistAuthorizer, RelayMode, Server, ServerConfig};
+use qfcore_server::{
+    AllowlistAuthorizer, RelayMode, Server, ServerConfig, SignedTokenAccountAuthority,
+};
 use qfcore_transport::TestTls;
 
 struct Args {
@@ -44,6 +47,8 @@ struct Args {
     transparent_relay: bool,
     print_issuer_pubkey: bool,
     print_cert_pin: Option<PathBuf>,
+    /// `kid` + Ed25519 verifying key for account-token signatures.
+    account_pubkeys: Vec<(String, VerifyingKey)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -59,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
     let mut state_file = None;
     let mut print_issuer_pubkey = false;
     let mut print_cert_pin = None;
+    let mut account_pubkeys = Vec::new();
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| {
@@ -86,6 +92,9 @@ fn parse_args() -> Result<Args, String> {
             "--print-issuer-pubkey" => print_issuer_pubkey = true,
             "--print-cert-pin" => print_cert_pin = Some(PathBuf::from(value("--print-cert-pin")?)),
             "--state-file" => state_file = Some(PathBuf::from(value("--state-file")?)),
+            "--account-pubkey" => {
+                account_pubkeys.push(parse_account_pubkey(&value("--account-pubkey")?)?)
+            }
             "--bandwidth-bytes-per-sec" => {
                 bandwidth = Some(
                     value("--bandwidth-bytes-per-sec")?
@@ -97,7 +106,8 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                     "usage: qfcore-server --listen <addr> --cert-der <path> --key-der <path> \
                      --issuer-seed-file <path> [--allow account=device:view,input,file] \
-                     [--state-file <path>] [--bandwidth-bytes-per-sec <n>] [--transparent-relay]\n\
+                     [--account-pubkey kid:<64 hex>] [--state-file <path>] \
+                     [--bandwidth-bytes-per-sec <n>] [--transparent-relay]\n\
                      qfcore-server --print-issuer-pubkey --issuer-seed-file <path>\n\
                      qfcore-server --print-cert-pin <cert.der>\n\
                      development: --test-keys --listen <addr> [--cert-out <path>]"
@@ -137,7 +147,37 @@ fn parse_args() -> Result<Args, String> {
         transparent_relay,
         print_issuer_pubkey,
         print_cert_pin,
+        account_pubkeys,
     })
+}
+
+/// `kid:<64 hex>` Ed25519 verifying key. The kid is the `kid`
+/// claim inside account tokens. Duplicate kids are refused.
+fn parse_account_pubkey(spec: &str) -> Result<(String, VerifyingKey), String> {
+    let (kid, hex_key) = spec
+        .split_once(':')
+        .ok_or("--account-pubkey wants kid:<64 hex>")?;
+    if kid.is_empty()
+        || kid.len() > 128
+        || !kid
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+    {
+        return Err(
+            "--account-pubkey kid must be 1..=128 visible ASCII bytes without quotes".into(),
+        );
+    }
+    if hex_key.len() != 64 || !hex_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("--account-pubkey key must be 64 hex chars".into());
+    }
+    let mut bytes = [0u8; 32];
+    for (i, pair) in hex_key.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        bytes[i] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16)
+            .map_err(|_| "--account-pubkey bad hex".to_string())?;
+    }
+    let key = VerifyingKey::from_bytes(&bytes)
+        .map_err(|_| "--account-pubkey is not a valid Ed25519 key".to_string())?;
+    Ok((kid.to_string(), key))
 }
 
 fn parse_capability(name: &str) -> Result<Capability, String> {
@@ -295,6 +335,20 @@ fn run() -> Result<(), String> {
         }
         if let Some(bandwidth) = args.bandwidth {
             config.session_bandwidth_bytes_per_sec = bandwidth;
+        }
+        if !args.account_pubkeys.is_empty() {
+            let authority = SignedTokenAccountAuthority::new();
+            let mut seen = HashSet::new();
+            for (kid, key) in &args.account_pubkeys {
+                if !seen.insert(kid.clone()) {
+                    return Err(format!("duplicate --account-pubkey kid {kid}"));
+                }
+                if !authority.pin_key(kid.clone(), *key) {
+                    return Err(format!("refusing account pubkey kid {kid}"));
+                }
+                eprintln!("{{\"event\":\"account_pubkey_pinned\",\"kid\":\"{kid}\"}}");
+            }
+            config.account_token_authority = Arc::new(authority);
         }
         let handle = Server::start(config).map_err(|e| e.to_string())?;
         eprintln!(

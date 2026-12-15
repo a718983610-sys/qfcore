@@ -2,10 +2,12 @@
 //! clip-get / clip-set / audio.
 //!
 //! Production runs take `--provision-file` (issuer pin, server cert
-//! pin, optional account id). `--test-keys` is development-only and
-//! mutually exclusive with `--provision-file`. The account session
-//! token in the file is shape-checked only; AUTH_REQ still carries
-//! no account-authority proof (see `docs/PROVISIONING.md`).
+//! pin, optional account id and account token). `--test-keys` is
+//! development-only and mutually exclusive with `--provision-file`.
+//! When the file carries `account_token`, AUTH_REQ includes it so
+//! the server can verify the signature; the account is the one
+//! inside the token. `--test-keys` sends no token (see
+//! `docs/PROVISIONING.md`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -175,6 +177,9 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
     let auth = ServerAuth {
         account_id: auth_account,
         credential: None,
+        account_token: provisioning
+            .as_ref()
+            .and_then(|p| p.account_token_hex.clone()),
     };
     let mut controller = Controller::connect(a.server, &tls, auth).await?;
     // Opt-in before open_session; mismatch with server/agent

@@ -41,6 +41,7 @@ use qfcore_session::{ChannelKind, ChannelReceiver, ChannelSender, Session, Sessi
 use qfcore_transport::{QuicEndpoint, TestTls, TransportError};
 use tokio::sync::{oneshot, watch, Semaphore};
 
+use crate::account::SignedTokenAccountAuthority;
 use crate::registry::{DeviceInfo, SessionAuthorizer};
 use crate::relay::{relay_direction, RelayOutcome, TokenBucket};
 use crate::store::{self, StoredDevice, StoredState};
@@ -231,6 +232,12 @@ pub struct ServerConfig {
     /// `docs/TRANSPARENT-RELAY.md`; transparent requires endpoints
     /// that seal payloads, plaintext is dropped in that mode.
     pub relay_mode: RelayMode,
+    /// Pinned account-authority verifying keys. A token on
+    /// `AUTH_REQ` is checked against this set. Empty refuses every
+    /// presented token (no fallback to the self-reported account).
+    /// Device admission stays on `authorizer`; pinning a key does
+    /// not grant any device.
+    pub account_token_authority: Arc<SignedTokenAccountAuthority>,
 }
 
 impl ServerConfig {
@@ -261,6 +268,7 @@ impl ServerConfig {
             lease_renewal_enabled: true,
             verbose_logs: false,
             relay_mode: RelayMode::TerminatingDevCandidate,
+            account_token_authority: Arc::new(SignedTokenAccountAuthority::new()),
         }
     }
 }
@@ -467,6 +475,7 @@ struct Shared {
     lease_duration: Duration,
     lease_renewal_enabled: bool,
     verbose_logs: bool,
+    account_token_authority: Arc<SignedTokenAccountAuthority>,
     /// Bounds concurrent connection-handler tasks (P1-11): each
     /// accepted connection spawns a task, so an unbounded accept
     /// loop is a task/memory exhaustion vector.
@@ -1260,6 +1269,7 @@ impl Server {
             lease_duration: config.lease_duration,
             lease_renewal_enabled: config.lease_renewal_enabled,
             verbose_logs: config.verbose_logs,
+            account_token_authority: Arc::clone(&config.account_token_authority),
             conn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             ip_connections: Arc::new(Mutex::new(HashMap::new())),
             rate_limits: Mutex::new(RateLimitStore::new()),
@@ -1424,6 +1434,24 @@ async fn send_error(
 async fn send_conn_error(conn: &ConnState, err: &ServerError) {
     let session_id = *conn.active_session.lock().expect("active session mutex");
     send_error(&conn.control_send, session_id.map(|id| (id, None)), err).await;
+}
+
+/// Auth refusal is the last frame on this connection: returning
+/// drops the session, and that aborts channel queues. Flush so
+/// the ERROR is on the pipe before the abort, or the peer only
+/// sees the close.
+async fn send_auth_refusal(conn: &ConnState, err: &ServerError) {
+    let session_id = *conn.active_session.lock().expect("active session mutex");
+    let bytes = wire::error_message_with_binding(
+        err.code(),
+        &err.to_string(),
+        Some(&wire::next_error_trace_id()),
+        session_id,
+        None,
+    );
+    if let Ok(seq) = conn.control_send.send_qfct(bytes).await {
+        let _ = conn.control_send.flush(seq).await;
+    }
 }
 
 fn conn_state(session: &Session) -> Option<(Arc<ConnState>, ChannelReceiver)> {
@@ -1981,19 +2009,45 @@ async fn handle_controller(
     mut reader: Reader<'_>,
     shared: Arc<Shared>,
 ) -> Result<()> {
-    let account_id = reader.str()?;
-    let credential_blob = reader.opt_bytes()?;
-    reader.finish()?;
-    validate_label(&account_id, "account_id").map_err(|_| ServerError::Unauthorized)?;
-    if let Some(blob) = credential_blob {
+    let auth_req = wire::read_auth_req(&mut reader)?;
+    validate_label(&auth_req.account_id, "account_id").map_err(|_| ServerError::Unauthorized)?;
+    // A presented account token is verified here (signature, kid,
+    // window, revocation). The account is the one inside the token;
+    // a self-reported account_id that disagrees is refused, and a
+    // token that only has the right shape is refused. No token keeps
+    // the development self-assert (`--test-keys`). Device admission
+    // is unchanged: `open_session` still asks `authorizer`, and token
+    // device bindings are not consulted.
+    let account_id = if let Some(token) = auth_req.account_token.as_deref() {
+        let Some(identity) = shared
+            .account_token_authority
+            .verify_token(token, now_unix_ms() / 1000)
+        else {
+            let err = ServerError::Protocol {
+                code: "AUTH_REQUIRED",
+                detail: "account token rejected".into(),
+            };
+            send_auth_refusal(&conn, &err).await;
+            return Err(err);
+        };
+        if identity.account_id != auth_req.account_id {
+            let err = ServerError::Protocol {
+                code: "AUTH_REQUIRED",
+                detail: "account token does not match the self-reported account".into(),
+            };
+            send_auth_refusal(&conn, &err).await;
+            return Err(err);
+        }
+        identity.account_id
+    } else {
+        auth_req.account_id
+    };
+    if let Some(blob) = auth_req.credential.as_deref() {
         // A presented credential must verify (issuer signature,
         // window, single-use) and belong to this account.
-        // TODO(account-auth): without a credential, account identity
-        // is asserted, not proven; bind to a real account session
-        // before production.
-        let credential = wire::credential_from_bytes(&blob)?;
+        let credential = wire::credential_from_bytes(blob)?;
         if credential.payload().account_id != account_id {
-            send_conn_error(&conn, &ServerError::Unauthorized).await;
+            send_auth_refusal(&conn, &ServerError::Unauthorized).await;
             return Err(ServerError::Unauthorized);
         }
         let verified = {
@@ -2006,7 +2060,7 @@ async fn handle_controller(
             )
         };
         if verified.is_err() {
-            send_conn_error(&conn, &ServerError::Unauthorized).await;
+            send_auth_refusal(&conn, &ServerError::Unauthorized).await;
             return Err(ServerError::Unauthorized);
         }
     }
@@ -2017,7 +2071,7 @@ async fn handle_controller(
         .revoked_accounts
         .contains(&account_id);
     if revoked {
-        send_conn_error(&conn, &ServerError::Revoked).await;
+        send_auth_refusal(&conn, &ServerError::Revoked).await;
         return Err(ServerError::Revoked);
     }
     let mut w = Writer::new(msg::AUTH_OK);

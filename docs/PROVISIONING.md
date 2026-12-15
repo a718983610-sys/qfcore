@@ -26,9 +26,12 @@ account_token=<hex>        # optional, account-authority token
 - `account_token`: hex token in the account-authority format
   (`docs/ACCOUNT-AUTHORITY.md`): decoded bytes are canonical
   claims followed by a 64-byte Ed25519 signature, at most 16 KiB,
-  and never a bare signature. Requires `account_id`. Shape-checked
-  at load only — the controller does not put it on `AUTH_REQ`
-  yet, so a server still treats the account id as self-asserted.
+  and never a bare signature. Requires `account_id`. Load checks
+  that shape only. The controller puts the token on `AUTH_REQ`;
+  the server verifies the signature against `--account-pubkey`
+  and refuses a self-reported account id that disagrees with the
+  signed claims. A token that only has the right shape does not
+  authenticate.
 - `--test-keys` and `--provision-file` together are refused. A
   provisioning `account_id` that disagrees with `--account`,
   `QFCORE_ACCOUNT_ID`, or a non-default config `account_id` is
@@ -50,6 +53,9 @@ account_token=<hex>        # optional, account-authority token
    (device key from the platform key store, DPAPI on Windows).
 4. Controller: `list-devices --provision-file provision.txt
    --server-cert-der server-cert.der --server <ip:port>`.
+   If the file includes `account_token`, the server must have
+   been started with `--account-pubkey` for that token's kid or
+   AUTH_REQ is refused.
 
 Honest boundary: this wires provisioning into the binaries; real
 CA issuance (qfcore-ca ceremony) and account-service token
