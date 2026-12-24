@@ -1012,3 +1012,27 @@ fn agent_wire_codes_are_catalogued_protocol_codes() {
         );
     }
 }
+
+#[test]
+fn unknown_injection_effect_cannot_enter_backend_again() {
+    let root = temp_root("unknown-effect");
+    let mut agent = make_agent(&root);
+    agent.register().unwrap();
+    accept_authorized(&mut agent, 1, false);
+    let input = SequencedInput {
+        generation: 1,
+        input_seq: 1,
+        display: None,
+        event: InputEvent::Key {
+            key: KeyCode::SHIFT,
+            down: true,
+        },
+    };
+    agent.input_backend_mut().fail_after_effect = true;
+    assert!(agent.handle_input(input.clone(), 0).is_err());
+    assert!(agent.handle_input(input, 0).is_err());
+    let backend = agent.input_backend();
+    assert_eq!(backend.events.len(), 1);
+    assert!(backend.pressed_keys.is_empty());
+    assert!(!agent.gate().unwrap().is_accepting());
+}
