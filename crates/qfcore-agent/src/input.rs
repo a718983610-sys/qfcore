@@ -169,13 +169,17 @@ impl InputEvent {
     }
 }
 
-/// Injection backend contract. `Err` from `inject` means the
-/// event was not confirmed executed: the sequence gate rolls the
-/// seq back (B-07) and the controller may retry the same seq, so
-/// backends must make a retry of the same event safe (e.g. a
-/// pointer move preceding a failed button press is idempotent).
+/// Confirmation must cover the complete OS operation. Errors after
+/// entering the backend have unknown effects unless it proves otherwise.
 pub trait InputBackend {
     fn inject(&mut self, event: &InputEvent) -> AgentResult<()>;
+
+    /// Only return true if the last failed call never reached the OS.
+    /// A partial insert or missing completion signal is not retryable.
+    fn failed_before_dispatch(&self) -> bool {
+        false
+    }
+
     /// Release every logically pressed key/button. Called on session
     /// end, lease expiry and transport loss — a stuck key after a
     /// drop is a safety bug, not a cosmetic one.
@@ -195,6 +199,9 @@ pub struct MockInputBackend {
     pub fail_next_release: bool,
     /// Test hook: next `inject` fails without recording the event.
     pub fail_next_inject: bool,
+    /// Simulate a backend losing its completion signal after an OS effect.
+    pub fail_after_effect: bool,
+    pub rejected_before_dispatch: bool,
 }
 
 fn button_name(button: MouseButton) -> &'static str {
@@ -208,7 +215,12 @@ fn button_name(button: MouseButton) -> &'static str {
 }
 
 impl InputBackend for MockInputBackend {
+    fn failed_before_dispatch(&self) -> bool {
+        self.rejected_before_dispatch
+    }
+
     fn inject(&mut self, event: &InputEvent) -> AgentResult<()> {
+        self.rejected_before_dispatch = self.fail_next_inject;
         if self.fail_next_inject {
             self.fail_next_inject = false;
             return Err(AgentError::Input("mock inject failure".into()));
@@ -247,6 +259,9 @@ impl InputBackend for MockInputBackend {
             }
         }
         self.events.push(event.clone());
+        if std::mem::take(&mut self.fail_after_effect) {
+            return Err(AgentError::Input("mock lost OS confirmation".into()));
+        }
         Ok(())
     }
 
@@ -333,7 +348,7 @@ impl InputGate {
                 input.generation, self.generation
             )));
         }
-        if input.input_seq != self.expected_seq {
+        if input.input_seq == 0 || input.input_seq != self.expected_seq {
             return Err(AgentError::InputSequence(format!(
                 "sequence violation: got {}, expected {}",
                 input.input_seq, self.expected_seq

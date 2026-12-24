@@ -1269,12 +1269,14 @@ where
         gate.accept(&input)?;
         let seq = input.input_seq;
         if let Err(e) = self.input.inject(&input.event) {
-            // B-07: an inject failure must not consume the seq —
-            // every pre-gate rejection leaves it retryable, so
-            // roll the gate back and let the same seq retry
-            // instead of desyncing into SEQUENCE_VIOLATION.
-            if let Some(gate) = self.gate.as_mut() {
+            if self.input.failed_before_dispatch() {
                 gate.rollback(seq);
+            } else {
+                // A partial insert or lost completion could already have
+                // changed the desktop. Fence the entire generation before
+                // best-effort release, even if release itself fails.
+                gate.on_transport_lost();
+                self.input.release_all()?;
             }
             return Err(e);
         }

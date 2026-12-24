@@ -1146,7 +1146,12 @@ impl InputBackend for WindowsInputBackend {
                 let mut inputs: Vec<INPUT> =
                     keys.iter().map(|k| self.key_event(*k, true)).collect();
                 inputs.extend(keys.iter().rev().map(|k| self.key_event(*k, false)));
-                self.send(&inputs)
+                if let Err(err) = self.send(&inputs) {
+                    // SendInput can insert just the prefix of a chord.
+                    self.pressed_keys.extend(keys.iter().copied());
+                    return Err(err);
+                }
+                Ok(())
             }
             InputEvent::ReleaseAll => {
                 return self.release_all();
@@ -1178,9 +1183,10 @@ impl InputBackend for WindowsInputBackend {
             };
             inputs.push(self.button_event(button, false));
         }
+        self.send(&inputs)?;
         self.pressed_keys.clear();
         self.pressed_buttons.clear();
-        self.send(&inputs)
+        Ok(())
     }
 }
 
