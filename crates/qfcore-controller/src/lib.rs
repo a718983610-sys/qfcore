@@ -246,10 +246,71 @@ pub type Result<T> = std::result::Result<T, ControllerError>;
 /// and refuses the connection when the signed account disagrees
 /// with `account_id`. Without a token the development path still
 /// asserts `account_id`.
+#[derive(Clone)]
 pub struct ServerAuth {
     pub account_id: String,
     pub credential: Option<IssuedAuthorization>,
     pub account_token: Option<String>,
+}
+
+/// Immutable connection material retained by a QUIC-connected
+/// [`Controller`] so it can establish a fresh connection and recover
+/// an interrupted session without returning to the caller.
+#[derive(Clone)]
+struct ReconnectTarget {
+    server: SocketAddr,
+    tls_cert: Vec<u8>,
+    tls_key: Vec<u8>,
+    auth: ServerAuth,
+}
+
+/// Bounded recovery schedule. The default is the frozen F-04 policy:
+/// at most three attempts, waiting 1 s, 2 s and 4 s respectively.
+/// Callers may pass shorter delays for tests/embedded transports; the
+/// attempt count is always capped at three so automatic recovery can
+/// never become an unbounded reconnect loop.
+#[derive(Debug, Clone)]
+pub struct ReconnectPolicy {
+    delays: Vec<Duration>,
+}
+
+impl ReconnectPolicy {
+    /// Frozen per-interruption recovery budget: 1 s / 2 s / 4 s,
+    /// maximum three attempts.
+    pub fn standard() -> Self {
+        let delays = qfcore_protocol::RECOVERY_BACKOFF_MS
+            .into_iter()
+            .take(qfcore_protocol::RECOVERY_MAX_ATTEMPTS as usize)
+            .map(Duration::from_millis)
+            .collect();
+        Self { delays }
+    }
+
+    /// Custom attempt delays, capped at the frozen three-attempt
+    /// maximum. An empty iterator falls back to [`Self::standard`].
+    pub fn with_delays(delays: impl IntoIterator<Item = Duration>) -> Self {
+        let mut delays: Vec<Duration> = delays
+            .into_iter()
+            .take(qfcore_protocol::RECOVERY_MAX_ATTEMPTS as usize)
+            .collect();
+        if delays.is_empty() {
+            return Self::standard();
+        }
+        while delays.len() < qfcore_protocol::RECOVERY_MAX_ATTEMPTS as usize {
+            delays.push(Duration::ZERO);
+        }
+        Self { delays }
+    }
+
+    pub fn delays(&self) -> &[Duration] {
+        &self.delays
+    }
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self::standard()
+    }
 }
 
 async fn send_msg(send: &ChannelSender, bytes: Vec<u8>) -> Result<()> {
@@ -415,11 +476,22 @@ pub struct Controller {
     /// failure refuses the session (fail closed, no plaintext
     /// fallback).
     transparent_relay: bool,
+    /// Present only for controllers created by [`Controller::connect`]
+    /// (QUIC). In-memory test controllers have no dial target and
+    /// must reconnect through their embedding transport.
+    reconnect: Option<ReconnectTarget>,
 }
 
 impl Controller {
     /// Connect to the server over QUIC and authenticate.
     pub async fn connect(server: SocketAddr, tls: &TestTls, auth: ServerAuth) -> Result<Self> {
+        let (tls_cert, tls_key) = tls.to_parts();
+        let target = ReconnectTarget {
+            server,
+            tls_cert,
+            tls_key,
+            auth: auth.clone(),
+        };
         let bind: SocketAddr = if server.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {
@@ -428,7 +500,9 @@ impl Controller {
         let endpoint = QuicEndpoint::client(bind, tls, None)?;
         let conn = endpoint.connect(server, DEFAULT_HANDSHAKE_TIMEOUT).await?;
         let session = qfcore_session::Session::open(conn, SessionConfig::default()).await?;
-        Self::from_session(session, auth).await
+        let mut controller = Self::from_session(session, auth).await?;
+        controller.reconnect = Some(target);
+        Ok(controller)
     }
 
     /// Authenticate over an already-established session channel layer
@@ -470,6 +544,7 @@ impl Controller {
             control_recv: Arc::new(Mutex::new(control_recv)),
             account_id: account,
             transparent_relay: false,
+            reconnect: None,
         })
     }
 
@@ -639,6 +714,107 @@ impl Controller {
             ));
         }
         Ok(session)
+    }
+
+    /// Re-establish a transport-lost QUIC session without requiring the
+    /// caller to dial, authenticate and retry by hand.
+    ///
+    /// After [`Session::into_recovery`] returns this session's id and
+    /// rotated token, call this method on the same `Controller`. It
+    /// closes the old connection so the server can park the session,
+    /// then dials a fresh authenticated connection and runs
+    /// [`recover_session`](Self::recover_session) under the frozen
+    /// recovery budget (three attempts, 1 s / 2 s / 4 s). Transient
+    /// failures (transport loss, timeout, `DEVICE_BUSY` while the old
+    /// relay is draining) consume the next attempt; a permanent
+    /// refusal returns immediately. On success `self` now owns the new
+    /// connection and the returned session is generation + 1.
+    pub async fn reconnect_session(
+        &mut self,
+        session_id: [u8; 16],
+        recovery_token: [u8; 16],
+    ) -> Result<Session> {
+        self.reconnect_session_with_policy(session_id, recovery_token, &ReconnectPolicy::standard())
+            .await
+    }
+
+    /// [`reconnect_session`](Self::reconnect_session) with an explicit
+    /// bounded schedule (useful for embedded transports/tests). At
+    /// most three attempts are ever made.
+    pub async fn reconnect_session_with_policy(
+        &mut self,
+        session_id: [u8; 16],
+        recovery_token: [u8; 16],
+        policy: &ReconnectPolicy,
+    ) -> Result<Session> {
+        let Some(target) = self.reconnect.clone() else {
+            return Err(ControllerError::InvalidInput(
+                "automatic reconnect requires a Controller created by Controller::connect".into(),
+            ));
+        };
+        // Closing the old transport makes the loss observable to the
+        // server, which parks the session for the recovery token.
+        self.session.close();
+        let mut last_error: Option<String> = None;
+        for delay in policy.delays() {
+            if !delay.is_zero() {
+                tokio::time::sleep(*delay).await;
+            }
+            let tls = match TestTls::from_parts(target.tls_cert.clone(), target.tls_key.clone()) {
+                Ok(tls) => tls,
+                Err(e) => return Err(ControllerError::from(e)),
+            };
+            let mut fresh = match Self::connect(target.server, &tls, target.auth.clone()).await {
+                Ok(controller) => controller,
+                Err(e) if Self::reconnect_error_transient(&e) => {
+                    last_error = Some(e.to_string());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match fresh.recover_session(session_id, recovery_token).await {
+                Ok(session) => {
+                    *self = fresh;
+                    return Ok(session);
+                }
+                Err(e) if Self::reconnect_error_transient(&e) => {
+                    last_error = Some(e.to_string());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ControllerError::remote(
+            "RECOVERY_DENIED",
+            format!(
+                "automatic recovery exhausted after {} attempts (last: {})",
+                policy.delays().len(),
+                last_error.unwrap_or_else(|| "no attempt was made".into())
+            ),
+        ))
+    }
+
+    fn reconnect_error_transient(error: &ControllerError) -> bool {
+        match error {
+            ControllerError::Remote { retryable, .. } => *retryable,
+            // Dial/TLS failures are the transport-loss class this
+            // supervisor exists to retry. Handshake and decode
+            // failures stay permanent.
+            ControllerError::Transport(_) => true,
+            ControllerError::Session(e) => matches!(
+                e,
+                SessionError::Transport(_)
+                    | SessionError::OpenTimeout
+                    | SessionError::ChannelClosed { .. }
+            ),
+            ControllerError::Handshake(e) => {
+                qfcore_protocol::contract::wire_error_retryable(e.code) == Some(true)
+            }
+            ControllerError::Decode { .. }
+            | ControllerError::FrameGap { .. }
+            | ControllerError::HashMismatch(_)
+            | ControllerError::Io(_)
+            | ControllerError::InvalidInput(_) => false,
+        }
     }
 
     /// Re-present a recovery token on this connection and read the
@@ -998,6 +1174,7 @@ mod controller_receive_tests {
             control_recv: Arc::new(Mutex::new(control_recv)),
             account_id: "alice".into(),
             transparent_relay: false,
+            reconnect: None,
         };
         assert!(
             tokio::time::timeout(Duration::from_millis(10), controller.recv_control())
@@ -1032,6 +1209,7 @@ mod controller_receive_tests {
             control_recv: Arc::new(Mutex::new(control_recv)),
             account_id: "alice".into(),
             transparent_relay: false,
+            reconnect: None,
         }
     }
 
@@ -1100,6 +1278,113 @@ mod controller_receive_tests {
         assert_eq!(err.protocol_code(), "FRAME_TIMEOUT");
         spammer.abort();
         controller.close();
+        peer.close();
+    }
+}
+
+#[cfg(test)]
+mod input_channel_receipt_tests {
+    use super::*;
+    use crate::display_compat::{DisplayId, DisplayInfo, Scale};
+
+    fn input_channel() -> (
+        InputChannel,
+        qfcore_session::Session,
+        qfcore_session::Session,
+    ) {
+        let (local, peer) = qfcore_session::Session::pair_memory(SessionConfig::default());
+        let displays = Arc::new(RwLock::new(
+            DisplaySet::new(vec![DisplayInfo {
+                id: DisplayId(0),
+                origin_x: 0,
+                origin_y: 0,
+                width_px: 320,
+                height_px: 200,
+                scale: Scale::unity(),
+            }])
+            .unwrap(),
+        ));
+        let channel = InputChannel::new(
+            local.sender(ChannelKind::Input),
+            local.take_receiver(ChannelKind::Input).unwrap(),
+            displays,
+            1,
+        );
+        (channel, local, peer)
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_effect_receipt_fences_generation_without_rewind() {
+        let (mut channel, _local, peer) = input_channel();
+        let seq = channel
+            .send_event(&InputEvent::Key {
+                code: 0x41,
+                down: true,
+            })
+            .await
+            .unwrap();
+        channel.apply_receipt(InputReceipt::rejected(
+            1,
+            seq,
+            "INPUT_UNCONFIRMED",
+            "completion signal lost after dispatch",
+        ));
+        assert!(channel.is_fenced());
+        assert!(channel.unconfirmed().is_empty());
+        assert!(channel.pressed_keys().is_empty());
+        assert_eq!(
+            channel.sequencer.next_seq(),
+            seq + 1,
+            "a maybe-executed sequence must not be reused"
+        );
+        let refused = channel
+            .send_event(&InputEvent::Key {
+                code: 0x42,
+                down: true,
+            })
+            .await
+            .expect_err("a fenced generation must not accept more input");
+        assert_eq!(refused.code(), "INPUT_UNCONFIRMED");
+        peer.close();
+    }
+
+    #[tokio::test]
+    async fn reused_sequence_never_matches_a_previous_attempt_receipt() {
+        let (mut channel, _local, peer) = input_channel();
+        let first = channel
+            .send_event(&InputEvent::Key {
+                code: 0x41,
+                down: true,
+            })
+            .await
+            .unwrap();
+        // Pre-consumption rejection: receiver did not consume the
+        // seq, so the sequencer legitimately rewinds and reuses it.
+        channel.apply_receipt(InputReceipt::rejected(
+            1,
+            first,
+            "POLICY_DENIED",
+            "no keyboard capability",
+        ));
+        assert_eq!(channel.sequencer.next_seq(), first);
+
+        let reused = channel
+            .send_event(&InputEvent::Key {
+                code: 0x42,
+                down: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reused, first, "the sequence number was reused");
+        assert!(
+            channel.receipts.is_empty(),
+            "stale receipts for the old attempt must be discarded before the new send"
+        );
+        let err = channel
+            .await_receipt(first, Duration::from_millis(10))
+            .await
+            .expect_err("no receipt for the new attempt has arrived yet");
+        assert_eq!(err.code(), "INPUT_UNCONFIRMED", "got {err}");
         peer.close();
     }
 }
@@ -1773,6 +2058,12 @@ pub struct InputChannel {
     rewind_to: Option<u64>,
     /// Receipts received but not yet consumed by `await_receipt`.
     receipts: VecDeque<InputReceipt>,
+    /// The agent reported that this input generation is no longer
+    /// usable (for example its backend may have injected an event
+    /// but lost the completion signal). Continuing to assign sequence
+    /// numbers on the same generation can only produce rejected
+    /// receipts; the controller must recover/rebind instead.
+    fenced_code: Option<&'static str>,
 }
 impl InputChannel {
     fn new(
@@ -1792,7 +2083,21 @@ impl InputChannel {
             pending: BTreeMap::new(),
             rewind_to: None,
             receipts: VecDeque::new(),
+            fenced_code: None,
         }
+    }
+    fn terminal_receipt_code(code: &str) -> Option<&'static str> {
+        match code {
+            "INPUT_UNCONFIRMED" => Some("INPUT_UNCONFIRMED"),
+            "SESSION_EXPIRED" => Some("SESSION_EXPIRED"),
+            "LEASE_EXPIRED" => Some("LEASE_EXPIRED"),
+            "REVOKED" | "DEVICE_REVOKED" => Some("REVOKED"),
+            _ => None,
+        }
+    }
+    /// True when an agent receipt fenced this input generation.
+    pub fn is_fenced(&self) -> bool {
+        self.fenced_code.is_some()
     }
     /// Sequence numbers sent but not yet receipt-confirmed.
     pub fn unconfirmed(&self) -> Vec<u64> {
@@ -1819,21 +2124,33 @@ impl InputChannel {
         }
         // A stale-generation receipt never confirms this
         // generation's same-numbered batch (seq space restarts).
-        if receipt.generation == self.generation {
+        if receipt.generation == self.generation && self.fenced_code.is_none() {
             let was_pending = self.pending.remove(&receipt.input_seq).is_some();
             if receipt.executed {
                 self.sequencer.acknowledge(receipt.input_seq);
-            } else if was_pending && receipt.code != "SEQUENCE_VIOLATION" {
-                // Rejected inputs are not consumed receiver-side;
-                // gap rejections (SEQUENCE_VIOLATION) are the
-                // knock-on of an earlier rejection, whose seq is
-                // the rewind target — not their own.
-                self.rewind_to = Some(match self.rewind_to {
-                    Some(current) => current.min(receipt.input_seq),
-                    None => receipt.input_seq,
-                });
+            } else if was_pending {
+                if let Some(code) = Self::terminal_receipt_code(&receipt.code) {
+                    // The agent has closed this input generation. Do
+                    // NOT rewind: the receiver consumed the sequence,
+                    // and reusing it would only loop on rejected
+                    // receipts. Every still-pending later batch is
+                    // part of the same fenced generation.
+                    self.fenced_code = Some(code);
+                    self.pending.clear();
+                    self.rewind_to = None;
+                    self.release_local();
+                } else if receipt.code != "SEQUENCE_VIOLATION" {
+                    // Rejected inputs are not consumed receiver-side;
+                    // gap rejections (SEQUENCE_VIOLATION) are the
+                    // knock-on of an earlier rejection, whose seq is
+                    // the rewind target — not their own.
+                    self.rewind_to = Some(match self.rewind_to {
+                        Some(current) => current.min(receipt.input_seq),
+                        None => receipt.input_seq,
+                    });
+                }
             }
-            if self.pending.is_empty() {
+            if self.fenced_code.is_none() && self.pending.is_empty() {
                 if let Some(target) = self.rewind_to.take() {
                     self.sequencer.rewind_to_rejected(target);
                 }
@@ -1942,6 +2259,12 @@ impl InputChannel {
     /// `display_compat` (multi-monitor / DPI aware).
     pub async fn send_event(&mut self, event: &InputEvent) -> Result<u64> {
         self.drain_receipts().await;
+        if let Some(code) = self.fenced_code {
+            return Err(ControllerError::remote(
+                code,
+                "input generation fenced by the agent; recover the session before sending more input",
+            ));
+        }
         let (kind, numbered_kind) = match event {
             InputEvent::PointerMove { .. } => (1u8, InputKind::PointerMove),
             InputEvent::PointerButton { .. } => (2, InputKind::PointerClick),
@@ -1973,6 +2296,13 @@ impl InputChannel {
             .sequencer
             .submit(numbered_kind)
             .map_err(|e| ControllerError::InvalidInput(e.reason().into()))?;
+        // A rejected batch rewinds the sequencer and reuses its
+        // sequence number. Receipts from the previous attempt with
+        // that same (generation, seq) are already in our buffer;
+        // they must never be returned for this new attempt.
+        self.receipts.retain(|receipt| {
+            !(receipt.generation == self.generation && receipt.input_seq == numbered.input_seq)
+        });
         let mut w = Writer::new(msg::INPUT_EVENT);
         w.u64(self.generation);
         w.u64(numbered.input_seq);
@@ -2047,6 +2377,10 @@ impl InputChannel {
     }
     /// Send release-all for every logically pressed key/button.
     pub async fn release_all(&mut self) -> Result<()> {
+        if self.fenced_code.is_some() {
+            self.release_local();
+            return Ok(());
+        }
         if self.pressed_keys.is_empty() && self.pressed_buttons.is_empty() {
             return Ok(());
         }
@@ -2102,6 +2436,27 @@ impl DownloadState {
     /// Manifest of the in-progress download, if any.
     pub fn manifest(&self) -> Option<&Manifest> {
         self.receiver.as_ref().and_then(|r| r.manifest())
+    }
+    /// Rebind a resumable download to the generation of a recovered
+    /// session. Recovery advances strictly one generation at a time;
+    /// the same rule is applied here for each unserialized generation
+    /// step so a state kept in the UI can resume after one or more
+    /// successful reconnects. No chunk is replayed by this call: only
+    /// the generation label of the confirmed bitmap changes.
+    pub fn rebind_generation(&mut self, generation: u64) -> Result<()> {
+        let Some(receiver) = self.receiver.as_mut() else {
+            return Ok(());
+        };
+        if receiver.generation() > generation {
+            return Err(ControllerError::InvalidInput(format!(
+                "download state generation {} is newer than session generation {generation}",
+                receiver.generation()
+            )));
+        }
+        while receiver.generation() < generation {
+            receiver.reauth(receiver.generation() + 1)?;
+        }
+        Ok(())
     }
     /// Restore a partial download (e.g. persisted across a restart):
     /// the manifest plus already-confirmed chunks, in index order.
@@ -2184,6 +2539,11 @@ impl FileChannel {
         state: &mut DownloadState,
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<Vec<u8>> {
+        // A recovered session has a fresh generation and sequence
+        // space. The receiver-side bitmap survives the interruption,
+        // but its generation label must advance before the agent's
+        // new-generation chunks are accepted.
+        state.rebind_generation(self.generation)?;
         let mut w = Writer::new(msg::FILE_GET_REQ);
         w.str(remote_path);
         match &state.receiver {
@@ -2337,8 +2697,11 @@ impl FileChannel {
         r.finish()?;
         let total_chunks = manifest.chunk_count();
         let total_bytes = manifest.file_len;
-        let dest_dir = local.parent().unwrap_or_else(|| Path::new("."));
-        let mut receiver = FileReceiver::new(manifest, dest_dir)
+        // Commit directly to the caller's chosen local name. Building
+        // the receiver against the remote manifest name would briefly
+        // create/replace `<parent>/<remote-name>` before the final
+        // rename, clobbering an unrelated existing file in that folder.
+        let mut receiver = FileReceiver::new_at(manifest, local)
             .map_err(|e| ControllerError::Io(std::io::Error::other(e.to_string())))?;
         let mut confirmed_bytes: u64 = 0;
         loop {
@@ -2377,10 +2740,6 @@ impl FileChannel {
                     receiver
                         .finish()
                         .map_err(|e| ControllerError::HashMismatch(e.to_string()))?;
-                    let landed = receiver.final_path().to_path_buf();
-                    if landed != local {
-                        std::fs::rename(&landed, local)?;
-                    }
                     return Ok(());
                 }
                 other => {

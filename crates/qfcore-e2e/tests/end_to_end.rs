@@ -1167,6 +1167,27 @@ async fn big_file_streaming_round_trip_and_resume() {
     );
     assert_eq!(reports.last(), Some(&(total_chunks, size as u64)));
 
+    // Idempotent re-begin is bound to the original destination. The
+    // same finished id + manifest presented for another directory
+    // must be refused, not answer "missing = []" for a file that was
+    // never written there.
+    let other_dir = root.join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let wrong_dest = tokio::time::timeout(
+        Duration::from_secs(60),
+        session
+            .file
+            .upload_file_with_id(&local_src, "other", [42u8; 16], &mut |_| {}),
+    )
+    .await
+    .expect("wrong-destination replay within timeout")
+    .expect_err("finished transfer id must not report success in another directory");
+    assert_eq!(wrong_dest.code(), "FILE_TRANSFER_STATE", "got {wrong_dest}");
+    assert!(
+        !other_dir.join("big.bin").exists(),
+        "wrong-directory replay must not create a file"
+    );
+
     // B-15: re-presenting the identical finished transfer is
     // idempotent, and a fresh id lands byte-exact again.
     tokio::time::timeout(
@@ -1199,6 +1220,9 @@ async fn big_file_streaming_round_trip_and_resume() {
 
     // Streaming download back to a differently-named local file.
     let local_dst = local_dir.join("downloaded.bin");
+    // Existing same-named-as-remote file is unrelated to this local
+    // destination and must survive the download untouched.
+    std::fs::write(local_dir.join("big.bin"), b"unrelated-local-file").unwrap();
     let mut state = DownloadState::new();
     tokio::time::timeout(
         Duration::from_secs(60),
@@ -1210,6 +1234,11 @@ async fn big_file_streaming_round_trip_and_resume() {
     .expect("big download within timeout")
     .expect("big download");
     assert_eq!(std::fs::read(&local_dst).unwrap(), data);
+    assert_eq!(
+        std::fs::read(local_dir.join("big.bin")).unwrap(),
+        b"unrelated-local-file",
+        "download to a custom local name must not clobber the remote-name peer"
+    );
 
     session.close().await.expect("close session");
     agent_task.abort();

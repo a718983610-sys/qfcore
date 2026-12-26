@@ -742,6 +742,14 @@ impl<P: PathPolicy> FileService<P> {
     pub fn begin_upload(&mut self, manifest: Manifest, dest_dir: &str) -> AgentResult<Vec<u32>> {
         let context = self.require_context(PathAccess::Write)?;
         manifest.validate()?;
+        // Resolve the requested destination before consulting a
+        // finished-transfer tombstone. Idempotent re-begin is only
+        // valid for the same target directory: otherwise a replay of
+        // the same id + manifest against another directory would get
+        // a success receipt even though no file exists there.
+        let dir = self.policy.resolve_write_dir(dest_dir)?;
+        let target_path = dir.join(&manifest.file_name);
+        let dir_identity = qfcore_protocol::path_policy::identity_at(&dir);
         if let Some(tombstone) = self.tombstones.get(&manifest.transfer_id) {
             // B-15 idempotent re-begin: the identical finished
             // transfer under the identical binding reports no
@@ -751,6 +759,8 @@ impl<P: PathPolicy> FileService<P> {
                 && tombstone.binding.as_ref().is_some_and(|binding| {
                     binding.manifest_identity == manifest.content_identity_sha256()
                         && binding.matches_context(&context)
+                        && binding.target_path == target_path
+                        && (binding.dir_identity.is_none() || binding.dir_identity == dir_identity)
                 })
             {
                 return Ok(Vec::new());
@@ -773,11 +783,8 @@ impl<P: PathPolicy> FileService<P> {
                 "too many concurrent transfers".into(),
             )));
         }
-        let dir = self.policy.resolve_write_dir(dest_dir)?;
-        let target_path = dir.join(&manifest.file_name);
         if let Some(existing) = self.uploads.get_mut(&manifest.transfer_id) {
             let binding = &existing.binding;
-            let dir_identity = qfcore_protocol::path_policy::identity_at(&dir);
             let target_matches = binding.target_path == target_path
                 && (binding.dir_identity.is_none() || binding.dir_identity == dir_identity);
             if binding.manifest_identity != manifest.content_identity_sha256()

@@ -783,6 +783,20 @@ impl Shared {
         {
             return LeaseRenewal::RefusedTeardown;
         }
+        // A renewal is not a fresh capability decision, but it must
+        // still be covered by the current authorization ceiling. A
+        // dynamic / expiring SessionAuthorizer (for example a signed
+        // account token past `expires_at`) must stop renewing an
+        // already-open session, not only reject the next OPEN_REQ.
+        let account_id = session.account_id.clone();
+        let granted = session.granted.clone();
+        let still_authorized = self
+            .authorizer
+            .authorize(&account_id, device_id)
+            .is_some_and(|ceiling| granted.iter().all(|cap| ceiling.contains(cap)));
+        if !still_authorized {
+            return LeaseRenewal::RefusedTeardown;
+        }
         let session = inner.sessions.get_mut(&session_id).expect("checked above");
         session.lease_deadline = Instant::now() + self.lease_duration;
         LeaseRenewal::Renewed(self.lease_duration)
@@ -1982,9 +1996,12 @@ async fn register_agent(
                     "device id is bound to a different device key".into(),
                 ));
             }
-            if existing.conn.is_some() && existing.last_seen.elapsed() < shared.heartbeat_timeout {
+            if !existing.durable
+                || (existing.conn.is_some()
+                    && existing.last_seen.elapsed() < shared.heartbeat_timeout)
+            {
                 return Err(ServerError::RegistrationDenied(
-                    "device is already registered and online".into(),
+                    "device registration is already committed or in progress".into(),
                 ));
             }
         }
@@ -2070,9 +2087,12 @@ async fn register_agent(
                     "device has an active or parked session".into(),
                 ));
             }
-            if existing.conn.is_some() && existing.last_seen.elapsed() < shared.heartbeat_timeout {
+            if !existing.durable
+                || (existing.conn.is_some()
+                    && existing.last_seen.elapsed() < shared.heartbeat_timeout)
+            {
                 return Err(ServerError::RegistrationDenied(
-                    "device is already registered and online".into(),
+                    "device registration is already committed or in progress".into(),
                 ));
             }
         }
@@ -4476,6 +4496,49 @@ mod tests {
                 .expect("session")
                 .lease_deadline = Instant::now() - Duration::from_secs(1);
         }
+        assert_eq!(
+            handle.shared.renew_lease("dev-1", session_id, 1),
+            LeaseRenewal::RefusedTeardown
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lease_renewal_rechecks_dynamic_authorizer_ceiling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleAuthorizer {
+            allowed: Arc<AtomicBool>,
+        }
+        impl SessionAuthorizer for ToggleAuthorizer {
+            fn authorize(&self, account_id: &str, device_id: &str) -> Option<Vec<Capability>> {
+                (self.allowed.load(Ordering::SeqCst)
+                    && account_id == "alice"
+                    && device_id == "dev-1")
+                    .then(|| vec![Capability::ViewDesktop])
+            }
+        }
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let mut config = ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            TestTls::generate().expect("test tls"),
+            SigningKey::from_bytes(&[7u8; 32]),
+            Arc::new(ToggleAuthorizer {
+                allowed: Arc::clone(&allowed),
+            }),
+        );
+        config.allow_dev_self_assert = true;
+        let handle = Server::start_detached(config).expect("detached server");
+        let (session_id, ..) = insert_session(&handle, true);
+        assert!(matches!(
+            handle.shared.renew_lease("dev-1", session_id, 1),
+            LeaseRenewal::Renewed(_)
+        ));
+        // Simulate authorizer narrowing/token expiry while the
+        // session is already open. The next renewal must refuse and
+        // tear the session down instead of extending it forever.
+        allowed.store(false, Ordering::SeqCst);
         assert_eq!(
             handle.shared.renew_lease("dev-1", session_id, 1),
             LeaseRenewal::RefusedTeardown

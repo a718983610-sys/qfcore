@@ -103,6 +103,10 @@ pub enum AgentError {
     Encode(String),
     /// Input injection failure (backend refused a valid input).
     Input(String),
+    /// The backend may have changed the host desktop but did not
+    /// confirm the complete operation. The input generation is fenced;
+    /// this batch must never be auto-retried.
+    InputUnconfirmed(String),
     /// Sequenced-input violation: wrong generation or sequence.
     InputSequence(String),
     /// Input arrived after the channel/session closed (terminal).
@@ -152,6 +156,7 @@ impl AgentError {
             AgentError::Capture(_) => "CAPTURE",
             AgentError::Encode(_) => "ENCODE",
             AgentError::Input(_) => "INPUT",
+            AgentError::InputUnconfirmed(_) => "INPUT_UNCONFIRMED",
             AgentError::InputSequence(_) => "INPUT_SEQUENCE",
             AgentError::InputClosed(_) => "INPUT_CLOSED",
             AgentError::File(f) => match f {
@@ -200,6 +205,7 @@ impl AgentError {
                 "ENCODE_FAILED"
             }
             AgentError::Input(_) => "INPUT_NOT_READY",
+            AgentError::InputUnconfirmed(_) => "INPUT_UNCONFIRMED",
             AgentError::InputSequence(_) => "SEQUENCE_VIOLATION",
             AgentError::InputClosed(_) | AgentError::State(_) => "SESSION_EXPIRED",
             AgentError::Cleanup(_) => "CLEANUP_FAILED",
@@ -242,6 +248,7 @@ impl AgentError {
             AgentError::Capture(d)
             | AgentError::Encode(d)
             | AgentError::Input(d)
+            | AgentError::InputUnconfirmed(d)
             | AgentError::InputSequence(d)
             | AgentError::InputClosed(d)
             | AgentError::Privacy(d)
@@ -275,6 +282,7 @@ impl fmt::Display for AgentError {
             AgentError::Capture(d)
             | AgentError::Encode(d)
             | AgentError::Input(d)
+            | AgentError::InputUnconfirmed(d)
             | AgentError::InputSequence(d)
             | AgentError::InputClosed(d)
             | AgentError::Privacy(d)

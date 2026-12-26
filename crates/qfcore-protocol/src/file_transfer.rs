@@ -896,16 +896,6 @@ pub struct FileReceiver {
     cancelled: bool,
     finished: bool,
     authorization: Option<ReceiverAuthorization>,
-    /// Incremental whole-file hash over the contiguous confirmed
-    /// prefix (P1-04): each chunk's bytes enter the hasher exactly
-    /// once, when the prefix reaches them, so `finish` does not
-    /// re-read the whole temp file. `hash_dirty` is set when resume
-    /// re-verification invalidates a chunk inside the hashed
-    /// prefix; `finish` then falls back to a full streamed re-read
-    /// through the verified handle.
-    hasher: Sha256,
-    hashed_prefix: u32,
-    hash_dirty: bool,
 }
 
 impl FileReceiver {
@@ -928,8 +918,7 @@ impl FileReceiver {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&temp_path)?;
         // Pre-size the temp file so a short write can never be
         // mistaken for a complete chunk region; sparse on most
@@ -945,10 +934,32 @@ impl FileReceiver {
             cancelled: false,
             finished: false,
             authorization: None,
-            hasher: Sha256::new(),
-            hashed_prefix: 0,
-            hash_dirty: false,
         })
+    }
+
+    /// Create a receiver whose commit path is an explicit local file.
+    ///
+    /// This is for callers that download to a caller-chosen local name:
+    /// the manifest's remote file name must never become a transient
+    /// commit target in that directory (it could overwrite an unrelated
+    /// existing file before the caller renames the result).
+    pub fn new_at(manifest: Manifest, final_path: &Path) -> FileTransferResult<Self> {
+        let local_name = final_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                FileTransferError::InvalidFileName(
+                    "local download path must end in a UTF-8 file name".to_string(),
+                )
+            })?;
+        validate_file_name(local_name)?;
+        let dest_dir = final_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut receiver = Self::new(manifest, dest_dir)?;
+        receiver.final_path = final_path.to_path_buf();
+        Ok(receiver)
     }
 
     /// [`Self::new`] gated by the write allow-list with
@@ -1004,9 +1015,6 @@ impl FileReceiver {
             cancelled: false,
             finished: false,
             authorization: Some(authorization),
-            hasher: Sha256::new(),
-            hashed_prefix: 0,
-            hash_dirty: false,
         })
     }
 
@@ -1129,47 +1137,7 @@ impl FileReceiver {
         file.write_all(data)?;
         file.flush()?;
         self.bitmap.set(index);
-        self.advance_hash_prefix(index, data)?;
         Ok(true)
-    }
-
-    /// Feed newly contiguous confirmed chunks into the incremental
-    /// whole-file hasher. The just-written chunk's bytes are used
-    /// directly; earlier out-of-order chunks are read back once
-    /// through the same verified handle when the prefix reaches
-    /// them. Total read-back over a transfer is bounded by the
-    /// out-of-order span, never the whole file per finish.
-    fn advance_hash_prefix(&mut self, written: u32, data: &[u8]) -> FileTransferResult<()> {
-        if self.hash_dirty {
-            return Ok(());
-        }
-        while self.hashed_prefix < self.manifest.chunk_count()
-            && self.bitmap.is_confirmed(self.hashed_prefix)
-        {
-            let index = self.hashed_prefix;
-            if index == written {
-                self.hasher.update(data);
-            } else {
-                let entry = self.manifest.chunks[index as usize];
-                let mut buf = vec![0u8; entry.len as usize];
-                let file = self.file.as_mut().ok_or_else(|| {
-                    FileTransferError::Io("receiver file handle is gone".to_string())
-                })?;
-                file.seek(SeekFrom::Start(u64::from(index) * CHUNK_SIZE as u64))?;
-                file.read_exact(&mut buf)?;
-                // The bytes read back must still be the verified
-                // chunk; a mismatch means the temp object changed
-                // under us — fail closed instead of hashing foreign
-                // bytes into the whole-file digest.
-                if sha256_of(&buf) != entry.sha256 {
-                    self.hash_dirty = true;
-                    return Ok(());
-                }
-                self.hasher.update(&buf);
-            }
-            self.hashed_prefix += 1;
-        }
-        Ok(())
     }
 
     /// Resume re-verification (P0-17): a confirmed bit is a claim,
@@ -1200,11 +1168,6 @@ impl FileReceiver {
             let ok = file.read_exact(&mut buf).is_ok() && sha256_of(&buf) == entry.sha256;
             if !ok {
                 self.bitmap.clear(index);
-                if index < self.hashed_prefix {
-                    // The incremental digest already consumed bytes
-                    // that no longer verify; it cannot be unwound.
-                    self.hash_dirty = true;
-                }
                 invalidated.push(index);
             }
         }
@@ -1260,17 +1223,13 @@ impl FileReceiver {
         // object and destination directory must still be the
         // authorized objects.
         self.verify_objects()?;
-        // Whole-file digest: the incremental prefix hasher already
-        // consumed every chunk's verified bytes exactly once
-        // (P1-04), so finish does not re-read the temp file. Only
-        // a dirty prefix (resume invalidation / read-back mismatch)
-        // falls back to streaming through the verified handle —
-        // never re-opening by path (a path swap must not substitute
-        // hashed bytes). Object identity was re-verified above.
-        let actual = if !self.hash_dirty && self.hashed_prefix == total {
-            let digest: [u8; 32] = self.hasher.clone().finalize().into();
-            digest
-        } else {
+        // Commit-time integrity is checked against the bytes actually
+        // on disk, through the verified object handle. A chunk's
+        // write-time hash or an in-memory prefix digest is not proof
+        // that the temp object still has those bytes at finish (another
+        // handle can modify it by path without changing its identity).
+        // Re-open nothing by path: stream the already-held handle.
+        let actual = {
             let file = self
                 .file
                 .as_mut()
@@ -1775,6 +1734,40 @@ mod tests {
             .write_chunk(1, &data[CHUNK_SIZE..2 * CHUNK_SIZE])
             .unwrap();
         assert!(receiver.confirmed().is_confirmed(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_rehashes_disk_after_external_mutation() {
+        let dir = std::env::temp_dir().join(format!("qfcore-finish-rehash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = pattern_bytes(70_000);
+        let manifest = manifest_for(&data, "rehash.bin");
+        let mut receiver = FileReceiver::new(manifest, &dir).unwrap();
+        for index in 0..receiver.manifest().chunk_count() {
+            let start = index as usize * CHUNK_SIZE;
+            let end = (start + CHUNK_SIZE).min(data.len());
+            assert!(receiver.write_chunk(index, &data[start..end]).unwrap());
+        }
+        // Another handle mutates the temp object in place after every
+        // chunk was confirmed. Object identity is unchanged, so only a
+        // commit-time read through the held handle can detect this.
+        {
+            let mut raw = std::fs::OpenOptions::new()
+                .write(true)
+                .open(receiver.temp_path())
+                .unwrap();
+            raw.seek(SeekFrom::Start(0)).unwrap();
+            raw.write_all(b"X").unwrap();
+            raw.flush().unwrap();
+        }
+        assert!(matches!(
+            receiver.finish(),
+            Err(FileTransferError::FileHashMismatch { .. })
+        ));
+        assert!(!dir.join("rehash.bin").exists());
+        assert!(!receiver.temp_path().exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,6 +33,7 @@ use crate::nonce::Nonce128;
 pub const PRODUCT_API_SURFACE: &[&str] = &[
     "ProductClient::list_devices",
     "ProductClient::open_session",
+    "ProductClient::reconnect_session",
     "ProductClient::close_session",
     "ProductClient::disconnect_session",
     "ProductClient::note_session_closed",

@@ -1276,7 +1276,16 @@ where
                 // changed the desktop. Fence the entire generation before
                 // best-effort release, even if release itself fails.
                 gate.on_transport_lost();
-                self.input.release_all()?;
+                let release = self.input.release_all();
+                let detail = match release {
+                    Ok(()) => format!(
+                        "input effect unconfirmed ({e}); input generation fenced and release attempted"
+                    ),
+                    Err(release_error) => format!(
+                        "input effect unconfirmed ({e}); release also failed: {release_error}"
+                    ),
+                };
+                return Err(AgentError::InputUnconfirmed(detail));
             }
             return Err(e);
         }
@@ -1705,7 +1714,7 @@ struct ActiveSession {
     handshake_inbox: Option<std_mpsc::SyncSender<Vec<u8>>>,
     handshake_done: Option<tokio::task::JoinHandle<()>>,
     handshake_cancel: Option<Arc<AtomicBool>>,
-    authorized_rx: Option<tokio::sync::oneshot::Receiver<Vec<Capability>>>,
+    authorized_rx: Option<tokio::sync::oneshot::Receiver<qfcore_protocol::AuthorizationSnapshot>>,
     upload: Option<UploadInProgress>,
     /// Transparent-relay key exchange state for this
     /// session+generation; reset on transport loss / recovery.
@@ -1751,6 +1760,29 @@ enum AuthorizationPoll {
     Failed,
 }
 
+/// The verified credential must be for the exact session offer the
+/// agent accepted, and must not widen its capability ceiling. A
+/// handshake task only sees the controller's HELLO; without this
+/// binding a controller could replay an older credential (for another
+/// session or account) into a fresh offer and activate the old grant.
+fn authorization_matches_offer(
+    snapshot: &qfcore_protocol::AuthorizationSnapshot,
+    device_id: &str,
+    session_id: [u8; 16],
+    account_id: &str,
+    generation: u64,
+    offered: &[Capability],
+) -> bool {
+    snapshot.account_id() == account_id
+        && snapshot.device_id() == device_id
+        && snapshot.session_id() == session_id
+        && snapshot.generation() == generation
+        && snapshot
+            .capabilities()
+            .iter()
+            .all(|capability| offered.contains(capability))
+}
+
 /// Consume a completed handshake authorization, if it has landed:
 /// mark the session authorized and bind the file-transfer context
 /// (P0-17). Idempotent; called at the loop top and again before
@@ -1780,7 +1812,24 @@ where
         return AuthorizationPoll::Pending;
     };
     match rx.try_recv() {
-        Ok(granted) => {
+        Ok(snapshot) => {
+            let offered = session_state.granted.clone();
+            if !authorization_matches_offer(
+                &snapshot,
+                &agent.config().device_id,
+                session_state.session_id,
+                &session_state.account_id,
+                session_state.generation,
+                &offered,
+            ) {
+                // A credential that verified cryptographically for a
+                // different session/account/device or a wider grant is
+                // never allowed to authorize this offer.
+                session_state.authorized = false;
+                session_state.authorized_rx = None;
+                return AuthorizationPoll::Failed;
+            }
+            let granted = snapshot.capabilities();
             session_state.authorized = true;
             session_state.granted = granted.clone();
             // Activate continuous per-operation
@@ -3082,7 +3131,7 @@ async fn recv_control(control_recv: &mut ChannelReceiver) -> AgentResult<Message
 /// (inbox sender, authorized receiver, task handle, cancel flag)
 type HandshakeTask = (
     std_mpsc::SyncSender<Vec<u8>>,
-    tokio::sync::oneshot::Receiver<Vec<Capability>>,
+    tokio::sync::oneshot::Receiver<qfcore_protocol::AuthorizationSnapshot>,
     tokio::task::JoinHandle<()>,
     Arc<AtomicBool>,
 );
@@ -3105,7 +3154,8 @@ where
     // handshake is a handful of frames; 16 is ample headroom.
     const HANDSHAKE_INBOX_CAPACITY: usize = qfcore_protocol::budget::AGENT_HANDSHAKE_INBOX_CAPACITY;
     let (inbox_tx, inbox_rx) = std_mpsc::sync_channel::<Vec<u8>>(HANDSHAKE_INBOX_CAPACITY);
-    let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel::<Vec<Capability>>();
+    let (authorized_tx, authorized_rx) =
+        tokio::sync::oneshot::channel::<qfcore_protocol::AuthorizationSnapshot>();
     let mut device_server = DeviceServer::new(
         DeviceParams {
             device_id: agent.config().device_id.clone(),
@@ -3128,7 +3178,7 @@ where
         let mut authorized_tx = Some(authorized_tx);
         let _report = device_server.serve_connection_observed(channel, move |snapshot| {
             if let Some(tx) = authorized_tx.take() {
-                let _ = tx.send(snapshot.capabilities().to_vec());
+                let _ = tx.send(snapshot.clone());
             }
         });
     });
@@ -4011,9 +4061,28 @@ where
                 }
             }
             let download_started = std::time::Instant::now();
+            let manifest_payload = manifest.encode();
+            if manifest_payload.len() > ChannelKind::File.default_max_payload_bytes() {
+                // A manifest larger than one file-channel frame cannot
+                // be delivered. Fail fast and close the download
+                // context; otherwise the controller waits for its full
+                // response timeout and each retry leaks another held
+                // source handle until the session's transfer budget
+                // is exhausted.
+                send_error(
+                    file_send,
+                    Some((session_id, Some(generation))),
+                    "FRAME_TOO_LARGE",
+                    "file manifest exceeds the single-frame limit",
+                )
+                .await;
+                agent.files_mut().finish_download(manifest.transfer_id);
+                return None;
+            }
             let mut w = Writer::new(msg::FILE_MANIFEST);
-            w.bytes(&manifest.encode());
+            w.bytes(&manifest_payload);
             if send_qfct(file_send, w.finish()).await.is_err() {
+                agent.files_mut().finish_download(manifest.transfer_id);
                 return None;
             }
             for index in 0..manifest.chunk_count() {
@@ -4459,5 +4528,79 @@ mod desktop_wire_tests {
         );
         assert_eq!(reader.bytes().unwrap(), vec![1, 2, 3, 4]);
         reader.finish().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod offer_binding_tests {
+    use super::*;
+
+    fn snapshot_for(
+        account: &str,
+        device: &str,
+        session_id: [u8; 16],
+        generation: u64,
+        caps: &[Capability],
+    ) -> qfcore_protocol::AuthorizationSnapshot {
+        qfcore_protocol::AuthorizationSnapshot::synthetic(
+            account,
+            device,
+            session_id,
+            generation,
+            caps,
+            [5u8; 16],
+            0,
+            u64::MAX,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verified_credential_must_match_offer_identity_and_ceiling() {
+        let offered = [Capability::ViewDesktop, Capability::InputKeyboard];
+        let good = snapshot_for("alice", "dev-1", [1u8; 16], 1, &[Capability::ViewDesktop]);
+        assert!(authorization_matches_offer(
+            &good, "dev-1", [1u8; 16], "alice", 1, &offered
+        ));
+
+        let other_session =
+            snapshot_for("alice", "dev-1", [2u8; 16], 1, &[Capability::ViewDesktop]);
+        assert!(!authorization_matches_offer(
+            &other_session,
+            "dev-1",
+            [1u8; 16],
+            "alice",
+            1,
+            &offered
+        ));
+        let other_account = snapshot_for("bob", "dev-1", [1u8; 16], 1, &[Capability::ViewDesktop]);
+        assert!(!authorization_matches_offer(
+            &other_account,
+            "dev-1",
+            [1u8; 16],
+            "alice",
+            1,
+            &offered
+        ));
+        let other_generation =
+            snapshot_for("alice", "dev-1", [1u8; 16], 2, &[Capability::ViewDesktop]);
+        assert!(!authorization_matches_offer(
+            &other_generation,
+            "dev-1",
+            [1u8; 16],
+            "alice",
+            1,
+            &offered
+        ));
+        let wider = snapshot_for(
+            "alice",
+            "dev-1",
+            [1u8; 16],
+            1,
+            &[Capability::ViewDesktop, Capability::FileWrite],
+        );
+        assert!(!authorization_matches_offer(
+            &wider, "dev-1", [1u8; 16], "alice", 1, &offered
+        ));
     }
 }

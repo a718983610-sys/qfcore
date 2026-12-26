@@ -7,6 +7,7 @@
 //! recovery is refused SESSION_EXPIRED.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,8 +19,9 @@ use qfcore_agent::input::{InputBackend, InputEvent as AgentInputEvent, MockInput
 use qfcore_agent::privacy::{MockScreenPower, PrivacyLock};
 use qfcore_agent::{run_session, Agent, AgentConfig, AgentIdentity};
 use qfcore_controller::frame_codec::DecodedFrame;
-use qfcore_controller::{Controller, InputEvent, ServerAuth};
+use qfcore_controller::{Controller, DownloadState, InputEvent, ServerAuth};
 use qfcore_protocol::credential::TEST_ISSUER_SEED;
+use qfcore_protocol::file_transfer::Manifest;
 use qfcore_protocol::Capability;
 use qfcore_server::{AllowlistAuthorizer, Server, ServerConfig, ServerHandle};
 use qfcore_session::{Session, SessionConfig};
@@ -66,10 +68,19 @@ async fn start() -> (
     tokio::task::JoinHandle<()>,
     PathBuf,
 ) {
-    let root = std::env::temp_dir().join(format!("qfcore-recover-{}", std::process::id()));
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "qfcore-recover-{}-{}",
+        std::process::id(),
+        NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("temp root");
     std::fs::write(root.join("note.txt"), b"hello").unwrap();
+    let resume_data: Vec<u8> = (0..100_000usize)
+        .map(|i| ((i * 37 + (i >> 5)) % 251) as u8)
+        .collect();
+    std::fs::write(root.join("resume.bin"), &resume_data).unwrap();
 
     let mut authorizer = AllowlistAuthorizer::new();
     authorizer.allow("alice", "dev-1", ALL_CAPS);
@@ -450,6 +461,90 @@ async fn consumed_recovery_token_resend_is_idempotent() {
         .await
         .expect("close within timeout")
         .expect("close recovered");
+    agent_task.abort();
+    handle.shutdown();
+}
+
+/// The controller can keep a partial download across transport loss
+/// and recovery. The confirmed bitmap belongs to the same transfer,
+/// while the recovered session has a fresh generation; resuming must
+/// rebind that generation and fetch only the missing chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_state_resumes_after_recovery_generation_advance() {
+    let (handle, _input, agent_task, root) = start().await;
+    let data = std::fs::read(root.join("resume.bin")).unwrap();
+    let manifest = Manifest::build([0x5a; 16], "resume.bin", &data).unwrap();
+
+    let mut controller = connect(&handle).await;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(10),
+        controller.open_session("dev-1", ALL_CAPS),
+    )
+    .await
+    .expect("open within timeout")
+    .expect("open session");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    )
+    .await
+    .expect("frame within timeout")
+    .expect("first frame");
+    session.send_first_frame_marker().await.expect("marker");
+
+    // Simulate a partially persisted download from generation 1.
+    let mut state = DownloadState::seed_partial(
+        manifest,
+        session.generation,
+        &[(0, data[..32_768].to_vec())],
+    )
+    .expect("seed partial download");
+    let (session_id, token) = session.into_recovery();
+    controller.close();
+    wait_until("session retained busy", || {
+        handle.active_sessions() == 1 && handle.list_devices()[0].busy
+    })
+    .await;
+
+    let mut controller2 = connect(&handle).await;
+    let mut recovered = None;
+    for _ in 0..250 {
+        match controller2.recover_session(session_id, token).await {
+            Ok(session) => {
+                recovered = Some(session);
+                break;
+            }
+            Err(e) if e.code() == "DEVICE_BUSY" => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("recover failed: {e}"),
+        }
+    }
+    let mut recovered = recovered.expect("recovery accepted once parked");
+    assert_eq!(recovered.generation, 2);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        recovered.desktop.next_frame(&mut |_: &DecodedFrame| {}),
+    )
+    .await
+    .expect("recovered frame within timeout")
+    .expect("recovered first frame");
+    recovered.send_first_frame_marker().await.expect("marker");
+
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(10),
+        recovered
+            .file
+            .download("resume.bin", &mut state, &mut |_| {}),
+    )
+    .await
+    .expect("resumed download within timeout")
+    .expect("partial download resumes in generation 2");
+    assert_eq!(resumed, data);
+    assert_eq!(state.confirmed_count(), data.len().div_ceil(32_768));
+
+    recovered.close().await.expect("close recovered");
+    controller2.close();
     agent_task.abort();
     handle.shutdown();
 }

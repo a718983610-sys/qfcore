@@ -980,6 +980,7 @@ fn agent_wire_codes_are_catalogued_protocol_codes() {
         AgentError::Capture("x".into()),
         AgentError::Encode("x".into()),
         AgentError::Input("x".into()),
+        AgentError::InputUnconfirmed("x".into()),
         AgentError::InputSequence("x".into()),
         AgentError::InputClosed("x".into()),
         AgentError::File(FileFailure::Policy("x".into())),
@@ -1029,8 +1030,18 @@ fn unknown_injection_effect_cannot_enter_backend_again() {
         },
     };
     agent.input_backend_mut().fail_after_effect = true;
-    assert!(agent.handle_input(input.clone(), 0).is_err());
-    assert!(agent.handle_input(input, 0).is_err());
+    let first = agent
+        .handle_input(input.clone(), 0)
+        .expect_err("lost host confirmation must fail the batch");
+    assert_eq!(
+        first.protocol_code(),
+        "INPUT_UNCONFIRMED",
+        "an effect may already have landed; it must not be reported as a retryable dispatch failure"
+    );
+    let second = agent
+        .handle_input(input, 0)
+        .expect_err("the fenced generation must not accept the same batch again");
+    assert_eq!(second.protocol_code(), "SESSION_EXPIRED");
     let backend = agent.input_backend();
     assert_eq!(backend.events.len(), 1);
     assert!(backend.pressed_keys.is_empty());

@@ -1104,11 +1104,17 @@ impl InputBackend for WindowsInputBackend {
             InputEvent::MouseButton { x, y, button, down } => {
                 // Land on the claimed display first (P1-08).
                 self.inject(&InputEvent::MouseMove { x: *x, y: *y })?;
-                self.send(&[self.button_event(*button, *down)])?;
+                let name = button_name(*button);
                 if *down {
-                    self.pressed_buttons.insert(button_name(*button));
-                } else {
-                    self.pressed_buttons.remove(button_name(*button));
+                    // Record before SendInput: a failed/partial call can
+                    // still have inserted a down event. Keeping it in
+                    // the release set is safe; missing it can stick a
+                    // mouse button on the host desktop.
+                    self.pressed_buttons.insert(name);
+                }
+                self.send(&[self.button_event(*button, *down)])?;
+                if !*down {
+                    self.pressed_buttons.remove(name);
                 }
                 Ok(())
             }
@@ -1134,10 +1140,14 @@ impl InputBackend for WindowsInputBackend {
                 self.send(&inputs)
             }
             InputEvent::Key { key, down } => {
-                self.send(&[self.key_event(*key, *down)])?;
                 if *down {
+                    // Same conservative rule as mouse buttons: a
+                    // partial SendInput can leave this key down, so
+                    // include it in release_all even if the call fails.
                     self.pressed_keys.insert(*key);
-                } else {
+                }
+                self.send(&[self.key_event(*key, *down)])?;
+                if !*down {
                     self.pressed_keys.remove(key);
                 }
                 Ok(())

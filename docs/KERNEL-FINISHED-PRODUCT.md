@@ -175,3 +175,13 @@ Actions 实际运行为准，本地不冒认 CI-PASS。
 - **agent 清理**：关闭决定唯一、新操作立即停；输入释放/隐私
   恢复/文件取消逐项登记账本，部分失败保留责任与恢复方式，
   重试只补失败项（P0-13）。
+
+## 2026-12-26 内核深优化
+
+见 [KERNEL-OPT-20261226.md](KERNEL-OPT-20261226.md)。该轮把已验证凭据绑定到
+Agent 实际接受的 OFFER、续租重查动态 `SessionAuthorizer`、未知输入效果
+fence 为 `INPUT_UNCONFIRMED`、下载不误覆盖远端同名本地文件、恢复后重绑
+下载代次、提交时重读磁盘整文件哈希、上传幂等重放绑定原目标目录，并新增
+`Controller::reconnect_session` / `ProductClient::reconnect_session` 的
+有界自动重连（3 次、1s/2s/4s）。Windows 原生真机、多机弱网与生产资格
+仍按本文件及 KERNEL-OPT 文档所列边界保持未验证。

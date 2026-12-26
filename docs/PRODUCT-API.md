@@ -22,6 +22,7 @@ staging，不连生产账号系统、不冒充生产鉴别。服务器侧同名�
 |---|---|
 | `ProductClient::list_devices` | 设备列表（id/名称/平台/在线/忙碌/能力），同时发布 DeviceList 状态事件 |
 | `ProductClient::open_session` | 按最小权限能力开会话；拒绝保留服务器稳定错误码；成功发布 SessionOpened |
+| `ProductClient::reconnect_session` | 断线后自动重建 QUIC 连接并按冻结的 3 次 / 1s、2s、4s 上限恢复同一会话（新代次）；成功发布 SessionOpened，永久拒绝不重试 |
 | `ProductClient::capabilities` | 能力查询（见能力目录） |
 | `ProductClient::error_codes` | 稳定错误码目录（见错误码） |
 | `ProductClient::subscribe_state` | 状态订阅（有界 128、丢旧计数，发布方不阻塞） |
