@@ -6,25 +6,28 @@
 
 ## 第一天怎么运行（Windows PowerShell）
 
-1. 安装 Git、Python 3.11+、Rust stable（rustup）；Windows 建议安装 Visual Studio C++ Build Tools / Rust MSVC 所需工具链。请使用可信官方渠道。
-2. 把整个 `qfcore` 文件夹解压到 `D:\QFProjects\qfcore`，不要覆盖 `qfremote-app`。
-3. 在 PowerShell 运行：
+需要 Git、Python 3.11+、Rust stable。Windows 还需要 Visual Studio C++ Build Tools 和 Rust MSVC 工具链。
 
 ```powershell
-Set-Location D:\QFProjects\qfcore
-py .\scripts\verify_layout.py
-cargo fmt --all
+git clone https://github.com/a718983610-sys/qfcore.git
+Set-Location qfcore
+python scripts/verify_layout.py
+python -m unittest discover -s scripts -p "test_*.py"
 cargo fmt --all -- --check
-cargo test --workspace
-cargo run -p qfcore-sim
-git init -b main
-git add .
-git commit -m "chore: bootstrap QFCore Lab foundation"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run -p qfcore-sim --locked
 ```
 
-`qfcore-sim` 仅演示**内存中的会话状态流转**。它没有监听端口、没有设备控制权限、没有截图、没有密钥或真实用户身份验证；不能将它当成远控系统。
+已有检出先确认工作区状态，再更新开发分支。上述检查不会初始化仓库或创建提交。
+格式需要修改时可单独运行 `cargo fmt --all`，检查差异后提交。
 
-> 这一份起点是代码和设计脚手架，不是可用的独立远控内核。由于当前制作环境没有 Rust 编译器，Rust 代码需要在安装 Rust 的开发机上执行上面的 cargo 检验。
+`qfcore-sim` 演示内存中的状态转换以及预期拒绝场景。它不监听端口，也没有真实设备身份、画面、输入或网络传输能力。
+`Session` 采用单一所有权，`SessionState` 仅是可复制的观察值。将来接入跨任务通信时仍需会话标识、代次和统一撤销处理。
+
+CI 分别检查 Linux 与 Windows stable，并记录工具链、架构和提交版本。依赖按 Cargo.lock 构建。
+`build-logs/` 保留历史阶段的记录，不能证明后续提交已通过验证。每次修改以对应提交的新测试结果为准。
+当前 CI 使用浮动 stable，固定发布工具链及真实设备验收仍需在发布阶段落实。
 
 ## 开发禁令
 
