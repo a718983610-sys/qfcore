@@ -34,7 +34,17 @@ pub struct InvalidTransition {
     pub event: SessionEvent,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+/// A single-owner simulation value. This is not a device authorization token.
+/// Copyable `SessionState` values are observations and cannot apply events.
+/// Cross-task revocation still requires a real session owner and identity checks.
+///
+/// ```compile_fail
+/// use qfcore_protocol::{Session, SessionEvent};
+/// let mut original = Session::new();
+/// let other = original;
+/// original.apply(SessionEvent::AuthorizationRevoked).unwrap();
+/// ```
+#[derive(Debug, Eq, PartialEq)]
 pub struct Session {
     state: SessionState,
 }
