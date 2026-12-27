@@ -11,7 +11,8 @@ required = [
     'docs/MESH-DEPENDENCY-AUDIT.md', 'docs/MIGRATION-PLAN.md',
 ]
 missing = [p for p in required if not (root / p).is_file()]
-assert not missing, f"Missing: {missing}"
+if missing:
+    sys.exit("Missing: " + ", ".join(missing))
 for section in ['crates', 'apps']:
     for path in (root / section).rglob('*'):
         if not path.is_file():
