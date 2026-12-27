@@ -16,3 +16,7 @@
 | `android-app/lib/` | Flutter 登录/控制台/诊断 | 列 WebView 依赖并定位原生解码需求 | 待核验 |
 
 必须最终产出：**调用图、协议清单、状态数据迁移图、旧 ID 到新 ID 映射表、替换顺序、撤销/回滚计划**。不得凭“代码已覆盖页面”误判远控底座已经独立。
+
+## 当前源码基线
+
+当前核对表见 [MC-DEPENDENCIES-CURRENT.md](MC-DEPENDENCIES-CURRENT.md)。旧冻结矩阵保留为历史记录，切换前需要按双仓候选提交重新核对。
