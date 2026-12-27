@@ -38,7 +38,13 @@ for section in ['crates', 'apps']:
     for path in (root / section).rglob('*'):
         if not path.is_file():
             continue
-        contents = path.read_text(encoding='utf-8')
+        # Scan defined source/config formats. Binary fixtures have no text semantics.
+        if path.suffix.lower() not in {'.rs', '.toml', '.md', '.txt', '.json', '.yaml', '.yml', '.py', '.sh', '.ps1'}:
+            continue
+        try:
+            contents = path.read_text(encoding='utf-8')
+        except (UnicodeError, OSError) as error:
+            sys.exit(f"Unreadable source text: {path.relative_to(root)} ({type(error).__name__})")
         for forbidden in ['app.qfremote.top', 'qfremote-app/', '/opt/meshcentral/',
                           'CreateRemoteThread', 'VirtualAllocEx']:
             if forbidden in contents:
