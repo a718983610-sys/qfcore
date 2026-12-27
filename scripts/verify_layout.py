@@ -2,6 +2,7 @@
 """QFCore Lab foundation integrity / isolation sanity check (not a security audit)."""
 from pathlib import Path
 import sys
+import tomllib
 root = Path(__file__).resolve().parent.parent
 required = [
     'Cargo.toml', 'README.md', 'crates/qfcore-protocol/src/lib.rs',
@@ -10,6 +11,26 @@ required = [
     'docs/THREAT-MODEL.md', 'docs/QUALITY-GATES.md',
     'docs/MESH-DEPENDENCY-AUDIT.md', 'docs/MIGRATION-PLAN.md',
 ]
+required += ['Cargo.lock', '.github/workflows/ci.yml']
+try:
+    workspace = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))
+    for pattern in workspace['workspace']['members']:
+        members = list(root.glob(pattern))
+        if not members:
+            sys.exit('Missing workspace member: ' + pattern)
+        for member in members:
+            manifest = member / 'Cargo.toml'
+            required.append(str(manifest.relative_to(root)))
+            if manifest.is_file():
+                package = tomllib.loads(manifest.read_text(encoding='utf-8'))
+                entrypoints = [member / 'src/lib.rs', member / 'src/main.rs']
+                if 'lib' in package:
+                    entrypoints.append(member / package['lib'].get('path', 'src/lib.rs'))
+                entrypoints += [member / b.get('path', 'src/main.rs') for b in package.get('bin', [])]
+                if not any(p.is_file() for p in entrypoints):
+                    sys.exit('Missing Rust entrypoint: ' + str(member.relative_to(root)))
+except (OSError, ValueError, KeyError) as error:
+    sys.exit('Invalid workspace manifest: ' + str(error))
 missing = [p for p in required if not (root / p).is_file()]
 if missing:
     sys.exit("Missing: " + ", ".join(missing))
