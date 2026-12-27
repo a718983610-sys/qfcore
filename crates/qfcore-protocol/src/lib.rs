@@ -75,7 +75,6 @@ impl Session {
             (Connecting, TransportEstablished) => TransportReady,
             (TransportReady, FrameDecoded) => FirstFrame,
             (FirstFrame, InputChannelReady) => InputReady,
-            (Closed, ClosedByUser) | (Closed, AuthorizationRevoked) => Closed,
             (_, ClosedByUser) | (_, AuthorizationRevoked) => Closed,
             _ => {
                 return Err(InvalidTransition {
@@ -145,5 +144,109 @@ mod tests {
             session.apply(SessionEvent::ClosedByUser),
             Ok(SessionState::Closed)
         );
+    }
+}
+
+#[cfg(test)]
+mod matrix_tests {
+    use super::*;
+    #[test]
+    fn all_49_transitions_match_protocol_and_preserve_errors() {
+        use SessionEvent::*;
+        use SessionState::*;
+        let states = [
+            Created,
+            Authorized,
+            Connecting,
+            TransportReady,
+            FirstFrame,
+            InputReady,
+            Closed,
+        ];
+        let events = [
+            AuthorizationApproved,
+            ConnectRequested,
+            TransportEstablished,
+            FrameDecoded,
+            InputChannelReady,
+            ClosedByUser,
+            AuthorizationRevoked,
+        ];
+        // Specification table. None means reject without changing state.
+        let expected = [
+            [
+                Some(Authorized),
+                None,
+                None,
+                None,
+                None,
+                Some(Closed),
+                Some(Closed),
+            ],
+            [
+                None,
+                Some(Connecting),
+                None,
+                None,
+                None,
+                Some(Closed),
+                Some(Closed),
+            ],
+            [
+                None,
+                None,
+                Some(TransportReady),
+                None,
+                None,
+                Some(Closed),
+                Some(Closed),
+            ],
+            [
+                None,
+                None,
+                None,
+                Some(FirstFrame),
+                None,
+                Some(Closed),
+                Some(Closed),
+            ],
+            [
+                None,
+                None,
+                None,
+                None,
+                Some(InputReady),
+                Some(Closed),
+                Some(Closed),
+            ],
+            [None, None, None, None, None, Some(Closed), Some(Closed)],
+            [None, None, None, None, None, Some(Closed), Some(Closed)],
+        ];
+        for (row, state) in states.into_iter().enumerate() {
+            for (col, event) in events.into_iter().enumerate() {
+                let mut session = Session::new();
+                if state == Closed {
+                    session.apply(ClosedByUser).unwrap();
+                } else {
+                    for &step in &events[..row] {
+                        session.apply(step).unwrap();
+                    }
+                }
+                assert_eq!(session.state(), state);
+                match expected[row][col] {
+                    Some(next) => {
+                        assert_eq!(session.apply(event), Ok(next));
+                        assert_eq!(session.state(), next);
+                    }
+                    None => {
+                        assert_eq!(
+                            session.apply(event),
+                            Err(InvalidTransition { state, event })
+                        );
+                        assert_eq!(session.state(), state);
+                    }
+                }
+            }
+        }
     }
 }
