@@ -31,7 +31,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(self.run_fixture(extra=('apps/fixture.png', b'\xff\x00')).returncode, 0)
         bad=self.run_fixture(extra=('apps/fixture.rs', b'\xff\x00'))
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn('apps/fixture.rs', bad.stderr)
+        self.assertIn(str(Path('apps') / 'fixture.rs'), bad.stderr)
     def test_forbidden_reference(self):
         bad=self.run_fixture(extra=('apps/fixture.rs', b'// app.qfremote.top'))
         self.assertNotEqual(bad.returncode, 0)
