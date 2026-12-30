@@ -332,24 +332,31 @@ impl SessionChannels {
     /// was discarded, and the server parked the session for
     /// recovery instead of freeing the device (CI fix9).
     pub async fn close(mut self) -> Result<()> {
-        let mut w = Writer::new(msg::SESSION_CLOSE);
-        w.str("controller helper closing");
+        let binding = (self.session_id, self.generation);
+        let close = qfcore_session::wire::session_close_message(
+            "controller helper closing",
+            binding.0,
+            binding.1,
+        );
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             let seq = self
                 .control_send
-                .send_qfct(w.finish())
+                .send_qfct(close)
                 .await
                 .map_err(|e| ServerError::Transport(e.to_string()))?;
             self.control_send
                 .flush(seq)
                 .await
                 .map_err(|e| ServerError::Transport(e.to_string()))?;
-            let bytes = recv_qfct(&mut self.control_recv).await?;
-            let mut reader = expect_ok(&bytes, msg::SESSION_CLOSED)?;
-            // A-10 binding fields appended; legacy shape readable.
-            qfcore_session::wire::read_session_closed(&mut reader)
-                .map_err(|e| ServerError::Transport(e.to_string()))?;
-            Ok(())
+            loop {
+                let bytes = recv_qfct(&mut self.control_recv).await?;
+                let mut reader = expect_ok(&bytes, msg::SESSION_CLOSED)?;
+                let notice = qfcore_session::wire::read_session_closed(&mut reader)
+                    .map_err(|e| ServerError::Transport(e.to_string()))?;
+                if !notice.bound_elsewhere(Some(binding)) {
+                    return Ok(());
+                }
+            }
         })
         .await
         .unwrap_or(Err(ServerError::Timeout));

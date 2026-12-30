@@ -9,6 +9,7 @@
 //! module does not report a hardware decoder unless that probe
 //! succeeded.
 
+use qfcore_ffmpeg::{FramedPipe, Output};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -20,51 +21,99 @@ const SOFTWARE_DECODER: &str = "h264";
 const PROBE_EDGE: u32 = 16;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(4);
 
+#[derive(Clone, Copy)]
 struct Selection {
-    decoder: Result<&'static str, String>,
+    name: &'static str,
+    live: bool,
 }
 
+fn selection() -> Result<Selection, String> {
+    static CACHE: OnceLock<Result<Selection, String>> = OnceLock::new();
+    CACHE.get_or_init(select_decoder).clone()
+}
+
+#[cfg(test)]
 pub(crate) fn selected_decoder() -> Result<&'static str, String> {
-    static CACHE: OnceLock<Selection> = OnceLock::new();
-    CACHE
-        .get_or_init(|| Selection {
-            decoder: select_decoder(),
-        })
-        .decoder
-        .clone()
+    selection().map(|s| s.name)
 }
 
-fn select_decoder() -> Result<&'static str, String> {
+fn select_decoder() -> Result<Selection, String> {
     ensure_ffmpeg()?;
-    let probe = match probe_idr() {
-        Ok(au) => au,
-        Err(reason) => {
-            return Err(format!(
-                "h264 decoder unavailable: could not build a probe access unit ({reason})"
-            ));
+    let probe = probe_idr().map_err(|reason| {
+        format!("h264 decoder unavailable: could not build a probe access unit ({reason})")
+    })?;
+    let candidates = HARDWARE_DECODERS.iter().copied().chain([SOFTWARE_DECODER]);
+    // A decoder buffering the whole GOP until EOF cannot be used live.
+    // Prefer any verified low-delay decoder over that compatibility path.
+    for name in candidates.clone() {
+        if qfcore_ffmpeg::unavailable_backend(name).is_some() {
+            continue;
         }
-    };
-    let mut hardware_notes = Vec::new();
-    for name in HARDWARE_DECODERS {
-        match decode_with(name, &probe, PROBE_EDGE, PROBE_EDGE) {
-            Ok(frames) if frames.len() == 1 && frames[0].len() == probe_bytes() => {
-                return Ok(*name);
+        let deadline = if name == SOFTWARE_DECODER {
+            DECODE_TIMEOUT
+        } else {
+            Duration::from_secs(1)
+        };
+        if let Ok(mut pipe) = start_live(name, PROBE_EDGE, PROBE_EDGE, deadline) {
+            if (0..2).all(|_| {
+                pipe.exchange(&probe)
+                    .is_ok_and(|f| f.len() == probe_bytes())
+            }) {
+                return Ok(Selection { name, live: true });
             }
-            Ok(_) => hardware_notes.push(format!("{name}: probe picture size mismatch")),
-            Err(reason) => hardware_notes.push(format!("{name}: {reason}")),
         }
     }
-    match decode_with(SOFTWARE_DECODER, &probe, PROBE_EDGE, PROBE_EDGE) {
-        Ok(frames) if frames.len() == 1 && frames[0].len() == probe_bytes() => Ok(SOFTWARE_DECODER),
-        Ok(_) => Err(format!(
-            "h264 decoder unavailable: software decoder picture size mismatch (hardware not used: {})",
-            hardware_notes.join("; ")
-        )),
-        Err(reason) => Err(format!(
-            "h264 decoder unavailable: software decoder failed: {reason} (hardware not used: {})",
-            hardware_notes.join("; ")
-        )),
+    let mut notes = Vec::new();
+    for name in candidates {
+        if qfcore_ffmpeg::unavailable_backend(name).is_some() {
+            continue;
+        }
+        match decode_last(name, &probe, probe_bytes(), 0) {
+            Ok(_) => return Ok(Selection { name, live: false }),
+            Err(reason) => notes.push(format!("{name}: {reason}")),
+        }
     }
+    Err(format!("h264 decoder unavailable: {}", notes.join("; ")))
+}
+
+fn start_live(
+    name: &str,
+    width: u32,
+    height: u32,
+    deadline: Duration,
+) -> Result<FramedPipe, String> {
+    let mut command = Command::new(ffmpeg_program());
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-xerror",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "1",
+        "-flags",
+        "low_delay",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "2",
+        "-c:v",
+        name,
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+        "-an",
+        "-threads",
+        "1",
+        "-pix_fmt",
+        "bgra",
+        "-c:v",
+        "rawvideo",
+    ]);
+    FramedPipe::spawn(command, Output::Bgra { width, height }, deadline)
 }
 
 fn probe_bytes() -> usize {
@@ -112,50 +161,128 @@ fn probe_idr() -> Result<Vec<u8>, String> {
     finish_process(&mut child, &bgra, 64 * 1024)
 }
 
-pub(crate) fn decode_annex_b(
-    annex_b: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<Vec<u8>>, String> {
-    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(format!(
-            "h264 decode failed: even dimensions required, got {width}x{height}"
-        ));
-    }
-    let frame_bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "h264 decode failed: frame size overflow".to_string())?;
-    if annex_b.is_empty() {
-        return Err("h264 decode failed: empty access unit".into());
-    }
-    let decoder = selected_decoder()?;
-    let frames = decode_with(decoder, annex_b, width, height)?;
-    if frames.is_empty() || frames.iter().any(|frame| frame.len() != frame_bytes) {
-        return Err(format!(
-            "h264 decode failed: {decoder} did not return {width}x{height} BGRA pictures"
-        ));
-    }
-    if frames.len() > 64 {
-        return Err("h264 decode failed: picture count exceeded 64".into());
-    }
-    Ok(frames)
+#[derive(Debug)]
+enum Backend {
+    Live(FramedPipe),
+    Compatibility { name: &'static str, gop: Vec<u8> },
 }
 
-fn decode_with(
+/// A display owns its decoder and its reference pictures. Normal IDRs
+/// reset the GOP counters without restarting the operating system process.
+#[derive(Debug)]
+pub(crate) struct Stream {
+    backend: Backend,
+    bytes: usize,
+    pictures: u32,
+}
+impl Stream {
+    pub(crate) fn new(width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(format!("even dimensions required, got {width}x{height}"));
+        }
+        let Selection { name, live } = selection()?;
+        let backend = if live {
+            Backend::Live(start_live(name, width, height, DECODE_TIMEOUT)?)
+        } else {
+            Backend::Compatibility {
+                name,
+                gop: Vec::new(),
+            }
+        };
+        Ok(Self {
+            backend,
+            bytes: 0,
+            pictures: 0,
+        })
+    }
+
+    pub(crate) fn picture(
+        &mut self,
+        au: &[u8],
+        key: bool,
+        expected: usize,
+    ) -> Result<Vec<u8>, String> {
+        if key {
+            self.bytes = 0;
+            self.pictures = 0;
+        }
+        self.bytes = self.bytes.saturating_add(au.len());
+        if self.bytes > qfcore_protocol::budget::MAX_DESKTOP_ENCODED_BYTES || self.pictures >= 64 {
+            return Err("GOP exceeds encoded frame or picture budget".into());
+        }
+        let pixels = match &mut self.backend {
+            Backend::Live(pipe) => pipe.exchange(au)?,
+            Backend::Compatibility { name, gop } => {
+                if key {
+                    gop.clear();
+                }
+                gop.extend_from_slice(au);
+                decode_last(name, gop, expected, self.pictures)?
+            }
+        };
+        if pixels.len() != expected {
+            return Err(format!(
+                "picture {} bytes, expected {expected}",
+                pixels.len()
+            ));
+        }
+        self.pictures += 1;
+        Ok(pixels)
+    }
+}
+
+// H.264 on this wire has no B-frames. Exactly one first slice with
+// first_mb_in_slice == 0 (Exp-Golomb '1') must begin each picture.
+// Additional slices are allowed. Reject a second picture before it
+// could leave unread bytes in a live decoder and shift the next result.
+pub(crate) fn one_picture(au: &[u8], key: bool) -> bool {
+    if !(au.starts_with(&[0, 0, 0, 1]) || au.starts_with(&[0, 0, 1])) {
+        return false;
+    }
+    let mut first = false;
+    let mut pos = 0;
+    while pos + 3 < au.len() {
+        if au[pos..pos + 3] != [0, 0, 1] {
+            pos += 1;
+            continue;
+        }
+        pos += 3;
+        let unit = au[pos] & 0x1f;
+        if au[pos] & 0x80 != 0 {
+            return false;
+        }
+        if matches!(unit, 1 | 5) {
+            if (unit == 5) != key || pos + 1 >= au.len() {
+                return false;
+            }
+            let start = au[pos + 1] & 0x80 != 0;
+            if start == first {
+                return false;
+            }
+            first = true;
+        } else if !matches!(unit, 6..=9 | 12) || (first && matches!(unit, 7..=9)) {
+            return false;
+        }
+        pos += 1;
+    }
+    first
+}
+
+// For older FFmpeg installations without live tee output. Select only
+// the requested picture so Rust never stores 64 decoded screens.
+fn decode_last(
     decoder: &str,
     annex_b: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<Vec<u8>>, String> {
-    let frame_bytes = (width as usize) * (height as usize) * 4;
-    let cap = frame_bytes.saturating_mul(64).saturating_add(1);
+    frame_bytes: usize,
+    index: u32,
+) -> Result<Vec<u8>, String> {
     let mut child = Command::new(ffmpeg_program())
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostdin",
+            "-xerror",
             "-c:v",
             decoder,
             "-f",
@@ -163,6 +290,10 @@ fn decode_with(
             "-i",
             "pipe:0",
             "-an",
+            "-vf",
+            &format!(r"select=gte(n\,{index})"),
+            "-vsync",
+            "0",
             "-pix_fmt",
             "bgra",
             "-f",
@@ -174,21 +305,14 @@ fn decode_with(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(spawn_reason)?;
-    let output = finish_process(&mut child, annex_b, cap)?;
-    if output.is_empty() || output.len() % frame_bytes != 0 {
+    let out = finish_process(&mut child, annex_b, frame_bytes)?;
+    if out.len() != frame_bytes {
         return Err(format!(
-            "{decoder} output {} bytes is not a multiple of {frame_bytes}",
-            output.len()
+            "{decoder} output {} bytes, expected {frame_bytes}",
+            out.len()
         ));
     }
-    let count = output.len() / frame_bytes;
-    if count > 64 {
-        return Err(format!("{decoder} emitted {count} pictures"));
-    }
-    Ok(output
-        .chunks(frame_bytes)
-        .map(|chunk| chunk.to_vec())
-        .collect())
+    Ok(out)
 }
 
 fn finish_process(child: &mut Child, input: &[u8], cap: usize) -> Result<Vec<u8>, String> {
@@ -302,8 +426,45 @@ fn sanitize(bytes: &[u8]) -> String {
     if collapsed.is_empty() {
         "no ffmpeg diagnostic".to_string()
     } else if collapsed.len() > 220 {
-        collapsed[collapsed.len() - 220..].to_string()
+        collapsed[collapsed.ceil_char_boundary(collapsed.len() - 220)..].to_string()
     } else {
         collapsed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exactly_one_idr_or_one_dependent_picture_per_message() {
+        let idr = [0, 0, 0, 1, 0x65, 0x88, 0x22];
+        let delta = [0, 0, 1, 0x41, 0x80];
+        let next_slice = [0, 0, 1, 0x65, 0x45];
+        assert!(one_picture(&idr, true));
+        assert!(one_picture(&delta, false));
+        assert!(one_picture(&[idr.as_slice(), &next_slice].concat(), true));
+        assert!(!one_picture(&[idr.as_slice(), &idr].concat(), true));
+        assert!(!one_picture(&[idr.as_slice(), &delta].concat(), true));
+        assert!(!one_picture(&[delta, delta].concat(), false));
+        assert!(!one_picture(&idr, false));
+        assert!(!one_picture(&delta, true));
+        assert!(!one_picture(&[0, 0, 1, 0x09, 0xf0], true));
+        assert!(!one_picture(&[0, 0, 1, 0x65], true));
+        assert!(!one_picture(&next_slice, true));
+    }
+
+    #[test]
+    fn compatibility_decoder_selects_one_picture_and_refuses_a_missing_index() {
+        if ensure_ffmpeg().is_err() {
+            return;
+        }
+        let Ok(au) = probe_idr() else { return };
+        let gop = [au.as_slice(), au.as_slice()].concat();
+        let size = probe_bytes();
+        let frame = decode_last(SOFTWARE_DECODER, &au, size, 0).unwrap();
+        assert_eq!(decode_last(SOFTWARE_DECODER, &gop, size, 1).unwrap(), frame);
+        assert!(decode_last(SOFTWARE_DECODER, &gop, size, 2).is_err());
+        assert!(decode_last(SOFTWARE_DECODER, &gop, size, 0).is_err());
     }
 }

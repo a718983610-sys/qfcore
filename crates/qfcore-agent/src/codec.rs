@@ -44,6 +44,12 @@ pub struct EncodedFrame {
 
 /// Encoder contract used by the desktop loop.
 pub trait FrameEncoder {
+    /// Configure the same rate as desktop capture. Stateless codecs
+    /// without a time base can accept any valid capture rate.
+    fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()> {
+        crate::capture::FrameRateLimiter::new(fps).map(|_| ())
+    }
+
     fn encode(&mut self, frame: &RawFrame) -> AgentResult<EncodedFrame>;
     /// Force the next frame to be a keyframe (session start, recovery,
     /// display change, decoder request).
@@ -70,6 +76,12 @@ pub trait FrameEncoder {
 /// keyframe policy on real hardware before freezing parameters
 /// (G3 design U-01); do not invent numbers here.
 pub trait H264Encoder {
+    /// Configure the same rate as desktop capture. Stateless codecs
+    /// without a time base can accept any valid capture rate.
+    fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()> {
+        crate::capture::FrameRateLimiter::new(fps).map(|_| ())
+    }
+
     /// Encode one packed BGRA frame; returns one Annex-B access unit.
     fn encode_bgra(
         &mut self,

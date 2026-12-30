@@ -14,11 +14,10 @@
 //! of encode latency, and it is not evidence that a hardware device
 //! was present.
 
-use std::io::{Read, Write};
+use qfcore_ffmpeg::{FramedPipe, Output};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::codec::H264Encoder;
@@ -66,45 +65,13 @@ fn bitrate_outside_deadband(current: u32, target: u32) -> bool {
     diff * BITRATE_DEADBAND_DIVISOR > u64::from(current.max(1))
 }
 
-/// Append `chunk` to `buf` under a hard cap (C1-2). Returns
-/// false — appending nothing — when the chunk would exceed
-/// `cap`; the caller then fails the encode and kills ffmpeg.
-fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
-    if buf.len().saturating_add(chunk.len()) > cap {
-        return false;
-    }
-    buf.extend_from_slice(chunk);
-    true
-}
-
-/// Buffered live-encoder stdout plus its overflow latch.
-#[derive(Default)]
-struct StdoutBuffer {
-    bytes: Vec<u8>,
-    /// Set when output exceeded [`H264_STDOUT_CAP_BYTES`]; the
-    /// reader thread stops and `write_and_read` fails + kills.
-    overflowed: bool,
-}
-
-struct ProbeCache {
-    hardware: Result<&'static str, String>,
-    software: Result<&'static str, String>,
-}
-
-fn cache() -> &'static ProbeCache {
-    static CACHE: OnceLock<ProbeCache> = OnceLock::new();
-    CACHE.get_or_init(|| ProbeCache {
-        hardware: probe_hardware_uncached(),
-        software: probe_software_uncached(),
-    })
-}
-
 pub(crate) fn hardware_backend() -> Result<&'static str, String> {
-    cache().hardware.clone()
+    static CACHE: OnceLock<Result<&'static str, String>> = OnceLock::new();
+    CACHE.get_or_init(probe_hardware_uncached).clone()
 }
-
 pub(crate) fn software_backend() -> Result<&'static str, String> {
-    cache().software.clone()
+    static CACHE: OnceLock<Result<&'static str, String>> = OnceLock::new();
+    CACHE.get_or_init(probe_software_uncached).clone()
 }
 
 fn probe_hardware_uncached() -> Result<&'static str, String> {
@@ -128,24 +95,34 @@ fn probe_software_uncached() -> Result<&'static str, String> {
 }
 
 fn prove_encoder(name: &'static str) -> Result<(), String> {
+    if let Some(reason) = qfcore_ffmpeg::unavailable_backend(name) {
+        return Err(reason.into());
+    }
     if name == "h264_vaapi" && drm_render_node().is_none() {
         return Err("no DRM render node".into());
     }
     let bgra = vec![0x80u8; (PROBE_EDGE as usize) * (PROBE_EDGE as usize) * 4];
-    let au = oneshot_encode(
-        name,
-        PROBE_EDGE,
-        PROBE_EDGE,
-        DEFAULT_H264_BITRATE_BPS,
-        &bgra,
-    )?;
+    // Probe the same framing, low-latency settings and live pipes that
+    // production uses. Success only at EOF cannot sustain interactive use.
+    let mut encoder = FfmpegH264Encoder::new(name).map_err(|e| e.to_string())?;
+    let au = encoder
+        .encode(PROBE_EDGE, PROBE_EDGE, &bgra, true)
+        .map_err(|e| e.to_string())?;
     if !access_unit_is_idr(&au) {
         return Err("opened but did not emit an IDR access unit".into());
     }
+    encoder
+        .encode(PROBE_EDGE, PROBE_EDGE, &bgra, false)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn ensure_ffmpeg() -> Result<(), String> {
+    static CACHE: OnceLock<Result<(), String>> = OnceLock::new();
+    CACHE.get_or_init(check_ffmpeg).clone()
+}
+
+fn check_ffmpeg() -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg_program());
     cmd.arg("-version")
         .stdin(Stdio::null())
@@ -206,32 +183,6 @@ fn nal_types(data: &[u8]) -> Vec<u8> {
     types
 }
 
-fn ffmpeg_command(
-    name: &str,
-    width: u32,
-    height: u32,
-    bitrate_bps: u32,
-    one_frame: bool,
-) -> Command {
-    let mut cmd = Command::new(ffmpeg_program());
-    cmd.args(encoder_arguments(
-        name,
-        width,
-        height,
-        bitrate_bps,
-        one_frame,
-        if name == "h264_vaapi" {
-            drm_render_node()
-        } else {
-            None
-        },
-    ));
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd
-}
-
 /// argv after the ffmpeg program name. Hardware encoders convert
 /// BGRA to nv12 (VAAPI also uploads) and videotoolbox is forbidden
 /// from substituting a software encoder (`-allow_sw 0`). libx264 is
@@ -242,7 +193,7 @@ pub(crate) fn encoder_arguments(
     width: u32,
     height: u32,
     bitrate_bps: u32,
-    one_frame: bool,
+    fps: u32,
     vaapi_device: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -250,6 +201,8 @@ pub(crate) fn encoder_arguments(
         "-loglevel".to_string(),
         "error".to_string(),
         "-nostdin".to_string(),
+        "-filter_threads".to_string(),
+        "2".to_string(),
     ];
     if name == "h264_vaapi" {
         if let Some(node) = vaapi_device {
@@ -265,7 +218,7 @@ pub(crate) fn encoder_arguments(
         "-video_size".to_string(),
         format!("{width}x{height}"),
         "-framerate".to_string(),
-        "30".to_string(),
+        fps.to_string(),
         "-i".to_string(),
         "pipe:0".to_string(),
         "-an".to_string(),
@@ -324,148 +277,7 @@ pub(crate) fn encoder_arguments(
         ]),
         _ => {}
     }
-    if one_frame {
-        args.extend(["-frames:v".to_string(), "1".to_string()]);
-    }
-    args.extend([
-        "-flush_packets".to_string(),
-        "1".to_string(),
-        "-f".to_string(),
-        "h264".to_string(),
-        "pipe:1".to_string(),
-    ]);
     args
-}
-
-fn oneshot_encode(
-    name: &str,
-    width: u32,
-    height: u32,
-    bitrate_bps: u32,
-    bgra: &[u8],
-) -> Result<Vec<u8>, String> {
-    let mut child = ffmpeg_command(name, width, height, bitrate_bps, true)
-        .spawn()
-        .map_err(spawn_reason)?;
-    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin missing")?;
-    let stdout = child.stdout.take().ok_or("ffmpeg stdout missing")?;
-    let stderr = child.stderr.take().ok_or("ffmpeg stderr missing")?;
-    let input = bgra.to_vec();
-    let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-        let _ = stdin.flush();
-    });
-    let out_thread = thread::spawn(move || read_capped(stdout, 2 * 1024 * 1024));
-    let err_thread = thread::spawn(move || read_tail(stderr, 2048));
-    let status = wait_timeout(&mut child, ENCODE_TIMEOUT)?;
-    let _ = writer.join();
-    let output = out_thread
-        .join()
-        .map_err(|_| "stdout reader panicked".to_string())?;
-    let err = err_thread.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("exit {status}: {}", sanitize(&err)));
-    }
-    let output = output?;
-    if !access_unit_has_vcl(&output) {
-        return Err(format!(
-            "output is not an H.264 access unit ({})",
-            sanitize(&err)
-        ));
-    }
-    Ok(output)
-}
-
-fn spawn_reason(error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        "ffmpeg executable not found; no encoder process ran".into()
-    } else {
-        format!("cannot execute ffmpeg: {error}")
-    }
-}
-
-fn wait_timeout(child: &mut Child, limit: Duration) -> Result<ExitStatus, String> {
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if start.elapsed() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timed out waiting for ffmpeg".into());
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(15)),
-            Err(error) => return Err(format!("wait failed: {error}")),
-        }
-    }
-}
-
-fn read_capped(mut reader: impl Read, cap: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|error| format!("read failed: {error}"))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > cap {
-            return Err("ffmpeg output exceeded the capture cap".into());
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
-}
-
-fn read_tail(mut reader: impl Read, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 1024];
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        if out.len() > cap {
-            let drop_n = out.len() - cap;
-            out.drain(..drop_n);
-        }
-    }
-    out
-}
-
-fn sanitize(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        "no ffmpeg diagnostic".to_string()
-    } else if collapsed.len() > 220 {
-        collapsed[collapsed.len() - 220..].to_string()
-    } else {
-        collapsed
-    }
-}
-
-struct Live {
-    child: Child,
-    stdin: ChildStdin,
-    output: Arc<(Mutex<StdoutBuffer>, Condvar)>,
-    stderr: Arc<Mutex<Vec<u8>>>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(thread) = self.stdout_thread.take() {
-            let _ = thread.join();
-        }
-        if let Some(thread) = self.stderr_thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 /// Long-running ffmpeg encoder. `name` is one of the allowlisted
@@ -480,7 +292,8 @@ pub(crate) struct FfmpegH264Encoder {
     /// When a bitrate change last restarted (or piggybacked on
     /// a restart of) the encoder.
     last_bitrate_restart: Option<Instant>,
-    live: Option<Live>,
+    fps: u32,
+    live: Option<FramedPipe>,
     dims: Option<(u32, u32)>,
     restart_before_next: bool,
     force_idr: bool,
@@ -500,6 +313,7 @@ impl FfmpegH264Encoder {
             bitrate_bps: DEFAULT_H264_BITRATE_BPS,
             pending_bitrate_bps: None,
             last_bitrate_restart: None,
+            fps: qfcore_protocol::product::DEFAULT_DESKTOP_FPS,
             live: None,
             dims: None,
             restart_before_next: false,
@@ -624,192 +438,43 @@ impl FfmpegH264Encoder {
     }
 
     fn start(&mut self, width: u32, height: u32) -> AgentResult<()> {
-        let mut child = ffmpeg_command(self.name, width, height, self.bitrate_bps, false)
-            .spawn()
-            .map_err(|error| {
-                encode_error(EncodeErrorCode::EncoderInitFailed, spawn_reason(error))
-            })?;
-        let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(encode_error(
-                    EncodeErrorCode::EncoderInitFailed,
-                    "ffmpeg stdin missing",
-                ));
-            }
-        };
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(encode_error(
-                    EncodeErrorCode::EncoderInitFailed,
-                    "ffmpeg stdout missing",
-                ));
-            }
-        };
-        let stderr = match child.stderr.take() {
-            Some(stderr) => stderr,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(encode_error(
-                    EncodeErrorCode::EncoderInitFailed,
-                    "ffmpeg stderr missing",
-                ));
-            }
-        };
-        let output = Arc::new((Mutex::new(StdoutBuffer::default()), Condvar::new()));
-        let output_reader = Arc::clone(&output);
-        let stdout_thread = thread::spawn(move || {
-            let mut stdout = stdout;
-            let mut buf = [0u8; 8192];
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let (lock, cv) = &*output_reader;
-                        let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-                        // C1-2 hard cap: never buffer past one
-                        // maximum encoded frame. On overflow,
-                        // latch the flag, wake the reader, and
-                        // stop draining — write_and_read fails
-                        // the encode and kills the process.
-                        if !append_capped(&mut guard.bytes, &buf[..n], H264_STDOUT_CAP_BYTES) {
-                            guard.overflowed = true;
-                            guard.bytes.clear();
-                            guard.bytes.shrink_to_fit();
-                            cv.notify_all();
-                            break;
-                        }
-                        cv.notify_all();
-                    }
-                }
-            }
-        });
-        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-        let stderr_reader = Arc::clone(&stderr_buf);
-        let stderr_thread = thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut buf = [0u8; 1024];
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let mut guard = stderr_reader.lock().unwrap_or_else(|err| err.into_inner());
-                        guard.extend_from_slice(&buf[..n]);
-                        if guard.len() > 2048 {
-                            let drop_n = guard.len() - 2048;
-                            guard.drain(..drop_n);
-                        }
-                    }
-                }
-            }
-        });
-        self.live = Some(Live {
-            child,
-            stdin,
-            output,
-            stderr: stderr_buf,
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
-        });
+        let mut cmd = Command::new(ffmpeg_program());
+        cmd.args(encoder_arguments(
+            self.name,
+            width,
+            height,
+            self.bitrate_bps,
+            self.fps,
+            if self.name == "h264_vaapi" {
+                drm_render_node()
+            } else {
+                None
+            },
+        ));
+        let pipe = FramedPipe::spawn(
+            cmd,
+            Output::AnnexB {
+                max_bytes: H264_STDOUT_CAP_BYTES,
+            },
+            ENCODE_TIMEOUT,
+        )
+        .map_err(|reason| encode_error(EncodeErrorCode::EncoderInitFailed, reason))?;
+        self.live = Some(pipe);
         Ok(())
     }
 
     fn write_and_read(&mut self, bgra: &[u8]) -> AgentResult<Vec<u8>> {
-        let prepared = {
-            let live = self.live.as_mut().ok_or_else(|| {
-                encode_error(
-                    EncodeErrorCode::EncodeFailed,
-                    "H.264 encoder is not running",
-                )
-            })?;
-            let unread = {
-                let guard = live.output.0.lock().unwrap_or_else(|err| err.into_inner());
-                guard.overflowed || !guard.bytes.is_empty()
-            };
-            if unread {
-                return Err(encode_error(
-                    EncodeErrorCode::EncodeFailed,
-                    "H.264 encoder had unread output before the next frame",
-                ));
-            }
-            let write = live.stdin.write_all(bgra).and_then(|_| live.stdin.flush());
-            write.map(|()| (Arc::clone(&live.output), Arc::clone(&live.stderr)))
-        };
-        let (output, stderr) = match prepared {
-            Ok(handles) => handles,
-            Err(error) => {
-                let detail = error.to_string();
-                self.stop();
-                return Err(encode_error(
-                    EncodeErrorCode::EncodeFailed,
-                    format!("H.264 encoder stdin closed: {detail}"),
-                ));
-            }
-        };
-        let deadline = Instant::now() + ENCODE_TIMEOUT;
-        loop {
-            // C1-2: stdout overflow fails the encode and kills
-            // ffmpeg (stop drops Live, which kills + waits).
-            let overflowed = {
-                let guard = output.0.lock().unwrap_or_else(|err| err.into_inner());
-                guard.overflowed
-            };
-            if overflowed {
-                self.stop();
-                return Err(encode_error(
-                    EncodeErrorCode::EncodeFailed,
-                    format!(
-                        "H.264 encoder stdout exceeded the {H264_STDOUT_CAP_BYTES}-byte cap;                          encoder process killed"
-                    ),
-                ));
-            }
-            if Instant::now() > deadline {
-                let detail = {
-                    let guard = stderr.lock().unwrap_or_else(|err| err.into_inner());
-                    sanitize(&guard)
-                };
-                self.stop();
-                return Err(encode_error(
-                    EncodeErrorCode::EncodeFailed,
-                    format!("timed out waiting for an H.264 access unit: {detail}"),
-                ));
-            }
-            let (len, ready) = {
-                let guard = output.0.lock().unwrap_or_else(|err| err.into_inner());
-                (guard.bytes.len(), access_unit_has_vcl(&guard.bytes))
-            };
-            if len > 0 && ready {
-                let (lock, cv) = &*output;
-                let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-                let (guard, wait) = cv
-                    .wait_timeout(guard, Duration::from_millis(40))
-                    .unwrap_or_else(|err| err.into_inner());
-                let len_now = guard.bytes.len();
-                let still = access_unit_has_vcl(&guard.bytes);
-                let overflowed = guard.overflowed;
-                drop(guard);
-                if overflowed {
-                    continue; // handled at the top of the loop
-                }
-                if wait.timed_out() && len_now == len && still {
-                    let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-                    let au = std::mem::take(&mut guard.bytes);
-                    return Ok(au);
-                }
-                continue;
-            }
-            let (lock, cv) = &*output;
-            let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-            let (_guard, _) = cv
-                .wait_timeout(guard, Duration::from_millis(20))
-                .unwrap_or_else(|err| err.into_inner());
-        }
+        let live = self.live.as_mut().ok_or_else(|| {
+            encode_error(
+                EncodeErrorCode::EncodeFailed,
+                "H.264 encoder is not running",
+            )
+        })?;
+        live.exchange(bgra).map_err(|reason| {
+            self.stop();
+            self.last_idr = false;
+            encode_error(EncodeErrorCode::EncodeFailed, reason)
+        })
     }
 
     fn stop(&mut self) {
@@ -819,6 +484,15 @@ impl FfmpegH264Encoder {
 }
 
 impl H264Encoder for FfmpegH264Encoder {
+    fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()> {
+        crate::capture::FrameRateLimiter::new(fps)?;
+        if self.fps != fps {
+            self.fps = fps;
+            self.restart_before_next = true;
+        }
+        Ok(())
+    }
+
     fn encode_bgra(
         &mut self,
         width: u32,
@@ -858,6 +532,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rate_changes_reconfigure_the_encoder_once_and_keep_gop_bounded() {
+        let mut encoder = FfmpegH264Encoder::new(SOFTWARE_ENCODER).unwrap();
+        assert_eq!(encoder.fps, 60);
+        encoder.set_frame_rate(60).unwrap();
+        assert!(!encoder.restart_before_next);
+        assert!(encoder.set_frame_rate(241).is_err());
+        assert_eq!(encoder.fps, 60);
+        encoder.set_frame_rate(24).unwrap();
+        assert!(encoder.restart_before_next);
+        let args = encoder_arguments(SOFTWARE_ENCODER, 64, 64, 1_000_000, encoder.fps, None);
+        assert!(args.windows(2).any(|p| p == ["-framerate", "24"]));
+        assert!(args.windows(2).any(|p| p == ["-g", "30"]));
+    }
+
+    #[test]
     fn nal_parser_sees_idr_and_non_idr() {
         let au = [0u8, 0, 0, 1, 0x65, 0x88, 0, 0, 1, 0x41, 0x9a];
         assert!(access_unit_is_idr(&au));
@@ -871,18 +560,8 @@ mod tests {
     #[test]
     fn stdout_buffer_hard_cap_c1_2() {
         assert_eq!(H264_STDOUT_CAP_BYTES, 72 * 1024 * 1024);
-        let mut buf = Vec::new();
-        assert!(append_capped(&mut buf, &[1u8; 8], 16));
-        assert!(append_capped(&mut buf, &[2u8; 8], 16));
-        assert_eq!(buf.len(), 16);
-        // One byte past the cap: refused whole, buffer untouched.
-        assert!(!append_capped(&mut buf, &[3u8; 1], 16));
-        assert_eq!(buf.len(), 16);
-        assert!(!buf.contains(&3));
-        // A single chunk larger than the cap never lands.
-        let mut empty = Vec::new();
-        assert!(!append_capped(&mut empty, &[0u8; 17], 16));
-        assert!(empty.is_empty());
+        // Boundary, partial reads and overrun are exercised by the
+        // FramedPipe packet parser against its actual length field.
     }
 
     #[test]
@@ -939,8 +618,7 @@ mod tests {
     #[test]
     fn hardware_argv_converts_to_nv12_and_never_names_libx264() {
         for name in HARDWARE_ENCODERS {
-            let args =
-                encoder_arguments(name, 64, 64, 1_000_000, true, Some("/dev/dri/renderD128"));
+            let args = encoder_arguments(name, 64, 64, 1_000_000, 30, Some("/dev/dri/renderD128"));
             assert!(
                 !args.iter().any(|arg| arg == "libx264"),
                 "{name} argv names libx264: {args:?}"
@@ -952,13 +630,13 @@ mod tests {
                 "{name} missing nv12 conversion: {args:?}"
             );
         }
-        let vt = encoder_arguments("h264_videotoolbox", 64, 64, 1, true, None);
+        let vt = encoder_arguments("h264_videotoolbox", 64, 64, 1, 30, None);
         let allow = vt
             .iter()
             .position(|arg| arg == "-allow_sw")
             .expect("allow_sw");
         assert_eq!(vt.get(allow + 1).map(String::as_str), Some("0"));
-        let software = encoder_arguments(SOFTWARE_ENCODER, 64, 64, 1, true, None);
+        let software = encoder_arguments(SOFTWARE_ENCODER, 64, 64, 1, 30, None);
         assert!(software.iter().any(|arg| arg == "libx264"));
         assert!(software.iter().any(|arg| arg == "ultrafast"));
         assert!(!software.iter().any(|arg| arg.contains("hwupload")));

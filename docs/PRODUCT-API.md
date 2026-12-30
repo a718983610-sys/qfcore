@@ -53,7 +53,7 @@ staging，不连生产账号系统、不冒充生产鉴别。服务器侧同名�
 | `account_id` | `QFCORE_ACCOUNT_ID` | `--account` | `acct-1` |
 | `device_id` | `QFCORE_DEVICE_ID` | `--device-id` / `--device` | 向导生成 |
 | `device_name` | `QFCORE_DEVICE_NAME` | `--device-name` | 无（agent 须指定） |
-| `fps` | `QFCORE_FPS` | `--fps` | 30（1..=240） |
+| `fps` | `QFCORE_FPS` | `--fps` | 60（1..=240） |
 | `allow_read` | `QFCORE_ALLOW_READ` | `--allow-read`（可重复） | 空（默认拒绝） |
 | `allow_write` | `QFCORE_ALLOW_WRITE` | `--allow-write`（可重复） | 空（默认拒绝） |
 | `server_cert_der` | `QFCORE_SERVER_CERT_DER` | `--server-cert-der` | 无 |
@@ -133,3 +133,23 @@ failed}`。载荷只有标识与计数，永不含凭据/令牌/文件内容。�
 4. 自检：配置有效、身份存在、`--test-keys` 开发门、登记、账号权威。
    最强结论只有 `ready_for_development`；P0-01 关闭前不存在
    「生产就绪」状态。
+
+## 画面节奏与会话结束
+
+`fps` 是采集和编码的目标。未指定时使用 60，显式配置仍优先。调度从原定时刻推进，保留非整数毫秒的余数。长时间停顿后重新起算，避免对过期时刻连续抓屏。真实帧率受屏幕变化、采集后端、编码器、网络和控制端渲染能力影响。
+
+FFmpeg 进程在同一配置下按流复用。编码输出通过本地 `tee` 先给出包的长度和时序，再读取对应的 H.264 数据。解码使用相同的本地分帧方式读取 BGRA。控制端只向本机 FFmpeg 追加访问单元分隔符。线上仍发送原有的访问单元，发送方不能控制命令行。缺参考帧、尺寸错误、子进程超时或输出不完整时，丢弃出错的解码状态并等待有效的关键帧。
+
+新发送方在 `SESSION_CLOSE` 的原因字段后附会话 ID 和代次。服务端在同一把锁下核对连接归属和代次后结束会话，拒绝不完整的绑定。兼容仅含原因的旧消息时只能核对连接归属，双方升级后才有完整的防迟到保护。透明中继的控制与数据流可乱序到达。切换会话时清理已退役的数据，新的数据处理要等当前会话完成授权。断开、回收、撤销和输入释放仍走原来的收尾流程。
+
+### 本地复测
+
+从仓库根目录执行。需要可用的本地 UDP、protoc 和包含 libx264、H.264 解码器、tee 与 framecrc 的 FFmpeg。桌面示例在合成 BGRA 上交替刷新一块 64×64 区域，逐帧验证解码后的像素。首帧单列，稳态数据分别计时，不代表跨机端到端帧率。
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+QFCORE_REQUIRE_UDP=1 cargo test --workspace --locked --no-fail-fast -- --include-ignored --test-threads=2
+QFCORE_REQUIRE_UDP=1 QFCORE_STRESS_REOPEN=1 cargo test --locked -p qfcore-e2e --test end_to_end quick_reopen_same_agent -- --exact
+cargo run --locked --release -p qfcore-e2e --example desktop_media -- 1920 1080 90 decode
+```

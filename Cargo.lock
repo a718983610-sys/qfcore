@@ -1110,6 +1110,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "ed25519-dalek",
  "p256",
+ "qfcore-ffmpeg",
  "qfcore-protocol",
  "qfcore-session",
  "qfcore-transport",
@@ -1121,6 +1122,7 @@ name = "qfcore-controller"
 version = "0.1.0-alpha"
 dependencies = [
  "p256",
+ "qfcore-ffmpeg",
  "qfcore-protocol",
  "qfcore-session",
  "qfcore-transport",
@@ -1141,6 +1143,10 @@ dependencies = [
  "qfcore-transport",
  "tokio",
 ]
+
+[[package]]
+name = "qfcore-ffmpeg"
+version = "0.1.0-alpha"
 
 [[package]]
 name = "qfcore-protocol"

@@ -263,14 +263,24 @@ impl<H: H264Encoder> H264FrameEncoder<H> {
 }
 
 impl<H: H264Encoder> FrameEncoder for H264FrameEncoder<H> {
+    fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()> {
+        self.inner.set_frame_rate(fps)
+    }
+
     fn encode(&mut self, frame: &RawFrame) -> AgentResult<EncodedFrame> {
         frame.validate()?;
         let dims = (frame.width, frame.height);
         let mut keyframe = self.force_keyframe || self.prev_dims != Some(dims);
-        let packed = frame.packed_bgra();
+        let stripped;
+        let pixels = if frame.stride == frame.width as usize * 4 {
+            &frame.bgra
+        } else {
+            stripped = frame.packed_bgra();
+            &stripped
+        };
         let payload = match self
             .inner
-            .encode_bgra(frame.width, frame.height, &packed, keyframe)
+            .encode_bgra(frame.width, frame.height, pixels, keyframe)
         {
             Ok(payload) if payload.is_empty() => {
                 self.force_keyframe = true;
@@ -673,6 +683,10 @@ impl Default for MediaPipeline {
 }
 
 impl FrameEncoder for MediaPipeline {
+    fn set_frame_rate(&mut self, fps: u32) -> AgentResult<()> {
+        self.encoder.set_frame_rate(fps)
+    }
+
     fn encode(&mut self, frame: &RawFrame) -> AgentResult<EncodedFrame> {
         if matches!(
             self.selection.kind,

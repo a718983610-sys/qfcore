@@ -71,7 +71,7 @@
 //!                      agent seeds its single lease deadline
 //!                      from it, capped at the local 30 s max)
 //! 28 OFFER_RESPONSE  {session_id, accepted, displays[], detail}
-//! 29 SESSION_CLOSE   {reason}   (either end -> server: end the session)
+//! 29 SESSION_CLOSE   {reason, session_id: opt<bytes16>, generation: opt<u64>} (end -> server)
 //! 30 SESSION_CLOSED  {reason, session_id: opt<bytes16>,
 //!                      generation: opt<u64>}  (server -> both ends:
 //!                      session is over; binding fields appended,
@@ -766,6 +766,7 @@ impl Writer {
     }
 }
 
+#[derive(Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1178,6 +1179,30 @@ impl SessionClosed {
     }
 }
 
+/// Close a single known generation. The reason remains the first
+/// field for compatibility with peers that only understood the reason.
+pub fn session_close_message(reason: &str, session_id: [u8; 16], generation: u64) -> Vec<u8> {
+    close_message(
+        msg::SESSION_CLOSE,
+        reason,
+        Some(session_id),
+        Some(generation),
+    )
+}
+
+/// Only the historic reason-only body or a full binding is accepted.
+/// Truncated or partial new messages must never become a legacy close.
+pub fn read_session_close(r: &mut Reader) -> WireResult<SessionClosed> {
+    let mut check = r.clone();
+    check.str()?;
+    let legacy = check.pos == check.buf.len();
+    let request = read_session_closed(r)?;
+    if !legacy && (request.session_id.is_none() || request.generation.is_none()) {
+        return Err(WireError::new("incomplete close binding"));
+    }
+    Ok(request)
+}
+
 /// Encode SESSION_CLOSED with session binding. Pass `None`
 /// only when the sender genuinely does not know the session
 /// (legacy shape); servers that know it must bind it so a stale
@@ -1187,7 +1212,16 @@ pub fn session_closed_message(
     session_id: Option<[u8; 16]>,
     generation: Option<u64>,
 ) -> Vec<u8> {
-    let mut w = Writer::new(msg::SESSION_CLOSED);
+    close_message(msg::SESSION_CLOSED, reason, session_id, generation)
+}
+
+fn close_message(
+    kind: u8,
+    reason: &str,
+    session_id: Option<[u8; 16]>,
+    generation: Option<u64>,
+) -> Vec<u8> {
+    let mut w = Writer::new(kind);
     w.str(reason);
     w.opt_bytes(session_id.as_ref().map(|s| &s[..]));
     match generation {
@@ -1620,5 +1654,36 @@ mod tests {
         bytes.push(0);
         let (_, mut r) = Reader::new(&bytes).unwrap();
         assert!(read_auth_req(&mut r).is_err());
+    }
+}
+
+#[cfg(test)]
+mod close_request_tests {
+    use super::*;
+    #[test]
+    fn close_accepts_only_exact_binding_or_legacy_reason() {
+        let bytes = session_close_message("lease_expired", [7; 16], 4);
+        let (kind, mut r) = Reader::new(&bytes).unwrap();
+        assert_eq!(kind, msg::SESSION_CLOSE);
+        let close = read_session_close(&mut r).unwrap();
+        assert_eq!(close.session_id, Some([7; 16]));
+        assert_eq!(close.generation, Some(4));
+        let mut old = Writer::new(msg::SESSION_CLOSE);
+        old.str("lease_expired");
+        let old = old.finish();
+        let (_, mut r) = Reader::new(&old).unwrap();
+        assert!(read_session_close(&mut r).unwrap().session_id.is_none());
+        for end in old.len() + 1..bytes.len() {
+            let (_, mut short) = Reader::new(&bytes[..end]).unwrap();
+            assert!(read_session_close(&mut short).is_err(), "accepted {end}");
+        }
+        for msg in [
+            close_message(msg::SESSION_CLOSE, "closed", None, Some(3)),
+            close_message(msg::SESSION_CLOSE, "closed", Some([8; 16]), None),
+            [bytes, vec![0]].concat(),
+        ] {
+            let (_, mut r) = Reader::new(&msg).unwrap();
+            assert!(read_session_close(&mut r).is_err());
+        }
     }
 }

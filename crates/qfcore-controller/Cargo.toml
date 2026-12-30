@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+qfcore-ffmpeg = { path = "../qfcore-ffmpeg" }
 qfcore-protocol = { path = "../qfcore-protocol" }
 qfcore-transport = { path = "../qfcore-transport" }
 qfcore-session = { path = "../qfcore-session" }

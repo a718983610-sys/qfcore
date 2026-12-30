@@ -1047,3 +1047,36 @@ fn unknown_injection_effect_cannot_enter_backend_again() {
     assert!(backend.pressed_keys.is_empty());
     assert!(!agent.gate().unwrap().is_accepting());
 }
+
+#[test]
+fn pacing_keeps_the_target_on_five_ms_ticks_without_bursting_after_a_pause() {
+    for fps in [60, 24, 30, 50, 90, 120] {
+        let mut limiter = FrameRateLimiter::new(fps).unwrap();
+        let mut count = 0;
+        for now in (0..60_000).step_by(5) {
+            if limiter.try_acquire(now) {
+                count += 1;
+                assert!(!limiter.try_acquire(now));
+            }
+        }
+        println!("target_fps={fps} tick_ms=5 simulated_ms=60000 frames={count}");
+        assert_eq!(count, 60 * fps);
+        assert!(limiter.try_acquire(100_000));
+        assert!(!limiter.try_acquire(100_001));
+        limiter.reset();
+        assert!(limiter.try_acquire(u64::MAX));
+        assert!(!limiter.try_acquire(u64::MAX));
+    }
+}
+
+#[test]
+fn sixty_fps_is_the_default_but_explicit_rates_still_win() {
+    let config = AgentConfig::new("127.0.0.1:8080".parse().unwrap(), "test");
+    assert_eq!(config.fps, 60);
+    let mut limiter = FrameRateLimiter::new(config.fps).unwrap();
+    assert!(limiter.try_acquire(0));
+    limiter.set_fps(15).unwrap();
+    assert!(limiter.try_acquire(1));
+    assert!(!limiter.try_acquire(34));
+    assert!(limiter.try_acquire(68));
+}

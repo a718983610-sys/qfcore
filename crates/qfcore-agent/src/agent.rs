@@ -86,7 +86,7 @@ impl AgentConfig {
                 qfcore_protocol::Capability::ClipboardWrite,
                 qfcore_protocol::Capability::AudioListen,
             ],
-            fps: 30,
+            fps: qfcore_protocol::product::DEFAULT_DESKTOP_FPS,
             heartbeat_interval: Duration::from_secs(10),
             display: DisplayId(0),
             lease_duration: Duration::from_secs(30),
@@ -289,7 +289,7 @@ where
         config: AgentConfig,
         mut capture: C,
         input: I,
-        encoder: E,
+        mut encoder: E,
         privacy: PrivacyLock<S>,
         files: FileService<P>,
         clipboard: B,
@@ -316,6 +316,7 @@ where
         // legitimate "never renew" configuration (expiry then
         // stops the session by design), not an error.
         capture.set_frame_rate(config.fps)?;
+        encoder.set_frame_rate(config.fps)?;
         let limiter = FrameRateLimiter::new(config.fps)?;
         let default_display = config.display;
         Ok(Self {
@@ -622,6 +623,19 @@ where
         Ok(Some(event))
     }
 
+    fn display_encoder(&mut self, display: DisplayId) -> AgentResult<&mut E> {
+        use std::collections::hash_map::Entry;
+        match self.encoders.entry(display) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let mut encoder = E::default();
+                encoder.reset();
+                encoder.set_frame_rate(self.config.fps)?;
+                Ok(entry.insert(encoder))
+            }
+        }
+    }
+
     /// Start/stop one display's independent frame stream
     /// (controller `SELECT_DISPLAY`). Enabling a display starts
     /// its seq at 0 with a keyframe; unknown ids are refused.
@@ -646,12 +660,8 @@ where
             return Err(AgentError::Capture(format!("unknown display {display}")));
         }
         if enabled {
+            self.display_encoder(display)?;
             self.selected.insert(display);
-            self.encoders.entry(display).or_insert_with(|| {
-                let mut encoder = E::default();
-                encoder.reset();
-                encoder
-            });
             if let Ok(limiter) = FrameRateLimiter::new(self.config.fps) {
                 self.limiters.entry(display).or_insert(limiter);
             }
@@ -1174,11 +1184,9 @@ where
                 Ok(raw) => raw,
                 Err(_) => continue,
             };
-            let encoder = self.encoders.entry(display).or_insert_with(|| {
-                let mut encoder = E::default();
-                encoder.reset();
-                encoder
-            });
+            let Ok(encoder) = self.display_encoder(display) else {
+                continue;
+            };
             if let Ok(encoded) = encoder.encode(&raw) {
                 self.frames_sent = self.frames_sent.saturating_add(1);
                 out.push(encoded);
@@ -1922,6 +1930,20 @@ where
     run_session(agent, identity, session).await
 }
 
+// Session boundaries are not ordered across reliable data and control
+// streams. Consume queued packets using the current slots before replacing
+// them. A receive violation still ends the channel. Never block teardown
+// on a peer that keeps writing to the retiring session.
+async fn drain_retired_data(
+    input: &mut qfcore_session::ChannelReceiver,
+    file: &mut qfcore_session::ChannelReceiver,
+) {
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        tokio::join!(input.drain(), file.drain());
+    })
+    .await;
+}
+
 /// Serve one established session (QUIC or in-memory transport).
 /// Returns when the control channel closes.
 pub async fn run_session<C, I, E, S, P, B>(
@@ -2011,6 +2033,7 @@ where
         // No active session => no transparent ciphers may survive
         // on the pooled channels (keys are per session+generation).
         if active.is_none() && session.transparent_enabled() {
+            drain_retired_data(&mut input_recv, &mut file_recv).await;
             session.disable_transparent();
         }
         // Authorization completion (handshake verified): only now
@@ -2059,12 +2082,17 @@ where
             pending_file.clear();
             pending_audio = None;
             session_epoch += 1;
+            let Some(expiring) = active.as_ref() else {
+                continue;
+            };
+            let close = qfcore_session::wire::session_close_message(
+                "lease_expired",
+                expiring.session_id,
+                expiring.generation,
+            );
             end_active(agent, &mut active).await;
-            let mut w = Writer::new(msg::SESSION_CLOSE);
-            w.str("lease_expired");
             let _ =
-                tokio::time::timeout(Duration::from_secs(5), send_qfct(&control_send, w.finish()))
-                    .await;
+                tokio::time::timeout(Duration::from_secs(5), send_qfct(&control_send, close)).await;
             continue;
         }
         // Drain queued file/clipboard requests once authorized;
@@ -2208,6 +2236,24 @@ where
             }
         }
 
+        // A close notice can overtake a final desktop packet on the
+        // independent data stream. A pooled transparent receiver without
+        // the current generation installed would interpret that packet as
+        // plaintext and tear down the whole device. Leave it in the
+        // bounded transport queue until the new session can validate it.
+        // The existing lossy desktop receiver discards stale packets.
+        // Reliable channels retain their strict validation. Keep servicing
+        // control, heartbeats, cleanup and lease timers throughout.
+        let data_ready = !agent.config().transparent_relay
+            || (session.transparent_enabled()
+                && active.as_ref().is_some_and(|s| {
+                    s.authorized && matches!(s.relay_keys, Some(RelayKeyState::Sealed))
+                }));
+
+        // When recovering, the old receive slots remain attached until
+        // confirmation. Drain any outstanding reliable packets under their
+        // own generation; never enqueue or dispatch them into the next one.
+        let retiring = !data_ready && session.transparent_enabled();
         tokio::select! {
             incoming = control_rx.recv() => {
                 let Some(message) = incoming else {
@@ -2220,6 +2266,9 @@ where
                 };
                 if message.tag == TAG_RELAY_KEY_FRAME {
                     if agent.config().transparent_relay {
+                        if retiring {
+                            drain_retired_data(&mut input_recv, &mut file_recv).await;
+                        }
                         handle_relay_key_frame(
                             &identity,
                             &control_send,
@@ -2502,6 +2551,11 @@ where
                         }
                     }
                     msg::SESSION_CLOSE => {
+                        let binding = active.as_ref().map(|s| (s.session_id, s.generation));
+                        let request = qfcore_session::wire::read_session_close(&mut reader);
+                        if !request.is_ok_and(|close| !close.bound_elsewhere(binding)) {
+                            continue;
+                        }
                         end_active(agent, &mut active).await;
                         session_epoch = session_epoch.saturating_add(1);
                         pending_file.clear();
@@ -2527,7 +2581,7 @@ where
                     }
                 }
             }
-            incoming = desktop_recv.recv() => {
+            incoming = desktop_recv.recv(), if data_ready => {
                 match incoming {
                     Ok(Some(message)) => {
                         // Desktop-channel control from the
@@ -2728,8 +2782,9 @@ where
                     }
                 }
             }
-            incoming = input_recv.recv() => {
+            incoming = input_recv.recv(), if data_ready || retiring => {
                 match incoming {
+                    Ok(Some(_)) if retiring => continue,
                     Ok(Some(message)) => {
                         if let Some(code) = handle_input_message(agent, active.as_ref(), &input_send, &message, started.elapsed().as_millis() as u64).await {
                             // B-04 terminal protocol violation.
@@ -2755,8 +2810,9 @@ where
                     }
                 }
             }
-            incoming = file_recv.recv() => {
+            incoming = file_recv.recv(), if data_ready || retiring => {
                 match incoming {
+                    Ok(Some(_)) if retiring => continue,
                     Ok(Some(message)) => {
                         poll_authorization(agent, &mut active, started.elapsed().as_millis() as u64);
                         if active.as_ref().is_some_and(|s| s.authorized) {
@@ -2816,12 +2872,16 @@ where
                         pending_file.clear();
                         pending_audio = None;
                         session_epoch += 1;
+                        let Some(expiring) = active.as_ref() else { continue; };
+                        let close = qfcore_session::wire::session_close_message(
+                            "lease_expired",
+                            expiring.session_id,
+                            expiring.generation,
+                        );
                         end_active(agent, &mut active).await;
-                        let mut w = Writer::new(msg::SESSION_CLOSE);
-                        w.str("lease_expired");
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
-                            send_qfct(&control_send, w.finish()),
+                            send_qfct(&control_send, close),
                         )
                         .await;
                         continue;
@@ -2891,7 +2951,7 @@ where
                 // A change during the pending window is still
                 // detected after authorization, because refresh is
                 // skipped (not consumed) until then.
-                let desktop_authorized = active.as_ref().is_some_and(|s| s.authorized)
+                let desktop_authorized = data_ready && active.as_ref().is_some_and(|s| s.authorized)
                     && agent
                         .authorize_op(
                             ProtectedOp::ViewDesktop,
@@ -3597,10 +3657,13 @@ async fn end_session_protocol_violation<C, I, E, S, P, B>(
         detail,
     )
     .await;
-    if active.is_some() {
-        let mut w = Writer::new(msg::SESSION_CLOSE);
-        w.str("protocol_violation");
-        let _ = send_qfct(control_send, w.finish()).await;
+    if let Some(current) = active.as_ref() {
+        let close = qfcore_session::wire::session_close_message(
+            "protocol_violation",
+            current.session_id,
+            current.generation,
+        );
+        let _ = send_qfct(control_send, close).await;
         end_active(agent, active).await;
     }
 }

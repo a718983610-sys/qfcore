@@ -82,6 +82,9 @@ fn config_error(detail: impl Into<String>) -> ProductError {
 // Unified configuration: defaults < config file < environment < CLI.
 // ---------------------------------------------------------------------
 
+/// Desktop pacing target when configuration does not specify a rate.
+pub const DEFAULT_DESKTOP_FPS: u32 = 60;
+
 /// One configuration shape shared by agent, controller and server
 /// tooling. `server`/`device_name` have no default: a product build
 /// must say where it connects and who it is.
@@ -112,7 +115,7 @@ impl Default for ProductConfig {
             account_id: "acct-1".into(),
             device_id: None,
             device_name: None,
-            fps: 30,
+            fps: DEFAULT_DESKTOP_FPS,
             allow_read: Vec::new(),
             allow_write: Vec::new(),
             server_cert_der: None,
@@ -984,7 +987,13 @@ mod tests {
         assert_eq!(resolved.fps, 60);
         // Defaults where nothing speaks.
         let bare = ProductConfig::resolve(None, &[], &ConfigOverrides::default()).unwrap();
-        assert_eq!(bare.fps, 30);
+        assert_eq!(bare.fps, 60);
+        assert_eq!(
+            ProductConfig::resolve(Some("fps = 30\n"), &[], &ConfigOverrides::default())
+                .unwrap()
+                .fps,
+            30
+        );
         assert!(!bare.test_keys && !bare.mock);
         // Transparent relay defaults off (terminating relay).
         assert!(!bare.transparent_relay);

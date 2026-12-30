@@ -802,8 +802,26 @@ impl Shared {
         LeaseRenewal::Renewed(self.lease_duration)
     }
 
+    fn close_from_peer(&self, conn: &Arc<ConnState>, agent: bool, mut reader: Reader<'_>) {
+        let Ok(request) = wire::read_session_close(&mut reader) else {
+            return;
+        };
+        let Some(id) = request
+            .session_id
+            .or_else(|| self.session_for_conn(conn, agent))
+        else {
+            return;
+        };
+        let reason = if agent {
+            "agent_closed"
+        } else {
+            "controller_closed"
+        };
+        self.teardown_session_inner(id, reason, true, Some((conn, agent, request.generation)));
+    }
+
     fn teardown_session(&self, session_id: [u8; 16], reason: &str) {
-        self.teardown_session_inner(session_id, reason, true);
+        self.teardown_session_inner(session_id, reason, true, None);
     }
 
     fn teardown_session_inner(
@@ -811,9 +829,27 @@ impl Shared {
         session_id: [u8; 16],
         reason: &str,
         override_recoverable: bool,
+        sender: Option<(&Arc<ConnState>, bool, Option<u64>)>,
     ) {
         let (cancel, device_id, notify_agent) = {
             let mut inner = self.inner.lock_recover();
+            // Check ownership and generation under the same lock as the
+            // mutation. A peer may recover while its old close is queued.
+            if let Some((conn, agent, generation)) = sender {
+                let Some(session) = inner.sessions.get(&session_id) else {
+                    return;
+                };
+                let attached = if agent {
+                    &session.agent_conn
+                } else {
+                    &session.controller_conn
+                };
+                if !Arc::ptr_eq(attached, conn)
+                    || generation.is_some_and(|g| g != session.generation)
+                {
+                    return;
+                }
+            }
             inner.pending_offers.remove(&session_id);
             match inner.sessions.get_mut(&session_id) {
                 Some(session) if session.phase == SessionPhase::Active => {
@@ -937,7 +973,7 @@ impl Shared {
             // Not recoverable (or already decided): terminal
             // teardown, but never override a parking decision
             // already taken for this same transport loss.
-            None => self.teardown_session_inner(session_id, "controller_disconnected", false),
+            None => self.teardown_session_inner(session_id, "controller_disconnected", false, None),
         }
     }
 
@@ -968,7 +1004,7 @@ impl Shared {
             return None;
         }
         // Fallback (parked/draining session whose marker was
-        // cleared): SESSION_CLOSE carries no session id (A-10,
+        // cleared): legacy SESSION_CLOSE carries no session id (A-10,
         // protocol field pending), so the match must be
         // unambiguous. One connection can accumulate several
         // parked sessions; guessing among them via HashMap order
@@ -1897,9 +1933,7 @@ async fn handle_agent(
                 }
             }
             msg::SESSION_CLOSE => {
-                if let Some(session_id) = shared.session_for_conn(&conn, true) {
-                    shared.teardown_session(session_id, "agent_closed");
-                }
+                shared.close_from_peer(&conn, true, reader);
             }
             _ => break,
         }
@@ -2424,9 +2458,7 @@ async fn handle_controller(
                 }
             }
             msg::SESSION_CLOSE => {
-                if let Some(session_id) = shared.session_for_conn(&conn, false) {
-                    shared.teardown_session(session_id, "controller_closed");
-                }
+                shared.close_from_peer(&conn, false, reader);
             }
             _ => break,
         }
@@ -3872,9 +3904,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_close_cannot_tear_down_a_new_offer_or_recovered_generation() {
+        let handle = test_handle(0);
+        let (id, agent, controller, ..) = insert_session(&handle, false);
+        let shared = &handle.shared;
+        let close = |conn: &Arc<ConnState>, agent_side: bool, bytes: Vec<u8>| {
+            let (_, reader) = Reader::new(&bytes).unwrap();
+            shared.close_from_peer(conn, agent_side, reader);
+        };
+        let active = || shared.inner.lock_recover().sessions.contains_key(&id);
+        let old = wire::session_close_message("lease_expired", [4; 16], 1);
+        close(&agent, true, old);
+        assert!(active());
+        close(
+            &controller,
+            true,
+            wire::session_close_message("wrong side", id, 1),
+        );
+        assert!(active());
+        shared
+            .inner
+            .lock_recover()
+            .sessions
+            .get_mut(&id)
+            .unwrap()
+            .generation = 2;
+        close(
+            &agent,
+            true,
+            wire::session_close_message("delayed expiry", id, 1),
+        );
+        close(
+            &controller,
+            false,
+            wire::session_close_message("delayed close", id, 1),
+        );
+        let mut incomplete = wire::session_close_message("truncated", id, 2);
+        incomplete.pop();
+        close(&agent, true, incomplete);
+        assert!(active());
+        close(
+            &controller,
+            false,
+            wire::session_close_message("closing", id, 2),
+        );
+        assert!(!active());
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn legacy_reason_only_close_works_for_a_single_attached_generation() {
+        let handle = test_handle(0);
+        let (id, agent, ..) = insert_session(&handle, false);
+        let mut w = Writer::new(msg::SESSION_CLOSE);
+        w.str("closing");
+        let bytes = w.finish();
+        let (_, reader) = Reader::new(&bytes).unwrap();
+        handle.shared.close_from_peer(&agent, true, reader);
+        assert!(!handle
+            .shared
+            .inner
+            .lock_recover()
+            .sessions
+            .contains_key(&id));
+        handle.shutdown();
+    }
+
+    #[tokio::test]
     async fn session_for_conn_never_guesses_among_parked_sessions() {
         // A-15: one controller connection can accumulate several
-        // parked sessions; SESSION_CLOSE has no session id
+        // parked sessions; legacy SESSION_CLOSE has no session id
         // (A-10), so an ambiguous fallback must refuse to guess
         // instead of killing an arbitrary recoverable session.
         let handle = test_handle(0);
