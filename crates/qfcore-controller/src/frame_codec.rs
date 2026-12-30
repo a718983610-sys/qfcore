@@ -362,10 +362,25 @@ struct DisplayDecoder {
     height: u32,
     prev: Vec<u8>,
     needs_keyframe: bool,
-    /// Annex-B bytes since the last codec-2 keyframe.
-    h264_gop: Vec<u8>,
-    /// Pictures already produced from `h264_gop`.
-    h264_pictures: u32,
+    h264: Option<crate::h264_decode::Stream>,
+}
+
+impl DisplayDecoder {
+    // The H.264 process owns the reference picture. Account for one
+    // decoded surface here instead of cloning it into an unused XOR base.
+    fn baseline_bytes(&self) -> usize {
+        if self.h264.is_some() {
+            self.width as usize * self.height as usize * 4
+        } else {
+            self.prev.len()
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.needs_keyframe = true;
+        self.h264 = None;
+        self.prev = Vec::new();
+    }
 }
 
 /// Stateful decoder with per-display sequence-gap detection
@@ -404,7 +419,10 @@ impl FrameDecoder {
     /// Baseline bytes retained across ALL displays (C-04: bounded
     /// by `DECODER_BASELINE_BUDGET_BYTES`, not 16 x 64 MiB).
     pub fn retained_baseline_bytes(&self) -> usize {
-        self.displays.values().map(|d| d.prev.len()).sum()
+        self.displays
+            .values()
+            .map(DisplayDecoder::baseline_bytes)
+            .sum()
     }
 
     pub fn decode(&mut self, frame: &EncodedFrame) -> Result<DecodedFrame, ControllerError> {
@@ -424,14 +442,12 @@ impl FrameDecoder {
         }
         let state = self.displays.entry(frame.display).or_default();
         if let Some(last) = state.last_seq {
-            if frame.seq != last + 1 {
+            if last.checked_add(1) != Some(frame.seq) {
                 self.gaps_detected += 1;
+                state.invalidate();
                 if !frame.keyframe {
-                    state.needs_keyframe = true;
-                    state.h264_gop.clear();
-                    state.h264_pictures = 0;
                     return Err(ControllerError::FrameGap {
-                        expected: last + 1,
+                        expected: last.saturating_add(1),
                         got: frame.seq,
                     });
                 }
@@ -439,10 +455,11 @@ impl FrameDecoder {
             }
         }
         let bgra = if frame.codec == CODEC_H264 {
-            h264_picture(state, frame, n)?
+            h264_picture(state, frame, n).inspect_err(|_| state.invalidate())?
         } else {
-            state.h264_gop.clear();
-            state.h264_pictures = 0;
+            if state.h264.is_some() {
+                state.invalidate();
+            }
             if frame.keyframe {
                 decompress(&frame.payload, n)?
             } else {
@@ -460,7 +477,7 @@ impl FrameDecoder {
                 {
                     state.needs_keyframe = true;
                     return Err(ControllerError::FrameGap {
-                        expected: state.last_seq.map_or(0, |s| s + 1),
+                        expected: state.last_seq.map_or(0, |s| s.saturating_add(1)),
                         got: frame.seq,
                     });
                 }
@@ -474,7 +491,10 @@ impl FrameDecoder {
         // the peer claims. Evict other displays' baselines (they
         // re-keyframe on their next frame); never refuse the
         // frame just decoded. One maximum frame always fits.
-        let replaced = state.prev.len();
+        if frame.codec == CODEC_H264 {
+            state.prev = Vec::new();
+        }
+        let replaced = state.baseline_bytes();
         while self.retained_baseline_bytes() - replaced + bgra.len() > DECODER_BASELINE_BUDGET_BYTES
         {
             let Some(victim) = self
@@ -489,7 +509,9 @@ impl FrameDecoder {
             self.baselines_evicted += 1;
         }
         let state = self.displays.entry(frame.display).or_default();
-        state.prev = bgra.clone();
+        if frame.codec == CODEC_XOR_RLE {
+            state.prev = bgra.clone();
+        }
         state.width = frame.width;
         state.height = frame.height;
         state.last_seq = Some(frame.seq);
@@ -514,74 +536,39 @@ fn h264_picture(
     frame: &EncodedFrame,
     expected: usize,
 ) -> Result<Vec<u8>, ControllerError> {
+    let resized = state.width != frame.width || state.height != frame.height;
     if !frame.keyframe
         && (state.needs_keyframe
-            || state.last_seq.is_none()
-            || state.h264_gop.is_empty()
-            || frame.width != state.width
-            || frame.height != state.height)
+            || state.h264.is_none()
+            || frame.base_seq != state.last_seq
+            || resized)
     {
-        state.needs_keyframe = true;
-        state.h264_gop.clear();
-        state.h264_pictures = 0;
         return Err(ControllerError::FrameGap {
-            expected: state.last_seq.map_or(0, |seq| seq + 1),
+            expected: state.last_seq.map_or(0, |seq| seq.saturating_add(1)),
             got: frame.seq,
         });
     }
-    let annex_b = frame.payload.as_slice();
-    if annex_b.len() < 4 || !(annex_b.starts_with(&[0, 0, 0, 1]) || annex_b.starts_with(&[0, 0, 1]))
+    let annex_b = &frame.payload;
+    if annex_b.len() > MAX_DESKTOP_ENCODED_BYTES
+        || !crate::h264_decode::one_picture(annex_b, frame.keyframe)
     {
-        state.needs_keyframe = true;
-        state.h264_gop.clear();
-        state.h264_pictures = 0;
         return Err(ControllerError::decode(
-            "h264 decode failed: payload is not an Annex-B access unit",
+            "h264 decode failed: expected exactly one Annex-B picture matching the keyframe flag",
         ));
     }
-    if frame.keyframe || state.width != frame.width || state.height != frame.height {
-        state.h264_gop.clear();
-        state.h264_pictures = 0;
+    if resized {
+        state.h264 = None;
     }
-    if state.h264_gop.len().saturating_add(annex_b.len()) > MAX_DESKTOP_ENCODED_BYTES {
-        state.needs_keyframe = true;
-        state.h264_gop.clear();
-        state.h264_pictures = 0;
-        return Err(ControllerError::decode(
-            "h264 decode failed: GOP exceeds encoded frame budget",
-        ));
-    }
-    state.h264_gop.extend_from_slice(annex_b);
-    let frames =
-        match crate::h264_decode::decode_annex_b(&state.h264_gop, frame.width, frame.height) {
-            Ok(frames) => frames,
-            Err(detail) => {
-                state.needs_keyframe = true;
-                state.h264_gop.clear();
-                state.h264_pictures = 0;
-                return Err(ControllerError::decode(detail));
-            }
-        };
-    if frames.is_empty() || (frames.len() as u32) <= state.h264_pictures {
-        state.needs_keyframe = true;
-        state.h264_gop.clear();
-        state.h264_pictures = 0;
-        return Err(ControllerError::decode(
-            "h264 decode failed: decoder did not produce a new picture",
-        ));
-    }
-    let bgra = frames[frames.len() - 1].clone();
-    if bgra.len() != expected {
-        state.needs_keyframe = true;
-        state.h264_gop.clear();
-        state.h264_pictures = 0;
-        return Err(ControllerError::decode(format!(
-            "h264 decode failed: picture {} bytes, expected {expected}",
-            bgra.len()
-        )));
-    }
-    state.h264_pictures = frames.len() as u32;
-    Ok(bgra)
+    let fail = |reason: String| ControllerError::decode(format!("h264 decode failed: {reason}"));
+    let stream = match &mut state.h264 {
+        Some(stream) => stream,
+        slot @ None => {
+            slot.insert(crate::h264_decode::Stream::new(frame.width, frame.height).map_err(fail)?)
+        }
+    };
+    stream
+        .picture(annex_b, frame.keyframe, expected)
+        .map_err(fail)
 }
 
 /// One DESKTOP_FRAME_CHUNK as parsed off the wire (P1-03).
@@ -1138,7 +1125,7 @@ mod tests {
                 keyframe: true,
                 base_seq: None,
                 codec: CODEC_H264,
-                payload: idr,
+                payload: idr.clone(),
             })
             .expect("idr");
         assert_eq!(first.bgra.len(), red.len());
@@ -1152,7 +1139,7 @@ mod tests {
                 keyframe: false,
                 base_seq: Some(0),
                 codec: CODEC_H264,
-                payload: delta,
+                payload: delta.clone(),
             })
             .expect("delta");
         assert!(
@@ -1163,6 +1150,59 @@ mod tests {
             !channel_close(&second.bgra, &red, 8),
             "delta decoded as the previous picture"
         );
+        let display = DisplayId(0);
+        assert_eq!(dec.retained_baseline_bytes(), red.len());
+        assert!(dec.displays[&display].prev.is_empty());
+        let key = |seq| EncodedFrame {
+            display,
+            seq,
+            width,
+            height,
+            keyframe: true,
+            base_seq: None,
+            codec: CODEC_H264,
+            payload: idr.clone(),
+        };
+        let predicted = |seq, base| EncodedFrame {
+            display,
+            seq,
+            width,
+            height,
+            keyframe: false,
+            base_seq: Some(base),
+            codec: CODEC_H264,
+            payload: delta.clone(),
+        };
+        let wrong_base = predicted(2, 0);
+        assert!(matches!(
+            dec.decode(&wrong_base),
+            Err(ControllerError::FrameGap { .. })
+        ));
+        assert!(dec.needs_keyframe(display));
+        assert!(dec.displays[&display].h264.is_none());
+        assert_eq!(dec.retained_baseline_bytes(), 0);
+        assert!(dec.decode(&predicted(2, 1)).is_err());
+        assert!(channel_close(&dec.decode(&key(3)).unwrap().bgra, &red, 8));
+        assert!(channel_close(&dec.decode(&key(4)).unwrap().bgra, &red, 8));
+        assert!(channel_close(
+            &dec.decode(&predicted(5, 4)).unwrap().bgra,
+            &green,
+            8
+        ));
+        assert!(dec.decode(&predicted(7, 6)).is_err());
+        assert!(dec.displays[&display].h264.is_none());
+        assert!(dec.decode(&key(8)).is_ok());
+        let mut resize = predicted(9, 8);
+        resize.width *= 2;
+        assert!(dec.decode(&resize).is_err());
+        assert!(dec.needs_keyframe(display));
+        let mut two = key(10);
+        two.payload.extend_from_slice(&delta);
+        assert!(dec.decode(&two).is_err());
+        assert!(dec.decode(&key(11)).is_ok());
+        dec.forget_display(display);
+        assert_eq!(dec.retained_baseline_bytes(), 0);
+        assert!(dec.decode(&predicted(12, 11)).is_err());
         let decoder = crate::h264_decode::selected_decoder().expect("decoder selected");
         if decoder != "h264" {
             assert!(

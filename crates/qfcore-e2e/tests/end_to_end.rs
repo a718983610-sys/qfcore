@@ -1244,3 +1244,50 @@ async fn big_file_streaming_round_trip_and_resume() {
     agent_task.abort();
     handle.shutdown();
 }
+
+// Control and desktop delivery are independent. A recovery keyframe
+// request can still be in flight after the controller has received
+// SESSION_CLOSED. Repeatedly reuse the same agent connection under load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quick_reopen_same_agent() {
+    let root = temp_root("quick-reopen");
+    let handle = start_server_mode(RelayMode::Transparent);
+    let (_, _, agent_task) = start_agent_mode(&handle, root.clone(), true).await;
+    let rounds = if std::env::var_os("QFCORE_STRESS_REOPEN").is_some() {
+        40
+    } else {
+        6
+    };
+    for round in 0..rounds {
+        let mut controller = connect_controller_mode(&handle, "alice", true).await;
+        let mut session = tokio::time::timeout(
+            Duration::from_secs(10),
+            controller.open_session("dev-1", &[Capability::ViewDesktop]),
+        )
+        .await
+        .expect("timely open")
+        .unwrap_or_else(|e| panic!("open #{round}: {e:?}"));
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.desktop.start_audio_default(),
+        )
+        .await
+        .expect("timely refusal")
+        .expect_err("audio must be denied");
+        assert_eq!(err.code(), "POLICY_DENIED");
+        for _ in 0..3 {
+            session.desktop.request_keyframe().await.expect("keyframe");
+        }
+        session.close().await.expect("clean close");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.active_sessions() != 0 || handle.list_devices()[0].busy {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("device released");
+        assert!(!agent_task.is_finished(), "agent left after round {round}");
+    }
+    agent_task.abort();
+    handle.shutdown();
+}

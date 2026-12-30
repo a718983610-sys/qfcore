@@ -90,8 +90,9 @@ impl RawFrame {
 /// so pacing is testable without sleeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameRateLimiter {
-    interval_ms: u64,
-    next_due_ms: Option<u64>,
+    fps: u32,
+    // Units of 1/fps millisecond, so a period is exactly 1000 units.
+    next_due: Option<u128>,
 }
 
 impl FrameRateLimiter {
@@ -101,8 +102,8 @@ impl FrameRateLimiter {
             return Err(AgentError::Capture(format!("fps {fps} out of range")));
         }
         Ok(Self {
-            interval_ms: (1000 / u64::from(fps)).max(1),
-            next_due_ms: None,
+            fps,
+            next_due: None,
         })
     }
 
@@ -111,25 +112,32 @@ impl FrameRateLimiter {
         Ok(())
     }
 
+    /// Floor of one period, for callers that require whole milliseconds.
     pub const fn interval_ms(&self) -> u64 {
-        self.interval_ms
+        1000 / self.fps as u64
     }
 
-    /// True when a frame may be captured at `now_ms`; consumes the
-    /// slot. A late caller does not accumulate burst credit: the next
-    /// slot is anchored at `now_ms`, never in the past.
+    /// Preserve fractional intervals and normal scheduler jitter. Allow
+    /// one millisecond of timestamp rounding. Re-anchor after a missed
+    /// half period so a stalled capture can never build up burst credit.
     pub fn try_acquire(&mut self, now_ms: u64) -> bool {
-        match self.next_due_ms {
-            Some(due) if now_ms < due => false,
-            _ => {
-                self.next_due_ms = Some(now_ms.saturating_add(self.interval_ms));
-                true
-            }
+        let fps = u128::from(self.fps);
+        let now = u128::from(now_ms) * fps;
+        let due = self.next_due.unwrap_or(now);
+        if now + fps < due {
+            return false;
         }
+        let anchor = if now.saturating_sub(due) >= 500 {
+            now
+        } else {
+            due
+        };
+        self.next_due = Some(anchor + 1000);
+        true
     }
 
     pub fn reset(&mut self) {
-        self.next_due_ms = None;
+        self.next_due = None;
     }
 }
 
@@ -196,7 +204,7 @@ impl MockCaptureBackend {
                     scale: Scale::from_percent(150).expect("150% is a valid scale"),
                 },
             ])),
-            fps: 30,
+            fps: qfcore_protocol::product::DEFAULT_DESKTOP_FPS,
             frame_counter: 0,
         }
     }
@@ -206,7 +214,7 @@ impl MockCaptureBackend {
     pub fn with_displays(displays: Vec<DisplayInfo>) -> Self {
         Self {
             displays: std::sync::Arc::new(std::sync::Mutex::new(displays)),
-            fps: 30,
+            fps: qfcore_protocol::product::DEFAULT_DESKTOP_FPS,
             frame_counter: 0,
         }
     }

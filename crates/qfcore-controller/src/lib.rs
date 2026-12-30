@@ -603,15 +603,19 @@ impl Controller {
     /// connection will not use (A-16 leak paths outside
     /// finish_open: OPEN_OK for the wrong device, RECOVER_OK
     /// for the wrong session).
-    async fn abort_server_session(&self) {
+    async fn abort_server_session(&self, mut r: Reader<'_>) {
         self.session.disable_transparent();
-        let mut w = Writer::new(msg::SESSION_CLOSE);
-        w.str("controller aborting unusable session");
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            send_msg(&self.control_send, w.finish()),
-        )
-        .await;
+        let reason = "controller aborting unusable session";
+        let bytes = if let (Ok(id), Ok(generation)) = (r.fixed::<16>(), r.u64()) {
+            wire::session_close_message(reason, id, generation)
+        } else {
+            // A truncated OPEN_OK might not even have supplied an id.
+            let mut legacy = Writer::new(msg::SESSION_CLOSE);
+            legacy.str(reason);
+            legacy.finish()
+        };
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), send_msg(&self.control_send, bytes)).await;
     }
 
     /// Opt in/out of transparent-relay sealing for sessions opened
@@ -673,7 +677,7 @@ impl Controller {
         }
         let opened = r.str()?;
         if opened != device_id {
-            self.abort_server_session().await;
+            self.abort_server_session(r).await;
             return Err(ControllerError::decode("server opened a different device"));
         }
         self.finish_open(device_id, r).await
@@ -872,17 +876,10 @@ impl Controller {
     /// transparent ciphers sealed for the failed session so they
     /// cannot contaminate a later one on this connection.
     async fn finish_open(&mut self, device_id: &str, r: Reader<'_>) -> Result<Session> {
-        match self.finish_open_inner(device_id, r).await {
+        match self.finish_open_inner(device_id, r.clone()).await {
             Ok(session) => Ok(session),
             Err(err) => {
-                self.session.disable_transparent();
-                let mut w = Writer::new(msg::SESSION_CLOSE);
-                w.str("finish_open failed");
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    send_msg(&self.control_send, w.finish()),
-                )
-                .await;
+                self.abort_server_session(r).await;
                 Err(err)
             }
         }
@@ -1545,18 +1542,25 @@ impl Session {
         // for the server's terminal SESSION_CLOSED acknowledgement
         // instead: the server always answers a close with the notice,
         // and the supervisor replies to both controller and agent.
-        let mut w = Writer::new(msg::SESSION_CLOSE);
-        w.str("controller closing");
+        let binding = (self.session_id, self.generation);
+        let request = wire::session_close_message("controller closing", binding.0, binding.1);
         let close_result = tokio::time::timeout(Duration::from_secs(5), async {
-            send_msg(&self.control_send, w.finish()).await?;
+            send_msg(&self.control_send, request).await?;
             let mut recv = self.control_recv.lock().await;
             loop {
-                match recv_msg(&mut recv).await {
-                    Err(ControllerError::Remote { code, .. }) if code == "SESSION_CLOSED" => {
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                    Ok(_) => {}
+                let Some(message) = recv.recv().await? else {
+                    return Err(ControllerError::remote(
+                        "TRANSPORT_LOST",
+                        "channel closed by peer",
+                    ));
+                };
+                if message.tag != u16::from(msg::SESSION_CLOSED) {
+                    continue;
+                }
+                let (_, mut reader) = Reader::new(&message.payload)?;
+                let notice = wire::read_session_closed(&mut reader)?;
+                if !notice.bound_elsewhere(Some(binding)) {
+                    return Ok(());
                 }
             }
         })

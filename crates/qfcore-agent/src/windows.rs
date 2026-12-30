@@ -429,7 +429,7 @@ impl WindowsCaptureBackend {
                 duplications: Vec::new(),
                 infos: Vec::new(),
                 ids: HotplugIds::new(),
-                fps: 30,
+                fps: qfcore_protocol::product::DEFAULT_DESKTOP_FPS,
                 display_gate: DisplayEventGate::new(epoch, !watch_ok),
                 watch_hwnd,
                 watch_thread,
