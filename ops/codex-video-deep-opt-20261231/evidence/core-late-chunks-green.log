@@ -1,0 +1,58 @@
+   Compiling qfcore-controller v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-controller)
+    Finished `test` profile [unoptimized] target(s) in 5.49s
+     Running unittests src/lib.rs (target/debug/build/qfcore-controller/b90da88acd7b2a54/out/qfcore_controller-b90da88acd7b2a54)
+
+running 38 tests
+test audio::player_tests::s16le_converts_to_unit_float_without_a_device ... ok
+test audio::player_tests::wasapi_render_sink_does_not_pretend_to_open_off_windows ... ok
+test audio::player_tests::wav_sink_rejects_format_mismatch ... ok
+test audio::tests::jitter_capacity_is_clamped_and_counters_saturate_c2_3 ... ok
+test audio::player_tests::player_volume_mute_and_wav_round_trip ... ok
+test audio::tests::overflow_drops_oldest_and_gap_is_counted ... ok
+test audio::tests::playback_writes_received_pcm_and_counts_underrun ... ok
+test audio::tests::reorders_and_drops_duplicates_and_late ... ok
+test controller_receive_tests::cancelled_control_receive_keeps_receiver_available ... ok
+test audio::tests::memory_sink_refuses_past_cap_c2_3 ... ok
+test controller_receive_tests::finish_open_failure_closes_server_session ... ok
+test controller_receive_tests::receiver_set_precheck_refuses_partial_take ... ok
+test frame_codec::tests::chunk_header_over_budget_rejected_before_alloc ... ok
+test frame_codec::tests::corrupt_payload_rejected ... ok
+test controller_receive_tests::recv_control_times_out_overall_despite_closed_notices ... ok
+test frame_codec::tests::gap_then_keyframe_recovers ... ok
+test frame_codec::tests::h264_payload_that_is_not_annex_b_is_not_a_picture ... ok
+test frame_codec::tests::h264_roundtrip_or_explicit_decoder_absence ... ok
+test frame_codec::tests::interleaved_displays_decode_independently ... ok
+test frame_codec::tests::keyframe_and_delta_round_trip ... ok
+test frame_codec::tests::large_frame_chunk_round_trip ... ok
+test frame_codec::tests::lost_chunk_abandons_frame_and_keyframe_recovers ... ok
+test frame_codec::tests::reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks ... ok
+test frame_codec::tests::reassembler_partials_globally_capped_c04 ... ok
+test frame_codec::tests::resolution_change_rebuilds_baseline ... ok
+test h264_decode::tests::compatibility_decoder_selects_one_picture_and_refuses_a_missing_index ... ok
+test h264_decode::tests::exactly_one_idr_or_one_dependent_picture_per_message ... ok
+test hotplug_selection_tests::removed_display_is_invalidated_and_not_reselected ... ok
+test input_channel_receipt_tests::reused_sequence_never_matches_a_previous_attempt_receipt ... ok
+test input_channel_receipt_tests::unconfirmed_effect_receipt_fences_generation_without_rewind ... ok
+test product::tests::api_surface_snapshot_matches_doc ... ok
+test product::tests::session_closed_published_exactly_once_per_generation ... ok
+test upload_window_tests::displays_changed_flood_is_bounded_c07 ... ok
+test upload_window_tests::resume_queues_only_missing_chunks ... ok
+test upload_window_tests::retryable_derived_from_registry_not_peer_flag ... ok
+test upload_window_tests::server_matchmaking_codes_pass_through_not_collapsed ... ok
+test upload_window_tests::window_bounds_in_flight_and_slides_on_batched_acks ... ok
+test frame_codec::tests::decoder_baselines_globally_capped_c04 ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.50s
+
+     Running unittests src/main.rs (target/debug/build/qfcore-controller/30710e9bb176e4ad/out/qfcore_controller-30710e9bb176e4ad)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_controller
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

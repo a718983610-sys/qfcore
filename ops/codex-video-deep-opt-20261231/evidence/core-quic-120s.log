@@ -1,0 +1,14 @@
+    Finished `test` profile [unoptimized] target(s) in 1.14s
+     Running tests/wallclock_quic.rs (target/debug/build/qfcore-e2e/16bb4534539b62c3/out/wallclock_quic-16bb4534539b62c3)
+
+running 1 test
+wallclock-quic t=0s cycle=0 fd=Some(15) rss_kib=Some(19712) metrics=MetricsSnapshot { connections_total: 4, sessions_opened: 2, sessions_closed: 1, queue_dropped: 0, rejections_by_code: {} }
+wallclock-quic t=39s cycle=20 fd=Some(15) rss_kib=Some(31756) metrics=MetricsSnapshot { connections_total: 45, sessions_opened: 22, sessions_closed: 21, queue_dropped: 0, rejections_by_code: {} }
+test wallclock_quic_held_session_and_churn_return_to_baseline has been running for over 60 seconds
+wallclock-quic t=70s cycle=40 fd=Some(15) rss_kib=Some(33340) metrics=MetricsSnapshot { connections_total: 84, sessions_opened: 42, sessions_closed: 41, queue_dropped: 0, rejections_by_code: {} }
+wallclock-quic t=102s cycle=60 fd=Some(15) rss_kib=Some(31568) metrics=MetricsSnapshot { connections_total: 124, sessions_opened: 62, sessions_closed: 61, queue_dropped: 0, rejections_by_code: {} }
+wallclock-quic done elapsed=120s cycles=72 base_fd=Some(15) max_fd=Some(15) base_rss_kib=Some(19712) max_rss_kib=Some(35960) metrics=MetricsSnapshot { connections_total: 147, sessions_opened: 73, sessions_closed: 73, queue_dropped: 0, rejections_by_code: {} }
+test wallclock_quic_held_session_and_churn_return_to_baseline ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 120.94s
+

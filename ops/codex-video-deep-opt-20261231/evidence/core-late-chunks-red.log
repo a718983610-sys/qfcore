@@ -1,0 +1,24 @@
+   Compiling qfcore-controller v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-controller)
+    Finished `test` profile [unoptimized] target(s) in 20.94s
+     Running unittests src/lib.rs (target/debug/build/qfcore-controller/b90da88acd7b2a54/out/qfcore_controller-b90da88acd7b2a54)
+
+running 1 test
+test frame_codec::tests::reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks ... FAILED
+
+failures:
+
+---- frame_codec::tests::reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks stdout ----
+
+thread 'frame_codec::tests::reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks' (30966) panicked at crates/qfcore-controller/src/frame_codec.rs:799:13:
+assertion `left == right` failed: late chunks must not resurrect an old partial allocation
+  left: 524288
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    frame_codec::tests::reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p qfcore-controller --lib`

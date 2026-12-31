@@ -1,0 +1,1515 @@
+   Compiling qfcore-protocol v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-protocol)
+   Compiling qfcore-session v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-session)
+   Compiling qfcore-agent v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-agent)
+   Compiling qfcore-server v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-server)
+   Compiling qfcore-controller v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-controller)
+   Compiling qfcore-e2e v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-e2e)
+   Compiling qfcore-transport v0.1.0-alpha (/workspace/qfcore-video/crates/qfcore-transport)
+   Compiling qfcore-sim v0.1.0-alpha (/workspace/qfcore-video/apps/qfcore-sim)
+    Finished `test` profile [unoptimized] target(s) in 3m 39s
+     Running unittests src/lib.rs (target/debug/build/qfcore-agent/09577d32a3787bbb/out/qfcore_agent-09577d32a3787bbb)
+
+running 60 tests
+test agent::desktop_wire_tests::desktop_wire_preserves_h264_codec_byte ... ok
+test agent::offer_binding_tests::verified_credential_must_match_offer_identity_and_ceiling ... ok
+test audio::pcm::tests::channel_mix_down_and_up ... ok
+test audio::pcm::tests::device_silence_is_not_the_mock_sine ... ok
+test audio::pcm::tests::discontinuity_drops_a_partial_frame ... ok
+test audio::pcm::tests::float_extremes_map_to_i16_limits_and_non_finite_is_zero ... ok
+test audio::pcm::tests::integer_decimation_keeps_every_third_sample ... ok
+test agent::handshake_cancel_tests::cancelled_handshake_channel_never_writes_or_reads ... ok
+test audio::pcm::tests::left_aligned_24_in_32_round_trips_half_scale ... ok
+test audio::pcm::tests::linear_resample_blends_adjacent_samples ... ok
+test audio::pcm::tests::s16_identity_is_byte_exact_and_frames_at_20ms ... ok
+test audio::pcm::tests::short_packet_and_bad_mix_formats_fail ... ok
+test audio::tests::mock_fail_is_audio_unavailable ... ok
+test audio::tests::mock_frames_are_20ms_and_deterministic ... ok
+test capture::hotplug_id_tests::display_event_gate_refreshes_once_then_only_on_epoch ... ok
+test capture::hotplug_id_tests::empty_key_matches_only_unique_geometry ... ok
+test capture::hotplug_id_tests::exhaustion_does_not_drop_the_live_set ... ok
+test capture::hotplug_id_tests::order_change_keeps_ids_and_unplug_does_not_alias ... ok
+test capture::hotplug_id_tests::resolution_change_keeps_id_replug_mints_new ... ok
+test capture::hotplug_id_tests::utf16_name_stops_at_nul ... ok
+test clipboard::tests::mock_round_trip_and_shared_clone ... ok
+test error::spider_b3_wire_detail_tests::wire_detail_strips_internal_reason_prefix ... ok
+test files::spider_c_tests::inflight_declared_bytes_budget_c10 ... ok
+test audio::pcm::tests::one_second_of_44100_to_48000_has_the_linear_length ... ok
+test h264_ffmpeg::tests::bitrate_deadband_and_min_restart_interval_c1_5 ... ok
+test h264_ffmpeg::tests::disallowed_encoder_never_starts ... ok
+test h264_ffmpeg::tests::hardware_argv_converts_to_nv12_and_never_names_libx264 ... ok
+test h264_ffmpeg::tests::nal_parser_sees_idr_and_non_idr ... ok
+test h264_ffmpeg::tests::rate_changes_reconfigure_the_encoder_once_and_keep_gop_bounded ... ok
+test h264_ffmpeg::tests::stdout_buffer_hard_cap_c1_2 ... ok
+test key_store::tests::corrupt_key_fails_closed ... ok
+test key_store::tests::creates_reuses_and_permits_0600 ... ok
+test key_store::tests::rotation_commits_only_after_the_ring_accepts ... ok
+test media_pipeline::tests::bitrate_adaptation_aimd_and_clamps ... ok
+test media_pipeline::tests::bitrate_hold_down_prevents_oscillation ... ok
+test media_pipeline::tests::bitrate_scripted_curve_is_pinned ... ok
+test media_pipeline::tests::bitrate_sink_refuses_lossless_and_records_mock ... ok
+test files::spider_c_tests::list_dir_over_entry_budget_refuses_explicitly_c11 ... ok
+test media_pipeline::tests::drop_policy_byte_budget_triggers ... ok
+test media_pipeline::tests::drop_policy_never_drops_keyframes_and_recovers_via_keyframe ... ok
+test media_pipeline::tests::h264_adapter_keyframe_lifecycle_and_recovery ... ok
+test media_pipeline::tests::hardware_probe_failure_names_real_encoders ... ok
+test media_pipeline::tests::libx264_candidate_is_not_recorded_as_hardware ... ok
+test media_pipeline::tests::odd_h264_dimensions_fail_before_a_picture ... ok
+test media_pipeline::tests::pipeline_stats_track_errors_with_codes ... ok
+test media_pipeline::tests::selection_prefers_first_usable_and_records_attempts ... ok
+test media_pipeline::tests::selection_with_no_usable_candidate_fails_explicitly ... ok
+test platform::tests::mock_only_refused_without_explicit_mock ... ok
+test platform::tests::probe_matches_current_platform ... ok
+test platform::tests::report_covers_every_feature_exactly_once ... ok
+test platform::tests::windows_native_but_unverified_and_other_unsupported ... ok
+test service::tests::invalid_specs_are_rejected ... ok
+test service::tests::local_release_install_upgrade_rollback_uninstall ... ok
+test service::tests::service_mode_is_same_core_plus_marker ... ok
+test service::tests::systemd_arg_escaping_neutralizes_specifiers_and_quotes ... ok
+test service::tests::systemd_unit_is_hardened_least_privilege_and_restarts_on_failure ... ok
+test service::tests::uninstall_manifest_covers_every_artifact_both_platforms ... ok
+test service::tests::windows_crash_restart_policy_escalates_and_resets_daily ... ok
+test service::tests::windows_create_command_is_visible_and_least_privilege ... ok
+test media_pipeline::tests::default_chain_records_real_probe_and_never_fakes_hardware ... ok
+
+test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
+
+     Running unittests src/main.rs (target/debug/build/qfcore-agent/9a331c0a7321d3d1/out/qfcore_agent-9a331c0a7321d3d1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/acceptance_k.rs (target/debug/build/qfcore-agent/f168ebedb55dc2e5/out/acceptance_k-f168ebedb55dc2e5)
+
+running 3 tests
+test authorization_deny_paths_cover_every_operation ... ok
+test key_matrix_press_release_matches_extended_flag ... ok
+test large_file_round_trip_and_resume_keeps_bytes ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+     Running tests/agent.rs (target/debug/build/qfcore-agent/2ba54de33b46b4f7/out/agent-2ba54de33b46b4f7)
+
+running 19 tests
+test agent_wire_codes_are_catalogued_protocol_codes ... ok
+test cleanup_partial_failure_retains_responsibilities_and_retries_only_failed ... ok
+test disconnect_drops_unconfirmed_and_recovery_never_replays ... ok
+test download_source_swapped_after_begin_denied ... ok
+test file_round_trip_list_download_upload_resume ... ok
+test file_service_requires_context_and_separates_read_write ... ok
+test finished_and_cancelled_transfer_ids_are_tombstoned ... ok
+test frame_rate_limiter_never_bursts ... ok
+test gate_counts_dropped_unconfirmed ... ok
+test inject_failure_does_not_consume_input_seq ... ok
+test input_lands_in_order_and_rejections_do_not_inject ... ok
+test listing_does_not_disclose_escaping_symlink_metadata ... ok
+test pacing_keeps_the_target_on_five_ms_ticks_without_bursting_after_a_pause ... ok
+test path_traversal_and_symlink_escape_rejected ... ok
+test privacy_lock_transitions_and_fail_closed ... ok
+test sixty_fps_is_the_default_but_explicit_rates_still_win ... ok
+test unknown_injection_effect_cannot_enter_backend_again ... ok
+test upload_resume_binding_mismatch_and_terminal_states_rejected ... ok
+test desktop_loop_frame_flow_is_pixel_exact_and_rate_limited ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/authz.rs (target/debug/build/qfcore-agent/453b9d408e699afc/out/authz-453b9d408e699afc)
+
+running 4 tests
+test lease_expiry_and_revocation_deny_next_operation ... ok
+test missing_capability_denies_only_that_operation ... ok
+test pending_handshake_denies_every_operation ... ok
+test stale_generation_denied_and_recovery_gated ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/authz_matrix.rs (target/debug/build/qfcore-agent/2fca0a94047a7ed8/out/authz_matrix-2fca0a94047a7ed8)
+
+running 3 tests
+test deny_reasons_map_to_distinct_protocol_codes ... ok
+test revocation_and_lease_lifecycle_paths ... ok
+test permission_matrix_exhaustive ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/closeout.rs (target/debug/build/qfcore-agent/bcb623f66c66dbd6/out/closeout-bcb623f66c66dbd6)
+
+running 5 tests
+test key_matrix_press_and_release_leaves_nothing_held ... ok
+test revoke_and_lease_expiry_deny_every_protected_op ... ok
+test select_display_refuses_unknown_and_capture_round_trips ... ok
+test sysfs_panel_off_on_round_trip_and_host_probe_is_read_only ... ok
+test large_file_download_resume_and_upload_round_trip ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s
+
+     Running tests/display.rs (target/debug/build/qfcore-agent/e5a13e0022e46062/out/display-e5a13e0022e46062)
+
+running 6 tests
+test mixed_scale_coordinate_round_trip_per_display ... ok
+test negative_origin_input_lands_and_outside_is_refused ... ok
+test hotplug_rebuilds_baseline_and_falls_back_to_primary ... ok
+test selection_is_session_scoped_and_reset_on_close_and_reaccept ... ok
+test simulated_replug_retires_the_old_id_and_does_not_select_the_new_one ... ok
+test per_display_streams_have_independent_seq_and_baseline ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests/pending_authz.rs (target/debug/build/qfcore-agent/161ee6331ed6dd66/out/pending_authz-161ee6331ed6dd66)
+
+running 5 tests
+test file_requests_beating_authorization_queue_then_succeed ... ok
+test offer_with_empty_or_duplicate_granted_is_refused ... ok
+test queued_requests_fail_closed_when_handshake_fails ... ok
+test unknown_control_frame_is_terminal_protocol_violation ... ok
+test displays_changed_not_leaked_before_authorization ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+
+     Running tests/spider_a2a.rs (target/debug/build/qfcore-agent/2565ff708614e3bd/out/spider_a2a-2565ff708614e3bd)
+
+running 6 tests
+test cleanup_ledger_non_revocation_paths_and_retry ... ok
+test privacy_engage_failure_does_not_brick_agent ... ok
+test recovery_applies_new_lock_required ... ok
+test recovery_failure_is_atomic_and_retryable ... ok
+test single_lease_deadline_no_resurrection ... ok
+test privacy_drift_repaired_and_fault_denies_operations ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/spider_a2c.rs (target/debug/build/qfcore-agent/d4354f7364504f7a/out/spider_a2c-d4354f7364504f7a)
+
+running 6 tests
+test a19_generation_none_never_bypasses_generation_check ... ok
+test a18_core_api_guards_mark_renew_select ... ok
+test a21_clipboard_core_gate_and_audio_restart ... ok
+test a23_rejected_seq_rewind_and_gate_max ... ok
+test a22_cancel_before_begin_burns_transfer_id ... ok
+test a24_duration_and_generation_extremes ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-controller/b90da88acd7b2a54/out/qfcore_controller-b90da88acd7b2a54)
+
+running 38 tests
+test audio::player_tests::s16le_converts_to_unit_float_without_a_device ... ok
+test audio::player_tests::wasapi_render_sink_does_not_pretend_to_open_off_windows ... ok
+test audio::player_tests::wav_sink_rejects_format_mismatch ... ok
+test audio::tests::jitter_capacity_is_clamped_and_counters_saturate_c2_3 ... ok
+test audio::player_tests::player_volume_mute_and_wav_round_trip ... ok
+test audio::tests::overflow_drops_oldest_and_gap_is_counted ... ok
+test audio::tests::playback_writes_received_pcm_and_counts_underrun ... ok
+test audio::tests::reorders_and_drops_duplicates_and_late ... ok
+test controller_receive_tests::cancelled_control_receive_keeps_receiver_available ... ok
+test controller_receive_tests::finish_open_failure_closes_server_session ... ok
+test controller_receive_tests::receiver_set_precheck_refuses_partial_take ... ok
+test audio::tests::memory_sink_refuses_past_cap_c2_3 ... ok
+test frame_codec::tests::chunk_header_over_budget_rejected_before_alloc ... ok
+test frame_codec::tests::corrupt_payload_rejected ... ok
+test controller_receive_tests::recv_control_times_out_overall_despite_closed_notices ... ok
+test frame_codec::tests::gap_then_keyframe_recovers ... ok
+test frame_codec::tests::h264_payload_that_is_not_annex_b_is_not_a_picture ... ok
+test frame_codec::tests::h264_roundtrip_or_explicit_decoder_absence ... ok
+test frame_codec::tests::interleaved_displays_decode_independently ... ok
+test frame_codec::tests::keyframe_and_delta_round_trip ... ok
+test frame_codec::tests::large_frame_chunk_round_trip ... ok
+test frame_codec::tests::lost_chunk_abandons_frame_and_keyframe_recovers ... ok
+test frame_codec::tests::reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks ... ok
+test frame_codec::tests::reassembler_partials_globally_capped_c04 ... ok
+test frame_codec::tests::resolution_change_rebuilds_baseline ... ok
+test h264_decode::tests::compatibility_decoder_selects_one_picture_and_refuses_a_missing_index ... ok
+test h264_decode::tests::exactly_one_idr_or_one_dependent_picture_per_message ... ok
+test hotplug_selection_tests::removed_display_is_invalidated_and_not_reselected ... ok
+test input_channel_receipt_tests::reused_sequence_never_matches_a_previous_attempt_receipt ... ok
+test input_channel_receipt_tests::unconfirmed_effect_receipt_fences_generation_without_rewind ... ok
+test product::tests::api_surface_snapshot_matches_doc ... ok
+test product::tests::session_closed_published_exactly_once_per_generation ... ok
+test upload_window_tests::displays_changed_flood_is_bounded_c07 ... ok
+test upload_window_tests::resume_queues_only_missing_chunks ... ok
+test upload_window_tests::retryable_derived_from_registry_not_peer_flag ... ok
+test upload_window_tests::server_matchmaking_codes_pass_through_not_collapsed ... ok
+test upload_window_tests::window_bounds_in_flight_and_slides_on_batched_acks ... ok
+test frame_codec::tests::decoder_baselines_globally_capped_c04 ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.25s
+
+     Running unittests src/main.rs (target/debug/build/qfcore-controller/30710e9bb176e4ad/out/qfcore_controller-30710e9bb176e4ad)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-e2e/04c99e2d9e2c1d99/out/qfcore_e2e-04c99e2d9e2c1d99)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/account_token_auth.rs (target/debug/build/qfcore-e2e/941be6fb58dd5cb0/out/account_token_auth-941be6fb58dd5cb0)
+
+running 8 tests
+test dev_self_assert_needs_opt_in_debug_and_no_pin ... ok
+test bad_signature_is_rejected ... ok
+test missing_token_is_rejected_when_key_pinned ... ok
+test missing_token_is_rejected_without_dev_opt_in ... ok
+test mismatched_self_reported_account_is_rejected ... ok
+test presented_token_is_not_downgraded_to_self_report ... ok
+test shape_only_token_is_rejected ... ok
+test signed_token_authenticates_as_the_token_account ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+     Running tests/auth_fix.rs (target/debug/build/qfcore-e2e/39f498e0322e79bc/out/auth_fix-39f498e0322e79bc)
+
+running 3 tests
+test agent_self_stops_at_lease_deadline_without_notification ... ok
+test registry_and_revocation_survive_restart ... ok
+test lease_renewal_keeps_session_alive ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.19s
+
+     Running tests/end_to_end.rs (target/debug/build/qfcore-e2e/b1addeeecb30ce57/out/end_to_end-b1addeeecb30ce57)
+
+running 10 tests
+test end_to_end_in_process ... ok
+test end_to_end_quic_loopback ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test end_to_end_quic_transparent_relay ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test end_to_end_transparent_relay_in_process ... ok
+test quick_reopen_same_agent ... ok
+test rollback_config_restart_in_flight_fails_closed ... ok
+test sealing_agent_rejects_terminating_controller_plaintext ... ok
+test terminating_controller_plaintext_is_relay_mode_mismatch ... ok
+test transparent_mismatch_fails_closed ... ok
+test big_file_streaming_round_trip_and_resume ... ok
+
+test result: ok. 8 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 19.84s
+
+     Running tests/fault_injection.rs (target/debug/build/qfcore-e2e/af48f20b1873347e/out/fault_injection-af48f20b1873347e)
+
+running 5 tests
+test concurrent_abnormal_close_drains ... ok
+test file_upload_interrupted_then_resumed_clean ... ok
+test quic_transport_loss_recovery ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test lease_renewal_never_arrives_expiry_stops_everything ... ok
+test revocation_tears_down_and_survives_restart ... ok
+
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.02s
+
+     Running tests/h264_production.rs (target/debug/build/qfcore-e2e/4e10dcddd0cb3c97/out/h264_production-4e10dcddd0cb3c97)
+
+running 1 test
+test production_chain_roundtrips_or_stays_on_diff_rle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.58s
+
+     Running tests/input_receipt.rs (target/debug/build/qfcore-e2e/00f09aab9b1e9e00/out/input_receipt-00f09aab9b1e9e00)
+
+running 1 test
+test input_receipts_executed_rejected_timeout_and_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+     Running tests/longrun.rs (target/debug/build/qfcore-e2e/bb580570bafc968b/out/longrun-bb580570bafc968b)
+
+running 3 tests
+test over_budget_clipboard_refused_session_survives ... ok
+test concurrent_devices_mixed_load_return_to_baseline ... ok
+test qos_input_receipt_not_starved_by_file_flood ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.30s
+
+     Running tests/opt_bench.rs (target/debug/build/qfcore-e2e/57a2dd9247f50266/out/opt_bench-57a2dd9247f50266)
+
+running 3 tests
+test codec_ab_ratio ... ignored, benchmark; run with --ignored --nocapture
+test codec_bench_1080p ... ignored, benchmark; run with --ignored --nocapture
+test session_pipe_throughput ... ignored, benchmark; run with --ignored --nocapture
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/perf_bench.rs (target/debug/build/qfcore-e2e/8506fa882aad49ca/out/perf_bench-8506fa882aad49ca)
+
+running 3 tests
+test frame_pipeline_latency ... ok
+test concurrent_session_stress ... ok
+test memory_budget_measured ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.90s
+
+     Running tests/reconnect_auto.rs (target/debug/build/qfcore-e2e/a72ee5cbceff2d9d/out/reconnect_auto-a72ee5cbceff2d9d)
+
+running 2 tests
+test controller_auto_reconnects_and_download_resumes ... ignored, requires UDP loopback (NOT_RUN by default); CI runs ignored tests with QFCORE_REQUIRE_UDP=1
+test reconnect_policy_is_bounded_and_uses_frozen_backoff ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/recovery.rs (target/debug/build/qfcore-e2e/8d8140c3202ab0f1/out/recovery-8d8140c3202ab0f1)
+
+running 3 tests
+test consumed_recovery_token_resend_is_idempotent ... ok
+test download_state_resumes_after_recovery_generation_advance ... ok
+test transport_loss_recovery_generation_exactly_one ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+     Running tests/soak.rs (target/debug/build/qfcore-e2e/1689df917a347002/out/soak-1689df917a347002)
+
+running 4 tests
+test soak_abandoned_connections_return_to_baseline_c14_c15 ... ok
+test soak_rate_limit_buckets_prune_and_cap ... ok
+test soak_single_use_registry_prunes_after_retention ... ok
+test soak_repeated_sessions_return_to_baseline ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.56s
+
+     Running tests/soak2.rs (target/debug/build/qfcore-e2e/12610dbf6cb559d1/out/soak2-12610dbf6cb559d1)
+
+running 10 tests
+test soak2_abandon_flood_mixed_returns_to_baseline ... ok
+test soak2_concurrent_vanish_recover_return_to_baseline ... ok
+test transparent_concurrent_abnormal_close_drains ... ok
+test transparent_file_upload_interrupted_then_resumed_clean ... ok
+test soak2_mixed_open_abandon_recover_cycles_return_to_baseline ... ok
+test transparent_revocation_tears_down ... ok
+test transparent_soak2_abandon_flood_mixed_returns_to_baseline ... ok
+test transparent_soak2_concurrent_vanish_recover_return_to_baseline ... ok
+test transparent_lease_expiry_stops_everything ... ok
+test transparent_soak2_mixed_open_abandon_recover_cycles_return_to_baseline ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.40s
+
+     Running tests/wallclock.rs (target/debug/build/qfcore-e2e/4474f938205360ab/out/wallclock-4474f938205360ab)
+
+running 1 test
+test wallclock_held_session_and_churn_return_to_baseline ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.28s
+
+     Running tests/wallclock_quic.rs (target/debug/build/qfcore-e2e/16bb4534539b62c3/out/wallclock_quic-16bb4534539b62c3)
+
+running 1 test
+test wallclock_quic_held_session_and_churn_return_to_baseline ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wallclock_transparent.rs (target/debug/build/qfcore-e2e/ac43728f56664797/out/wallclock_transparent-ac43728f56664797)
+
+running 1 test
+test wallclock_transparent_held_session_and_churn_return_to_baseline ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.43s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-ffmpeg/8f147cf141f294ae/out/qfcore_ffmpeg-8f147cf141f294ae)
+
+running 5 tests
+test tests::bgra_must_match_both_geometry_and_byte_count ... ok
+test tests::fatal_diagnostic_wakes_the_waiter_before_the_deadline ... ok
+test tests::reject_oversized_out_of_order_and_truncated_live_output ... ok
+test tests::split_length_records_keep_annex_b_packets_separate ... ok
+test tests::timeout_interrupts_a_full_stdin_pipe_and_reaps_the_child ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-protocol/707df9729e6ff428/out/qfcore_protocol-707df9729e6ff428)
+
+running 264 tests
+test authorization::tests::automation_execute_is_never_granted ... ok
+test authorization::tests::snapshot_rejects_automation_execute_at_construction ... ok
+test authorization::tests::snapshot_rejects_empty_and_duplicate_capabilities ... ok
+test budget::tests::budget_values_are_sane_and_consistent ... ok
+test authorization::tests::synthetic_snapshot_grants_listed_capabilities_only ... ok
+test budget::tests::counters_record_each_behaviour ... ok
+test build_identity::tests::epoch_formats_iso8601_utc ... ok
+test build_identity::tests::identity_fields_are_complete_and_path_free ... ok
+test build_identity::tests::version_args_recognized ... ok
+test build_identity::tests::version_line_has_unified_format ... ok
+test credential::tests::connect_credential_120_second_boundary ... ok
+test credential::tests::consumed_credential_cannot_be_reused_after_restart ... ok
+test credential::tests::credential_expires_at_exactly_its_deadline ... ok
+test credential::tests::failed_presentation_still_burns_the_credential ... ok
+test credential::tests::registration_challenge_sixty_second_boundary ... ok
+test credential::tests::fresh_credential_consumes_once ... ok
+test desktop_loop::tests::first_frame_timeout_boundary_is_inclusive ... ok
+test desktop_loop::tests::input_allowed_needs_state_lease_and_capability ... ok
+test desktop_loop::tests::failure_kinds_are_counted_separately ... ok
+test desktop_loop::tests::lease_validity_boundary_is_inclusive ... ok
+test desktop_loop::tests::pipeline_failures_produce_no_frame ... ok
+test desktop_loop::tests::one_failure_resets_the_consecutive_count ... ok
+test desktop_loop::tests::ten_consecutive_successes_complete_the_loop ... ok
+test desktop_loop::tests::retry_backoff_is_1s_2s_4s_then_exhausted ... ok
+test dev_mode::tests::normal_operation_rejects_test_issuer_seed ... ok
+test dev_mode::tests::test_keys_require_flag_debug_build_and_env ... ok
+test diag::redaction_takeover_tests::redacts_colon_json_bearer_query_and_bare_blobs ... ok
+test diag::spider_b3_redaction_tests::bare_jwt_and_userinfo ... ok
+test diag::spider_b3_redaction_tests::marker_table_covers_otp_session_recovery ... ok
+test diag::spider_b3_redaction_tests::basic_and_digest_authorization ... ok
+test diag::spider_b3_redaction_tests::paths_are_redacted ... ok
+test diag::spider_b3_redaction_tests::space_separated_secret_values ... ok
+test diag::spider_b3_redaction_tests::url_secret_param_in_any_position ... ok
+test diag::tests::bearer_and_pem_are_stripped_from_bundles ... ok
+test diag::tests::bundle_drops_secret_fields_and_keeps_health ... ok
+test diag::tests::metrics_count_and_snapshot ... ok
+test diag::tests::log_event_renders_spec_fields_and_redacts ... ok
+test display_compat::tests::s05_display_set_rejects_empty_duplicate_missing_primary ... ok
+test display_compat::tests::s05_display_set_rejects_zero_size_and_overlap ... ok
+test display_compat::tests::s05_edge_touching_allowed_and_half_open_edge_belongs_right ... ok
+test display_compat::tests::s05_error_strings_are_stable ... ok
+test display_compat::tests::s05_logical_size_bounds ... ok
+test display_compat::tests::s05_logical_to_logical_requires_physical_transit ... ok
+test display_compat::tests::s05_negative_origin_display_and_gap ... ok
+test display_compat::tests::s05_replacing_bumps_generation_and_validates ... ok
+test display_compat::tests::s05_rounding_is_half_up ... ok
+test display_compat::tests::s05_scale_dpi_values ... ok
+test display_compat::tests::s05_scale_reduces_and_rejects_zero ... ok
+test display_compat::tests::s05_to_logical_100_125_150_200_percent ... ok
+test display_compat::tests::s05_to_physical_rejects_outside_logical_range ... ok
+test display_compat::tests::s05_unknown_display_and_outside_display_rejected ... ok
+test file_transfer::tests::authorized_receiver_enforces_write_allowlist ... ok
+test file_transfer::tests::authorized_receiver_planted_temp_symlink_denied_outside_untouched ... ok
+test file_transfer::tests::authorized_receiver_swapped_temp_object_denied_at_finish ... ok
+test file_transfer::tests::chunk_size_is_fixed_32kib ... ok
+test file_transfer::tests::confirmed_bitmap_round_trip_and_missing ... ok
+test display_compat::tests::s05_display_compat_round_trip_bound_one_px ... ok
+test file_transfer::tests::empty_file_has_zero_chunks_and_empty_sha256 ... ok
+test file_transfer::tests::empty_file_receiver_finishes_with_empty_final_file ... ok
+test file_transfer::tests::exactly_one_chunk_boundary ... ok
+test file_transfer::tests::file_name_validation_rejects_paths ... ok
+test file_transfer::tests::cross_chunk_boundary_and_partial_last_chunk ... ok
+test file_transfer::tests::finish_rehashes_disk_after_external_mutation ... ok
+test file_transfer::tests::manifest_decode_rejects_truncation_and_bad_magic ... ok
+test file_transfer::tests::manifest_decode_rejects_wrong_chunk_size_and_count ... ok
+test file_transfer::tests::manifest_decode_rejects_tampered_chunk_hash ... ok
+test file_transfer::tests::receiver_cancel_removes_temp_file_and_refuses_writes ... ok
+test file_transfer::tests::receiver_drop_without_finish_removes_temp_file ... ok
+test file_transfer::tests::manifest_round_trip_preserves_every_field ... ok
+test file_transfer::tests::receiver_finish_refuses_incomplete_transfer ... ok
+test file_transfer::tests::receiver_writes_and_finishes_atomically ... ok
+test frame::tests::control_payload_over_64kib_is_frame_too_large ... ok
+test frame::tests::declared_mismatch_is_malformed ... ok
+test frame::tests::over_one_mib_is_frame_too_large ... ok
+test frame::tests::zero_length_is_malformed_not_policy_denied ... ok
+test handshake::tests::error_frames_round_trip_and_unknown_codes_are_contained ... ok
+test handshake::tests::handshake_timeouts_match_f06_defaults ... ok
+test handshake::tests::lease_expiry_moment_reports_lease_expired_then_session_expired ... ok
+test handshake::tests::strict_version_negotiation_accepts_only_registered_0_1 ... ok
+test handshake::tests::version_aliasing_values_fail_closed_never_truncate ... ok
+test handshake::tests::wire_messages_round_trip ... ok
+test input::tests::all_input_kinds_share_one_reliable_channel ... ok
+test input::tests::flush_with_nothing_pending_is_a_no_op ... ok
+test input::tests::merge_before_numbering_produces_no_gap ... ok
+test input::tests::numbered_drop_is_refused_and_stays_outstanding ... ok
+test input::tests::reset_for_new_generation_restarts_at_one ... ok
+test input::tests::sequence_exhausted_at_u64_max_does_not_wrap ... ok
+test input::tests::unflushed_move_blocks_non_move_submit ... ok
+test file_transfer::tests::reverify_confirmed_invalidates_tampered_chunk ... ok
+test key_rotation::tests::install_history_restores_replay_and_rejects_over_cap ... ok
+test key_rotation::tests::unknown_device_and_same_key_fail_closed ... ok
+test key_rotation::tests::rotate_once_then_reject_replay_retired_and_tamper ... ok
+test ksp_verify::tests::blob_to_sec1_layout ... ok
+test ksp_verify::tests::export_refusal_codes ... ok
+test ksp_verify::tests::kid_is_sha256_of_sec1 ... ok
+test ksp_verify::tests::proof_payload_layout_matches_adr004 ... ok
+test nonce::tests::nonce128_hex_round_trip ... ok
+test ksp_verify::tests::protected_header_is_deterministic_cbor ... ok
+test nonce::tests::nonce128_random_is_128_bit_and_varies ... ok
+test nonce::tests::os_random_fills_buffer_and_varies ... ok
+test nonce::tests::sequence_tracker_gap_repeat_regression_are_violations ... ok
+test nonce::tests::sequence_tracker_overflow_does_not_wrap ... ok
+test nonce::tests::window_boundary_exactly_300s_still_refused ... ok
+test path_policy::tests::case_insensitive_containment_windows_semantics ... ok
+test nonce::tests::sequence_tracker_frame_starts_at_zero_input_at_one ... ok
+test path_policy::tests::config_round_trip_and_bad_config_denied ... ok
+test path_policy::tests::decision_audit_fields ... ok
+test path_policy::tests::host_path_string_windows_semantics ... ok
+test path_policy::tests::normal_paths_allowed_and_read_write_separated ... ok
+test path_policy::tests::opened_object_replaced_or_unlinked_after_check_denied ... ok
+test path_policy::tests::opened_object_symlink_escape_and_planted_link_denied ... ok
+test path_policy::tests::opened_object_verified_and_read_write_separated ... ok
+test path_policy::tests::short_name_root_link_escape_still_denied ... ok
+test path_policy::tests::short_name_style_root_and_candidate_allowed ... ok
+test path_policy::tests::resolve_relative_rejects_injection ... ok
+test path_policy::tests::symlink_escape_denied_and_inside_link_allowed ... ok
+test product::tests::catalogs_are_stable_and_automation_never_grantable ... ok
+test path_policy::tests::string_layer_attack_classes ... ok
+test product::tests::config_priority_cli_over_env_over_file_over_default ... ok
+test product::tests::config_rejects_unknown_keys_and_bad_values ... ok
+test product::tests::first_run_test_keys_blocked_outside_development ... ok
+test product::tests::lab_account_authority_validates_only_provisioned_sessions ... ok
+test product::tests::state_subscription_is_bounded_and_counted ... ok
+test product::tests::first_run_generates_identity_and_self_checks ... ok
+test product::tests::unprovisioned_authority_refuses_sessions_too ... ok
+test product::tests::transparent_relay_opt_in_layers_and_round_trip ... ok
+test provisioning::tests::cert_pin_hex_matches_check ... ok
+test provisioning::tests::parse_and_pin_check ... ok
+test provisioning::tests::load_refuses_oversized_file_without_parsing ... ok
+test provisioning::tests::rejects_test_issuer_and_garbage ... ok
+test ratelimit::tests::q1_device_challenge_bucket_threshold_alert_and_cooldown ... ok
+test ratelimit::tests::q1_device_ip_bucket_threshold ... ok
+test ratelimit::tests::q1_login_account_bucket_window_is_15_minutes ... ok
+test ratelimit::tests::q1_login_ip_bucket_threshold ... ok
+test ratelimit::tests::q1_registration_and_login_buckets_are_independent ... ok
+test ratelimit::tests::q1_stranger_login_guesses_do_not_invalidate_existing_session ... ok
+test ratelimit::tests::q1_stranger_source_failures_never_freeze_the_account ... ok
+test ratelimit::tests::q1_success_resets_the_identity_bucket_only ... ok
+test ratelimit::tests::q1_unknown_identity_gets_the_same_decision_shape ... ok
+test ratelimit::tests::t_ag_ipc_rl_01_single_caller_limit ... ok
+test ratelimit::tests::t_ag_ipc_rl_02_caller_alert ... ok
+test ratelimit::tests::t_ag_ipc_rl_03_broker_global_limit ... ok
+test recovery::tests::connect_flow_has_no_shortcut ... ok
+test recovery::tests::full_path_after_transient_failure_then_success ... ok
+test recovery::tests::lease_expiry_during_recovery_closes_at_once ... ok
+test recovery::tests::permanent_rejection_closes_at_once_without_burning_attempts ... ok
+test recovery::tests::process_restart_gets_fresh_id_generation_1_no_inheritance ... ok
+test recovery::tests::three_transient_failures_close_with_1s_2s_4s_backoff ... ok
+test provisioning::tests::rejects_loose_account_token_shape ... ok
+test release::tests::config_migration_preserves_identity_and_rejects_future ... ok
+test release::tests::cleanup_preserves_identity_unless_explicit_purge ... ok
+test release::tests::install_upgrade_rollback_preserve_identity_and_config ... ok
+test release::tests::interrupted_install_recovers_each_journal_phase ... ok
+test release::tests::manifest_identity_chain_round_trip_and_tamper_evident ... ok
+test release::tests::source_verification_rejects_test_key_in_production_and_substitution ... ok
+test release::tests::interrupted_rollback_swap_recovers ... ok
+test release_signing::tests::private_key_file_round_trip_and_tamper_refused ... ok
+test release_signing::tests::generate_sign_verify_production_bundle ... ok
+test release_signing::tests::provisioning_invariants_enforced ... ok
+test release_signing::tests::test_key_refused_everywhere ... ok
+test resume::tests::manifest_chunk_boundaries ... ok
+test resume::tests::manifest_encode_decode_round_trip_and_tamper ... ok
+test resume::tests::manifest_rejects_bad_file_names ... ok
+test revocation::tests::lost_notice_lease_expiry_fallback ... ok
+test revocation::tests::online_revocation_closes_immediately ... ok
+test revocation::tests::percentile_nearest_rank_p99 ... ok
+test revocation::tests::renewal_refused_closes_at_once ... ok
+test revocation::tests::revocation_notice_round_trip ... ok
+test revocation::tests::revoked_credential_cannot_handshake ... ok
+test signature::device_proof_tests::device_kid_is_sha256_of_uncompressed_point ... ok
+test signature::device_proof_tests::device_proof_canonical_encoding_is_fixed ... ok
+test signature::device_proof_tests::device_proof_mutations_are_rejected ... ok
+test signature::device_proof_tests::device_proof_registration_generation_rules ... ok
+test signature::device_proof_tests::device_proof_rejects_wrong_algorithm_and_der ... ok
+test signature::device_proof_tests::valid_es256_device_proof_verifies_with_tag_18 ... ok
+test signature::tests::canonical_encoding_is_deterministic ... ok
+test signature::tests::canonical_encoding_matches_golden_bytes ... ok
+test signature::tests::cose_algorithm_constants_match_rfc_9864 ... ok
+test release_signing::tests::provisioning_render_parse_digest_and_rotation ... ok
+test signature::tests::invalid_payloads_are_rejected_at_encoding ... ok
+test signature::tests::tampered_payload_or_structure_fails_verification ... ok
+test signature::tests::valid_test_signature_verifies ... ok
+test signature::tests::wrong_algorithm_and_wrong_key_id_are_rejected ... ok
+test signature::tests::field_mutations_fail_verification ... ok
+test sync::tests::poisoned_mutex_recovers_instead_of_cascading ... ok
+test sync::tests::poisoned_rwlock_recovers ... ok
+test tests::automation_execute_is_denied_even_with_full_authorization ... ok
+test tests::cannot_enable_input_before_first_frame ... ok
+test tests::cannot_skip_authorization ... ok
+test tests::closing_twice_is_idempotent ... ok
+test tests::closed_input_returns_session_expired ... ok
+test tests::connect_timeout_during_recovery_is_a_transient_failure ... ok
+test tests::duplicate_nonce_is_rejected ... ok
+test tests::expected_sequence_reaches_input_ready ... ok
+test tests::file_write_accepted_with_capability_uses_same_check ... ok
+test tests::frame_length_boundaries_are_accepted ... ok
+test tests::file_write_requires_file_write_capability ... ok
+test tests::frame_policy_denied_does_not_close_session ... ok
+test tests::frame_sequence_is_strictly_continuous_per_generation ... ok
+test tests::frame_sequence_overflow_does_not_wrap ... ok
+test tests::frame_too_large_closes_session ... ok
+test tests::g10_lease_expired_on_closed_is_idempotent ... ok
+test tests::g10_lease_expired_closes_from_every_live_state ... ok
+test tests::g10_permanent_rejection_closes_from_transport_lost_and_recovering ... ok
+test tests::g10_reauthentication_failed_only_from_recovering ... ok
+test tests::g10_recovery_aborted_closes_from_loss_states_only ... ok
+test tests::g10_transient_failure_returns_to_transport_lost ... ok
+test tests::g10_transport_lost_detected_only_from_states_with_transport ... ok
+test tests::g12_closed_session_reopen_gets_new_id_and_generation_one ... ok
+test tests::g12_failed_recovery_never_increments_generation ... ok
+test tests::g12_principal_change_requires_fresh_session ... ok
+test tests::g12_process_restart_inherits_no_authorization_or_lease ... ok
+test tests::g12_recovery_keeps_session_id_and_bumps_generation_only_on_success ... ok
+test tests::g12_test_only_counter_session_id_is_not_production_randomness ... ok
+test tests::g13_reauth_source_permanent_rejection_from_recovering_closes_and_never_retries ... ok
+test tests::g13_reauth_source_rejected_from_transport_lost_is_invalid_transition ... ok
+test tests::g13_reauth_source_revocation_from_transport_lost_closes_session ... ok
+test tests::g13_reauth_source_transient_failure_from_recovering_consumes_one_attempt ... ok
+test tests::idle_clock_refreshes_only_on_valid_user_action ... ok
+test tests::input_after_transport_lost_is_rejected ... ok
+test tests::input_in_transport_ready_and_first_frame_is_rejected ... ok
+test tests::input_sequence_gap_is_rejected ... ok
+test tests::input_sequence_overflow_does_not_wrap ... ok
+test tests::input_sequence_restarts_at_one_in_new_generation ... ok
+test tests::input_without_attached_authorization_is_policy_denied ... ok
+test tests::invalid_transition_error_code_only_session_expired_when_closed ... ok
+test tests::lease_expired_input_is_rejected ... ok
+test tests::lease_expired_transition_is_rejected_and_closes ... ok
+test tests::lease_expiry_moment_vs_after ... ok
+test tests::malformed_frame_closes_session ... ok
+test tests::new_interruption_resets_recovery_count ... ok
+test tests::nonce_retention_exact_300_second_boundary ... ok
+test tests::old_generation_credentials_rejected_after_recovery ... ok
+test tests::old_sequence_is_rejected ... ok
+test tests::process_restart_new_session_inherits_nothing ... ok
+test tests::recovery_failure_destinations ... ok
+test tests::recovery_three_attempts_then_closed ... ok
+test tests::recovery_without_reauthentication_is_rejected ... ok
+test tests::renewal_extends_lease ... ok
+test tests::revocation_during_transport_lost_blocks_recovery ... ok
+test tests::revocation_is_terminal_and_not_recoverable ... ok
+test tests::revoke_is_terminal ... ok
+test tests::stale_generation_authorization_is_policy_denied ... ok
+test tests::successful_recovery_uses_new_generation_and_reconnects ... ok
+test tests::three_nonce_replays_close_session ... ok
+test tests::three_replay_detection_events_close_session ... ok
+test tests::three_sequence_violation_events_close_session ... ok
+test tests::three_sequence_violations_close_session ... ok
+test tests::timer_boundaries ... ok
+test tests::transport_loss_releases_logical_keys_and_drops_unconfirmed ... ok
+test tests::view_only_authorization_denies_input_and_file_write ... ok
+test update::tests::atomic_replace_and_rollback_round_trip ... ok
+test update::tests::manifest_text_round_trip_and_rejects_garbage ... ok
+test update::tests::compatibility_newer_and_session_gates ... ok
+test weaknet::tests::tool_blackout_drops_everything_in_window ... ok
+test weaknet::tests::tool_clean_channel_delivers_in_order_without_loss ... ok
+test weaknet::tests::tool_delay_calibration_100ms_plus_minus_10ms_jitter ... ok
+test weaknet::tests::tool_deliver_due_via_wire_identity_wire_executes_all ... ok
+test weaknet::tests::tool_deliver_due_via_wire_wire_loss_never_executes ... ok
+test weaknet::tests::tool_invalid_config_is_rejected ... ok
+test weaknet::tests::tool_loss_calibration_20_percent ... ok
+test weaknet::tests::tool_reorder_really_reorders_delivery ... ok
+test weaknet::tests::tool_udp_blocked_drops_datagrams_only ... ok
+test update::tests::tampered_artifact_or_signature_rejected_untouched ... ok
+
+test result: ok. 264 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.70s
+
+     Running unittests src/bin/qfcore-release-sign.rs (target/debug/build/qfcore-protocol/e9b6ca5b0151bc59/out/qfcore_release_sign-e9b6ca5b0151bc59)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/doc_alignment.rs (target/debug/build/qfcore-protocol/f0b377c98770216a/out/doc_alignment-f0b377c98770216a)
+
+running 5 tests
+test error_catalog_matches_docs ... ok
+test legacy_mapping_gaps_current ... ok
+test mapping_doc_tokens_are_registered_or_listed ... ok
+test capability_catalog_and_takeover_notes_in_docs ... ok
+test wiring_honesty_statements_present ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/error_code_registry.rs (target/debug/build/qfcore-protocol/5595bc29d336f512/out/error_code_registry-5595bc29d336f512)
+
+running 5 tests
+test containment_is_one_rule_for_every_receiver ... ok
+test detail_sanitization_redacts_paths_and_bounds_length ... ok
+test every_file_transfer_variant_has_distinct_family_code ... ok
+test every_resume_and_input_variant_code_is_registered ... ok
+test registry_catalog_and_retryable_agree ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/frame_fuzz.rs (target/debug/build/qfcore-protocol/30125591fc1e3fb4/out/frame_fuzz-30125591fc1e3fb4)
+
+running 1 test
+test frame_parser_does_not_panic_on_mutated_inputs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/legacy_mapping.rs (target/debug/build/qfcore-protocol/db621ea70a4eb576/out/legacy_mapping-db621ea70a4eb576)
+
+running 1 test
+test legacy_mapping_references_resolve ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/permission_matrix.rs (target/debug/build/qfcore-protocol/be5c058c0ea8f07c/out/permission_matrix-be5c058c0ea8f07c)
+
+running 1 test
+test every_capability_subset_authorizes_only_its_actions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/protocol_v1_contract.rs (target/debug/build/qfcore-protocol/fa0d8d5b5a016a96/out/protocol_v1_contract-fa0d8d5b5a016a96)
+
+running 46 tests
+test connect_and_registration_constants_match_ruling ... ok
+test confirmed_or_benign_operation_replay_rule ... ok
+test connect_credential_expires_after_120_seconds ... ok
+test dangerous_unconfirmed_operation_must_not_auto_replay ... ok
+test control_payload_over_64kib_is_rejected ... ok
+test error_code_table_covers_all_fourteen_required_codes ... ok
+test error_code_retryable_flags_match_spec ... ok
+test frame_length_exactly_one_mib_is_accepted ... ok
+test frame_length_declared_mismatch_with_actual_is_rejected ... ok
+test frame_length_over_one_mib_is_rejected_with_frame_too_large ... ok
+test g09_explicit_major_zero_is_accepted ... ok
+test frame_length_zero_declared_is_rejected ... ok
+test g09_formal_major_one_is_not_announced ... ok
+test g09_missing_version_field_is_rejected ... ok
+test g09_newer_minor_negotiates_down_with_presence ... ok
+test g10_lease_expired_closes_from_any_state ... ok
+test g10_permanent_rejection_and_abort_close_the_session ... ok
+test g10_transient_failure_goes_back_to_transport_lost ... ok
+test g10_transport_loss_only_from_states_with_transport ... ok
+test g11_pointer_move_merge_saturates_instead_of_wrapping ... ok
+test input_seq_first_must_be_one ... ok
+test g11_pointer_moves_merge_into_one_delta ... ok
+test input_seq_overflow_does_not_wrap ... ok
+test input_seq_strictly_continuous ... ok
+test lease_clock_is_monotonic_disconnect_does_not_pause_it ... ok
+test lease_expires_at_exactly_30_seconds ... ok
+test lease_renewal_due_at_10_seconds_not_before ... ok
+test lease_valid_before_30_seconds ... ok
+test nonce_duplicate_within_window_is_rejected ... ok
+test nonce_same_value_after_retention_expiry_is_accepted ... ok
+test nonce_same_value_at_exactly_300_seconds_is_still_rejected ... ok
+test nonce_same_value_in_new_generation_is_accepted ... ok
+test q1_rate_limit_rule_values_match_ruling ... ok
+test nonce_window_prunes_entries_older_than_five_minutes ... ok
+test recovery_new_generation_sequence_restarts_at_zero ... ok
+test recovery_requires_generation_increment_by_one ... ok
+test recovery_old_generation_credential_is_invalid ... ok
+test registration_challenge_expires_after_60_seconds ... ok
+test seq_first_frame_must_be_zero ... ok
+test seq_gap_is_rejected ... ok
+test seq_strictly_increasing_frames_are_accepted ... ok
+test seq_old_sequence_number_is_rejected ... ok
+test version_major_mismatch_is_rejected_with_incompatible_version ... ok
+test version_major_mismatch_rejected_for_any_other_major ... ok
+test version_peer_newer_minor_negotiates_down_to_local_minor ... ok
+test version_same_major_minor_negotiates_to_peer_minor ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/release_rehearsal.rs (target/debug/build/qfcore-protocol/d1d949e6baea7453/out/release_rehearsal-d1d949e6baea7453)
+
+running 1 test
+test rehearsal_signs_tampers_retires_and_rolls_back ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/release_sign_cli.rs (target/debug/build/qfcore-protocol/3d7048170a62a98c/out/release_sign_cli-3d7048170a62a98c)
+
+running 2 tests
+test private_key_refused_inside_git_worktree ... ok
+test keygen_sign_verify_and_rotation ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/s02_clock.rs (target/debug/build/qfcore-protocol/43bab6766bbcff71/out/s02_clock-43bab6766bbcff71)
+
+running 9 tests
+test s05_nonce_retention_300s_boundary ... ok
+test s05_t1_lease_uses_monotonic_elapsed_only ... ok
+test s05_t1_wall_clock_jump_does_not_move_timers ... ok
+test s05_simultaneous_deadlines_prioritize_safety_close ... ok
+test s05_t2_all_six_timers_boundary ... ok
+test s05_t2_timers_are_independent ... ok
+test s05_t2_frozen_timer_values ... ok
+test s05_t3_lease_expiry_after_transport_loss_closes_session ... ok
+test s05_t3_transport_loss_does_not_pause_lease ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s02_credentials.rs (target/debug/build/qfcore-protocol/ab6873b34b918ec4/out/s02_credentials-ab6873b34b918ec4)
+
+running 11 tests
+test s03_t1_canonical_bytes_are_fixed_and_deterministic ... ok
+test s03_t1_valid_test_signature_verifies ... ok
+test s03_t2_forbidden_payloads_cannot_be_issued ... ok
+test s03_t2_tampered_signature_and_wrong_key_are_rejected ... ok
+test s03_t3_expired_credential_is_rejected ... ok
+test s03_t2_field_mutations_fail_verification ... ok
+test s03_t3_registration_challenge_sixty_second_boundary ... ok
+test s03_t3_failed_presentation_still_burns_the_credential ... ok
+test s03_t4_automation_execute_credential_is_refused_at_the_device ... ok
+test s03_t3_single_use_reuse_is_rejected ... ok
+test s03_t4_snapshot_is_read_only_and_cannot_expand ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/s02_frame_parsing.rs (target/debug/build/qfcore-protocol/78bfd18e859cd94d/out/s02_frame_parsing-78bfd18e859cd94d)
+
+running 25 tests
+test s02_base_envelope_parses ... ok
+test s02_base_frame_delivers_to_session ... ok
+test s02_base_inner_messages_parse ... ok
+test s02_t1_control_payload_over_64kib_is_frame_too_large ... ok
+test s02_t1_oversize_frame_allocates_nothing ... ok
+test s02_t2_declared_length_mismatch_is_malformed ... ok
+test s02_t2_zero_length_is_malformed ... ok
+test s02_t3_fragmented_frame_reassembles ... ok
+test s02_t3_truncated_frame_produces_no_false_accept ... ok
+test s02_t3_two_frames_in_one_chunk_and_partial_prefix ... ok
+test s02_t4_unknown_authorization_field_denied_without_execution ... ok
+test s02_v01_envelope_unknown_field ... ok
+test s02_v02_handshake_unknown_field ... ok
+test s02_v03_authorization_unknown_field ... ok
+test s02_v04_control_unknown_field ... ok
+test s02_v05_unknown_capability_enum ... ok
+test s02_v06_duplicate_signature_alg ... ok
+test s02_v07_duplicate_kid ... ok
+test s02_v08_duplicate_protocol_major ... ok
+test s02_v09_frame_too_large_prefix ... ok
+test s02_v10_declared_length_exceeds_remaining_is_malformed ... ok
+test s02_v11_illegal_device_signature_alg ... ok
+test s02_v12_missing_version_field ... ok
+test s02_v13_full_chain_negative ... ok
+test s02_dual_process_loopback_tcp ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.20s
+
+     Running tests/s02_handshake.rs (target/debug/build/qfcore-protocol/aaac7a7a08841d53/out/s02_handshake-aaac7a7a08841d53)
+
+running 13 tests
+test s01_credential_binding_mismatch_is_refused ... ok
+test s01_first_frame_timeout_closes_the_session ... ok
+test s01_connect_timeout_closes_the_session ... ok
+test s01_revoked_device_handshake_is_refused ... ok
+test s01_t1_legal_handshake_reaches_transport_ready ... ok
+test s01_t2_version_mismatch_returns_incompatible_version ... ok
+test s01_t3_forged_device_identity_is_refused ... ok
+test s01_t4_expired_and_reused_credentials_are_refused ... ok
+test s01_t5_input_before_input_ready_is_refused ... ok
+test s01_t6_closed_session_returns_session_expired_and_cannot_reactivate ... ok
+test s01_tls_cert_kid_mismatch_is_refused ... ok
+test s01_zero_rtt_attempt_is_refused ... ok
+test s01_lease_expiry_reports_lease_expired_once ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.72s
+
+     Running tests/s02_ksp_verify.rs (target/debug/build/qfcore-protocol/c6fc13cd73b7bd44/out/s02_ksp_verify-c6fc13cd73b7bd44)
+
+running 9 tests
+test s08a_export_refusal_codes ... ok
+test s08a_fourth_round_outcomes_are_pinned ... ok
+test s08a_full_sign_verify_round_trip ... ok
+test s08a_payload_layout_is_frozen ... ok
+test s08a_kid_is_sha256_of_sec1 ... ok
+test s08a_protected_header_layout_is_frozen ... ok
+test s08a_sec1_conversion_matches_real_p256_key ... ok
+test s08a_sec1_conversion_rejects_bad_blobs ... ok
+test s08a_verify_rejects_tampering ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/s02_recovery.rs (target/debug/build/qfcore-protocol/cd0c53cc5e8992b7/out/s02_recovery-cd0c53cc5e8992b7)
+
+running 7 tests
+test s07_t1_restart_gets_new_session_id_and_old_credential_refused ... ok
+test s07_t3_permanent_rejection_closes_at_once_no_retry_loop ... ok
+test s07_t3_transient_failure_retries_then_full_path_recovery ... ok
+test s07_t2_three_recoveries_with_measured_1s_2s_4s_backoff ... ok
+test s07_unit_backoff_schedule_is_1s_2s_4s ... ok
+test s07_unit_old_session_never_resumed_after_closed ... ok
+test s07_t4_lease_expiry_during_recovery_closes_at_once ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.92s
+
+     Running tests/s02_replay.rs (target/debug/build/qfcore-protocol/68a79130bc4d55e6/out/s02_replay-68a79130bc4d55e6)
+
+running 8 tests
+test s04_sequence_namespaces_are_independent ... ok
+test s04_store_corrupt_line_fails_closed ... ok
+test s04_store_reopen_keeps_in_window_records_simulated_restart ... ok
+test s04_t2_300s_boundary_299s_refused_300s_refused_beyond_pruned ... ok
+test s04_t2_old_generation_nonce_scoped_per_generation ... ok
+test s04_t1_duplicate_nonce_rejected_and_third_closes_session ... ok
+test s04_t3_sequence_gap_repeat_regression_rejected_without_state_change ... ok
+test s04_t4_restart_keeps_in_window_nonce_replay_refused ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+
+     Running tests/s02_revocation.rs (target/debug/build/qfcore-protocol/bee41f76b4da23af/out/s02_revocation-bee41f76b4da23af)
+
+running 6 tests
+test s06_t1_online_revocation_p99_le_10s_over_11_runs ... ok
+test s06_t3_revocation_during_outage_blocks_recovery_and_renewal ... ok
+test s06_t4_revocation_beats_expiry_and_credential_cannot_handshake ... ok
+test s06_unit_lease_expiry_is_exact_boundary ... ok
+test s06_unit_revoke_blocks_lease_issue_renew_and_handshake ... ok
+test s06_t2_lost_notice_device_stops_within_remaining_lease ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.04s
+
+     Running tests/s03_64kib_boundary.rs (target/debug/build/qfcore-protocol/927d24abb3f1687f/out/s03_64kib_boundary-927d24abb3f1687f)
+
+running 17 tests
+test s03_64kib_check_control_payload_len_boundaries ... ok
+test s03_64kib_authorization_65537_not_subject_to_control_limit ... ok
+test s03_64kib_control_65535_accepted_full_chain ... ok
+test s03_64kib_control_65535_extra_envelope_fields_accepted ... ok
+test s03_64kib_control_65536_extra_envelope_fields_accepted ... ok
+test s03_64kib_control_65537_extra_envelope_fields_rejected ... ok
+test s03_64kib_control_65537_rejected_full_chain ... ok
+test s03_64kib_deliver_total_length_boundary ... ok
+test s03_64kib_error_65537_not_subject_to_control_limit ... ok
+test s03_64kib_handshake_65537_not_subject_to_control_limit ... ok
+test s03_64kib_illegal_prefix_values ... ok
+test s03_64kib_outer_frame_1mib_plus_1_rejected ... ok
+test s03_64kib_control_65536_accepted_full_chain ... ok
+test s03_64kib_oversize_rejection_has_no_side_effect ... ok
+test s03_64kib_truncated_frame_malformed ... ok
+test s03_64kib_zero_length_prefix_malformed ... ok
+test s03_64kib_outer_frame_exactly_1mib_accepted ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/s03_prost.rs (target/debug/build/qfcore-protocol/32f24ed2006c0d2f/out/s03_prost-32f24ed2006c0d2f)
+
+running 33 tests
+test proof_prost_plain_decode_keeps_unknown_capability_enum_value ... ok
+test proof_prost_plain_decode_preserves_optional_version_presence ... ok
+test proof_prost_plain_decode_rejects_malformed_wire ... ok
+test proof_prost_generated_types_match_golden_vectors_byte_for_byte ... ok
+test proof_prost_plain_decode_silently_drops_unknown_envelope_field ... ok
+test proof_prost_plain_decode_silently_drops_unknown_handshake_field ... ok
+test proof_prost_plain_decode_takes_last_duplicate_silently ... ok
+test s03_capability_conversion_helpers ... ok
+test s03_control_payload_over_64kib_trusted ... ok
+test s03_field_12_only_minus_7_trusted ... ok
+test s03_malformed_varint_trusted ... ok
+test s03_overlong_field_trusted ... ok
+test s03_repeated_security_field_trusted ... ok
+test s03_truncated_input_trusted ... ok
+test s03_trusted_round_trip_all_five_message_types ... ok
+test s03_unknown_capability_rejected_trusted ... ok
+test s03_unknown_enum_values_trusted ... ok
+test s03_v01_envelope_unknown_field_trusted ... ok
+test s03_v02_handshake_unknown_field_trusted ... ok
+test s03_v03_authorization_unknown_field_trusted ... ok
+test s03_v04_control_unknown_field_trusted ... ok
+test s03_v05_unknown_capability_enum_trusted ... ok
+test s03_v06_duplicate_signature_alg_trusted ... ok
+test s03_v07_duplicate_kid_trusted ... ok
+test s03_v08_duplicate_protocol_major_trusted ... ok
+test s03_v09_frame_too_large_prefix_trusted ... ok
+test s03_v10_declared_length_exceeds_remaining_trusted ... ok
+test s03_v11_illegal_device_signature_alg_trusted ... ok
+test s03_v12_missing_version_field_trusted ... ok
+test s03_v13_full_chain_negative_trusted ... ok
+test s03_version_missing_vs_explicit_zero_trusted ... ok
+test s03_wire_type_mismatch_is_fail_closed_trusted ... ok
+test s03_handshake_wire_is_real_protobuf_dual_process ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/s03_weaknet.rs (target/debug/build/qfcore-protocol/02061a33eda47f7d/out/s03_weaknet-02061a33eda47f7d)
+
+running 20 tests
+test closed_session_never_revives ... ok
+test real_loopback_tcp_proxy_loss_matches_injected_rate ... ok
+test stale_input_after_loss_is_never_executed ... ok
+test w10b_real_udp_to_unlistened_port_is_silently_dropped ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test w10_udp_blocked_datagrams_drop_control_channel_unaffected ... ok
+test w11_interface_switch_drops_old_path_and_requires_reauth ... ok
+test w12_connection_migration_old_path_frame_rejected_after_reauth ... ok
+test w1_direct_connection_all_inputs_execute_in_order ... ok
+test w2_loss_5_percent_retransmission_recovers_everything_once ... ok
+test w3_loss_20_percent_retransmission_recovers_everything_once ... ok
+test w5_delay_100ms_with_jitter_all_inputs_execute_in_order ... ok
+test w6_delay_500ms_with_jitter_all_inputs_execute_in_order ... ok
+test w4_loss_50_percent_recovers_then_reauth_after_loss ... ok
+test w7_reorder_arrives_out_of_order_but_executes_in_order ... ok
+test w7b_out_of_order_frame_submitted_directly_is_rejected ... ok
+test w8_short_blackout_5s_drops_inputs_then_reauth_resumes ... ok
+test w9b_lease_expiry_during_recovery_closes_session ... ok
+test w9_long_blackout_three_transient_failures_close_session ... ok
+test w9c_recovery_backoff_is_1s_2s_4s_then_closed ... ok
+test w9d_permanent_rejection_closes_at_once_without_retry ... ok
+
+test result: ok. 19 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s04_g3_desktop_loop.rs (target/debug/build/qfcore-protocol/a864bb0a7c1213d5/out/s04_g3_desktop_loop-a864bb0a7c1213d5)
+
+running 11 tests
+test s04_g3_capture_failure_and_encode_failure_are_distinct ... ok
+test s04_g3_failure_after_nine_resets_and_requires_ten_more ... ok
+test s04_g3_first_frame_timeout_closes_initial_attempt ... ok
+test s04_g3_full_loop_single_attempt_succeeds ... ok
+test s04_g3_lease_expiry_blocks_input_and_closes ... ok
+test s04_g3_lease_renewal_keeps_input_allowed ... ok
+test s04_g3_revocation_mid_connect_closes_session ... ok
+test s04_g3_ten_consecutive_model_attempts_complete ... ok
+test s04_g3_transport_loss_rejects_input_reauth_bumps_generation ... ok
+test s04_g3_view_only_snapshot_denies_pointer_input ... ok
+test s04_g3_first_frame_one_ms_before_deadline_survives ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s04_proto_field_audit.rs (target/debug/build/qfcore-protocol/ca90cfaeb5e92396/out/s04_proto_field_audit-ca90cfaeb5e92396)
+
+running 1 test
+test s04_proto_field_count_is_44_and_matches_scanner_allowlist ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s04_single_lp4.rs (target/debug/build/qfcore-protocol/1b577fffadaa970e/out/s04_single_lp4-1b577fffadaa970e)
+
+running 5 tests
+test s04_lp4_bare_envelope_roundtrip_via_trusted_decode ... ok
+test s04_lp4_bare_envelope_over_outer_limit_rejected ... ok
+test s04_lp4_double_prefix_rejected_at_receiver ... ok
+test s04_lp4_encode_frame_adds_exactly_one_prefix ... ok
+test s04_lp4_control_64kib_boundary_on_bare_entry ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s05_display_compat.rs (target/debug/build/qfcore-protocol/ad7e94ec51bc3225/out/s05_display_compat-ad7e94ec51bc3225)
+
+running 23 tests
+test display_compat::tests::s05_display_set_rejects_empty_duplicate_missing_primary ... ok
+test display_compat::tests::s05_display_set_rejects_zero_size_and_overlap ... ok
+test display_compat::tests::s05_edge_touching_allowed_and_half_open_edge_belongs_right ... ok
+test display_compat::tests::s05_error_strings_are_stable ... ok
+test display_compat::tests::s05_logical_size_bounds ... ok
+test display_compat::tests::s05_logical_to_logical_requires_physical_transit ... ok
+test display_compat::tests::s05_negative_origin_display_and_gap ... ok
+test display_compat::tests::s05_replacing_bumps_generation_and_validates ... ok
+test display_compat::tests::s05_rounding_is_half_up ... ok
+test display_compat::tests::s05_scale_dpi_values ... ok
+test display_compat::tests::s05_scale_reduces_and_rejects_zero ... ok
+test display_compat::tests::s05_to_logical_100_125_150_200_percent ... ok
+test display_compat::tests::s05_to_physical_rejects_outside_logical_range ... ok
+test display_compat::tests::s05_unknown_display_and_outside_display_rejected ... ok
+test s05_drop_landing_on_each_display_and_in_gap ... ok
+test s05_mixed_dpi_cross_display_logical_round_trip ... ok
+test s05_mixed_dpi_logical_values_differ_per_display_same_physical ... ok
+test s05_mixed_dpi_pointer_path_stays_continuous_across_boundary ... ok
+test s05_mixed_dpi_primary_and_bounds ... ok
+test s05_scale_from_percent_and_dpi_values ... ok
+test s05_snapshot_generation_increments_on_replace ... ok
+test s05_snapshot_replace_rejects_invalid_layout ... ok
+test display_compat::tests::s05_display_compat_round_trip_bound_one_px ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/s05_file_transfer.rs (target/debug/build/qfcore-protocol/6ba2440b9419b6c6/out/s05_file_transfer-6ba2440b9419b6c6)
+
+running 2 tests
+test s05_t2_cancel_mid_transfer_leaves_no_partial_file ... ok
+test s05_t1_bidirectional_transfer_all_boundaries_hashes_match ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/s05_resume.rs (target/debug/build/qfcore-protocol/957baed69a096328/out/s05_resume-957baed69a096328)
+
+running 15 tests
+test p04_abnormal_close_releases_input_and_closed_is_terminal ... ok
+test p04_break_before_manifest_exchange ... ok
+test p04_break_before_final_confirmation ... ok
+test p04_chunk_before_manifest_rejected ... ok
+test p04_hash_mismatch_chunk_rejected_state_unchanged ... ok
+test p04_duplicate_confirmation_rejected_state_unchanged ... ok
+test p04_lease_expiry_during_recovery_closes_transfer_too ... ok
+test p04_manifest_encode_decode_round_trip ... ok
+test p04_manifest_rejects_path_names ... ok
+test p04_manifest_boundaries_empty_one_cross_last_short ... ok
+test p04_old_generation_chunk_rejected_after_reauth ... ok
+test p04_old_generation_manifest_and_reauth_step_rejected ... ok
+test p04_resume_mid_transfer_no_retransmit_of_confirmed ... ok
+test p04_skipped_chunk_rejected_state_unchanged ... ok
+test p04_real_loopback_tcp_drop_mid_transfer_then_resume ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/session_contract_consistency.rs (target/debug/build/qfcore-protocol/91f69acbe1b88fdf/out/session_contract_consistency-91f69acbe1b88fdf)
+
+running 14 tests
+test error_code_contract_and_session_agree ... ok
+test frame_length_contract_and_session_agree ... ok
+test frame_sequence_contract_and_session_agree ... ok
+test g12_generation_contract_and_session_agree ... ok
+test generation_contract_and_session_agree ... ok
+test input_sequence_contract_and_session_agree ... ok
+test input_sequencer_and_session_agree_on_sequence ... ok
+test lease_contract_and_session_agree ... ok
+test merge_contract_and_sequencer_agree ... ok
+test nonce_contract_and_session_agree ... ok
+test post_numbering_drop_is_detected_not_skipped ... ok
+test recovery_transfer_contract_and_session_agree ... ok
+test q1_rate_limit_rules_match_contract ... ok
+test transport_lost_triggerable_contract_and_session_agree ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/update_e2e.rs (target/debug/build/qfcore-protocol/969ce3719ef22fcc/out/update_e2e-969ce3719ef22fcc)
+
+running 1 test
+test update_channel_full_cycle_and_crash_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/wizard_first_run.rs (target/debug/build/qfcore-protocol/a4c5bc8a161f127c/out/wizard_first_run-a4c5bc8a161f127c)
+
+running 2 tests
+test wizard_validates_and_never_enables_dev_switches ... ok
+test first_run_idempotent_and_corrupt_config_untouched ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-server/dad8b3a345e28333/out/qfcore_server-dad8b3a345e28333)
+
+running 50 tests
+test account::signed_token_tests::authorize_rechecks_expiry_and_kid_pin_and_unpin_clears_sessions ... ok
+test account::signed_token_tests::expiry_and_skew_fail_closed ... ok
+test account::signed_token_tests::no_pinned_key_refuses_everything ... ok
+test account::signed_token_tests::inspect_parses_without_trusting_the_signature ... ok
+test account::signed_token_tests::tampered_unknown_kid_and_wrong_key_refuse ... ok
+test account::signed_token_tests::valid_token_authenticates_and_binds_device ... ok
+test account::signed_token_tests::revocation_linkage_account_session_token_and_hook ... ok
+test account::tests::lab_session_revocation_is_immediate ... ok
+test account::tests::lab_sessions_bindings_expiry_and_revocation ... ok
+test account::tests::unprovisioned_refuses_everything ... ok
+test client::tests::cancelled_helper_receive_keeps_channel_available ... ok
+test registry::tests::allowlist_is_deny_by_default_and_drops_automation ... ok
+test relay::tests::cancel_interrupts_bandwidth_wait_and_returns_receiver ... ok
+test account::signed_token_tests::verify_token_checks_signature_without_granting_admission ... ok
+test relay::tests::input_delivered_while_file_saturates_relay ... ok
+test relay::tests::priority_never_waits_on_bulk_debt ... ok
+test relay::tests::qos_charges_wire_overhead_not_payload_only_c13 ... ok
+test relay::tests::qos_class_ordering ... ok
+test relay::tests::transparent_relay_forwards_ciphertext_drops_plaintext ... ok
+test relay::tests::transparent_relay_rejects_desktop_plaintext_flood ... ok
+test relay::tests::transparent_relay_rejects_plaintext_after_envelope ... ok
+test relay::tests::transparent_relay_rejects_reliable_plaintext ... ok
+test server::tests::claim_relay_rechecks_lease_expiry_and_authorizer ... ok
+test server::tests::clean_close_after_park_releases_immediately ... ok
+test server::tests::clean_close_overrides_parking_decision ... ok
+test server::tests::concurrent_registration_of_one_device_admits_exactly_one ... ok
+test relay::tests::global_bucket_caps_aggregate_across_sessions_c13 ... ok
+test server::tests::dev_self_assert_triple_gate ... ok
+test server::tests::consumed_token_resend_replays_ok_without_second_recovery ... ok
+test server::tests::device_key_rotation_persists_and_rejects_replay_and_retired ... ok
+test server::tests::every_wire_code_is_catalogued_with_retryability ... ok
+test server::tests::forward_handshake_only_inside_live_session ... ok
+test server::tests::health_metrics_and_redacted_bundle ... ok
+test server::tests::lease_renewal_rechecks_dynamic_authorizer_ceiling ... ok
+test server::tests::lease_renewal_refusal_tears_down_only_own_active_revoked_or_expired ... ok
+test server::tests::legacy_reason_only_close_works_for_a_single_attached_generation ... ok
+test server::tests::park_notification_failure_closes_session ... ok
+test server::tests::per_ip_connection_share_caps_and_cleans_up_c06_c14 ... ok
+test server::tests::draining_session_still_busy_until_released ... ok
+test server::tests::receiver_pool_never_overwrites_and_latches_ended ... ok
+test server::tests::persist_snapshots_coalesce_and_never_regress_c12 ... ok
+test server::tests::recovery_replay_rechecks_revocation_lease_and_authorizer ... ok
+test server::tests::relay_decision_attributes_vanished_peer ... ok
+test server::tests::revoke_during_offer_never_starts_relay ... ok
+test server::tests::session_for_conn_never_guesses_among_parked_sessions ... ok
+test server::tests::registration_failures_cool_down_and_refuse_c06 ... ok
+test server::tests::teardown_before_relay_releases_immediately ... ok
+test server::tests::stale_close_cannot_tear_down_a_new_offer_or_recovered_generation ... ok
+test store::tests::state_round_trips_and_corrupt_file_fails_closed ... ok
+test store::tests::rotation_history_round_trips_and_fails_closed ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+
+     Running unittests src/bin/qfcore-account.rs (target/debug/build/qfcore-server/a98beb25513e9743/out/qfcore_account-a98beb25513e9743)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/qfcore-server.rs (target/debug/build/qfcore-server/94407248a2987e83/out/qfcore_server-94407248a2987e83)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/account_cli.rs (target/debug/build/qfcore-server/efa11ea722adf9d4/out/account_cli-efa11ea722adf9d4)
+
+running 1 test
+test keygen_issue_show_and_refuse_automation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/server_relay.rs (target/debug/build/qfcore-server/413df8cfb930d6b5/out/server_relay-413df8cfb930d6b5)
+
+running 6 tests
+test agent_rejection_and_session_timeout ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test matchmaking_rejections_offline_unauthorized_busy ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test registration_heartbeat_offline_and_list ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test registration_with_wrong_key_is_denied ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test relay_forwarding_integrity_all_channels ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test revocation_stops_forwarding_and_blocks_new_sessions ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-session/403cd52f73f56c5e/out/qfcore_session-403cd52f73f56c5e)
+
+running 32 tests
+test tests::clearing_reliable_pending_tail_keeps_wire_sequence_contiguous ... ok
+test tests::codec_roundtrip_and_caps ... ok
+test tests::decoder_handles_partial_and_sticky_frames ... ok
+test tests::decoder_oversize_header_terminal_and_poisoned ... ok
+test tests::decoder_truncated_tail_never_delivered ... ok
+test tests::cancelled_reliable_send_does_not_consume_sequence ... ok
+test tests::event_queue_bounded_evicts_non_critical_first ... ok
+test tests::flush_fails_instead_of_hanging_when_discarded ... ok
+test tests::flush_makes_clean_close_survive_immediate_teardown ... ok
+test tests::memory_pair_channels_and_close_events ... ok
+test tests::non_qfct_under_type_tag_is_terminal_reserved_tag_is_not ... ok
+test tests::decoder_window_budget_never_exceeded ... ok
+test tests::queue_byte_cap_bounds_memory_c03 ... ok
+test tests::receiver_illegal_frames_terminal_with_event ... ok
+test tests::queue_drop_oldest_and_backpressure ... ok
+test transparent::tests::confirm_and_ack_macs_require_the_shared_secret ... ok
+test transparent::tests::different_session_keys_cannot_open ... ok
+test transparent::tests::into_ciphers_triple_roundtrips_each_channel ... ok
+test transparent::tests::key_exchange_codec_strict ... ok
+test transparent::tests::relay_gate_drops_plaintext_accepts_envelope ... ok
+test transparent::tests::seal_open_roundtrip_both_directions ... ok
+test transparent::tests::tamper_wrong_channel_and_replay_rejected ... ok
+test wire::close_request_tests::close_accepts_only_exact_binding_or_legacy_reason ... ok
+test wire::tests::auth_req_token_round_trip_and_legacy_shape ... ok
+test wire::tests::automation_execute_decodes_for_semantic_rejection ... ok
+test wire::tests::binding_fields_round_trip_and_legacy_readable ... ok
+test wire::tests::error_frame_carries_correlation_and_redacts_detail ... ok
+test wire::tests::error_message_retryable_comes_from_registry ... ok
+test wire::tests::register_and_offer_round_trip ... ok
+test wire::tests::tag_must_equal_type_and_reserved_type_rejected ... ok
+test wire::tests::unknown_type_and_version_rejected_never_downgraded ... ok
+test tests::transparent_seal_open_and_bad_frame_discipline ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+     Running tests/budget_consistency.rs (target/debug/build/qfcore-session/923d463d7ef42080/out/budget_consistency-923d463d7ef42080)
+
+running 3 tests
+test quic_limits_mirror_central_budget_c01 ... ok
+test channel_queue_byte_caps_alias_central_budget_c03 ... ok
+test session_capacities_alias_central_budget ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/clipboard_formats.rs (target/debug/build/qfcore-session/252e73bf6df05ce7/out/clipboard_formats-252e73bf6df05ce7)
+
+running 3 tests
+test file_list_round_trip_and_refusals ... ok
+test unknown_format_and_text_still_gated ... ok
+test image_png_signature_and_cap ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/closeout_budget.rs (target/debug/build/qfcore-session/63d7a80645b07846/out/closeout_budget-63d7a80645b07846)
+
+running 1 test
+test thirty_two_memory_sessions_report_rss ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/fuzz_wire.rs (target/debug/build/qfcore-session/0ff621f59f2b1081/out/fuzz_wire-0ff621f59f2b1081)
+
+running 5 tests
+test fuzz_every_truncation_of_valid_frames ... ok
+test fuzz_hostile_length_prefixes ... ok
+test fuzz_mutated_valid_frames ... ok
+test fuzz_clipboard_and_audio_payloads ... ok
+test fuzz_random_buffers_never_panic ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/protocol_alignment.rs (target/debug/build/qfcore-session/a9fb80577cc7e443/out/protocol_alignment-a9fb80577cc7e443)
+
+running 4 tests
+test capability_numbers_match_protocol_doc ... ok
+test four_channels_input_independent ... ok
+test type_numbers_1_to_47_all_known_outside_rejected ... ok
+test protocol_doc_registers_qfct_and_input_channel ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_quic.rs (target/debug/build/qfcore-session/558513c258c2bcfa/out/session_quic-558513c258c2bcfa)
+
+running 6 tests
+test desktop_drop_oldest_keeps_newest ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test four_channels_concurrent_roundtrip ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test half_close_keeps_reverse_direction ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test local_oversize_refused_received_oversize_terminal ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test reliable_channel_backpressures_without_loss ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test transport_lost_discards_input_and_releases_keys ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/qfcore-sim/d2e4930f7b87cb7b/out/qfcore_sim-d2e4930f7b87cb7b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/qfcore-transport/35f239acd5d51f0f/out/qfcore_transport-35f239acd5d51f0f)
+
+running 29 tests
+test ca::tests::ca_issuer_feeds_production_tls ... ok
+test ca::tests::from_parts_round_trip_and_mismatch_rejected ... ok
+test ca::tests::pin_rotation_overlap_then_retire ... ok
+test ca::tests::pin_set_parse_rejects_garbage ... ok
+test ca::tests::ocsp_good_leaf_accepted_and_revoked_leaf_refused ... ok
+test ca::tests::revocation_status_fails_closed ... ok
+test ca::tests::revoked_certificate_rejected_and_valid_certificate_accepted ... ok
+test ca::tests::revoked_intermediate_rejects_otherwise_valid_leaf ... ok
+test ca::tests::test_only_mark_refused_for_production_ca ... ok
+test ca::tests::root_intermediate_leaf_chain_validates ... ok
+test ca::tests::tiers_cannot_cross_issue ... ok
+test ca::tests::validity_caps_and_parent_lifetime_enforced ... ok
+test production::tests::client_without_pin_is_refused ... ok
+test production::tests::pin_hex_round_trip_and_match ... ok
+test production::tests::production_alpn_is_frozen_value ... ok
+test production::tests::unprovisioned_issuer_fails_closed ... ok
+test production::tests::zero_rtt_stays_disabled ... ok
+test ocsp::tests::good_round_trip_and_revoked_unknown_and_window ... ok
+test stream::tests::frame_buffer_sticky_frames_and_illegal_prefix ... ok
+test stream::tests::frame_buffer_reassembles_partial_frame_across_cancellations ... ok
+test stream::tests::s04_wire_and_envelope_limits ... ok
+test tls::tests::client_config_disables_early_data ... ok
+test tls::tests::configs_negotiate_production_alpn_not_retired_experiment ... ok
+test tls::tests::default_idle_timeout_is_15s_x12 ... ok
+test tls::tests::generate_for_device_key_round_trips ... ok
+test tls::tests::server_config_disables_early_data ... ok
+test tls::tests::test_certificate_is_marked_test_only ... ok
+test tls::tests::transport_config_bounds_streams_and_windows_c01 ... ok
+test tls::tests::test_identity_round_trips_through_der_parts ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/bin/qfcore-ca.rs (target/debug/build/qfcore-transport/383307d85b5fa9eb/out/qfcore_ca-383307d85b5fa9eb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/ca_cli.rs (target/debug/build/qfcore-transport/40850f6d2779174b/out/ca_cli-40850f6d2779174b)
+
+running 4 tests
+test crl_rejects_revoked_leaf_and_accepts_valid_leaf ... ok
+test ceremony_and_pin_rotation ... ok
+test private_key_refused_inside_git_worktree ... ok
+test ocsp_cli_good_leaf_accepted_and_revoked_leaf_refused ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running tests/s03_quic.rs (target/debug/build/qfcore-transport/dca6380bd1ace8b3/out/s03_quic-dca6380bd1ace8b3)
+
+running 13 tests
+test empty_frame_rejected ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test frame_boundary_max_envelope_accepted ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test frame_roundtrip_64kib_binary ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test frame_single_lp4_bare_envelope_echoes_unchanged ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test frame_too_large_send_rejected ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test graceful_close_propagates_code_and_reason ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test handshake_and_bidi_echo ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test handshake_timeout_blackhole ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test idle_timeout_closes_both_sides ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test oversized_length_prefix_rejected_on_recv ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test unknown_server_cert_rejected ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test zero_rtt_control_probe_detects_offered_early_data ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test zero_rtt_not_offered_after_prior_session ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+
+test result: ok. 0 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s04_quic_handshake.rs (target/debug/build/qfcore-transport/e7074517f46e7dae/out/s04_quic_handshake-e7074517f46e7dae)
+
+running 15 tests
+test s04_q01_legal_handshake_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q02_version_mismatch_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q03_forged_device_identity_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q04_expired_and_reused_credentials_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q05_zero_rtt_probe_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q06_double_lp4_rejected_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q07_oversized_prefix_rejected_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q08_control_64kib_boundary_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q09_unknown_enum_illegal_alg_duplicate_field_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q10_lease_expiry_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q11a_k01_matching_cert_key_passes ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q11b_k01_other_cert_key_refused ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q12_revocation_blocks_new_handshake_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q13_closed_session_and_old_generation_over_quic ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test s04_q14_default_idle_timeout_is_15s ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+
+test result: ok. 0 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/s04_quic_weaknet.rs (target/debug/build/qfcore-transport/2d9cfb4001f7b92a/out/s04_quic_weaknet-2d9cfb4001f7b92a)
+
+running 21 tests
+test e8q_closed_session_never_revives ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_real_quic_roundtrip_loss_matches_injected_rate ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_stale_input_after_loss_is_never_executed ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w10_udp_blocked_datagrams_drop_control_channel_unaffected ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w10b_udp_blackhole_quic_cannot_connect_no_input_executes ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w11_interface_switch_new_quic_connection_requires_reauth ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w12_connection_migration_same_quic_connection_survives_rebind ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w1_direct_connection_all_inputs_execute_in_order ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w2_loss_5_percent_retransmission_recovers_everything_once ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w3_loss_20_percent_retransmission_recovers_everything_once ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w4_loss_50_percent_recovers_then_reauth_after_loss ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w5_delay_100ms_with_jitter_all_inputs_execute_in_order ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w6_delay_500ms_with_jitter_all_inputs_execute_in_order ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w7_reorder_arrives_out_of_order_but_executes_in_order ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w8_short_blackout_5s_quic_idle_timeout_kills_connection_then_reauth ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w8b_default_idle_timeout_15s_blackout_kills_connection ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w9_long_blackout_three_transient_failures_close_session ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test e8q_w9b_lease_expiry_during_recovery_closes_session ... ok
+test e8q_w9c_recovery_backoff_is_1s_2s_4s_then_closed ... ok
+test e8q_w7b_out_of_order_frame_submitted_directly_is_rejected ... ok
+test e8q_w9d_permanent_rejection_closes_at_once_without_retry ... ok
+
+test result: ok. 4 passed; 0 failed; 17 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/spider_c_resource_budget.rs (target/debug/build/qfcore-transport/4186fefa869db94f/out/spider_c_resource_budget-4186fefa869db94f)
+
+running 2 tests
+test fifth_bidi_stream_blocked_c01 ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+test half_open_handshake_does_not_block_accept_c02 ... ignored, requires UDP loopback (NOT_RUN by default); CI: QFCORE_REQUIRE_UDP=1 cargo test -- --include-ignored
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_controller
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_e2e
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_ffmpeg
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests qfcore_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_session
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests qfcore_transport
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
