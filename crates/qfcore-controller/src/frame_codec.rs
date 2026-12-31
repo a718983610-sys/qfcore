@@ -610,6 +610,9 @@ struct PartialFrame {
 pub struct FrameReassembler {
     /// At most one partial per display, bounded display count.
     partials: HashMap<DisplayId, PartialFrame>,
+    /// A late retransmission must not allocate a new partial for a frame
+    /// already emitted. Bounded by the negotiated display-stream budget.
+    completed: HashMap<DisplayId, u64>,
     pub frames_abandoned: u64,
     pub chunks_received: u64,
 }
@@ -624,6 +627,7 @@ impl FrameReassembler {
     /// Drop one display's partial (hot-unplug / geometry change).
     pub fn forget_display(&mut self, display: DisplayId) {
         self.partials.remove(&display);
+        self.completed.remove(&display);
     }
 
     /// Partial-frame bytes retained across ALL displays (C-04:
@@ -673,6 +677,20 @@ impl FrameReassembler {
             )));
         }
         self.chunks_received += 1;
+        if self
+            .completed
+            .get(&chunk.display)
+            .is_some_and(|seq| chunk.seq <= *seq)
+        {
+            return Ok(None);
+        }
+        if !self.completed.contains_key(&chunk.display)
+            && self.completed.len() >= MAX_DISPLAY_STREAMS
+        {
+            return Err(ControllerError::decode(
+                "too many completed display streams",
+            ));
+        }
         let mut abandoned = None;
         match self.partials.get(&chunk.display) {
             Some(p) if p.seq == chunk.seq => {
@@ -764,6 +782,7 @@ impl FrameReassembler {
             .partials
             .remove(&chunk.display)
             .expect("partial present");
+        self.completed.insert(done.display, done.seq);
         let mut payload = Vec::with_capacity(total);
         for part in done.chunks {
             payload.extend_from_slice(&part.expect("complete frame has every chunk"));
@@ -785,6 +804,38 @@ impl FrameReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reassembler_ignores_completed_frame_retransmissions_without_retaining_old_chunks() {
+        let raw = frame_bytes(17, 640 * 480 * 4);
+        let encoded = encode_keyframe(DisplayId(0), 7, 640, 480, &raw).unwrap();
+        let chunks = chunked(&encoded);
+        assert!(chunks.len() > 1);
+        let mut receiver = FrameReassembler::new();
+        for chunk in chunks.iter().cloned() {
+            receiver.push(chunk).unwrap();
+        }
+        assert!(!receiver.has_partial());
+        for chunk in chunks.iter().cloned() {
+            assert!(
+                receiver.push(chunk).unwrap().is_none(),
+                "a completed sequence must not be emitted twice"
+            );
+            assert_eq!(
+                receiver.retained_bytes(),
+                0,
+                "late chunks must not resurrect an old partial allocation"
+            );
+        }
+        // Sequence spaces remain independent between displays.
+        let other =
+            encode_keyframe(DisplayId(1), 0, 16, 16, &frame_bytes(18, 16 * 16 * 4)).unwrap();
+        assert!(receiver.push(chunked(&other).remove(0)).unwrap().is_some());
+        receiver.forget_display(DisplayId(0));
+        for chunk in chunks {
+            receiver.push(chunk).unwrap();
+        }
+        assert!(!receiver.has_partial());
+    }
     fn frame_bytes(seed: u8, n: usize) -> Vec<u8> {
         (0..n).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
     }
