@@ -66,6 +66,14 @@ pub struct AgentConfig {
     /// exchange (only inside a credential-verified session) and
     /// seals desktop/input/file end to end.
     pub transparent_relay: bool,
+    /// First delay before re-registering after the server
+    /// connection drops (server restart, network loss). The agent
+    /// is a long-lived service: a dropped control channel must
+    /// never end the process (gate-8 finding: server restart left
+    /// the device offline until a human restarted the agent).
+    pub reconnect_initial_delay: Duration,
+    /// Cap for the exponential reconnect backoff.
+    pub reconnect_max_delay: Duration,
 }
 
 impl AgentConfig {
@@ -92,6 +100,8 @@ impl AgentConfig {
             lease_duration: Duration::from_secs(30),
             lease_renew_interval: Duration::from_secs(10),
             transparent_relay: false,
+            reconnect_initial_delay: Duration::from_secs(1),
+            reconnect_max_delay: Duration::from_secs(30),
         }
     }
 }
@@ -1530,12 +1540,41 @@ where
             AgentState::Idle | AgentState::Registered => Ok(()),
         }
     }
+
+    /// Reset to `Idle` so the runner can re-register on a fresh
+    /// connection after the server connection dropped. Any live
+    /// session is abandoned through the same cleanup ledger as a
+    /// normal close; if cleanup still owes a failed item the
+    /// error is returned and the agent stays `Closing` — the
+    /// runner retries instead of re-registering over a retained
+    /// responsibility (pressed keys, privacy restore, file
+    /// cancel). Authorization, input gate, streams, selection
+    /// and file session contexts never survive into the next
+    /// registration.
+    pub fn prepare_for_reconnect(&mut self) -> AgentResult<()> {
+        match self.state {
+            AgentState::InSession | AgentState::TransportLost | AgentState::Closing => {
+                self.close_session()?;
+            }
+            AgentState::Idle | AgentState::Registered => {}
+        }
+        self.authz = None;
+        self.gate = None;
+        self.stop_audio();
+        self.reset_streams();
+        self.reset_selection();
+        self.files.clear_session_context();
+        self.last_privacy_check_ms = None;
+        self.state = AgentState::Idle;
+        Ok(())
+    }
 }
 
 /// Identity material for the runner. In production the device key
 /// lives in the platform key store and the issuer key is pinned by
 /// provisioning; the binary's `--test-keys` mode supplies the
 /// protocol test keys (development only).
+#[derive(Clone)]
 pub struct AgentIdentity {
     pub device_key: p256::ecdsa::SigningKey,
     pub issuer_verifying_key: ed25519_dalek::VerifyingKey,
@@ -1918,16 +1957,72 @@ where
     P: PathPolicy,
     B: ClipboardBackend,
 {
-    let endpoint = QuicEndpoint::client("0.0.0.0:0".parse().expect("literal addr"), tls, None)
-        .map_err(transport_err)?;
-    let connection = endpoint
-        .connect(agent.config().server, Duration::from_secs(10))
-        .await
-        .map_err(transport_err)?;
-    let session = Session::open(connection, qfcore_session::SessionConfig::default())
-        .await
-        .map_err(transport_err)?;
-    run_session(agent, identity, session).await
+    // Long-lived service loop: a dropped server connection
+    // (server restart, network loss, idle control-channel close)
+    // re-registers on a fresh connection with exponential
+    // backoff instead of ending the process. Only a terminal
+    // protocol violation (incompatible/malformed peer) or a
+    // non-transport failure returns. Backoff resets after a
+    // session that reached registration, so a healthy agent
+    // reconnects within the initial delay.
+    let mut delay = agent.config().reconnect_initial_delay;
+    let max_delay = agent.config().reconnect_max_delay.max(delay);
+    loop {
+        let attempt = async {
+            let endpoint =
+                QuicEndpoint::client("0.0.0.0:0".parse().expect("literal addr"), tls, None)
+                    .map_err(transport_err)?;
+            let connection = endpoint
+                .connect(agent.config().server, Duration::from_secs(10))
+                .await
+                .map_err(transport_err)?;
+            let session = Session::open(connection, qfcore_session::SessionConfig::default())
+                .await
+                .map_err(transport_err)?;
+            run_session(agent, identity.clone(), session).await
+        }
+        .await;
+        let registered = agent.state() != AgentState::Idle;
+        match attempt {
+            Ok(()) => {
+                eprintln!("qfcore-agent: server connection closed; reconnecting in {delay:?}");
+            }
+            Err(error) if is_terminal_transport(&error) => return Err(error),
+            Err(error @ AgentError::Transport(_)) => {
+                eprintln!(
+                    "qfcore-agent: server connection lost ({error}); reconnecting in {delay:?}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        if registered {
+            delay = agent.config().reconnect_initial_delay;
+        }
+        tokio::time::sleep(delay).await;
+        // Cleanup owed from the dead session is retried here;
+        // re-registering over it is refused until it completes.
+        while let Err(error) = agent.prepare_for_reconnect() {
+            eprintln!(
+                "qfcore-agent: cleanup before reconnect incomplete ({error}); retrying in {delay:?}"
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(max_delay);
+        }
+        if !registered {
+            delay = (delay * 2).min(max_delay);
+        }
+    }
+}
+
+/// Terminal transport failures that reconnecting cannot fix:
+/// the peer speaks an incompatible or malformed protocol.
+fn is_terminal_transport(error: &AgentError) -> bool {
+    match error {
+        AgentError::Transport(detail) => {
+            detail.starts_with("protocol violation") || detail.contains("INCOMPATIBLE_VERSION")
+        }
+        _ => false,
+    }
 }
 
 // Session boundaries are not ordered across reliable data and control

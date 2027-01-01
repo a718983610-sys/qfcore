@@ -276,6 +276,35 @@ fn decode_last(
     frame_bytes: usize,
     index: u32,
 ) -> Result<Vec<u8>, String> {
+    // FFmpeg renamed `-vsync 0` to `-fps_mode passthrough`
+    // (5.1) and removed `-vsync` entirely by 9.x, while older
+    // installs reject `-fps_mode`. Try the current spelling and
+    // fall back to the legacy one only when ffmpeg itself says
+    // the option is unrecognized; a real decode failure is
+    // never retried into a different result.
+    match decode_last_with(
+        decoder,
+        annex_b,
+        frame_bytes,
+        index,
+        "-fps_mode",
+        "passthrough",
+    ) {
+        Err(reason) if reason.contains("Unrecognized option 'fps_mode'") => {
+            decode_last_with(decoder, annex_b, frame_bytes, index, "-vsync", "0")
+        }
+        result => result,
+    }
+}
+
+fn decode_last_with(
+    decoder: &str,
+    annex_b: &[u8],
+    frame_bytes: usize,
+    index: u32,
+    sync_option: &str,
+    sync_value: &str,
+) -> Result<Vec<u8>, String> {
     let mut child = Command::new(ffmpeg_program())
         .args([
             "-hide_banner",
@@ -292,8 +321,8 @@ fn decode_last(
             "-an",
             "-vf",
             &format!(r"select=gte(n\,{index})"),
-            "-vsync",
-            "0",
+            sync_option,
+            sync_value,
             "-pix_fmt",
             "bgra",
             "-f",
