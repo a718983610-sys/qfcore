@@ -235,133 +235,141 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
         "session open: device={} generation={} granted={:?}",
         session.device_id, session.generation, session.granted_capabilities
     );
-    match a.command.as_str() {
-        "connect" => {
-            struct Stats;
-            impl FrameSink for Stats {
-                fn on_frame(&mut self, f: &qfcore_controller::frame_codec::DecodedFrame) {
-                    println!(
-                        "frame seq={} {}x{} keyframe={} bgra={}B",
-                        f.seq,
-                        f.width,
-                        f.height,
-                        f.keyframe,
-                        f.bgra.len()
-                    );
+    // Whatever the command outcome, close the session: an error
+    // path that just exits leaves the device DEVICE_BUSY for the
+    // next controller until the server lease lapses (gate-8
+    // full-chain finding, 2027-01-02).
+    let outcome: Result<(), Box<dyn std::error::Error>> = async {
+        match a.command.as_str() {
+            "connect" => {
+                struct Stats;
+                impl FrameSink for Stats {
+                    fn on_frame(&mut self, f: &qfcore_controller::frame_codec::DecodedFrame) {
+                        println!(
+                            "frame seq={} {}x{} keyframe={} bgra={}B",
+                            f.seq,
+                            f.width,
+                            f.height,
+                            f.keyframe,
+                            f.bgra.len()
+                        );
+                    }
                 }
-            }
-            let mut sink = Stats;
-            let mut got = 0;
-            while got < a.frames {
-                match session.desktop.next_frame(&mut sink).await {
-                    Ok(_) => {
-                        got += 1;
-                        if got == 1 {
-                            session.send_first_frame_marker().await?;
+                let mut sink = Stats;
+                let mut got = 0;
+                while got < a.frames {
+                    match session.desktop.next_frame(&mut sink).await {
+                        Ok(_) => {
+                            got += 1;
+                            if got == 1 {
+                                session.send_first_frame_marker().await?;
+                            }
                         }
+                        Err(qfcore_controller::ControllerError::FrameGap { expected, got: g }) => {
+                            eprintln!("frame gap expected={expected} got={g}; requesting keyframe");
+                            session.desktop.request_keyframe().await?;
+                        }
+                        Err(e) => return Err(Box::<dyn std::error::Error>::from(e)),
                     }
-                    Err(qfcore_controller::ControllerError::FrameGap { expected, got: g }) => {
-                        eprintln!("frame gap expected={expected} got={g}; requesting keyframe");
-                        session.desktop.request_keyframe().await?;
-                    }
-                    Err(e) => return Err(Box::new(e)),
                 }
+                let d = session.desktop.decoder();
+                println!(
+                    "frames={} keyframes={} gaps={}",
+                    d.frames_decoded, d.keyframes_decoded, d.gaps_detected
+                );
             }
-            let d = session.desktop.decoder();
-            println!(
-                "frames={} keyframes={} gaps={}",
-                d.frames_decoded, d.keyframes_decoded, d.gaps_detected
-            );
-        }
-        "get" => {
-            let remote = a.remote.clone().ok_or("--remote is required")?;
-            let local = a.local.clone().ok_or("--local is required")?;
-            let mut state = DownloadState::new();
-            session
-                .file
-                .download_to_file(&remote, &local, &mut state, &mut |p| {
-                    eprintln!("get {}/{} chunks", p.confirmed_chunks, p.total_chunks);
-                })
-                .await?;
-            println!("downloaded {remote} -> {}", local.display());
-        }
-        "put" => {
-            let remote = a.remote.clone().ok_or("--remote is required")?;
-            let local = a.local.clone().ok_or("--local is required")?;
-            session
-                .file
-                .upload_file(&local, &remote, &mut |p| {
-                    eprintln!("put {}/{} chunks", p.confirmed_chunks, p.total_chunks);
-                })
-                .await?;
-            println!("uploaded {} -> {remote}", local.display());
-        }
-        "clip-get" => {
-            let text = session.clipboard_get_text().await?;
-            println!("{text}");
-        }
-        "clip-set" => {
-            let text = a.text.clone().ok_or("--text is required")?;
-            session.clipboard_set_text(&text).await?;
-            println!("clipboard set ({} bytes)", text.len());
-        }
-        "audio" => {
-            let running = session
-                .desktop
-                .start_audio_default()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!(
-                "audio running: format={} rate={} channels={}",
-                running.format, running.sample_rate, running.channels
-            );
-            let mut frames = Vec::new();
-            for _ in 0..a.frames {
-                let frame = session
-                    .next_audio_frame()
+            "get" => {
+                let remote = a.remote.clone().ok_or("--remote is required")?;
+                let local = a.local.clone().ok_or("--local is required")?;
+                let mut state = DownloadState::new();
+                session
+                    .file
+                    .download_to_file(&remote, &local, &mut state, &mut |p| {
+                        eprintln!("get {}/{} chunks", p.confirmed_chunks, p.total_chunks);
+                    })
+                    .await?;
+                println!("downloaded {remote} -> {}", local.display());
+            }
+            "put" => {
+                let remote = a.remote.clone().ok_or("--remote is required")?;
+                let local = a.local.clone().ok_or("--local is required")?;
+                session
+                    .file
+                    .upload_file(&local, &remote, &mut |p| {
+                        eprintln!("put {}/{} chunks", p.confirmed_chunks, p.total_chunks);
+                    })
+                    .await?;
+                println!("uploaded {} -> {remote}", local.display());
+            }
+            "clip-get" => {
+                let text = session.clipboard_get_text().await?;
+                println!("{text}");
+            }
+            "clip-set" => {
+                let text = a.text.clone().ok_or("--text is required")?;
+                session.clipboard_set_text(&text).await?;
+                println!("clipboard set ({} bytes)", text.len());
+            }
+            "audio" => {
+                let running = session
+                    .desktop
+                    .start_audio_default()
                     .await
                     .map_err(|e| e.to_string())?;
                 println!(
-                    "audio seq={} ts={}ms pcm={}B",
-                    frame.seq,
-                    frame.timestamp_ms,
-                    frame.pcm.len()
+                    "audio running: format={} rate={} channels={}",
+                    running.format, running.sample_rate, running.channels
                 );
-                frames.push(frame);
-            }
-            match qfcore_controller::audio::play_received_frames(&frames) {
-                Ok(written) => println!("played {written} frames on the render sink"),
-                Err(error) => println!("audio sink did not open: {error}"),
-            }
-            session.stop_audio().await.map_err(|e| e.to_string())?;
-        }
-        "input" => {
-            // Send each expanded event and wait for the agent's
-            // per-event receipt; `acked` counts only receipts the
-            // agent reported executed. A rejected or unconfirmed
-            // event fails the command — never assumed delivered.
-            let mut acked = 0usize;
-            for event in &a.input_events {
-                let seq = session.input.send_event(event).await?;
-                let receipt = session
-                    .input
-                    .await_receipt(seq, std::time::Duration::from_secs(10))
-                    .await?;
-                if !receipt.executed {
-                    return Err(format!(
-                        "input event seq={seq} rejected by agent: {} (acked={acked} of {})",
-                        receipt.code, a.input_event_count
-                    )
-                    .into());
+                let mut frames = Vec::new();
+                for _ in 0..a.frames {
+                    let frame = session
+                        .next_audio_frame()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "audio seq={} ts={}ms pcm={}B",
+                        frame.seq,
+                        frame.timestamp_ms,
+                        frame.pcm.len()
+                    );
+                    frames.push(frame);
                 }
-                acked += 1;
+                match qfcore_controller::audio::play_received_frames(&frames) {
+                    Ok(written) => println!("played {written} frames on the render sink"),
+                    Err(error) => println!("audio sink did not open: {error}"),
+                }
+                session.stop_audio().await.map_err(|e| e.to_string())?;
             }
-            println!("input events={} acked={acked}", a.input_event_count);
+            "input" => {
+                // Send each expanded event and wait for the agent's
+                // per-event receipt; `acked` counts only receipts the
+                // agent reported executed. A rejected or unconfirmed
+                // event fails the command — never assumed delivered.
+                let mut acked = 0usize;
+                for event in &a.input_events {
+                    let seq = session.input.send_event(event).await?;
+                    let receipt = session
+                        .input
+                        .await_receipt(seq, std::time::Duration::from_secs(10))
+                        .await?;
+                    if !receipt.executed {
+                        return Err(format!(
+                            "input event seq={seq} rejected by agent: {} (acked={acked} of {})",
+                            receipt.code, a.input_event_count
+                        )
+                        .into());
+                    }
+                    acked += 1;
+                }
+                println!("input events={} acked={acked}", a.input_event_count);
+            }
+            _ => unreachable!(),
         }
-        _ => unreachable!(),
+        Ok(())
     }
-    session.close().await?;
-    Ok(())
+    .await;
+    let _ = session.close().await;
+    outcome
 }
 
 // --- `input --events` parsing (gate-8 full-chain contract) ---
