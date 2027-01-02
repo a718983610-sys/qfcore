@@ -347,11 +347,24 @@ async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
                 // event fails the command — never assumed delivered.
                 let mut acked = 0usize;
                 for event in &a.input_events {
-                    let seq = session.input.send_event(event).await?;
-                    let receipt = session
-                        .input
-                        .await_receipt(seq, std::time::Duration::from_secs(10))
-                        .await?;
+                    // The agent rejects input that beats handshake
+                    // authorization with AUTH_REQUIRED (file/audio
+                    // queue instead). Retry that one code briefly;
+                    // every other rejection is final.
+                    let mut receipt = None;
+                    for attempt in 0..20 {
+                        let seq = session.input.send_event(event).await?;
+                        let r = session
+                            .input
+                            .await_receipt(seq, std::time::Duration::from_secs(10))
+                            .await?;
+                        if r.executed || r.code != "AUTH_REQUIRED" || attempt == 19 {
+                            receipt = Some((seq, r));
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    let (seq, receipt) = receipt.expect("retry loop always sets receipt");
                     if !receipt.executed {
                         return Err(format!(
                             "input event seq={seq} rejected by agent: {} (acked={acked} of {})",
