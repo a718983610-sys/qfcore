@@ -88,6 +88,13 @@ pub const QUIC_CRYPTO_BUFFER_BYTES: usize = 64 * 1024;
 ///
 /// `None` uses [`DEFAULT_MAX_IDLE_TIMEOUT`] (15 s, X-12); tests pass
 /// an explicit short timeout so the idle-timeout experiment finishes fast.
+/// QUIC PING cadence for a given idle timeout: a third of it, so
+/// two lost PINGs still leave a third of the window before the
+/// peer declares the connection idle-dead.
+pub(crate) fn keep_alive_interval(idle_timeout: Duration) -> Duration {
+    idle_timeout / 3
+}
+
 pub(crate) fn transport_config(
     idle_timeout: Option<Duration>,
 ) -> Result<Arc<quinn::TransportConfig>, Error> {
@@ -96,6 +103,14 @@ pub(crate) fn transport_config(
     let idle = quinn::IdleTimeout::try_from(timeout)
         .map_err(|_| TransportError::InvalidValue("idle timeout does not fit in a QUIC varint"))?;
     config.max_idle_timeout(Some(idle));
+    // Gate-8 full-chain finding (2027-01-02): an idle agent whose
+    // application heartbeat does not land on the QUIC connection
+    // (mock capture, quiet session) was dropped every
+    // max_idle_timeout (15 s) and reconnected in a loop. Send QUIC
+    // PING keep-alives at a third of the idle timeout so a live
+    // connection never idles out; a dead path still trips the idle
+    // timeout because PINGs go unanswered.
+    config.keep_alive_interval(Some(keep_alive_interval(timeout)));
     // C-01: bound streams/windows to the four-channel shape.
     config.max_concurrent_bidi_streams(
         quinn::VarInt::from_u64(QUIC_MAX_CONCURRENT_BIDI_STREAMS)
@@ -311,6 +326,13 @@ mod tests {
                 "per-connection QUIC buffering must stay single-digit MiB"
             )
         };
+        // Gate-8 regression: keep-alive must fire well inside the
+        // idle window or quiet agents drop every 15 s.
+        assert!(keep_alive_interval(DEFAULT_MAX_IDLE_TIMEOUT) < DEFAULT_MAX_IDLE_TIMEOUT);
+        assert_eq!(
+            keep_alive_interval(DEFAULT_MAX_IDLE_TIMEOUT),
+            Duration::from_secs(5)
+        );
         assert!(transport_config(None).is_ok());
         assert!(transport_config(Some(Duration::from_secs(1))).is_ok());
     }

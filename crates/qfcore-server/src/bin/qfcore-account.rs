@@ -26,6 +26,19 @@ use qfcore_server::{
 };
 
 fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|a| qfcore_protocol::build_identity::is_version_arg(&a))
+    {
+        println!(
+            "{}",
+            qfcore_protocol::build_identity::version_line(
+                "qfcore-account",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

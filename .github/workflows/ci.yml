@@ -155,13 +155,14 @@ jobs:
           # Production release must inject actual counts from the test run.
           QFCORE_TESTS_NOT_RUN: "1"
         run: |
-          for bin in qfcore-server qfcore-agent qfcore-controller; do
+          for bin in qfcore-server qfcore-agent qfcore-controller qfcore-account; do
             ./target/release/$bin --version
           done
           python3 scripts/artifact_manifest.py \
             target/release/qfcore-server \
             target/release/qfcore-agent \
             target/release/qfcore-controller \
+            target/release/qfcore-account \
             | tee artifact-manifest.txt
       - name: Upload artifact manifest
         uses: actions/upload-artifact@v4
@@ -212,7 +213,7 @@ jobs:
           $short = $env:GITHUB_SHA.Substring(0, 7)
           $stage = "qfcore-windows-$short"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          foreach ($bin in @("qfcore-agent", "qfcore-server", "qfcore-controller")) {
+          foreach ($bin in @("qfcore-agent", "qfcore-server", "qfcore-controller", "qfcore-account")) {
             & "target/release/$bin.exe" --version
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Copy-Item "target/release/$bin.exe" "$stage/"
@@ -221,6 +222,7 @@ jobs:
             target/release/qfcore-server.exe `
             target/release/qfcore-agent.exe `
             target/release/qfcore-controller.exe `
+            target/release/qfcore-account.exe `
             | Tee-Object "$stage/artifact-manifest.txt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
